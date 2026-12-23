@@ -5,6 +5,7 @@ import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
 import { serveConnection, type Runtime } from './center.ts'
 import { Conversation } from './client.ts'
+import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
 type LocalWorkspace = State['workspace']
 type Prefs = {
@@ -16,6 +17,7 @@ type Prefs = {
   autoStart: boolean
 }
 export type Services = {
+  prepare?: PrepareRuntime
   secrets: SecretStore
   getPrefs: () => Promise<Partial<Prefs>>
   save: (prefs: Prefs) => Promise<void>
@@ -47,6 +49,9 @@ export class Controller {
   private seq = 0
   private timer?: NodeJS.Timeout
   private queue = Promise.resolve()
+  private preparing?: Promise<void>
+  private shutdownSignal = new AbortController()
+  private restore: Partial<Prefs> = {}
   constructor(cfg: Runtime, svc: Services) {
     this.svc = svc
     this.cfg = cfg
@@ -72,7 +77,47 @@ export class Controller {
       this.s.error = friendly(e)
     }
     await this.focus()
-    if (!this.cfg.binary || this.closed) return
+    if (this.closed) return
+    this.restore = old
+    if (this.cfg.binary) {
+      await this.ready({ binary: this.cfg.binary, version, source: 'system' })
+    } else this.prepare()
+  }
+  private prepare() {
+    if (this.closed || this.preparing || this.cfg.binary) return
+    const run = this.svc.prepare
+    if (!run) throw Error('执行器准备服务不可用。')
+    this.s.runtime = {
+      status: 'checking',
+      source: '',
+      received: 0,
+      total: 0,
+      message: '正在检查本机 Codex。'
+    }
+    this.update()
+    this.preparing = Promise.resolve()
+      .then(() =>
+        run(this.shutdownSignal.signal, (status) => {
+          if (this.closed) return
+          this.s.runtime = status
+          this.update()
+        })
+      )
+      .then((info) => this.ready(info))
+      .catch((e) => {
+        if (this.closed) return
+        this.s.runtime = { status: 'error', source: '', received: 0, total: 0, message: friendly(e) }
+        this.update()
+      })
+      .finally(() => {
+        this.preparing = undefined
+      })
+  }
+  private async ready(info: PreparedRuntime) {
+    if (this.closed) return
+    const old = this.restore
+    this.cfg.binary = info.binary
+    this.s.version = info.version
     if (old.autoStart === true) {
       // 仅在用户选过的同一地址恢复服务，网卡变化时不切换到其他接口。
       if (old.address && old.address === this.s.host.address && old.port) {
@@ -85,10 +130,13 @@ export class Controller {
       } else this.s.error = '原监听地址已不可用。请在「作为中心」确认私网地址后重新启动。'
       this.update()
     }
+    if (this.closed) return
+    this.s.runtime = { status: 'ready', source: info.source, received: 0, total: 0, message: '' }
     if (old.auto && this.s.client.saved && !this.closed) {
       this.auto = true
       this.dial(null)
     }
+    this.update()
   }
   private save() {
     const { name, host, client } = this.s
@@ -236,9 +284,17 @@ export class Controller {
   }
   private async perform(a: Action) {
     const h = this.s.host
-    if (['startHost', 'pair', 'reconnect', 'startChat'].includes(a.type) && !this.cfg.binary)
-      throw Error('未发现兼容的 Codex CLI，请安装或升级后重启 Orca。')
+    if (
+      ['startHost', 'pair', 'reconnect', 'startChat'].includes(a.type) &&
+      this.s.runtime.status !== 'ready'
+    )
+      throw Error(
+        this.s.runtime.status === 'error' ? this.s.runtime.message : '正在准备执行器，请稍候。'
+      )
     switch (a.type) {
+      case 'retryRuntime':
+        if (this.s.runtime.status === 'error') this.prepare()
+        break
       case 'startHost': {
         if (
           h.running ||
@@ -289,10 +345,12 @@ export class Controller {
         this.dial(null)
         break
       case 'disconnect':
+        this.restore.auto = false
         this.disconnect()
         await this.save()
         break
       case 'forget':
+        this.restore.auto = false
         this.disconnect()
         await this.svc.secrets.delete('pair')
         this.s.client = initialState().client
@@ -328,9 +386,11 @@ export class Controller {
   }
   async shutdown() {
     this.closed = true
+    this.shutdownSignal.abort()
     clearTimeout(this.timer)
     this.disconnect()
     await this.queue
+    await this.preparing
     await this.hub.stop()
   }
 }

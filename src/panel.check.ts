@@ -2,8 +2,21 @@ import { defineCheck } from 'orca/testing'
 import { initialState } from './protocol'
 
 const fresh = initialState()
+fresh.version = 'codex-cli 0.177.4'
+fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
+const downloading = initialState()
+downloading.runtime = {
+  status: 'downloading',
+  source: 'managed',
+  received: 2097152,
+  total: 8388608,
+  message: ''
+}
+const failed = initialState()
+failed.runtime = { ...failed.runtime, status: 'error', message: '下载连接已中断。请检查网络连接。' }
 const workstation = {
   ...fresh,
+  runtime: { ...fresh.runtime, source: 'managed' as const },
   name: '工作电脑',
   version: '0.177.4',
   workspace: { id: 'local-check', name: '示例工作区', path: 'D:\\projects\\sample' },
@@ -38,6 +51,8 @@ const approval = {
   }
 }
 export default defineCheck({
+  downloading: { requests: { 'bridge.state': downloading } },
+  failed: { theme: 'light', requests: { 'bridge.state': failed } },
   unpaired: { requests: { 'bridge.state': fresh } },
   workstation: { theme: 'light', requests: { 'bridge.state': workstation } },
   server: { requests: { 'bridge.state': server } },

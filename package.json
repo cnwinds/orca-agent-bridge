@@ -1,6 +1,6 @@
 {
   "name": "device-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,6 +12,7 @@
     "typecheck": "tsc -p .",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "smoke": "npm run build && node --experimental-strip-types --test scripts/smoke.ts scripts/package.test.mjs",
+    "smoke:managed": "npm run build && node --experimental-strip-types --test scripts/managed.test.mjs",
     "verify": "npm run types && npm run typecheck && npm test && npm run build && orca plugin validate dist/device-bridge --json && orca plugin check dist/device-bridge --json && orca plugin check .orca/verify --json && orca plugin test .orca/verify --json && node dist/headless.mjs --help"
   },
   "dependencies": {

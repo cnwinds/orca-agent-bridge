@@ -15,6 +15,7 @@ import {
   Input,
   Markdown,
   plugin,
+  Progress,
   read,
   RelativeTime,
   Row,
@@ -54,7 +55,12 @@ function receive(state: State, force = false) {
   const old = read(current)
   if (!force && old && state.rev < old.rev) return
   if (old?.host.running && !state.host.running) set(resumeHost, null)
-  if (!old && state.host.running && state.client.status !== 'online') set(page, 'host')
+  if (
+    !old &&
+    (state.host.running || (state.host.autoStart && !state.client.saved)) &&
+    state.client.status !== 'online'
+  )
+    set(page, 'host')
   if (state.client.status !== 'idle' || state.client.saved) set(invitation, '')
   if (state.host.invitation !== read(revealed) || state.host.pending.length) set(revealed, '')
   if (state.chat.status === 'idle' || state.chat.path !== old?.chat.path) {
@@ -166,6 +172,66 @@ function nameInput(s: State) {
   )
 }
 
+function downloadSize(bytes: number) {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB'
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
+}
+
+function preparation(s: State) {
+  const { status, received, total, message } = s.runtime
+  if (status === 'error') {
+    return (
+      <Callout tone="danger" title="Codex CLI 准备失败" icon="error">
+        <Text size="sm">{message.slice(0, 800) || '请检查网络连接后重试。'}</Text>
+        <Button
+          size="sm"
+          icon="refresh"
+          disabled={read(waiting)}
+          onPress={() => act({ type: 'retryRuntime' })}
+        >
+          重试
+        </Button>
+      </Callout>
+    )
+  }
+  if (status === 'downloading') {
+    // 服务端未提供总长度时，只展示已接收的大小，让进度条保持不定状态。
+    const percent = total > 0 ? Math.min(100, Math.floor((received / total) * 100)) : undefined
+    return (
+      <Box background="muted" radius="sm" padding="sm" gap="xs">
+        <Row justify="between" wrap>
+          <Text size="sm" weight="medium">
+            正在下载 Codex CLI
+          </Text>
+          {percent !== undefined && <Text size="sm">{percent + '%'}</Text>}
+        </Row>
+        <Progress label="Codex CLI 下载进度" labelHidden value={percent} />
+        <Text muted size="xs">
+          {'已下载 ' + downloadSize(received) + (total > 0 ? ' / ' + downloadSize(total) : '')}
+        </Text>
+      </Box>
+    )
+  }
+  return (
+    <Spinner label={message || (status === 'verifying' ? '正在校验 Codex CLI' : '正在检查 Codex CLI')} />
+  )
+}
+
+function runtimeVersion(s: State) {
+  const source =
+    s.runtime.source === 'managed' ? '插件专用' : s.runtime.source === 'system' ? '系统安装' : ''
+  const version = s.version.replace(/^codex[- ]cli\s+/i, '')
+  return (
+    <Row gap="xs" wrap>
+      <Badge tone="success">已就绪</Badge>
+      <Text size="xs" muted>
+        {'Codex CLI ' + version + (source ? ' · ' + source : '')}
+      </Text>
+    </Row>
+  )
+}
+
 function pair(s: State) {
   const text = read(invitation).trim()
   const name = localName(s).trim()
@@ -189,7 +255,7 @@ function pair(s: State) {
           <Button
             icon="link"
             tone="accent"
-            disabled={!text || !name || read(waiting)}
+            disabled={s.runtime.status !== 'ready' || !text || !name || read(waiting)}
             onPress={() => act({ type: 'pair', invitation: text, name })}
           >
             申请配对
@@ -197,7 +263,7 @@ function pair(s: State) {
         </Stack>
       </Card>
       <Text size="xs" muted>
-        本机需要安装兼容的 Codex CLI，无需再次登录。只与本人控制的设备配对。
+        工作电脑无需登录 Codex。请只与本人控制的设备配对。
       </Text>
     </Stack>
   )
@@ -238,7 +304,7 @@ function connected(s: State) {
               icon="link"
               size="sm"
               tone="accent"
-              disabled={read(waiting)}
+              disabled={s.runtime.status !== 'ready' || read(waiting)}
               onPress={() => act({ type: 'reconnect' })}
             >
               重新连接
@@ -298,7 +364,7 @@ function newChat(s: State) {
       <Button
         tone="accent"
         icon="add"
-        disabled={read(waiting) || !agreed || !valid}
+        disabled={s.runtime.status !== 'ready' || read(waiting) || !agreed || !valid}
         onPress={() =>
           act({ type: 'startChat', workspaceId: w.id, workspacePath: w.path, model: chosen })
         }
@@ -562,7 +628,10 @@ function startHost(s: State) {
     <Card title="用这台电脑提供 Codex">
       <Stack gap="sm">
         <Text size="sm" muted>
-          请先在这台电脑上登录本人的 Codex CLI。使用期间保持电脑在线，避免进入睡眠。
+          {s.runtime.source === 'managed'
+            ? '请按插件说明在终端用本人账号登录插件专用的 Codex CLI。'
+            : '请先在这台电脑上用本人账号登录 Codex CLI。'}
+          使用期间保持电脑在线。
         </Text>
         {nameInput(s)}
         {ips.length === 0 ? (
@@ -606,7 +675,7 @@ function startHost(s: State) {
         <Button
           tone="accent"
           icon="play"
-          disabled={!valid || !selected || !name || read(waiting)}
+          disabled={s.runtime.status !== 'ready' || !valid || !selected || !name || read(waiting)}
           onPress={() =>
             act({
               type: 'startHost',
@@ -783,7 +852,8 @@ export default function Panel() {
           />
         </Row>
       </Row>
-      {error && (
+      {s && s.runtime.status !== 'ready' && preparation(s)}
+      {error && !(s?.runtime.status === 'error' && error === s.runtime.message) && (
         <Callout tone="danger" title="需要处理" icon="error">
           <Text size="sm">{error.slice(0, 2000)}</Text>
           {s && (
@@ -822,11 +892,7 @@ export default function Panel() {
           </Tab>
         </Tabs>
       )}
-      {s?.version && (
-        <Text size="xs" muted>
-          {s.version.startsWith('codex-cli') ? s.version : 'Codex CLI · ' + s.version}
-        </Text>
-      )}
+      {s?.runtime.status === 'ready' && runtimeVersion(s)}
     </Stack>
   )
 }

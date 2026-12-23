@@ -41,6 +41,13 @@ function machine(url, role) {
           }
         }
       })
+      for (let i = 0; i < 240; i++) {
+        const s = await this.state()
+        if (s.runtime.status === 'ready') return
+        if (s.runtime.status === 'error') assert.fail(s.runtime.message)
+        await sleep(50)
+      }
+      assert.fail('执行器未就绪')
     },
     async stop() {
       await worker?.deactivate()

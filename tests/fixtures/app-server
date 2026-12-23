@@ -122,7 +122,7 @@ for await (const data of createInterface({ input: process.stdin })) {
         } else {
           if (message === 'edit-create') args.before = ''
           invoke('edit-request')
-          invoke('concurrent-edit')
+          if (message !== 'edit-cancel') invoke('concurrent-edit')
         }
         break
       }
@@ -179,6 +179,9 @@ for await (const data of createInterface({ input: process.stdin })) {
         } else assert.equal(result.success, false)
       } else if (id === 'concurrent-edit' || (id >= 41 && id <= 51)) {
         assert.equal(result.success, false)
+        if (id === 'concurrent-edit') {
+          item('item/agentMessage/delta', { itemId: 'ack', delta: '并行编辑已拒绝' })
+        }
         if (id === 51) finish()
       } else if (id === 'single') {
         assert.ok(['accept', 'decline', 'cancel'].includes(result.decision))

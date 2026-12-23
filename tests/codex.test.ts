@@ -69,6 +69,7 @@ test('命令审批仅生效一次，过期和并行审批均拒绝', async (t) =
     events.length = 0
     await agent.send('double')
     const prompt = await next('approval')
+    assert.match((await next('tool')).text, /并行请求/)
     assert.equal(prompt.command, 'Get-Content notes.txt')
     assert.equal(prompt.cwd, 'D:\\company\\repo')
     assert.throws(() => agent.approve('past', true), /失效/)
@@ -133,6 +134,8 @@ test('显式接受或拒绝单次受控编辑，第二项同时请求不会覆�
     events.length = 0
     await agent.send(mode)
     const prompt = await next('edit')
+    // 等模拟服务收到第二个请求的拒绝回执，再处理第一个，避免依赖进程管道的拆包时序。
+    assert.equal((await next('delta')).text, '并行编辑已拒绝')
     assert.equal(prompt.path, 'src/main.ts')
     assert.equal(prompt.before, mode === 'edit-create' ? '' : 'old')
     assert.equal(prompt.after, 'new')

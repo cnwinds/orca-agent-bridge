@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process'
-import { existsSync, realpathSync, statSync, readdirSync } from 'node:fs'
-import { join, resolve, delimiter, isAbsolute, parse, relative, sep, basename } from 'node:path'
-import { promisify } from 'node:util'
-import { homedir, networkInterfaces } from 'node:os'
+import childProcess from 'node:child_process'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { mkdtemp, open, rm } from 'node:fs/promises'
+import { join, resolve, delimiter, isAbsolute, parse, relative, sep, basename, dirname } from 'node:path'
+import { homedir, networkInterfaces, tmpdir } from 'node:os'
+import { CODEX_VERSION } from './releases.ts'
 import { isPrivateAddress } from './transport.ts'
 
 export function addresses(): string[] {
@@ -56,44 +57,182 @@ export function cleanEnv(input: NodeJS.ProcessEnv = process.env, executor = fals
   return env
 }
 
-function findNative(): string | undefined {
-  const win = process.platform === 'win32'
-  const folders = (process.env.PATH || '').split(delimiter).filter((x) => isAbsolute(x))
-  if (win && process.env.APPDATA) folders.push(join(process.env.APPDATA, 'npm'))
-  if (!win) folders.push('/usr/local/bin', '/opt/homebrew/bin', join(homedir(), '.local/bin'))
-  for (const dir of folders) {
-    const path = join(dir, win ? 'codex.exe' : 'codex')
-    if (existsSync(path) && statSync(path).isFile()) return path
+export type NativeRuntime = { binary: string; version: string }
+const win = process.platform === 'win32'
+const executable = win ? 'codex.exe' : 'codex'
+const system = win
+  ? 'pc-windows-msvc'
+  : process.platform === 'darwin'
+    ? 'apple-darwin'
+    : 'unknown-linux-musl'
+const target = (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-' + system
+const version = 'codex-cli ' + CODEX_VERSION
+const incompatible = '需要支持 exec-server 和 app-server 的 Codex CLI ' + CODEX_VERSION + '。'
+
+function absoluteLocal(path: string) {
+  return isAbsolute(path) && !/^[\\/]{2}|[\x00-\x1f]/.test(path) && (!win || /^[a-z]:[\\/]/i.test(path))
+}
+
+// 拒绝脚本、管道和命令包装器。格式检查不能代替安装包来源验证。
+async function checkFormat(path: string) {
+  const stat = statSync(path)
+  if (!stat.isFile() || (!win && !(stat.mode & 0o111))) throw Error()
+  const file = await open(path, 'r')
+  try {
+    const b = Buffer.alloc(64)
+    if ((await file.read(b, 0, 64, 0)).bytesRead !== 64) throw Error()
     if (win) {
-      // npm 包的 .cmd 需要 shell。直接启动平台包中的原生程序。
-      const base = join(dir, 'node_modules', '@openai')
-      for (const root of [join(base, 'codex', 'node_modules', '@openai'), base]) {
-        const vendor = join(root, 'codex-win32-' + process.arch, 'vendor')
-        if (!existsSync(vendor)) continue
-        for (const target of readdirSync(vendor)) {
-          for (const sub of ['bin', 'codex']) {
-            const file = join(vendor, target, sub, 'codex.exe')
-            if (existsSync(file)) return file
-          }
+      const offset = b.readUInt32LE(60)
+      if (
+        b.readUInt16LE(0) !== 0x5a4d ||
+        offset < 64 ||
+        offset > stat.size - 4 ||
+        (await file.read(b, 0, 4, offset)).bytesRead !== 4 ||
+        b.readUInt32LE(0) !== 0x4550
+      )
+        throw Error()
+    } else if (process.platform === 'linux') {
+      if (b.readUInt32BE(0) !== 0x7f454c46 || b[4] !== 2) throw Error()
+    } else if (
+      process.platform !== 'darwin' ||
+      ![0xcffaedfe, 0xfeedfacf, 0xcafebabe, 0xcafebabf].includes(b.readUInt32BE(0))
+    ) {
+      throw Error()
+    }
+  } finally {
+    await file.close()
+  }
+}
+
+export async function probeBinary(binary: string, signal?: AbortSignal): Promise<NativeRuntime> {
+  signal?.throwIfAborted()
+  const timeout = AbortSignal.timeout(5000)
+  const watch = signal ? AbortSignal.any([signal, timeout]) : timeout
+  let cwd: string | undefined
+  try {
+    if (
+      !absoluteLocal(binary) ||
+      !['linux', 'darwin', 'win32'].includes(process.platform) ||
+      !['x64', 'arm64'].includes(process.arch)
+    )
+      throw Error()
+    const path = realpathSync.native(binary)
+    const name = win ? basename(path).toLowerCase() : basename(path)
+    if (
+      !absoluteLocal(path) ||
+      (name !== executable && name !== 'codex-' + target + (win ? '.exe' : ''))
+    )
+      throw Error()
+    await checkFormat(path)
+    watch.throwIfAborted()
+    cwd = await mkdtemp(join(realpathSync.native(tmpdir()), 'device-probe-'))
+    // 工作机不要求登录。探测进程不继承真实主目录、密钥、代理或工作区配置。
+    const env: NodeJS.ProcessEnv = {
+      HOME: cwd,
+      USERPROFILE: cwd,
+      CODEX_HOME: cwd,
+      XDG_CONFIG_HOME: cwd,
+      APPDATA: cwd,
+      LOCALAPPDATA: cwd,
+      TEMP: cwd,
+      TMP: cwd,
+      TMPDIR: cwd,
+      PATH: '',
+      ...(win ? { SystemRoot: process.env.SystemRoot, windir: process.env.windir } : {})
+    }
+    const run = (args: string[]) =>
+      new Promise<string>((accept, reject) => {
+        watch.throwIfAborted()
+        childProcess.execFile(
+          path,
+          args,
+          {
+            env,
+            cwd,
+            windowsHide: true,
+            shell: false,
+            encoding: 'utf8',
+            maxBuffer: 128 * 1024,
+            signal: watch,
+            killSignal: 'SIGKILL',
+            timeout: 5000
+          },
+          (err, out) => (err ? reject(err) : accept(out.trim()))
+        )
+      })
+    if ((await run(['--version'])) !== version) throw Error()
+    const executor = await run(['exec-server', '--help'])
+    if (!/\bcodex exec-server\b/.test(executor) || !/(?:^|\s)--listen(?:\s|=|$)/.test(executor))
+      throw Error()
+    if (!/\bcodex app-server\b/.test(await run(['app-server', '--help']))) throw Error()
+    watch.throwIfAborted()
+    return { binary: path, version }
+  } catch {
+    signal?.throwIfAborted()
+    throw Error(timeout.aborted ? 'Codex CLI 探测超时。' : incompatible)
+  } finally {
+    if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  }
+}
+
+function* npmCandidates(scope: string) {
+  const base = join(scope, 'codex')
+  const name = 'codex-' + process.platform + '-' + process.arch
+  for (const pkg of [join(base, 'node_modules', '@openai', name), join(scope, name), base]) {
+    yield join(pkg, 'vendor', target, 'bin', executable)
+  }
+}
+
+function* candidates() {
+  const dirs = (process.env.PATH || process.env.Path || '').split(delimiter)
+  const home = homedir()
+  if (win) {
+    if (process.env.APPDATA) dirs.push(join(process.env.APPDATA, 'npm'))
+  } else {
+    dirs.push('/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', join(home, '.npm-global', 'bin'))
+  }
+  dirs.push(join(home, '.local', 'bin'), join(home, '.cargo', 'bin'), join(home, '.codex', 'bin'))
+  for (const raw of new Set(dirs)) {
+    const dir = win ? raw.replace(/^"(.+)"$/, '$1') : raw
+    if (!absoluteLocal(dir) || /(?:^|[\\/])node_modules[\\/]\.bin[\\/]?$/i.test(dir)) continue
+    const file = join(dir, executable)
+    yield file
+    // npm 在 Unix 上通常把 bin/codex 链接到 @openai/codex/bin/codex.js。
+    // 仅从链接目标推导平台包路径，不解释也不执行包装脚本。
+    if (win) yield* npmCandidates(join(dir, 'node_modules', '@openai'))
+    else {
+      try {
+        const shim = realpathSync.native(file)
+        if (shim.endsWith('/@openai/codex/bin/codex.js')) {
+          yield* npmCandidates(dirname(dirname(dirname(shim))))
         }
+      } catch {
+        /* PATH 可含失效链接。 */
       }
+      if (basename(dir) === 'bin')
+        yield* npmCandidates(join(dir, '..', 'lib', 'node_modules', '@openai'))
     }
   }
 }
-export async function probeCodex(): Promise<{ binary: string; version: string }> {
-  const binary = findNative()
-  if (!binary || !basename(binary).startsWith('codex'))
-    throw Error('未找到 Codex CLI。请安装后重启 Orca。')
-  const run = promisify(execFile)
-  const opts = { env: cleanEnv(), timeout: 5000, windowsHide: true, encoding: 'utf-8' as const }
-  try {
-    const [info, help] = await Promise.all([
-      run(binary, ['--version'], opts),
-      run(binary, ['exec-server', '--help'], opts)
-    ])
-    if (!help.stdout.includes('--listen')) throw Error()
-    return { binary: resolve(binary), version: info.stdout.trim().slice(0, 70) }
-  } catch {
-    throw Error('需要支持 exec-server 的 Codex CLI，已测试版本 0.177.4。')
+
+export async function probeCodex(signal?: AbortSignal): Promise<NativeRuntime> {
+  signal?.throwIfAborted()
+  const cwd = realpathSync.native(process.cwd())
+  const project = cwd !== parse(cwd).root && cwd !== resolve(homedir())
+  const excluded = (file: string) => dirname(file) === cwd || (project && within(cwd, file))
+  const seen = new Set<string>()
+  for (const raw of candidates()) {
+    signal?.throwIfAborted()
+    try {
+      if (excluded(resolve(raw)) || !existsSync(raw)) continue
+      const actual = realpathSync.native(raw)
+      if (excluded(actual) || seen.has(actual)) continue
+      seen.add(actual)
+      return await probeBinary(actual, signal)
+    } catch {
+      signal?.throwIfAborted()
+      // PATH 中存在旧版本时继续寻找兼容安装。
+    }
   }
+  throw Error('找不到兼容的本机安装。' + incompatible)
 }

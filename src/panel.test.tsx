@@ -6,6 +6,7 @@ function sample() {
   const s = initialState()
   s.name = '家里的电脑'
   s.version = '0.177.4'
+  s.runtime = { ...s.runtime, status: 'ready', source: 'system' }
   s.workspace = { id: 'w1', name: '项目一', path: 'D:\\demo' }
   s.host.addresses = ['127.0.0.1', '192.168.10.2']
   return s
@@ -51,6 +52,88 @@ async function clean(view: TestPanel) {
   assert.deepEqual(view.persisted.storage, {})
   await view.unmount()
 }
+
+test('准备期间保留配对输入，下载显示进度，校验完成后允许连接', async () => {
+  const s = sample()
+  s.runtime = initialState().runtime
+  s.version = ''
+  const { view, post } = await render(s)
+  assert.ok(view.find({ label: '正在检查 Codex CLI' }))
+  await view.type({ label: '一次性邀请' }, 'sample-invite')
+  assert.equal(view.find({ text: '申请配对' })?.disabled, true)
+  s.runtime = { status: 'downloading', source: 'managed', received: 1024, total: 0, message: '' }
+  await post()
+  assert.ok(view.find({ text: '已下载 1.0 KiB' }))
+  assert.equal(view.find({ type: 'Progress' })?.props.value, undefined)
+  s.runtime.received = 2 * 1024 * 1024
+  s.runtime.total = 8 * 1024 * 1024
+  await post()
+  assert.equal(view.find({ type: 'Progress' })?.props.value, 25)
+  assert.ok(view.find({ text: '25%' }))
+  assert.ok(view.find({ text: '已下载 2.0 MiB / 8.0 MiB' }))
+  s.runtime.status = 'verifying'
+  await post()
+  assert.ok(view.find({ label: '正在校验 Codex CLI' }))
+  assert.ok(!view.find({ type: 'Progress' }))
+  assert.equal(view.find({ text: '申请配对' })?.disabled, true)
+  s.runtime.status = 'ready'
+  s.version = 'codex-cli 0.177.4'
+  await post()
+  assert.ok(view.find({ text: 'Codex CLI 0.177.4 · 插件专用' }))
+  assert.equal(view.valueOf({ label: '一次性邀请' }), 'sample-invite')
+  assert.equal(view.find({ text: '申请配对' })?.disabled, false)
+  await clean(view)
+})
+
+test('准备失败时仅显示一次错误，可重试，未就绪不能重连或启动中心', async () => {
+  const s = online()
+  s.client.status = 'offline'
+  s.runtime.status = 'error'
+  s.runtime.message = '下载连接已中断。'
+  s.error = s.runtime.message
+  const { view, actions, post } = await render(s)
+  assert.equal(view.findAll({ text: s.error }).length, 1)
+  assert.equal(view.find({ text: '重新连接' })?.disabled, true)
+  assert.equal(view.find({ text: '移除中心' })?.disabled, false)
+  await view.select({ label: '使用方式' }, 'host')
+  assert.equal(view.find({ text: '启动中心' })?.disabled, true)
+  s.runtime = initialState().runtime
+  s.error = ''
+  await view.press({ text: '重试' })
+  assert.deepEqual(actions, [{ type: 'retryRuntime' }])
+  assert.ok(!view.find({ text: '重试' }))
+  s.runtime = { ...s.runtime, status: 'ready', source: 'system' }
+  await post()
+  assert.ok(view.find({ text: 'Codex CLI 0.177.4 · 系统安装' }))
+  assert.equal(view.find({ text: '启动中心' })?.disabled, false)
+  await view.select({ label: '使用方式' }, 'work')
+  assert.equal(view.find({ text: '重新连接' })?.disabled, false)
+  s.client.status = 'online'
+  s.runtime.status = 'checking'
+  await post()
+  await view.toggle({ label: '允许此会话使用上方目录' })
+  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+  s.runtime.status = 'ready'
+  await post()
+  assert.equal(view.find({ text: '新建会话' })?.disabled, false)
+  await clean(view)
+})
+
+test('仅作为中心的机器在启动时显示恢复状态，自动完成后不重复发送启动请求', async () => {
+  const s = sample()
+  s.host.autoStart = true
+  s.runtime = { ...initialState().runtime, source: 'managed' }
+  const { view, actions, post } = await render(s)
+  assert.equal(view.find({ text: '启动中心' })?.disabled, true)
+  assert.ok(view.find({ text: /按插件说明在终端/ }))
+  s.runtime.status = 'ready'
+  s.host.running = true
+  s.host.address = s.host.addresses[1]
+  await post()
+  assert.ok(view.find({ text: '中心已启动' }))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
 
 test('工作机通过邀请配对，配对串不写入偏好', async () => {
   const s = sample()

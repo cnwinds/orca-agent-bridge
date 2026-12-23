@@ -1,7 +1,15 @@
 export type Device = { id: string; name: string; online: boolean }
 export type Pending = { id: string; name: string; code: string }
 export type Message = { role: 'user' | 'assistant' | 'info' | 'tool'; text: string }
+export type RuntimeStatus = {
+  status: 'checking' | 'downloading' | 'verifying' | 'ready' | 'error'
+  source: 'system' | 'managed' | ''
+  received: number
+  total: number
+  message: string
+}
 export type State = {
+  runtime: RuntimeStatus
   rev: number
   name: string
   version: string
@@ -33,6 +41,7 @@ export type State = {
   }
 }
 export type Action =
+  | { type: 'retryRuntime' }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | {
       type:
@@ -54,6 +63,7 @@ export type Action =
   | { type: 'approve'; id: string; accept: boolean }
 export function initialState(): State {
   return {
+    runtime: { status: 'checking', source: '', received: 0, total: 0, message: '' },
     rev: 0,
     name: '',
     version: '',

@@ -2,14 +2,14 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { createServer as netServer, type Server } from 'node:net'
 import { zstdDecompressSync } from 'node:zlib'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Controller, type Services } from '../src/core/controller.ts'
-import { cleanEnv, probeCodex } from '../src/core/platform.ts'
+import { cleanEnv, probeBinary, probeCodex } from '../src/core/platform.ts'
 import type { State, Action } from '../src/protocol.ts'
 
 async function listen(server: Server) {
@@ -47,7 +47,12 @@ test(
   '真实 Codex 双进程 + 回环模拟模型：工作区读文件、拒绝与批准修改、切换目录、撤销',
   { timeout: 100000 },
   async (t) => {
-    const { binary, version } = await probeCodex()
+    const { binary, version } = process.env.ORCA_TEST_EXPECT_BIN
+      ? await probeBinary(
+          join(process.env.ORCA_TEST_EXPECT_BIN, process.platform === 'win32' ? 'codex.exe' : 'codex')
+        )
+      : await probeCodex()
+    if (process.env.ORCA_TEST_EXPECT_BIN) assert.equal(dirname(binary), process.env.ORCA_TEST_EXPECT_BIN)
     t.diagnostic(version)
     const temp = realpathSync.native(mkdtempSync(join(process.cwd(), 'tmp-selftest-')))
     const wd = join(temp, 'local-project'),

@@ -1,6 +1,6 @@
-# 个人设备桥 · Orca 插件 0.1.0
+# 个人设备桥 · Orca 插件 0.2.0
 
-让家里和公司的电脑使用同一台个人中心上的 Codex 登录。你在当前电脑选择项目、对话、审批命令和预览文件修改。中心需要保持在线。
+让家里和公司的电脑使用同一台个人中心上的 Codex 登录。你在当前电脑选择项目、对话、审批命令和预览文件修改。中心需要保持在线。**工作机仅需安装插件并配对，无须手动安装 Codex CLI、Node.js 或 npm，也无须在工作机登录。**
 
 **先用一个没有敏感资料的测试目录试用。** 这一版已在 Windows 上通过单机回环、模拟模型和两个真实 Codex 进程的联调。还没有用真实订阅、两台实体机或 Linux 中心跑过完整流程。
 
@@ -8,17 +8,15 @@
 
 | 设备 | 准备一次 | 日常操作 |
 | --- | --- | --- |
-| 常在线的桌面电脑 | 安装本插件与 Codex CLI，登录本人的 ChatGPT，选一个私网地址 | 在「作为中心」管理设备。可以勾选「插件启动时恢复中心」 |
-| 家里、公司的工作电脑 | 分别安装同一个插件与 Codex CLI，各自申请一次配对。执行端不要求登录 | 在「本机工作」选择当前目录并新建会话 |
+| 常在线的桌面电脑 | 安装本插件，登录本人的 ChatGPT，选一个私网地址 | 在「作为中心」管理设备。可以勾选「插件启动时恢复中心」 |
+| 家里、公司的工作电脑 | 分别安装同一个插件，等待执行器就绪后各自申请一次配对 | 在「本机工作」选择当前目录并新建会话 |
 | 可选的无界面服务器 | 可以代替桌面中心。需要普通 Linux / Unix 用户、Node.js 和已登录的 Codex CLI | 用终端管理设备，见下文 |
 
-首版在 Orca 的插件侧栏工作，不修改 Orca 安装目录、原生账号列表或原生 Chat。中心使用该系统用户的默认 Codex CLI 配置，只支持一个当前 ChatGPT 登录。不能直接选用 Orca 私有账号池中的多个登录，也不复制 OAuth 登录文件。需要更换账号时先停止中心，再通过 Codex CLI 完成切换。
+插件在 Orca 的侧栏工作，不修改 Orca 安装目录、原生账号列表或原生 Chat。中心使用该系统用户的默认 Codex CLI 配置，只支持一个当前 ChatGPT 登录。不能直接选用 Orca 私有账号池中的多个登录，也不复制 OAuth 登录文件。需要更换账号时先停止中心，再通过 Codex CLI 完成切换。
 
 ## 安装桌面插件
 
-1. 两端准备 Orca 1.4.318 或兼容更新版，以及可以从 PATH 调用的 Codex CLI。已联调的版本为 `codex-cli 0.177.4`。执行 `codex --version` 和 `codex exec-server --help` 检查。安装 CLI 后若面板仍找不到它，请完全退出并重新打开 Orca。
-2. 只在中心电脑的普通系统终端执行 `codex login status`。需要时执行 `codex login`，选择本人的 ChatGPT 登录。插件不继承 Orca 私有的 `CODEX_HOME` 或模型 API 密钥。中心的 `.codex/config.toml` 应使用默认 OpenAI 服务。
-3. 将发布包解压到本机，找到含有 `orca-plugin.json` 和 `worker.mjs` 的 `device-bridge` 文件夹。使用下面的命令核对并申请安装。仓库开发者可以直接使用 `dist\device-bridge`，不要选源码根目录。
+两端准备 Orca 1.4.318 或兼容更新版。将发布包解压到本机，找到含有 `orca-plugin.json` 和 `worker.mjs` 的 `device-bridge` 文件夹。使用下面的命令核对并申请安装。仓库开发者可以直接使用 `dist\device-bridge`，不要选源码根目录。
 
 ```powershell
 # 在解压后的目录中运行
@@ -27,6 +25,31 @@ orca plugin install ".\device-bridge" --json
 ```
 
 首次返回 `approval_required` 是正常的。仔细看 Orca 给出的权限与来源，仅在认可当前内容后，手动执行它返回的带本次指纹的确认命令。插件需要 `trusted-worker`，其 Node.js 进程拥有当前系统用户的权限，可以打开网络连接、启动 Codex 和操作文件。清单中的 `workspace:read`、`storage:own`、`secrets:own` 只描述宿主 API 授权，不能限制 Node.js 的操作系统权限。
+
+## 首次启动
+
+打开「个人设备桥」等到侧栏出现「已就绪」。插件自动检查本机的原生 Codex，优先复用版本为 `0.177.4` 且支持所需命令的安装。其他版本会保留原样。没有兼容安装时，插件验证已有专用副本，缺失或损坏时从 `registry.npmjs.org` 下载对应的 [OpenAI 官方 npm 平台包](https://github.com/openai/codex/blob/rust-v0.177.4/codex-cli/bin/codex.js)。不会运行全局安装命令、修改系统 PATH 或改变 Orca 的更新渠道。
+
+Windows x64 首次下载约 158 MiB，安装后约 386 MiB，建议预留 600 MiB 空间。已有完整副本时，校验和启动执行器无需联网。模型调用仍需要中心在线。若失败，按侧栏提示检查网络、证书可信度和磁盘空间，然后点「重试」。插件不接受自定义下载地址。
+
+**工作机到这里即可配对。** 只有作为中心的机器需要登录。在普通系统终端检查 `codex login status`，尚未登录时执行 `codex login` 并选择本人 ChatGPT 账号。若使用的是「插件专用」版本，在以下目录找到对应的 `bin/codex`（Windows 为 `bin\codex.exe`）。
+
+| 系统 | 插件管理的版本目录 |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\OrcaDeviceBridge\runtime\0.177.4-win32-x64` |
+| macOS | `~/Library/Application Support/OrcaDeviceBridge/runtime/0.177.4-darwin-arm64` |
+| Linux | `~/.local/share/orca-device-bridge/runtime/0.177.4-linux-x64` |
+
+上表以常用架构为例，按 Orca 进程架构替换末尾的 `x64` 或 `arm64`。例如 Windows x64 中心可以在 PowerShell 运行以下命令。
+
+```powershell
+$codex = Join-Path $env:LOCALAPPDATA 'OrcaDeviceBridge\runtime\0.177.4-win32-x64\bin\codex.exe'
+& $codex login status
+# 尚未登录时运行下一行
+& $codex login
+```
+
+中心使用当前系统用户的默认 Codex 登录和配置，未继承 Orca 私有的 `CODEX_HOME` 或模型 API 密钥。需要使用默认 OpenAI 服务。桌面插件同一版本跨重启复用，安装新版插件时按其内置清单选择版本。用户目录中的副本独立于插件安装包，旧版和隔离出的 `.damaged-*` 目录不会自动清理。
 
 ## 配对与开工
 
@@ -51,7 +74,7 @@ orca plugin install ".\device-bridge" --json
 
 ## 可选的无界面中心
 
-有 Orca 的中心直接使用插件即可。没有图形界面时，将解压得到的 `headless.mjs` 复制至服务器。使用普通用户、Node.js 22.18 以上和已登录的 Codex CLI。在交互终端里执行下列命令，把示例地址替换为该服务器的真实私网地址。
+有 Orca 的中心直接使用插件即可。没有图形界面时，将解压得到的 `headless.mjs` 复制至服务器。使用普通用户、Node.js 22.18 以上和已登录的 Codex CLI 0.177.4。此独立入口需要事先准备好 CLI。在交互终端里执行下列命令，把示例地址替换为该服务器的真实私网地址。
 
 ```sh
 codex login status
@@ -71,6 +94,6 @@ npm run verify
 npm run smoke
 ```
 
-开发环境使用 Node.js 24、npm 和 Orca CLI。`verify` 重新生成 SDK 类型，执行类型检查、核心测试、打包、Orca 的 validate、check 和 test，并检查服务器帮助。`smoke` 另需本机可执行的 Codex CLI，使用临时目录、内存设备存储以及回环模拟模型。它还会在没有开发依赖的独立目录加载发布包，测试两端重启。测试不要求安装插件、登录账号或调用付费模型。
+开发环境使用 Node.js 24、npm 和 Orca CLI。`verify` 重新生成 SDK 类型，执行类型检查、核心测试、打包、Orca 的 validate、check 和 test，并检查服务器帮助。`smoke` 另需本机可执行的 Codex CLI，使用临时目录、内存设备存储以及回环模拟模型。它还会在没有开发依赖的独立目录加载发布包，测试两端重启。另可执行 `npm run smoke:managed`，在临时目录首次下载并验证真实平台包，禁用重复下载后重新启动，最后用该副本运行完整模拟会话。这项联网测试需要访问官方 npm。所有测试都不要求安装插件、登录账号或调用付费模型。
 
 可安装文件夹由 `npm run build` 生成在 `dist/device-bridge`。生成时会重建该目录和 `.orca/verify`，不要在这两个目录中保存手改内容。详细分层、复验标准和待验证项见源码仓库的 `docs/联调与验收.md`。
