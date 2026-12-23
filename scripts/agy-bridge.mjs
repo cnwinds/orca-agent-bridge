@@ -92,7 +92,8 @@ async function verify() {
     }
   }
   const center = new Controller({ binary, adapters }, services(null))
-  const work = new Controller({ binary }, services(workspace))
+  const workServices = services(workspace)
+  const work = new Controller({ binary }, workServices)
   const act = async (c, action) => {
     const s = await c.act(action)
     assert.equal(s.error, '', action.type + ' ' + s.error)
@@ -171,7 +172,8 @@ async function verify() {
       }
       return
     }
-    if (text) return await text.verify({ center, work, act, until, id: pending.id, workspace })
+    if (text)
+      return await text.verify({ center, work, workServices, act, until, id: pending.id, workspace })
     await act(center, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
     await until((s) => s.client.agents?.includes('codex'))
     const setup = await act(work, { type: 'prepareNative' })

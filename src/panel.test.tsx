@@ -359,6 +359,115 @@ test('中心仅在设备卡片内授权 Antigravity，两台同名设备互不�
   await clean(view)
 })
 
+test('首次一键配置 Codex 会准备启动器并备份，检查和恢复都不自动授予会话权限', async () => {
+  const s = online()
+  const { view, actions } = await render(s)
+  const setup = { text: '一键配置 Codex Command' }
+  assert.ok(!view.find(setup))
+  await view.select(surface, 'native')
+  assert.ok(view.find({ text: /备份.*本机 Orca.*Codex Command.*其他项目/ }))
+  assert.ok(view.find({ text: '准备启动器' }))
+  assert.ok(!view.find(arm))
+  s.native.command = command
+  s.nativeCommands = { codex: 'managed' }
+  await view.press(setup)
+  assert.deepEqual(actions, [{ type: 'configureCommands', target: 'codex' }])
+  assert.ok(view.find({ text: 'Codex Command · 已备份原值' }))
+  assert.equal(view.find(arm)?.disabled, true)
+  await view.toggle(reviewConsent)
+  assert.equal(view.find(arm)?.disabled, false)
+  await view.press({ text: '重新检查并配置' })
+  assert.deepEqual(actions[1], { type: 'configureCommands', target: 'codex' })
+  assert.equal(view.find(arm)?.disabled, true)
+  await view.toggle(reviewConsent)
+  s.nativeCommands = {}
+  await view.press({ text: '恢复 Codex Command' })
+  assert.deepEqual(actions[2], { type: 'restoreCommand', target: 'codex' })
+  assert.ok(!view.find({ text: '恢复 Codex Command' }))
+  assert.ok(view.find(setup))
+  assert.equal(view.find(arm)?.disabled, true)
+  await clean(view)
+})
+
+test('原生服务限定一键配置目标，Cursor 和 Pi 使用 Codex，双服务一次配置', async () => {
+  const s = online()
+  s.native.command = command
+  s.client.agents = ['codex', 'antigravity', 'cursor', 'pi']
+  const { view, actions } = await render(s)
+  await view.select(surface, 'native')
+  for (const [value, target, title] of [
+    ['agy', 'antigravity', 'Antigravity Command'],
+    ['cursor', 'codex', 'Codex Command'],
+    ['pi', 'codex', 'Codex Command'],
+    ['both', 'both', '两个启动命令']
+  ] as const) {
+    await view.select({ label: '原生服务' }, value)
+    await view.press({ text: '一键配置 ' + title })
+    assert.deepEqual(actions.at(-1), { type: 'configureCommands', target })
+  }
+  assert.equal(actions.length, 4)
+  await clean(view)
+})
+
+test('离线、移除中心、无工作区和无获准服务时仍能分别恢复原命令', async () => {
+  const s = online()
+  s.native.command = command
+  s.nativeCommands = { codex: 'managed', antigravity: 'managed' }
+  s.client.agents = []
+  const { view, actions, post } = await render(s)
+  const codex = { text: '恢复 Codex Command' },
+    agy = { text: '恢复 Antigravity Command' }
+  await view.select(surface, 'native')
+  assert.ok(!view.find({ text: /一键配置/ }))
+  assert.equal(view.findAll(codex).length, 1)
+  assert.equal(view.findAll(agy).length, 1)
+  s.workspace = null
+  await post()
+  assert.equal(view.findAll(codex).length, 1)
+  s.client.status = 'offline'
+  s.runtime.status = 'error'
+  await post()
+  assert.equal(view.find(agy)?.disabled, false)
+  delete s.nativeCommands.antigravity
+  await view.press(agy)
+  assert.deepEqual(actions, [{ type: 'restoreCommand', target: 'antigravity' }])
+  assert.ok(!view.find(agy))
+  s.client = initialState().client
+  await post()
+  assert.equal(view.find(codex)?.disabled, false)
+  delete s.nativeCommands.codex
+  await view.press(codex)
+  assert.deepEqual(actions[1], { type: 'restoreCommand', target: 'codex' })
+  assert.ok(!view.find(codex))
+  await clean(view)
+})
+
+test('已有相同命令且没有备份时不允许恢复，配置失败仍保留手工复制入口', async () => {
+  const s = online()
+  s.native.command = command
+  s.nativeCommands = { codex: 'existing' }
+  const { view, actions, post } = await render(s)
+  await view.select(surface, 'native')
+  assert.ok(view.find({ text: 'Codex Command · 已配置，无原值备份' }))
+  assert.ok(!view.find({ text: '恢复 Codex Command' }))
+  s.error = '无法更新命令，请按下方提示手动设置。'
+  await view.press({ text: '重新检查并配置' })
+  assert.deepEqual(actions, [{ type: 'configureCommands', target: 'codex' }])
+  assert.ok(view.find({ text: s.error }))
+  assert.equal(view.valueOf({ label: 'Codex Command' }), command)
+  s.error = ''
+  s.nativeCommands = { codex: 'managed' }
+  s.native = nativeState('armed', false).native
+  await post()
+  assert.ok(!view.find({ text: '恢复 Codex Command' }))
+  assert.ok(!view.find({ text: '重新检查并配置' }))
+  s.native = initialState().native
+  s.chat.status = 'ready'
+  await post()
+  assert.ok(!view.find({ text: '恢复 Codex Command' }))
+  await clean(view)
+})
+
 test('首次使用原生 Chat 可复制完整命令，确认工作机权限后只授权下一次新会话', async () => {
   const s = online()
   const { view, actions, post } = await render(s)

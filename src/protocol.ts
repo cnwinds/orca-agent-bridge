@@ -22,7 +22,10 @@ export type UpdateState = {
   message: string
   percent: number
 }
+export type NativeCommand = 'codex' | 'antigravity'
+export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing'>>
 export type State = {
+  nativeCommands?: NativeCommands
   updates: UpdateState
   remembered: { count: number; all: boolean; current: boolean }
 
@@ -83,6 +86,8 @@ export type Action =
   | { type: 'setUpdates'; mode: UpdateMode; host: string }
   | { type: 'installUpdate' | 'retryUpdate' | 'clearRemembered' }
   | { type: 'prepareNative' }
+  | { type: 'configureCommands'; target: NativeCommand | 'both' }
+  | { type: 'restoreCommand'; target: NativeCommand }
   | { type: 'restoreNativeLocal' }
   | {
       type: 'armNative'

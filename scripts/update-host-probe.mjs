@@ -1,4 +1,4 @@
-// Windows 隔离热更新联调，仅使用独立的本机临时宿主和临时发布密钥。
+// Windows 隔离命令设置和热更新联调，仅使用独立的本机临时宿主和临时发布密钥。
 // 执行 node scripts/update-host-probe.mjs。真实账号、主配置和签名私钥均不参与。
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -49,6 +49,8 @@ async function trialWorker(source, key, profile) {
     stdin: {
       contents: `
         import activate, {deactivate} from 'test:worker'
+        import {localCommands} from './src/native/orca-commands.ts'
+        import {configureCommands,restoreCommand,savedCommands} from './src/native/command-setup.ts'
         import {installUpdate} from './src/update/installer.ts'
         import {readRelease} from './src/update/release.ts'
         import {dirname, join} from 'node:path'
@@ -56,6 +58,58 @@ async function trialWorker(source, key, profile) {
         import {realpathSync, existsSync, writeFileSync} from 'node:fs'
 
         export {deactivate}
+        // 只读写测试宿主的两项 Command。断言和出错标记均不暴露命令、设置内容或通信参数。
+        async function checkCommands(profile, marker, secrets) {
+          let stage = '检查隔离目录'
+          try {
+            if (process.env.ORCA_USER_DATA_PATH !== profile ||
+                realpathSync.native(profile) !== profile || !existsSync(marker('begin')))
+              throw Error()
+            const commands = localCommands(profile)
+            const launcher = '"' + join(profile, '工作机 夹具', 'orca-bridge.exe') + '"'
+            const codex = launcher + ' --orca-workspace'
+            const agy = launcher + ' --orca-antigravity'
+            const custom = launcher + ' --custom-test'
+            async function verify(c, a) {
+              const current = await commands.read()
+              if (current.codex !== c || current.antigravity !== a) throw Error()
+            }
+            stage = '检查初始状态'
+            await verify('', '')
+            try {
+              stage = '预置自定义命令'
+              await commands.write('codex', custom)
+              await verify(custom, '')
+              stage = '写入两项命令'
+              const status=await configureCommands(commands,secrets,codex,'both')
+              if(status.codex!=='managed'||status.antigravity!=='managed') throw Error()
+              await verify(codex, agy)
+              stage = '恢复单项'
+              await restoreCommand(commands,secrets,'codex')
+              await verify(custom, agy)
+              stage = '恢复双项'
+              await configureCommands(commands,secrets,codex,'both')
+              await verify(codex, agy)
+              await restoreCommand(commands,secrets,'antigravity')
+              await verify(codex, '')
+              await restoreCommand(commands,secrets,'codex')
+              await verify(custom, '')
+              if(Object.keys(await savedCommands(secrets)).length) throw Error()
+              stage = '清除临时命令'
+            } finally {
+              // 如果先前的写入超时，回读确认现状，不盲目重放请求。
+              const remaining = await commands.read()
+              if (remaining.antigravity === agy) await commands.write('antigravity', '')
+              if (remaining.codex === custom || remaining.codex === codex)
+                await commands.write('codex', '')
+              await verify('', '')
+            }
+            writeFileSync(marker('commands-ok'), '1', {flag: 'wx'})
+          } catch {
+            throw Error('隔离 Command 联调失败，阶段为' + stage)
+          }
+        }
+
         export default async function run(api) {
           const profile = ${JSON.stringify(profile)}
           const dir = dirname(fileURLToPath(import.meta.url))
@@ -72,6 +126,7 @@ async function trialWorker(source, key, profile) {
             if (!existsSync(marker('begin'))) return
             clearInterval(timer)
             try {
+              await checkCommands(profile, marker, api.secrets)
               const release = readRelease(marker('download'))
               writeFileSync(marker('started'), '1', {flag: 'wx'})
               await installUpdate(release, dir, () => process.env.ORCA_USER_DATA_PATH === profile)
@@ -183,6 +238,8 @@ async function main() {
       TMP: home,
       TEMP: home,
       CODEX_HOME: codex,
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+      GEMINI_HOME: join(home, '.gemini'),
       HTTP_PROXY: 'http://127.0.0.1:1',
       HTTPS_PROXY: 'http://127.0.0.1:1',
       NO_PROXY: '127.0.0.1,localhost'
@@ -194,6 +251,14 @@ async function main() {
       { flag: 'wx' }
     )
     const bundle = await temporaryPackage(profile)
+    // 目录包含空格和中文。没有 local.json、路由或真实 CLI 配置，不启动模型会话。
+    const fixture = join(profile, '工作机 夹具')
+    await mkdir(fixture)
+    await writeFile(
+      join(fixture, 'orca-bridge.exe'),
+      bundle.oldData.get('launchers/win32-' + process.arch + '.exe'),
+      { flag: 'wx' }
+    )
     const source = join(root, '安装来源', 'device-bridge')
     const marker = (path) => join(profile, 'probe-' + path)
     for (const [directory, data] of [
@@ -310,6 +375,14 @@ async function main() {
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     console.log('隔离 Worker 已就绪，宿主资源环境变量', ready.resources, '运行时资源路径', ready.runtime)
     await writeFile(marker('begin'), '1', { flag: 'wx' })
+    for (let i = 0; i < 300 && !existsSync(marker('commands-ok')); i++) {
+      if (existsSync(marker('error'))) throw Error(readFileSync(marker('error'), 'utf8'))
+      assert.equal(server.exitCode, null, '联调过程中隔离宿主提前退出')
+      await wait(100)
+    }
+    assert.ok(existsSync(marker('commands-ok')), '隔离命令读写测试超时')
+    assert.equal((await cli('status')).runtime.runtimeId, runtime)
+    console.log('通过 隔离 Worker 已核对 Codex / Antigravity 命令写入、单项恢复、双项恢复和清理。')
     const updated = await running(newVersion)
     assert.notEqual(updated, current)
     assert.equal(readFileSync(marker('started'), 'utf8'), '1')

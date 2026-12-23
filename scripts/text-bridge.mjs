@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createPi } from '../src/agents/pi.ts'
+import { localCommands } from '../src/native/orca-commands.ts'
 import { probeNativeHost } from './native-host-probe.mjs'
 
 export async function fixture(dir, code) {
@@ -97,7 +98,7 @@ export async function fixture(dir, code) {
       http.closeAllConnections()
       http.close()
     },
-    async verify({ center, work, act, until, id, workspace }) {
+    async verify({ center, work, workServices, act, until, id, workspace }) {
       const shared = {
         workspaceId: workspace.id,
         workspacePath: workspace.path,
@@ -124,13 +125,28 @@ export async function fixture(dir, code) {
       await act(work, { type: 'stopChat' })
       console.log('已验证侧栏、Cursor 模拟适配器、限选模型和工作机工具。')
       await grant('pi', model)
-      const setup = await act(work, { type: 'prepareNative' })
       const arm = { ...shared, type: 'armNative', agent: 'pi', remember: 'project' }
-      assert.ok((await work.act({ ...arm, model: 'local-probe/text-two' })).error)
-      await act(work, arm)
       const result = await probeNativeHost({
         cwd: workspace.path,
-        command: setup.native.command,
+        configureHost: async (profile) => {
+          workServices.commandSettings = () => localCommands(profile)
+          assert.deepEqual(await localCommands(profile).read(), { codex: '', antigravity: '' })
+          assert.ok((await work.act({ type: 'configureCommands', target: 'both' })).error)
+          assert.equal(work.snapshot().native.command, '')
+          const setup = await act(work, { type: 'configureCommands', target: 'codex' })
+          assert.deepEqual(setup.nativeCommands, { codex: 'managed' })
+          assert.deepEqual(await localCommands(profile).read(), {
+            codex: setup.native.command,
+            antigravity: ''
+          })
+          await act(work, { type: 'restoreCommand', target: 'codex' })
+          assert.deepEqual(await localCommands(profile).read(), { codex: '', antigravity: '' })
+          await act(work, { type: 'configureCommands', target: 'codex' })
+          assert.ok((await work.act({ ...arm, model: 'local-probe/text-two' })).error)
+          await act(work, arm)
+          assert.ok((await work.act({ type: 'restoreCommand', target: 'codex' })).error)
+          console.log('临时工作机已测试一键生成、配置、恢复和重新配置 Codex Command，已授权时拒绝还原。')
+        },
         mode: 'ask',
         nativeModel: model,
         expectedModels: [model],

@@ -1,6 +1,7 @@
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installUpdate } from './update/installer.ts'
+import { localCommands } from './native/orca-commands.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Controller, type Services } from './core/controller.ts'
 import { prepareRuntime } from './core/runtime.ts'
@@ -13,6 +14,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const services: Services = {
     prepare: prepareRuntime,
     installUpdate,
+    commandSettings: () => localCommands(process.env.ORCA_USER_DATA_PATH || ''),
     secrets: orca.secrets,
     getPrefs: async () => {
       const p = await orca.storage.get('preferences')

@@ -16,6 +16,8 @@ import {
   type Installed
 } from '../native/install.ts'
 import { Conversation } from './client.ts'
+import type { CommandSettings } from '../native/orca-commands.ts'
+import { configureCommands, restoreCommand, savedCommands } from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
 type LocalWorkspace = State['workspace']
@@ -34,6 +36,7 @@ export type Services = {
   prepare?: PrepareRuntime
   installUpdate?: Install
   nativeInstall?: NativeInstall
+  commandSettings?: () => CommandSettings
   secrets: SecretStore
   getPrefs: () => Promise<Partial<Prefs>>
   save: (prefs: Prefs) => Promise<void>
@@ -75,6 +78,7 @@ export class Controller {
   private autoTicket = 0
   private saveQueue = Promise.resolve()
   private arming = false
+  private configuring = false
   // 仅供尚未迁移的旧设备首次启动中心时恢复实际权限。
   private legacyAgy = false
   constructor(cfg: Runtime, svc: Services) {
@@ -102,6 +106,10 @@ export class Controller {
     this.s.client.host = old.host || ''
     try {
       this.s.client.saved = !!(await this.svc.secrets.get('pair'))
+      if (this.svc.commandSettings) {
+        const commands = await savedCommands(this.svc.secrets)
+        if (Object.keys(commands).length) this.s.nativeCommands = commands
+      }
     } catch (e) {
       this.s.error = friendly(e)
     }
@@ -220,6 +228,7 @@ export class Controller {
     return (
       !this.closed &&
       !this.arming &&
+      !this.configuring &&
       !!this.client &&
       this.s.chat.status === 'idle' &&
       (!this.lease || (!!this.s.native.automatic && !this.lease.claimed)) &&
@@ -464,6 +473,50 @@ export class Controller {
     this.syncNativeProtection()
   }
 
+  private async changeCommand(a: Extract<Action, { type: 'configureCommands' | 'restoreCommand' }>) {
+    if (this.lease || this.s.chat.status !== 'idle') throw Error('请先结束当前会话或撤销原生授权。')
+    const { commandSettings, secrets } = this.svc
+    if (!commandSettings) throw Error('当前环境不支持一键配置，请手动填写命令。')
+    this.configuring = true
+    this.updater?.idleChanged()
+    try {
+      if (a.type === 'restoreCommand') {
+        await restoreCommand(commandSettings(), secrets, a.target)
+        if (this.s.nativeCommands) delete this.s.nativeCommands[a.target]
+      } else {
+        const offered = this.s.client.agents
+        const canCodex = offered?.some((id) => id === 'codex' || extraAgent(id))
+        const canAgy = offered?.includes('antigravity')
+        if (
+          !(a.target === 'codex'
+            ? canCodex
+            : a.target === 'antigravity'
+              ? canAgy
+              : a.target === 'both' && offered?.includes('codex') && canAgy)
+        )
+          throw Error('请先连接中心并选择获准的原生服务。')
+        // 命令仅来自本机已校验的启动器。面板和中心都不能指定可执行路径或参数。
+        this.prepareNative()
+        await this.save()
+        if (this.closed) throw Error('插件正在停止。')
+        const result = await configureCommands(
+          commandSettings(),
+          secrets,
+          this.s.native.command,
+          a.target
+        )
+        this.s.nativeCommands = { ...this.s.nativeCommands, ...result }
+      }
+    } catch (e) {
+      // 中途失败也要让用户能找到尚未恢复的单项备份。
+      this.s.nativeCommands = await savedCommands(secrets)
+      throw e
+    } finally {
+      this.configuring = false
+      this.updater?.idleChanged()
+    }
+  }
+
   private async armNative(
     a: Extract<Action, { type: 'armNative' }>,
     session: Conversation,
@@ -677,7 +730,11 @@ export class Controller {
       this.conversation?.stop()
       return this.snapshot()
     }
-    const bind = action.type === 'armNative' || action.type === 'startChat' || action.type === 'send'
+    const bind =
+      action.type === 'configureCommands' ||
+      action.type === 'armNative' ||
+      action.type === 'startChat' ||
+      action.type === 'send'
     const bound = this.conversation
     const route = this.lease
     const chat = this.s.chat
@@ -701,11 +758,27 @@ export class Controller {
     const h = this.s.host
     if (
       this.s.updates.status === 'installing' &&
-      ['startHost', 'invite', 'startChat', 'armNative', 'setUpdates'].includes(a.type)
+      [
+        'startHost',
+        'invite',
+        'startChat',
+        'armNative',
+        'configureCommands',
+        'restoreCommand',
+        'setUpdates'
+      ].includes(a.type)
     )
       throw Error('更新安装中，请等待插件重载。')
     if (
-      ['startHost', 'pair', 'reconnect', 'startChat', 'prepareNative', 'armNative'].includes(a.type) &&
+      [
+        'startHost',
+        'pair',
+        'reconnect',
+        'startChat',
+        'prepareNative',
+        'configureCommands',
+        'armNative'
+      ].includes(a.type) &&
       this.s.runtime.status !== 'ready'
     )
       throw Error(
@@ -844,6 +917,10 @@ export class Controller {
         if (this.lease || !this.installed || !this.s.native.blocked) throw Error('请先结束原生会话。')
         this.syncNativeProtection(true)
         this.autoArm()
+        break
+      case 'configureCommands':
+      case 'restoreCommand':
+        await this.changeCommand(a)
         break
       case 'prepareNative':
         if (this.lease) throw Error('请先结束原生会话。')

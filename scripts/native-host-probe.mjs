@@ -40,6 +40,7 @@ async function stopHost(server) {
 
 export async function probeNativeHost({
   command,
+  configureHost,
   agent = 'codex',
   cwd,
   prompt,
@@ -56,7 +57,7 @@ export async function probeNativeHost({
   assert.equal(process.platform, 'win32', '该实验使用 Windows 桌面版 Orca')
   assert.ok(['full-access', 'ask'].includes(mode))
   assert.ok(['codex', 'antigravity'].includes(agent))
-  assert.ok(command && (catalogOnly || (prompt && expected)) && isAbsolute(cwd))
+  assert.ok((command || configureHost) && (catalogOnly || (prompt && expected)) && isAbsolute(cwd))
   const workspace = realpathSync.native(cwd)
   const orca = (process.env.PATH || '')
     .split(delimiter)
@@ -99,7 +100,7 @@ export async function probeNativeHost({
       join(profile, 'orca-data.json'),
       JSON.stringify({
         settings: {
-          agentCmdOverrides: { [agent]: command },
+          agentCmdOverrides: command ? { [agent]: command } : {},
           ...(nativeModel
             ? { agentLaunchChoices: { [agent]: { model: nativeModel, options: { effort } } } }
             : {}),
@@ -171,6 +172,10 @@ export async function probeNativeHost({
     assert.equal(status.runtime?.runtimeId, runtime)
     const { repo } = await cli('repo', 'add', '--kind', 'folder', '--path', workspace)
     assert.equal(realpathSync.native(repo.path), workspace)
+    if (configureHost) {
+      assert.equal(realpathSync.native(profile), join(root, 'profile'))
+      await configureHost(profile)
+    }
     const catalog = await cli('agent', 'models', '--agent', agent, '--worktree', 'path:' + workspace)
     if (expectedModels)
       assert.deepEqual(
