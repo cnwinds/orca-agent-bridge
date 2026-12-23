@@ -27,25 +27,31 @@ export default async function activate(orca: OrcaWorkerApi) {
       orca.panels.post('bridge.changed', s)
       const text = s.chat.approval
         ? '等待审批'
-        : s.chat.fullAccess
-          ? s.chat.status === 'busy'
-            ? '完全访问 · 工作中'
-            : '设备桥 · 完全访问'
-          : s.host.pending.length
-            ? '配对待确认'
-            : s.chat.status === 'busy'
-              ? 'Codex 工作中'
-              : s.client.status === 'online'
-                ? '设备桥已连接'
-                : s.host.running
-                  ? '设备中心在线'
-                  : s.runtime.status === 'error'
-                    ? '执行器准备失败'
-                    : s.runtime.status === 'downloading'
-                      ? '正在下载 Codex'
-                      : s.runtime.status === 'verifying'
-                        ? '正在校验 Codex'
-                        : '设备桥'
+        : s.native.status === 'armed'
+          ? '原生 Chat 待接入'
+          : s.native.status === 'active'
+            ? s.chat.fullAccess
+              ? '原生 Chat · 完全访问'
+              : '原生 Chat 已接入'
+            : s.chat.fullAccess
+              ? s.chat.status === 'busy'
+                ? '完全访问 · 工作中'
+                : '设备桥 · 完全访问'
+              : s.host.pending.length
+                ? '配对待确认'
+                : s.chat.status === 'busy'
+                  ? 'Codex 工作中'
+                  : s.client.status === 'online'
+                    ? '设备桥已连接'
+                    : s.host.running
+                      ? '设备中心在线'
+                      : s.runtime.status === 'error'
+                        ? '执行器准备失败'
+                        : s.runtime.status === 'downloading'
+                          ? '正在下载 Codex'
+                          : s.runtime.status === 'verifying'
+                            ? '正在校验 Codex'
+                            : '设备桥'
       if (text === previous) return
       previous = text
       void orca.host
@@ -53,7 +59,11 @@ export default async function activate(orca: OrcaWorkerApi) {
           id: 'bridge',
           text,
           tone:
-            s.chat.fullAccess || s.chat.approval || s.host.pending.length || s.runtime.status === 'error'
+            s.native.status === 'armed' ||
+            s.chat.fullAccess ||
+            s.chat.approval ||
+            s.host.pending.length ||
+            s.runtime.status === 'error'
               ? 'warning'
               : s.client.status === 'online' || s.host.running
                 ? 'success'

@@ -100,7 +100,7 @@ function parseInvitation(text: string): Invite {
   return info
 }
 
-async function newIdentity(): Promise<Identity> {
+export async function newIdentity(loopback = false): Promise<Identity> {
   const result = await generate([{ name: 'commonName', value: 'Device Bridge' }], {
     keyType: 'ec',
     curve: 'P-256',
@@ -110,7 +110,10 @@ async function newIdentity(): Promise<Identity> {
     extensions: [
       { name: 'basicConstraints', cA: false, critical: true },
       { name: 'keyUsage', digitalSignature: true, critical: true },
-      { name: 'extKeyUsage', serverAuth: true, clientAuth: true }
+      { name: 'extKeyUsage', serverAuth: true, clientAuth: true },
+      ...(loopback
+        ? [{ name: 'subjectAltName' as const, altNames: [{ type: 7 as const, ip: '127.0.0.1' }] }]
+        : [])
     ]
   })
   return { key: result.private, cert: result.cert }

@@ -70,9 +70,12 @@ function machine(url, role) {
     }
   }
 }
-test('发布包独立运行、批准配对、两端重启后恢复、主动停止后不再监听', { timeout: 40000 }, async () => {
+test('发布包独立运行、批准配对、两端重启后恢复、主动停止后不再监听', { timeout: 40000 }, async (t) => {
   const path = await mkdtemp(join(tmpdir(), 'device-plugin-check-'))
   const url = pathToFileURL(join(path, 'worker.mjs')).href
+  const originalProfile = process.env.ORCA_USER_DATA_PATH,
+    originalAppData = process.env.LOCALAPPDATA,
+    originalHome = process.env.HOME
   const center = machine(url, 'host'),
     work = machine(url, 'work')
   try {
@@ -84,6 +87,15 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await new Promise((r) => probe.close(r))
     await Promise.all([center.start(), work.start()])
     assert.equal((await center.state()).host.running, false)
+    if (process.platform === 'win32') {
+      process.env.ORCA_USER_DATA_PATH = path
+      process.env.LOCALAPPDATA = path
+      const installed = await work.act('prepareNative')
+      const target = installed.native.command.slice(1, -1)
+      assert.ok(target.startsWith(join(path, 'OrcaDeviceBridge', 'native') + '\\'))
+      assert.ok(target.endsWith('orca-bridge.exe'))
+      t.diagnostic('确认打包后的 Worker 可在独立目录准备并校验启动器')
+    }
     await center.act('startHost', { name: '备用中心', address: '127.0.0.1', port, autoStart: true })
     const { invitation } = (await center.act('invite')).host
     await work.act('pair', { name: '工作机', invitation })
@@ -111,6 +123,14 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     assert.equal((await work.state()).client.saved, true)
   } finally {
     await Promise.all([work.stop(), center.stop()])
+    for (const [key, value] of [
+      ['ORCA_USER_DATA_PATH', originalProfile],
+      ['LOCALAPPDATA', originalAppData],
+      ['HOME', originalHome]
+    ]) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
     await rm(path, { force: true, recursive: true, maxRetries: 5 })
   }
 })

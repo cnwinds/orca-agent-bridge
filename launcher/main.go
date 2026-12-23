@@ -1,0 +1,125 @@
+// Orca 自定义 Codex 命令。普通请求交给本机 Codex，授权项目的 app-server 只连接工作机插件。
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+type route struct {
+	Workspace   string
+	Port        int
+	Certificate string
+	Token       string
+	Expires     int64
+}
+type localConfig struct{ Binary string }
+
+func read(path string, target any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 65537))
+	if err != nil || len(data) > 65536 || json.Unmarshal(data, target) != nil {
+		return errors.New("启动信息损坏，请在个人设备桥中重新准备启动器")
+	}
+	return nil
+}
+
+func remote(r route) error {
+	if r.Port < 1024 || r.Port > 65535 || len(r.Token) != 43 || time.Now().UnixMilli() >= r.Expires {
+		return errors.New("原生会话授权已失效，请在设备桥中重新授权")
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM([]byte(r.Certificate)) {
+		return errors.New("工作机证书无效")
+	}
+	d := net.Dialer{Timeout: 5 * time.Second}
+	connection, err := tls.DialWithDialer(&d, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(r.Port)), &tls.Config{
+		RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS13,
+	})
+	if err != nil {
+		return errors.New("无法连接已授权的工作机插件，请撤销后重试")
+	}
+	defer connection.Close()
+	connection.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err = io.WriteString(connection, r.Token+"\n"); err != nil {
+		return errors.New("工作机认证失败")
+	}
+	var ack [3]byte
+	if _, err = io.ReadFull(connection, ack[:]); err != nil || !bytes.Equal(ack[:], []byte("OK\n")) {
+		return errors.New("工作机未接受此次连接")
+	}
+	connection.SetDeadline(time.Time{})
+	done := make(chan error, 2)
+	go func() { _, e := io.Copy(connection, os.Stdin); done <- e }()
+	go func() { _, e := io.Copy(os.Stdout, connection); done <- e }()
+	if <-done != nil {
+		return errors.New("原生会话连接已断开")
+	}
+	return nil
+}
+
+func run() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(exe)
+	args := os.Args[1:]
+	// Orca 的真实调用末尾是 app-server。CLI、版本检查和未授权项目沿用本地执行器。
+	if len(args) > 0 && args[len(args)-1] == "app-server" {
+		var r route
+		err = read(filepath.Join(dir, "route.json"), &r)
+		if err == nil {
+			project, e1 := os.Stat(r.Workspace)
+			cwd, e2 := os.Stat(".")
+			if e1 != nil || e2 != nil || !filepath.IsAbs(r.Workspace) {
+				return errors.New("无法核对授权项目，请重新授权")
+			}
+			if os.SameFile(project, cwd) {
+				return remote(r)
+			}
+		} else if !os.IsNotExist(err) {
+			return errors.New("无法读取工作机授权，请重新准备启动器")
+		}
+	}
+	var local localConfig
+	if read(filepath.Join(dir, "local.json"), &local) != nil || !filepath.IsAbs(local.Binary) {
+		return errors.New("未配置本机执行器，请在个人设备桥中准备启动器")
+	}
+	self, e1 := os.Stat(exe)
+	actual, e2 := os.Stat(local.Binary)
+	if e1 != nil || e2 != nil || os.SameFile(self, actual) {
+		return errors.New("本机 Codex 执行器不可用")
+	}
+	cmd := exec.Command(local.Binary, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stdin = os.Stdin
+	cmd.Stderr = os.Stderr
+	err = cmd.Run()
+	if exit, ok := err.(*exec.ExitError); ok {
+		os.Exit(exit.ExitCode())
+	}
+	return err
+}
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "个人设备桥", err)
+		os.Exit(1)
+	}
+}

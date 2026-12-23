@@ -1,4 +1,6 @@
 import { build } from 'esbuild'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFile, cp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,8 +18,39 @@ for (const dir of [plugin, verify]) {
   await rm(dir, { recursive: true, force: true })
 }
 
+// 启动器只依赖 Go 标准库。开发构建默认只带本机版本，跨平台发布时生成全部目标。
+const platforms =
+  process.env.ORCA_ALL_PLATFORMS === '1' ? ['win32', 'darwin', 'linux'] : [process.platform]
+const architectures = process.env.ORCA_ALL_PLATFORMS === '1' ? ['x64', 'arm64'] : [process.arch]
+const hashes = {}
+await mkdir(join(plugin, 'launchers'), { recursive: true })
+for (const os of platforms)
+  for (const arch of architectures) {
+    const name = os + '-' + arch + (os === 'win32' ? '.exe' : '')
+    const dest = join(plugin, 'launchers', name)
+    execFileSync(
+      'go',
+      ['build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w', '-o', dest, './launcher/main.go'],
+      {
+        cwd: root,
+        windowsHide: true,
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          GOOS: os === 'win32' ? 'windows' : os,
+          GOARCH: arch === 'x64' ? 'amd64' : arch,
+          CGO_ENABLED: '0',
+          GOTOOLCHAIN: 'local'
+        }
+      }
+    )
+    hashes[name] = createHash('sha256')
+      .update(await readFile(dest))
+      .digest('hex')
+  }
 await build({
   absWorkingDir: root,
+  define: { __BRIDGE_LAUNCHER_HASHES__: JSON.stringify(hashes) },
   entryPoints: { 'device-bridge/worker': 'src/worker.ts', headless: 'scripts/headless.ts' },
   outdir: dist,
   outExtension: { '.js': '.mjs' },
@@ -42,7 +75,10 @@ for (const file of ['panel.tsx', 'protocol.ts']) {
 
 // Node 依赖已打包进两个发布入口，将相应许可文本一并提供。
 const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'))
-const licenses = []
+const goRoot = execFileSync('go', ['env', 'GOROOT'], { encoding: 'utf8', windowsHide: true }).trim()
+const licenses = [
+  'Go runtime and standard library\n' + (await readFile(join(goRoot, 'LICENSE'), 'utf8'))
+]
 for (const [path, info] of Object.entries(lock.packages)) {
   if (!path || info.dev) continue
   if (!path.startsWith('node_modules/') || path.includes('..')) throw Error('无法确定依赖目录')

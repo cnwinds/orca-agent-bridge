@@ -32,6 +32,15 @@ export type State = {
     host: string
     saved: boolean
   }
+  native: {
+    blocked?: string
+    command: string
+    status: 'idle' | 'armed' | 'active'
+    expires: number
+    fullAccess: boolean
+    model: string
+    path: string
+  }
   chat: {
     fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
@@ -43,6 +52,16 @@ export type State = {
 }
 export type Action =
   | { type: 'retryRuntime' }
+  | { type: 'prepareNative' }
+  | { type: 'restoreNativeLocal' }
+  | {
+      type: 'armNative'
+      host: string
+      workspaceId: string
+      workspacePath: string
+      model: string
+      fullAccess: boolean
+    }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | {
       type:
@@ -89,6 +108,7 @@ export function initialState(): State {
       devices: []
     },
     client: { status: 'idle', code: '', host: '', saved: false },
+    native: { command: '', status: 'idle', expires: 0, fullAccess: false, model: '', path: '' },
     chat: { fullAccess: false, status: 'idle', path: '', model: '', messages: [], approval: null }
   }
 }

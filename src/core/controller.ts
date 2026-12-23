@@ -3,7 +3,14 @@ import type { Action, State } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
-import { serveConnection, type Runtime } from './center.ts'
+import { serveConnection, safeModel, type Runtime } from './center.ts'
+import { NativeLease } from '../native/lease.ts'
+import {
+  installNative,
+  protectedWorkspace,
+  type NativeInstall,
+  type Installed
+} from '../native/install.ts'
 import { Conversation } from './client.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
@@ -15,9 +22,11 @@ type Prefs = {
   auto: boolean
   host: string
   autoStart: boolean
+  nativeInstalled?: boolean
 }
 export type Services = {
   prepare?: PrepareRuntime
+  nativeInstall?: NativeInstall
   secrets: SecretStore
   getPrefs: () => Promise<Partial<Prefs>>
   save: (prefs: Prefs) => Promise<void>
@@ -44,6 +53,8 @@ export class Controller {
   private retry?: NodeJS.Timeout
   private delay = 3000
   private conversation?: Conversation
+  private lease?: NativeLease
+  private installed?: Installed
   private closed = false
   private auto = false
   private seq = 0
@@ -118,6 +129,13 @@ export class Controller {
     const old = this.restore
     this.cfg.binary = info.binary
     this.s.version = info.version
+    if (old.nativeInstalled === true) {
+      try {
+        this.prepareNative()
+      } catch {
+        this.s.error = '原生启动器未能更新，请在侧栏重新准备启动器。'
+      }
+    }
     if (old.autoStart === true) {
       // 仅在用户选过的同一地址恢复服务，网卡变化时不切换到其他接口。
       if (old.address && old.address === this.s.host.address && old.port) {
@@ -146,7 +164,8 @@ export class Controller {
       port: host.port,
       auto: this.auto,
       host: client.host,
-      autoStart: host.autoStart
+      autoStart: host.autoStart,
+      ...(this.installed ? { nativeInstalled: true } : {})
     })
   }
   private update() {
@@ -169,6 +188,8 @@ export class Controller {
   }
   workspaceChanged(id: string | undefined) {
     // 先处理事件中的工作区变化，不能等异步查询结束后才撤销。终端改名也会触发同一事件。
+    if (this.lease && (!id || id !== this.s.workspace?.id))
+      this.lease.close('工作区已切换，原生会话授权已撤销。')
     if (this.s.chat.fullAccess && (!id || id !== this.s.workspace?.id))
       this.conversation?.stop('工作区变更，本次会话已停止。')
     return this.focus()
@@ -188,6 +209,8 @@ export class Controller {
     }
     const changed =
       this.s.chat.path !== w?.path || (this.s.chat.fullAccess && this.s.workspace?.id !== w?.id)
+    if (this.lease && (this.s.workspace?.id !== w?.id || this.s.native.path !== w?.path))
+      this.lease.close('工作区已变化，原生会话授权已撤销。')
     this.s.workspace = w
     if (
       changed &&
@@ -236,9 +259,22 @@ export class Controller {
         this.delay = 3000
         this.s.error = ''
         Object.assign(this.s.client, { status: 'online', host: link.name, code: '', saved: true })
-        this.conversation = new Conversation(link, this.s, this.cfg.binary, () => this.update())
+        this.conversation = new Conversation(
+          link,
+          this.s,
+          this.cfg.binary,
+          () => this.update(),
+          (e) => {
+            const lease = this.lease
+            if (!lease?.claimed || this.client !== link) return
+            if (e.type === 'ready') lease.ready(e.model)
+            else if (e.type === 'closed') lease.close(e.text)
+            else lease.event(e)
+          }
+        )
         link.onClose(() => {
           if (this.client !== link) return
+          this.lease?.close('设备已断开。')
           this.client = undefined
           this.conversation?.dispose()
           this.conversation = undefined
@@ -259,6 +295,7 @@ export class Controller {
       })
   }
   private disconnect() {
+    this.lease?.close('设备已断开。')
     this.auto = false
     clearTimeout(this.retry)
     const a = this.attempt
@@ -275,22 +312,111 @@ export class Controller {
     if (!this.conversation || !this.client) throw Error('请先连接中心。')
     return this.conversation
   }
+  private prepareNative() {
+    this.installed = installNative(this.cfg.binary, this.svc.nativeInstall)
+    this.s.native.command = this.installed.command
+    this.s.native.blocked = protectedWorkspace(this.installed.directory)
+  }
+
+  private async armNative(a: Extract<Action, { type: 'armNative' }>, session: Conversation) {
+    if (!this.installed || this.lease || this.s.chat.status !== 'idle')
+      throw Error('请准备启动器并结束现有会话。')
+    if (
+      !a.host ||
+      a.host !== this.s.client.host ||
+      typeof a.fullAccess !== 'boolean' ||
+      !safeModel(a.model)
+    )
+      throw Error('请核对中心、模型和权限。')
+    const { workspacePath: path, workspaceId: id, fullAccess, model } = a
+    if (this.s.native.blocked && this.s.native.blocked !== path)
+      throw Error('请先恢复上一个项目的本地 Codex。')
+    const ensureCurrent = async (run: () => void) => {
+      try {
+        const w = await this.svc.focus()
+        if (
+          this.closed ||
+          this.lease !== lease ||
+          session !== this.conversation ||
+          !w ||
+          w.id !== id ||
+          usableRoot(w.path) !== path ||
+          this.s.workspace?.path !== path ||
+          this.s.workspace.id !== id
+        )
+          throw Error()
+      } catch {
+        lease.close('原生会话的设备或项目已变化，请重新授权。')
+        throw Error('原生会话已失效。')
+      }
+      run()
+    }
+    const lease: NativeLease = new NativeLease(this.installed.directory, {
+      workspace: path,
+      fullAccess,
+      model,
+      start: () =>
+        ensureCurrent(() => {
+          this.s.native.status = 'active'
+          this.s.native.expires = 0
+          session.start(path, model, fullAccess)
+        }),
+      send: (text) => ensureCurrent(() => session.send(text)),
+      cancel: () => {
+        if (this.lease === lease) session.cancel()
+      },
+      release: (reason) => {
+        if (this.lease !== lease) return
+        this.lease = undefined
+        this.s.native = { ...initialState().native, command: this.installed?.command || '' }
+        try {
+          if (this.installed) this.s.native.blocked = protectedWorkspace(this.installed.directory)
+        } catch {
+          this.s.native.blocked = path
+        }
+        if (this.s.chat.status !== 'idle' && session === this.conversation) session.stop()
+        if (reason) this.s.error = reason
+        this.update()
+      }
+    })
+    this.lease = lease
+    this.s.native = {
+      command: this.installed.command,
+      status: 'armed',
+      expires: 0,
+      fullAccess,
+      path,
+      model
+    }
+    try {
+      const expires = await lease.listen()
+      if (this.lease === lease && this.s.native.status === 'armed') this.s.native.expires = expires
+    } catch (e) {
+      lease.close()
+      throw e
+    }
+  }
   async act(action: Action) {
     // 撤销优先于正在等待宿主查询的动作，先关闭执行器。
+    if (action.type === 'stopChat' && this.lease) {
+      this.s.error = ''
+      this.lease.close()
+      return this.snapshot()
+    }
     if (action.type === 'stopChat' && this.s.chat.fullAccess) {
+      this.s.error = ''
       this.conversation?.stop()
       return this.snapshot()
     }
-    const bound = action.type === 'startChat' || action.type === 'send' ? this.conversation : undefined
+    const bind = action.type === 'armNative' || action.type === 'startChat' || action.type === 'send'
+    const bound = this.conversation
+    const route = this.lease
     const chat = this.s.chat
     const doOne = this.queue.then(async () => {
       if (this.closed) throw Error('插件正在停止。')
       this.s.error = ''
       try {
-        if (
-          (action.type === 'startChat' || action.type === 'send') &&
-          (bound !== this.conversation || chat !== this.s.chat)
-        )
+        if (bind && (bound !== this.conversation || chat !== this.s.chat || route !== this.lease))
           throw Error('会话已变化，请重新确认。')
         await this.perform(action)
       } catch (e) {
@@ -305,7 +431,7 @@ export class Controller {
   private async perform(a: Action) {
     const h = this.s.host
     if (
-      ['startHost', 'pair', 'reconnect', 'startChat'].includes(a.type) &&
+      ['startHost', 'pair', 'reconnect', 'startChat', 'prepareNative', 'armNative'].includes(a.type) &&
       this.s.runtime.status !== 'ready'
     )
       throw Error(
@@ -376,7 +502,18 @@ export class Controller {
         this.s.client = initialState().client
         await this.save()
         break
+      case 'restoreNativeLocal':
+        if (this.lease || !this.installed || !this.s.native.blocked) throw Error('请先结束原生会话。')
+        this.s.native.blocked = protectedWorkspace(this.installed.directory, true)
+        break
+      case 'prepareNative':
+        if (this.lease) throw Error('请先结束原生会话。')
+        this.prepareNative()
+        await this.save()
+        break
+      case 'armNative':
       case 'startChat': {
+        if (this.lease) throw Error('请先撤销原生会话授权。')
         const session = this.active()
         await this.focus(true)
         if (
@@ -390,10 +527,12 @@ export class Controller {
           (a.fullAccess === true && (!a.host || a.host !== this.s.client.host))
         )
           throw Error('设备连接已变化，请核对中心后重新授权。')
-        session.start(this.s.workspace.path, a.model, a.fullAccess === true)
+        if (a.type === 'armNative') await this.armNative(a, session)
+        else session.start(this.s.workspace.path, a.model, a.fullAccess === true)
         break
       }
       case 'send':
+        if (this.lease) throw Error('请在原生 Chat 中发送消息。')
         await this.focus(true)
         this.active().send(a.text)
         break

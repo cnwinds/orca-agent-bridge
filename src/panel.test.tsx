@@ -218,6 +218,211 @@ const permissions = { label: '本次会话权限' }
 const fullConsent = { label: '我同意本次会话完全访问本机' }
 const fullStart = { text: '以完全访问新建会话' }
 
+const surface = { label: '会话窗口' }
+const arm = { text: '授权下一次原生会话' }
+const reviewConsent = { label: '允许此会话使用上方目录' }
+const command = '"C:\\Program Files\\Bridge\\launcher.exe"'
+
+function nativeState(status: 'armed' | 'active', fullAccess: boolean) {
+  const s = online()
+  s.native = {
+    status,
+    command,
+    path: s.workspace!.path,
+    expires: status === 'armed' ? Date.now() + 300000 : 0,
+    model: 'test-model',
+    fullAccess
+  }
+  if (status === 'active') s.chat = { ...s.chat, path: s.workspace!.path, status: 'ready', fullAccess }
+  return s
+}
+
+test('首次使用原生 Chat 可复制完整命令，确认工作机权限后只授权下一次新会话', async () => {
+  const s = online()
+  const { view, actions, post } = await render(s)
+  assert.equal(view.valueOf(surface), 'panel')
+  await view.toggle(reviewConsent)
+  await view.select(surface, 'native')
+  assert.ok(view.find({ label: '首次使用原生 Chat' }))
+  assert.ok(!view.find(arm))
+  s.native.command = command
+  await view.press({ text: '准备启动器' })
+  assert.deepEqual(actions, [{ type: 'prepareNative' }])
+  assert.equal(view.valueOf({ label: 'Codex Command' }), command)
+  assert.ok(view.find({ text: /停用插件前请恢复原值/ }))
+  assert.equal(view.find(arm)?.disabled, true)
+  assert.ok(view.find({ text: /Ask.*审批/ }))
+  await view.select(permissions, 'full')
+  assert.ok(view.find({ text: /Full Access/ }))
+  assert.ok(view.find({ text: /项目外.*联网/ }))
+  await view.toggle(fullConsent)
+  await view.type({ label: '模型（可选）' }, ' test-model ')
+  assert.equal(view.find(arm)?.disabled, true)
+  await view.toggle(fullConsent)
+  s.native = nativeState('armed', true).native
+  await view.press(arm)
+  assert.deepEqual(actions[1], {
+    type: 'armNative',
+    fullAccess: true,
+    workspaceId: 'w1',
+    workspacePath: s.workspace!.path,
+    model: 'test-model',
+    host: '个人中心'
+  })
+  assert.ok(view.find({ text: '等待原生 Chat' }))
+  assert.equal(view.find({ type: 'RelativeTime' })?.props.at, s.native.expires)
+  assert.ok(view.find({ text: /5 分钟内.*Full Access/ }))
+  assert.ok(!view.find({ label: '发送消息' }))
+  assert.ok(!view.find(arm))
+  assert.ok(!view.find({ text: '完全访问已开启' }))
+  await view.select({ label: '使用方式' }, 'host')
+  s.native = { ...initialState().native, command }
+  await view.press({ text: '撤销原生授权' })
+  assert.deepEqual(actions[2], { type: 'stopChat' })
+  await view.select({ label: '使用方式' }, 'work')
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.equal(view.find(arm)?.disabled, true)
+  await view.toggle(reviewConsent)
+  await view.press(arm)
+  assert.deepEqual(actions[3], {
+    type: 'armNative',
+    fullAccess: false,
+    workspaceId: 'w1',
+    workspacePath: s.workspace!.path,
+    model: 'test-model',
+    host: '个人中心'
+  })
+  await post()
+  assert.equal(view.find(arm)?.disabled, true)
+  await clean(view)
+})
+
+test('异常断开后离线也可恢复本地 Codex，恢复不依赖中心重连', async () => {
+  const s = online()
+  s.client.status = 'offline'
+  s.native = { ...s.native, command, blocked: s.workspace!.path }
+  const { view, actions } = await render(s)
+  const restore = { text: '恢复此项目的本地 Codex' }
+  assert.ok(view.find({ text: s.workspace!.path }))
+  assert.ok(view.find({ text: /新原生 Chat 暂不使用本地 Codex/ }))
+  assert.equal(view.find(restore)?.disabled, false)
+  s.native = { ...initialState().native, command }
+  await view.press(restore)
+  assert.deepEqual(actions, [{ type: 'restoreNativeLocal' }])
+  assert.ok(!view.find(restore))
+  assert.ok(view.find({ text: '重新连接' }))
+  await clean(view)
+})
+
+test('保护期间可给原项目重新授权，其他项目需先恢复本地 Codex，侧栏照常可用', async () => {
+  const s = online()
+  const first = s.workspace!
+  s.native = { ...s.native, command, blocked: first.path }
+  s.workspace = { id: 'w2', name: '第二个项目', path: 'D:\\next' }
+  const { view, post, actions } = await render(s)
+  assert.ok(view.find({ text: first.path }))
+  assert.ok(view.find({ text: /为其他项目授权前/ }))
+  await view.toggle(reviewConsent)
+  assert.equal(view.find({ text: '新建会话' })?.disabled, false)
+  await view.select(surface, 'native')
+  assert.equal(view.find(reviewConsent)?.disabled, true)
+  assert.equal(view.find(arm)?.disabled, true)
+  s.workspace = first
+  await post()
+  await view.toggle(reviewConsent)
+  assert.equal(view.find(arm)?.disabled, false)
+  s.native = nativeState('armed', false).native
+  await view.press(arm)
+  assert.deepEqual(actions, [
+    {
+      type: 'armNative',
+      workspaceId: first.id,
+      workspacePath: first.path,
+      host: s.client.host,
+      model: '',
+      fullAccess: false
+    }
+  ])
+  assert.ok(!view.find({ text: '恢复此项目的本地 Codex' }))
+  assert.ok(view.find({ text: /主动撤销授权或正常结束/ }))
+  assert.ok(view.find({ text: /授权超时后/ }))
+  await clean(view)
+})
+
+test('切换会话窗口、更换启动命令和设备断线都会清除原生会话授权勾选', async () => {
+  const s = online()
+  s.native.command = command
+  const { view, actions, post } = await render(s)
+  await view.select(surface, 'native')
+  await view.select(permissions, 'full')
+  await view.toggle(fullConsent)
+  await view.select(surface, 'panel')
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+  await view.select(surface, 'native')
+  await view.toggle(reviewConsent)
+  s.native.command = 'launcher-next'
+  await post()
+  assert.equal(view.find(arm)?.disabled, true)
+  await view.toggle(reviewConsent)
+  s.client.status = 'offline'
+  await post()
+  s.client.status = 'online'
+  await post()
+  assert.equal(view.find(arm)?.disabled, true)
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('原生会话仅在侧栏保留状态与审批控件，可停止本轮并结束会话', async () => {
+  const s = nativeState('active', false)
+  s.chat.status = 'starting'
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ text: '正在连接原生 Chat' }))
+  s.chat.status = 'busy'
+  s.chat.messages = [{ role: 'assistant', text: '仅在原生窗口显示的回复' }]
+  s.chat.approval = { id: 'cmd', cwd: s.chat.path, command: 'Get-Content notes.txt', reason: '只读' }
+  await post()
+  assert.ok(view.find({ text: '原生 Chat 已接入' }))
+  assert.ok(!view.find({ label: '发送消息' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('仅在原生窗口显示的回复'))
+  assert.equal(view.find({ type: 'CodeView' })?.props.code, 'Get-Content notes.txt')
+  s.chat.approval = null
+  await view.press({ text: '仅允许这一次' })
+  s.chat.status = 'ready'
+  await view.press({ text: '停止本轮' })
+  assert.ok(view.find({ text: /原生会话窗继续对话/ }))
+  s.chat = initialState().chat
+  s.native = { ...initialState().native, command }
+  await view.press({ text: '结束原生会话' })
+  assert.deepEqual(actions, [
+    { type: 'approve', id: 'cmd', accept: true },
+    { type: 'cancel' },
+    { type: 'stopChat' }
+  ])
+  assert.equal(view.find(arm)?.disabled, true)
+  await clean(view)
+})
+
+test('原生完全访问只显示一个可跨页撤销的提示，等待状态到期后需重新确认', async () => {
+  const s = nativeState('armed', true)
+  const { view, actions, post } = await render(s)
+  s.native = { ...initialState().native, command }
+  await post()
+  assert.equal(view.find(arm)?.disabled, true)
+  const fresh = nativeState('active', true)
+  s.native = fresh.native
+  s.chat = fresh.chat
+  await post()
+  assert.ok(view.find({ text: /完全访问/ }))
+  assert.equal(view.findAll({ text: '撤销完全访问' }).length, 1)
+  assert.ok(!view.find({ label: '发送消息' }))
+  await view.select({ label: '使用方式' }, 'host')
+  await view.press({ text: '撤销完全访问' })
+  assert.deepEqual(actions, [{ type: 'stopChat' }])
+  await clean(view)
+})
+
 test('逐次审批的同意不适用于完全访问，按中心和目录明确授权，随时一键撤销', async () => {
   const s = online()
   const { view, actions } = await render(s)

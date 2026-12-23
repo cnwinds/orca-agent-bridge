@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "device-bridge",
   "name": "个人设备桥",
-  "version": "0.3.0",
-  "description": "在本人设备间配对，使用个人中心的 Codex 会话，在当前电脑选择逐次审批或本次会话完全访问。",
+  "version": "0.4.0",
+  "description": "在本人设备间配对，使用个人中心的 Codex 会话，支持原生 Chat、侧栏会话和本机权限管理。",
   "engines": {
     "orca": ">=1.4.318"
   },

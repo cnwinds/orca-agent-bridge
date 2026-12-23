@@ -62,7 +62,30 @@ const unrestricted = {
     ]
   }
 }
+const armed = {
+  ...workstation,
+  native: {
+    ...fresh.native,
+    command: '"C:\\Program Files\\Bridge\\launcher.exe"',
+    path: workstation.workspace.path,
+    expires: Date.now() + 300000,
+    fullAccess: true,
+    status: 'armed' as const
+  }
+}
+const active = {
+  ...approval,
+  native: { ...armed.native, fullAccess: false, expires: 0, status: 'active' as const }
+}
+const blocked = {
+  ...workstation,
+  client: { ...workstation.client, status: 'offline' as const },
+  native: { ...fresh.native, command: armed.native.command, blocked: workstation.workspace.path }
+}
 export default defineCheck({
+  nativeBlocked: { requests: { 'bridge.state': blocked } },
+  nativeArmed: { requests: { 'bridge.state': armed } },
+  nativeApproval: { theme: 'light', requests: { 'bridge.state': active } },
   downloading: { requests: { 'bridge.state': downloading } },
   failed: { theme: 'light', requests: { 'bridge.state': failed } },
   unpaired: { requests: { 'bridge.state': fresh } },

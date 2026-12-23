@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
+import { platformLauncher } from '../src/native/install.ts'
+import { checkInterruption, checkLauncher } from './native-launcher.ts'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
@@ -45,7 +47,7 @@ async function action(c: Controller, a: Action) {
 
 test(
   '真实 Codex 双进程 + 回环模拟模型：工作区读文件、拒绝与批准修改、切换目录、撤销',
-  { timeout: 100000 },
+  { timeout: 180000 },
   async (t) => {
     const { binary, version } = process.env.ORCA_TEST_EXPECT_BIN
       ? await probeBinary(
@@ -122,8 +124,8 @@ test(
                 tool.name === 'apply_patch' && tool.type === 'custom'
             )
           )
-        const text = '模拟回复' + i
-        const full = ['net', 'write', 'github', 'patch'].includes(op)
+        const text = op === 'native' && markerSeen ? '原生回传 ' + marker + ' 序号 ' + i : '模拟回复' + i
+        const full = ['net', 'write', 'github', 'patch', 'native'].includes(op)
         const read = op === 'read' || full
         if (full) assert.ok(!tools.includes('propose_file_edit'))
         const name = read
@@ -311,15 +313,27 @@ test(
       HTTPS_PROXY: 'http://127.0.0.1:1',
       NO_PROXY: '127.0.0.1,localhost'
     }
-    const host = new Controller(
+    // 兼容性验收使用从同一仓库历史版本检出的中心源码。
+    const Center =
+      process.env.ORCA_TEST_CENTER_030 === '1'
+        ? ((await import('../.orca/' + 'center-030/src/core/controller.ts'))
+            .Controller as typeof Controller)
+        : Controller
+    if (Center !== Controller) t.diagnostic('兼容性测试使用 0.3.0 中心控制器')
+    const host = new Center(
       { binary, lab: { env, endpoint } },
       services(async () => null)
     )
     let dir = wd
-    const work = new Controller(
-      { binary },
-      services(async () => ({ id: 'project', name: '本机目录', path: dir }))
-    )
+    const backend = services(async () => ({ id: 'project', name: '本机目录', path: dir }))
+    const built = join(import.meta.dirname, '../dist/device-bridge/launchers', platformLauncher)
+    const launcherDir = join(temp, '私有 启动器')
+    backend.nativeInstall = {
+      directory: launcherDir,
+      source: built,
+      digest: createHash('sha256').update(readFileSync(built)).digest('hex')
+    }
+    const work = new Controller({ binary }, backend)
     const wait = async (what: string, check: (s: State) => boolean) => {
       const end = Date.now() + 18000
       for (;;) {
@@ -476,6 +490,64 @@ test(
       await changed
       assert.equal(work.snapshot().chat.fullAccess, false)
       dir = wd
+      const command = (await action(work, { type: 'prepareNative' })).native.command
+      const arm = { ...elevated, type: 'armNative' as const }
+      assert.ok((await work.act({ ...arm, host: '错误中心' })).error)
+      assert.equal((await action(work, arm)).native.status, 'armed')
+      assert.ok((await work.act(elevated)).error)
+      await action(work, { type: 'stopChat' })
+      assert.equal(work.snapshot().native.status, 'idle')
+      await action(work, arm)
+      await work.workspaceChanged('other')
+      assert.equal(work.snapshot().native.blocked, wd)
+      assert.equal(work.snapshot().native.status, 'idle')
+      assert.deepEqual(JSON.parse(readFileSync(join(launcherDir, 'route.json'), 'utf8')), {
+        workspace: wd,
+        expires: 0
+      })
+      await checkLauncher(command, wd, temp, env, work)
+      await action(work, { type: 'restoreNativeLocal' })
+      assert.equal(work.snapshot().native.blocked, undefined)
+      op = 'read'
+      nextTool = true
+      await action(work, { ...arm, fullAccess: false })
+      await checkInterruption(command, wd, env, work)
+      t.diagnostic('真实启动器已验证本机分流、失效保护、权限不符、重复连接、逐次审批和原生中断')
+      if (process.env.ORCA_TEST_NATIVE === '1') {
+        op = 'native'
+        markerSeen = false
+        nextTool = true
+        await action(work, arm)
+        const { probeNativeHost } = await import('./' + 'native-host-probe.mjs')
+        const index = i
+        const prompt = '在工作机读取随机标记'
+        const second = '再次报告同一会话的标记'
+        const { version: orcaVersion } = await probeNativeHost({
+          command,
+          cwd: wd,
+          prompt,
+          expected: '原生回传 ' + marker + ' 序号 ' + (index + 2),
+          followup: { prompt: second, expected: '原生回传 ' + marker + ' 序号 ' + (index + 3) },
+          beforeClose: async () => {
+            assert.ok(markerSeen)
+            const s = work.snapshot()
+            assert.equal(s.native.status, 'active')
+            assert.equal(s.chat.fullAccess, true)
+            assert.equal(s.chat.approval, null)
+            assert.deepEqual(
+              s.chat.messages.filter((m) => m.role === 'user').map((m) => m.text),
+              [prompt, second]
+            )
+            await action(work, { type: 'stopChat' })
+            assert.equal(work.snapshot().chat.status, 'idle')
+          }
+        })
+        t.diagnostic(
+          '真实 Orca ' +
+            orcaVersion +
+            ' 无窗口宿主创建原生 Chat，启动器、随机标记回传、连续两轮与本机撤销均通过'
+        )
+      }
       op = 'switch'
       await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })
       assert.equal(work.snapshot().chat.fullAccess, false)

@@ -42,6 +42,8 @@ const address = atom('')
 const resumeHost = atom<boolean | null>(null)
 const port = atom<string | null>(null)
 const model = atom('')
+const nativeWindow = atom(false)
+const showCommand = atom(false)
 const fullAccess = atom(false)
 const consent = atom('')
 const confirm = atom('')
@@ -62,6 +64,12 @@ function resetAccess() {
 function receive(state: State, force = false) {
   const old = read(current)
   if (!force && old && state.rev < old.rev) return
+  if (state.native.status !== 'idle') {
+    set(nativeWindow, true)
+    set(showCommand, false)
+  } else if (old && old.native.command !== state.native.command) {
+    set(showCommand, !!state.native.command)
+  }
   if (old?.host.running && !state.host.running) set(resumeHost, null)
   if (
     !old &&
@@ -76,6 +84,10 @@ function receive(state: State, force = false) {
     set(historyPage, null)
   }
   if (
+    state.native.status !== 'idle' ||
+    old?.native.status !== 'idle' ||
+    old?.native.command !== state.native.command ||
+    old?.native.blocked !== state.native.blocked ||
     state.chat.status !== 'idle' ||
     old?.chat.status !== 'idle' ||
     state.client.status !== 'online' ||
@@ -114,7 +126,11 @@ export function setup(ctx: PanelContext) {
 
 async function act(action: Action) {
   // 撤销不需要等待发送或刷新请求返回，旧请求的状态仍由 rev 过滤。
-  const revoke = action.type === 'stopChat' && read(current)?.chat.fullAccess
+  const currentState = read(current)
+  const revoke =
+    action.type === 'stopChat' &&
+    currentState &&
+    (currentState.chat.fullAccess || currentState.native.status !== 'idle')
   if (read(revoking) || (!revoke && read(waiting))) return
   const pending = revoke ? revoking : waiting
   set(pending, true)
@@ -135,7 +151,7 @@ async function act(action: Action) {
   } catch (error) {
     report(error)
   } finally {
-    if (action.type === 'startChat' && action.fullAccess) resetAccess()
+    if (action.type === 'armNative' || (action.type === 'startChat' && action.fullAccess)) resetAccess()
     set(pending, false)
   }
 }
@@ -334,6 +350,65 @@ function connected(s: State) {
   )
 }
 
+function nativeProtection(s: State) {
+  const path = s.native.blocked
+  if (!path) return null
+  return (
+    <Callout tone="warning" icon="warning" title="已暂停此项目的本地 Codex">
+      <Stack gap="xs">
+        <Text size="sm">
+          <Code>{path}</Code>
+        </Text>
+        <Text size="sm">会话异常断开或授权超时。此项目的新原生 Chat 暂不使用本地 Codex。</Text>
+        <Text size="sm">
+          连接中心后可在原项目重新授权。为其他项目授权前，请先恢复此项目的本地 Codex。
+        </Text>
+        <Button
+          variant="outline"
+          disabled={read(waiting) || read(revoking)}
+          onPress={() => act({ type: 'restoreNativeLocal' })}
+        >
+          恢复此项目的本地 Codex
+        </Button>
+      </Stack>
+    </Callout>
+  )
+}
+
+function nativeSetup(s: State) {
+  if (!s.native.command)
+    return (
+      <Callout title="首次使用原生 Chat" icon="settings">
+        <Text size="sm">准备本机启动器后，将生成的命令填入 Orca 设置。插件不会自动更改设置。</Text>
+        <Button
+          icon="settings"
+          tone="accent"
+          disabled={read(waiting) || s.runtime.status !== 'ready'}
+          onPress={() => act({ type: 'prepareNative' })}
+        >
+          准备启动器
+        </Button>
+      </Callout>
+    )
+  return (
+    <Collapsible
+      title="配置 Codex Command"
+      open={read(showCommand)}
+      onChange={(v) => set(showCommand, v)}
+    >
+      <Stack gap="xs">
+        <Text size="sm">
+          在「设置 → Agents → Codex → Command」记下原值，再全选并复制下方整行作为启动命令。
+        </Text>
+        <Input label="Codex Command" value={s.native.command} />
+        <Text size="xs" muted>
+          此设置影响本机其他 Codex 会话。停用插件前请恢复原值。
+        </Text>
+      </Stack>
+    </Collapsible>
+  )
+}
+
 function newChat(s: State) {
   const w = s.workspace
   if (!w)
@@ -346,12 +421,20 @@ function newChat(s: State) {
     )
   const full = read(fullAccess)
   const host = s.client.host
-  // 只有当前授权对象、目录和权限模式均与勾选时一致，才允许发起请求。
-  const scope = JSON.stringify([host, w.id, w.path, full])
-  const agreed = read(consent) === scope
+  const native = read(nativeWindow)
+  const blockedElsewhere = native && !!s.native.blocked && s.native.blocked !== w.path
   const chosen = read(model).trim()
+  // 原生会话由稍后启动的进程接入。切换窗口、模型或启动命令时需要重新确认。
+  const scope = JSON.stringify([host, w.id, w.path, full, native ? [s.native.command, chosen] : null])
+  const agreed = read(consent) === scope
   const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
-  const canStart = s.runtime.status === 'ready' && agreed && valid && (!full || !!host.trim())
+  const canStart =
+    s.runtime.status === 'ready' &&
+    agreed &&
+    valid &&
+    (!(full || native) || !!host.trim()) &&
+    !blockedElsewhere &&
+    (!native || !!s.native.command)
   return (
     <Stack gap="sm">
       <Box background="muted" radius="sm" padding="sm" gap="xs">
@@ -360,70 +443,113 @@ function newChat(s: State) {
           <Code>{w.path}</Code>
         </Text>
       </Box>
-      <Input
-        label="模型（可选）"
-        placeholder="使用中心的默认模型"
-        maxLength={96}
-        invalid={!valid}
-        value={read(model)}
-        disabled={read(waiting)}
-        onChange={(v) => set(model, v)}
-      />
-      {!valid && (
-        <Text tone="danger" size="xs">
-          请输入完整的模型 ID，或留空使用默认模型。
-        </Text>
-      )}
       <RadioGroup
-        label="本次会话权限"
+        label="会话窗口"
         orientation="horizontal"
-        value={full ? 'full' : 'review'}
+        value={native ? 'native' : 'panel'}
         options={[
-          { value: 'review', label: '逐次审批' },
-          { value: 'full', label: '完全访问', disabled: !host.trim() }
+          { value: 'panel', label: '插件侧栏' },
+          { value: 'native', label: '原生 Chat' }
         ]}
         disabled={read(waiting)}
         onChange={(value) => {
-          set(consent, '')
-          set(fullAccess, value === 'full')
+          resetAccess()
+          set(nativeWindow, value === 'native')
         }}
       />
-      {full && (
-        <Callout title={'授权给「' + host + '」'} tone="warning" icon="terminal">
-          <Text size="sm">
-            中心会收到会话内容，可用你当前的系统用户权限执行命令、读写或删除项目外的文件、联网传输数据，无需逐次审批。
-          </Text>
-        </Callout>
+      {native && nativeSetup(s)}
+      {(!native || !!s.native.command) && (
+        <Stack gap="sm">
+          {native && (
+            <Text size="xs" muted>
+              模型在这里选择，仅支持新文本会话，无法恢复历史。未授权且未受保护的项目使用本地 Codex。
+            </Text>
+          )}
+          <Input
+            label="模型（可选）"
+            placeholder="使用中心的默认模型"
+            maxLength={96}
+            invalid={!valid}
+            value={read(model)}
+            disabled={read(waiting)}
+            onChange={(v) => {
+              if (native) set(consent, '')
+              set(model, v)
+            }}
+          />
+          {!valid && (
+            <Text tone="danger" size="xs">
+              请输入完整的模型 ID，或留空使用默认模型。
+            </Text>
+          )}
+          <RadioGroup
+            label="本次会话权限"
+            orientation="horizontal"
+            value={full ? 'full' : 'review'}
+            options={[
+              { value: 'review', label: '逐次审批' },
+              { value: 'full', label: '完全访问', disabled: !host.trim() }
+            ]}
+            disabled={read(waiting)}
+            onChange={(value) => {
+              set(consent, '')
+              set(fullAccess, value === 'full')
+            }}
+          />
+          {native && (
+            <Text size="sm">
+              {full
+                ? '在 Orca 中选择 Full Access（完全访问）。'
+                : '在 Orca 中选择 Ask（询问），回到这里审批操作。'}
+            </Text>
+          )}
+          {full && (
+            <Callout title={'授权给「' + host + '」'} tone="warning" icon="terminal">
+              <Text size="sm">
+                中心会收到会话内容，可用你当前的系统用户权限执行命令、读写或删除项目外的文件、联网传输数据，无需逐次审批。
+              </Text>
+            </Callout>
+          )}
+          <Checkbox
+            key={full ? 'full' : 'review'}
+            label={full ? '我同意本次会话完全访问本机' : '允许此会话使用上方目录'}
+            description={
+              full
+                ? '仅本次有效。结束会话、切换项目或断线后自动失效。'
+                : '已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。'
+            }
+            checked={agreed}
+            disabled={read(waiting) || blockedElsewhere}
+            onChange={(v) => set(consent, v ? scope : '')}
+          />
+          <Button
+            tone={full ? 'danger' : 'accent'}
+            icon="add"
+            disabled={!canStart || read(waiting)}
+            onPress={() => {
+              if (!canStart || read(consent) !== scope) return
+              if (native)
+                return act({
+                  type: 'armNative',
+                  workspaceId: w.id,
+                  workspacePath: w.path,
+                  model: chosen,
+                  fullAccess: full,
+                  host
+                })
+              return act({
+                type: 'startChat',
+                workspaceId: w.id,
+                workspacePath: w.path,
+                model: chosen,
+                ...(full ? { fullAccess: true, host } : {})
+              })
+            }}
+          >
+            {native ? '授权下一次原生会话' : full ? '以完全访问新建会话' : '新建会话'}
+          </Button>
+        </Stack>
       )}
-      <Checkbox
-        key={full ? 'full' : 'review'}
-        label={full ? '我同意本次会话完全访问本机' : '允许此会话使用上方目录'}
-        description={
-          full
-            ? '仅本次有效。结束会话、切换项目或断线后自动失效。'
-            : '已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。'
-        }
-        checked={agreed}
-        disabled={read(waiting)}
-        onChange={(v) => set(consent, v ? scope : '')}
-      />
-      <Button
-        tone={full ? 'danger' : 'accent'}
-        icon="add"
-        disabled={!canStart || read(waiting)}
-        onPress={() => {
-          if (!canStart || read(consent) !== scope) return
-          return act({
-            type: 'startChat',
-            workspaceId: w.id,
-            workspacePath: w.path,
-            model: chosen,
-            ...(full ? { fullAccess: true, host } : {})
-          })
-        }}
-      >
-        {full ? '以完全访问新建会话' : '新建会话'}
-      </Button>
     </Stack>
   )
 }
@@ -578,6 +704,123 @@ function approval(s: State) {
   )
 }
 
+// 等待接入与使用中都保留跨页撤销入口，避免把尚未使用的一次授权误认为已开始执行。
+function nativeNotice(s: State) {
+  const { fullAccess, status } = s.native
+  const armed = status === 'armed'
+  const connecting = !armed && (s.chat.status === 'starting' || s.chat.status === 'idle')
+  return (
+    <Box border={fullAccess ? 'warning' : true} padding="sm" gap="xs" radius="md">
+      <Row wrap justify="between">
+        <Badge tone={fullAccess ? 'warning' : armed ? 'accent' : 'success'}>
+          {armed ? '等待原生 Chat' : connecting ? '正在连接原生 Chat' : '原生 Chat 已接入'}
+        </Badge>
+        <Button
+          size="sm"
+          tone="danger"
+          icon="stop"
+          disabled={read(revoking)}
+          onPress={() => act({ type: 'stopChat' })}
+        >
+          {read(revoking)
+            ? '正在撤销…'
+            : armed
+              ? '撤销原生授权'
+              : fullAccess
+                ? '撤销完全访问'
+                : '结束原生会话'}
+        </Button>
+      </Row>
+      <Text size="sm">{s.client.host + ' · ' + (fullAccess ? '完全访问' : '逐次审批')}</Text>
+      {armed && s.native.expires > 0 && (
+        <Text size="xs">
+          授权到期时间 <RelativeTime at={s.native.expires} />
+        </Text>
+      )}
+      <Text size="xs" muted>
+        主动撤销授权或正常结束会话后，新会话将使用本地 Codex。
+      </Text>
+      {fullAccess && (
+        <Text size="xs">
+          {armed
+            ? '接入后中心即可执行命令、写入文件和联网，无需逐次审批。'
+            : '中心可以执行命令、写入文件和联网。撤销会结束本次会话，已完成操作不会回滚。'}
+        </Text>
+      )}
+    </Box>
+  )
+}
+
+function nativeChat(s: State) {
+  const n = s.native
+  const c = s.chat
+  return (
+    <Stack gap="sm">
+      <Text size="sm">
+        本机执行 · <Code>{n.path}</Code>
+      </Text>
+      <Text size="sm" muted>
+        {c.model || n.model || '中心默认模型'}
+      </Text>
+      {n.status === 'armed' ? (
+        <Callout title="下一步" icon="agent">
+          <Text size="sm">
+            {'请在 5 分钟内为上方项目新建 Codex Chat，权限选 ' +
+              (n.fullAccess ? 'Full Access（完全访问）' : 'Ask（询问）') +
+              '。'}
+          </Text>
+          <Text size="xs">
+            先发送「你好」，确认这里显示「原生 Chat 已接入」再提交任务。授权超时后，此项目会暂停使用本地
+            Codex。
+          </Text>
+        </Callout>
+      ) : (
+        <Stack gap="sm">
+          {s.workspace?.path !== n.path && (
+            <Callout tone="warning" title="当前工作区已切换">
+              <Text size="sm">请切回上方项目，或结束会话后重新授权。</Text>
+            </Callout>
+          )}
+          {approval(s)}
+          {c.status === 'busy' && (
+            <Text muted size="xs">
+              停止本轮后仍可继续对话，本次授权保留。
+            </Text>
+          )}
+          {c.status === 'starting' || c.status === 'idle' ? (
+            <Spinner label="正在启动原生会话" />
+          ) : c.status === 'busy' ? (
+            <Row wrap justify="between">
+              {c.approval ? (
+                <Text size="sm" tone="warning">
+                  等待本机确认
+                </Text>
+              ) : (
+                <Spinner label="Codex 正在处理" />
+              )}
+              <Button
+                icon="stop"
+                variant="outline"
+                size="sm"
+                disabled={read(waiting) || read(revoking)}
+                onPress={() => act({ type: 'cancel' })}
+              >
+                停止本轮
+              </Button>
+            </Row>
+          ) : (
+            <Text size="sm">
+              {n.fullAccess
+                ? '请在 Orca 原生会话窗继续对话。'
+                : '请在 Orca 原生会话窗继续对话，在这里审批操作。'}
+            </Text>
+          )}
+        </Stack>
+      )}
+    </Stack>
+  )
+}
+
 // 在两页都保留撤销入口，忙碌中也可立即结束本次授权。
 function accessNotice(s: State) {
   return (
@@ -699,6 +942,7 @@ function chat(s: State) {
 }
 
 function work(s: State) {
+  if (s.native.status !== 'idle') return nativeChat(s)
   const unpaired = !s.client.saved && (s.client.status === 'idle' || s.client.status === 'offline')
   return (
     <Stack gap="md">
@@ -947,7 +1191,10 @@ export default function Panel() {
           />
         </Row>
       </Row>
-      {s?.chat.fullAccess && s.chat.status !== 'idle' && accessNotice(s)}
+      {s &&
+        (s.native.status !== 'idle'
+          ? nativeNotice(s)
+          : s.chat.fullAccess && s.chat.status !== 'idle' && accessNotice(s))}
       {s && s.runtime.status !== 'ready' && preparation(s)}
       {error && !(s?.runtime.status === 'error' && error === s.runtime.message) && (
         <Callout tone="danger" title="需要处理" icon="error">
@@ -977,6 +1224,7 @@ export default function Panel() {
           }}
         >
           <Tab value="work" label={s.chat.approval ? '本机工作 · 待批' : '本机工作'} icon="terminal">
+            {active === 'work' && nativeProtection(s)}
             {active === 'work' && work(s)}
           </Tab>
           <Tab

@@ -5,6 +5,7 @@ import { record, safeModel } from './center.ts'
 import type { Link } from './transport.ts'
 import type { State, Message } from '../protocol.ts'
 import type { CodexEvent } from './api.ts'
+import type { NativeEvent } from '../native/types.ts'
 import { initialState } from '../protocol.ts'
 import { isAbsolute } from 'node:path'
 import { prepareEdit } from './edit.ts'
@@ -20,10 +21,18 @@ export class Conversation {
   private state: State
   private signal: () => void
   private binary: string
+  private native?: (event: NativeEvent | { type: 'ready'; model: string }) => void
   private stopped = false
   private cancelling = false
 
-  constructor(link: Link, state: State, binary: string, signal: () => void) {
+  constructor(
+    link: Link,
+    state: State,
+    binary: string,
+    signal: () => void,
+    native?: Conversation['native']
+  ) {
+    this.native = native
     this.link = link
     this.state = state
     this.binary = binary
@@ -56,6 +65,7 @@ export class Conversation {
         clearTimeout(this.timer)
         chat.status = 'ready'
         chat.model = String(e.model).slice(0, 120)
+        this.native?.({ type: 'ready', model: chat.model })
       } else if (chat.status === 'busy') {
         if (chat.fullAccess && (e.type === 'approval' || e.type === 'edit')) {
           this.stop('权限协议不一致，已停止完全访问。')
@@ -124,6 +134,8 @@ export class Conversation {
           return
         }
         if (!('text' in e) || typeof e.text !== 'string') throw Error()
+        if (e.type === 'delta' || e.type === 'complete' || e.type === 'failure' || e.type === 'tool')
+          this.native?.(e)
         if (e.type === 'delta' || e.type === 'complete') {
           if (!this.activeText && e.text) {
             this.activeText = { role: 'assistant', text: '' }
@@ -160,6 +172,7 @@ export class Conversation {
       return
     }
     c.approval = a
+    this.native?.({ type: 'tool', text: '等待工作机确认，请打开「个人设备桥」侧栏核对并批准或拒绝。' })
     this.decision = answer
     this.approvalTimer = setTimeout(() => {
       try {
@@ -214,6 +227,7 @@ export class Conversation {
           this.state.chat.fullAccess === fullAccess,
         trace: (text) => {
           if (this.sid === sid) {
+            this.native?.({ type: 'tool', text })
             this.state.chat.messages.push({ role: 'tool', text })
             this.changed()
           }
@@ -265,11 +279,13 @@ export class Conversation {
         this.transmit({ kind: 'stop' })
       } catch {}
     }
+    const previous = this.sid
     this.sid = ''
     this.executor?.close()
     this.executor = undefined
     this.state.chat = initialState().chat
     if (reason) this.state.error = reason
+    if (previous) this.native?.({ type: 'closed', text: reason })
     this.changed()
   }
   dispose() {
