@@ -1,8 +1,19 @@
 import { isAbsolute } from 'node:path'
-import { extraAgent } from './access.ts'
-import type { State, UpdateMode, ExtraAgent } from '../protocol.ts'
+import { extraAgent, provider, providers } from './access.ts'
+import type { State, UpdateMode, ExtraAgent, Provider } from '../protocol.ts'
 import { safeModel } from './models.ts'
+// 新授权显式记录当时选用的服务。升级或中心追加授权不扩大已有自动接入范围。
+export function validProviders(ids: unknown): ids is Provider[] {
+  return (
+    Array.isArray(ids) &&
+    ids.length > 0 &&
+    ids.length <= providers.length &&
+    new Set(ids).size === ids.length &&
+    Array.from(ids).every(provider)
+  )
+}
 export type Rule = {
+  providers?: Provider[]
   agent?: ExtraAgent
   agy?: boolean
   both?: boolean
@@ -28,12 +39,19 @@ export function restoreAutomation(input?: Automation): Automation {
         typeof r.path === 'string' &&
         safeModel(r.model) &&
         typeof r.fullAccess === 'boolean' &&
+        (r.providers === undefined ||
+          (validProviders(r.providers) &&
+            !r.model &&
+            r.agent === undefined &&
+            r.agy === undefined &&
+            r.both === undefined)) &&
         (r.agent === undefined || (extraAgent(r.agent) && !r.agy && !r.both)) &&
         (r.agy === undefined || typeof r.agy === 'boolean') &&
         (r.both === undefined || r.both === false || (r.both === true && r.agy === true && !r.model)) &&
         ((r.id === '' && r.path === '') || (r.id && isAbsolute(r.path) && !/^[/\\]{2}/.test(r.path)))
       )
         value.rules.push({
+          ...(r.providers ? { providers: [...r.providers] } : {}),
           ...(r.agent ? { agent: r.agent } : {}),
           ...(r.agy ? { agy: true } : {}),
           ...(r.both ? { both: true } : {}),

@@ -8,17 +8,24 @@ import { atomicWrite } from './install.ts'
 import { createAgyServer } from '../antigravity/native.ts'
 import { createNativeServer } from './server.ts'
 import type { ModelCatalog } from '../core/models.ts'
+import type { ChatProvider, combineModels } from './combined.ts'
 import type { NativeEvent, NativeServer } from './types.ts'
 
 type Binding = {
   agyVersion?: string
   agyCatalog?: ModelCatalog
   catalog?: ModelCatalog
+  combined?: ReturnType<typeof combineModels>
   workspace: string
   model: string
   fullAccess: boolean
   continuous?: { canReplace: () => boolean; release: () => void }
-  start: (model: string, isCurrent: () => boolean, agy: boolean) => Promise<void>
+  start: (
+    model: string,
+    isCurrent: () => boolean,
+    agy: boolean,
+    provider?: ChatProvider
+  ) => Promise<void>
   rejected: (reason: string) => void
   send: (
     text: string,
@@ -142,12 +149,13 @@ export class NativeLease {
           agyVersion: this.binding.agyVersion,
           workspace: this.binding.workspace,
           model: this.binding.model,
+          combined: agy ? undefined : this.binding.combined,
           catalog: agy ? (this.binding.agyCatalog ?? this.binding.catalog) : this.binding.catalog,
           fullAccess: this.binding.fullAccess,
           rejected: (reason) => {
             if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
           },
-          open: (model) => {
+          open: (model, provider) => {
             if (this.closed || Date.now() >= this.expires || socket.destroyed)
               return Promise.reject(Error('此次授权不可用。'))
             if (this.owner) {
@@ -166,7 +174,7 @@ export class NativeLease {
             socket.setTimeout(0)
             return new Promise((resolve, reject) => {
               this.waiting = { resolve, reject }
-              void this.binding.start(model, applies, agy).catch(() => {
+              void this.binding.start(model, applies, agy, provider).catch(() => {
                 if (applies()) this.close('无法核对当前项目或设备，请重新授权。')
               })
             })

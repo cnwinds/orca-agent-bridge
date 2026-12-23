@@ -1,5 +1,5 @@
 import { defineCheck } from 'orca/testing'
-import { initialState } from './protocol'
+import { initialState, type State } from './protocol'
 
 const fresh = initialState()
 fresh.version = 'codex-cli 0.177.4'
@@ -20,7 +20,18 @@ const workstation = {
   name: '工作电脑',
   version: '0.177.4',
   workspace: { id: 'local-check', name: '示例工作区', path: 'D:\\projects\\sample' },
-  client: { ...fresh.client, status: 'online' as const, host: '我的设备', saved: true }
+  client: {
+    ...fresh.client,
+    status: 'online' as const,
+    host: '我的设备',
+    saved: true,
+    agents: ['codex', 'pi', 'cursor', 'antigravity']
+  }
+} satisfies State
+const configured: State = {
+  ...workstation,
+  nativeCommands: { codex: 'managed', antigravity: 'managed' },
+  native: { ...fresh.native, command: '"C:\\Program Files\\Bridge\\launcher.exe" --orca-workspace' }
 }
 const server = {
   ...fresh,
@@ -62,7 +73,7 @@ const unrestricted = {
     ]
   }
 }
-const armed = {
+const armed: State = {
   ...workstation,
   native: {
     ...fresh.native,
@@ -70,6 +81,7 @@ const armed = {
     path: workstation.workspace.path,
     expires: Date.now() + 300000,
     fullAccess: true,
+    providers: ['codex', 'cursor', 'pi'],
     status: 'armed' as const
   }
 }
@@ -90,6 +102,10 @@ export default defineCheck({
   failed: { theme: 'light', requests: { 'bridge.state': failed } },
   unpaired: { requests: { 'bridge.state': fresh } },
   workstation: { theme: 'light', requests: { 'bridge.state': workstation } },
+  configured: { requests: { 'bridge.state': configured } },
+  unapproved: {
+    requests: { 'bridge.state': { ...workstation, client: { ...workstation.client, agents: [] } } }
+  },
   server: { requests: { 'bridge.state': server } },
   unrestricted: { theme: 'light', requests: { 'bridge.state': unrestricted } },
   approval: { requests: { 'bridge.state': approval } }

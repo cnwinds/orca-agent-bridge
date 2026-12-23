@@ -49,6 +49,7 @@ export async function probeNativeHost({
   nativeModel = '',
   effort = 'xhigh',
   expectedModels,
+  expectedProviders,
   catalogOnly = false,
   timeout,
   beforeClose,
@@ -183,6 +184,11 @@ export async function probeNativeHost({
         [...expectedModels].sort(),
         '原生 Chat 模型目录必须与本设备的授权一致'
       )
+    if (expectedProviders)
+      for (const [id, provider] of Object.entries(expectedProviders)) {
+        const option = catalog.models.find((row) => row.id === id)
+        assert.ok(option?.label?.startsWith(provider + ' · '), 'Orca 未显示模型所属的智能体')
+      }
     if (catalogOnly) return catalog.models
     assert.ok(
       catalog.models.some((m) => m.id === (nativeModel || 'orca-probe')),

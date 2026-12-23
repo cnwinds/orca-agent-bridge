@@ -1,5 +1,6 @@
 // 原生适配器仅能操作当前工作机明确授予的会话。
 import type { CommandEvent } from '../core/api.ts'
+import type { ChatProvider, combineModels } from './combined.ts'
 import type { ModelCatalog } from '../core/models.ts'
 export type NativeEvent =
   CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
@@ -9,7 +10,8 @@ export type NativeTarget = {
   model: string
   fullAccess: boolean
   catalog?: ModelCatalog
-  open: (model: string) => Promise<{ model: string; effort?: string }>
+  combined?: ReturnType<typeof combineModels>
+  open: (model: string, provider?: ChatProvider) => Promise<{ model: string; effort?: string }>
   rejected?: (reason: string) => void
   send: (text: string, effort?: string, model?: string) => Promise<void>
   cancel: () => void

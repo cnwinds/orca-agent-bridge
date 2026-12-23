@@ -85,6 +85,8 @@ test('准备期间保留配对输入，下载显示进度，校验完成后允�
   s.runtime.status = 'ready'
   s.version = 'codex-cli 0.177.4'
   await post()
+  assert.ok(!view.find({ text: 'Codex CLI 0.177.4 · 插件专用' }))
+  await view.toggle(advanced)
   assert.ok(view.find({ text: 'Codex CLI 0.177.4 · 插件专用' }))
   assert.equal(view.valueOf({ label: '一次性邀请' }), 'sample-invite')
   assert.equal(view.find({ text: '申请配对' })?.disabled, false)
@@ -100,6 +102,8 @@ test('准备失败时仅显示一次错误，可重试，未就绪不能重连�
   const { view, actions, post } = await render(s)
   assert.equal(view.findAll({ text: s.error }).length, 1)
   assert.equal(view.find({ text: '重新连接' })?.disabled, true)
+  assert.ok(!view.find({ text: '移除中心' }))
+  await view.toggle(advanced)
   assert.equal(view.find({ text: '移除中心' })?.disabled, false)
   await view.select({ label: '使用方式' }, 'host')
   assert.equal(view.find({ text: '启动中心' })?.disabled, true)
@@ -117,6 +121,8 @@ test('准备失败时仅显示一次错误，可重试，未就绪不能重连�
   s.client.status = 'online'
   s.runtime.status = 'checking'
   await post()
+  assert.equal(view.find(setup)?.disabled, true)
+  await view.press(sidebar)
   await view.toggle({ label: '允许此会话使用上方目录' })
   assert.equal(view.find({ text: '新建会话' })?.disabled, true)
   s.runtime.status = 'ready'
@@ -155,6 +161,8 @@ test('工作机通过邀请配对，配对串不写入偏好', async () => {
   s.client.agents = ['codex']
   s.client.saved = true
   await post()
+  compactSetup(view)
+  await view.press(sidebar)
   assert.ok(view.find({ text: '新建会话' }))
   await clean(view)
 })
@@ -204,6 +212,7 @@ test('中心按请求核对身份，撤销需明确二次确认', async () => {
 test('切换工作区后重新同意，再用所选模型发起会话', async () => {
   const s = online()
   const { view, actions, post } = await render(s)
+  await view.press(sidebar)
   const ok = { label: '允许此会话使用上方目录' }
   assert.equal(view.find({ text: '新建会话' })?.disabled, true)
   await view.toggle(ok)
@@ -226,12 +235,15 @@ const permissions = { label: '本次会话权限' }
 const fullConsent = { label: '我同意本次会话完全访问本机' }
 const fullStart = { text: '以完全访问新建会话' }
 
-const surface = { label: '会话窗口' }
+const sidebar = { text: '使用侧栏对话' }
+const native = { text: '返回原生 Chat' }
 const setup = { type: 'Button', text: '一键配置' }
 const advanced = { label: '高级设置' }
 
 function compactSetup(view: TestPanel) {
   assert.equal(view.findAll(setup).length, 1)
+  assert.ok(!view.find({ label: /原生服务|会话窗口|获准模型|授权范围|本次会话权限/ }))
+  assert.ok(!view.find({ text: /移除中心|从中心选择模型|授权下一次原生会话/ }))
   assert.equal(view.valueOf(advanced), false)
   assert.ok(!view.find({ label: /Command|首次使用原生 Chat/ }))
   assert.ok(!view.find({ type: 'Button', text: /准备启动器|重新检查并配置|Command/ }))
@@ -242,8 +254,15 @@ const arm = { text: '授权下一次原生会话' }
 const reviewConsent = { label: '允许此会话使用上方目录' }
 const command = '"C:\\Program Files\\Bridge\\launcher.exe" --orca-workspace'
 
-function nativeState(status: 'armed' | 'active', fullAccess: boolean) {
+function prepared() {
   const s = online()
+  s.native.command = command
+  s.nativeCommands = { codex: 'managed', antigravity: 'managed' }
+  return s
+}
+
+function nativeState(status: 'armed' | 'active', fullAccess: boolean) {
+  const s = prepared()
   s.native = {
     status,
     command,
@@ -260,7 +279,6 @@ test('重启后默认收起启动命令，可展开高级设置重新复制', as
   const s = online()
   s.native.command = command
   const { view } = await render(s)
-  await view.select(surface, 'native')
   compactSetup(view)
   await view.toggle(advanced)
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
@@ -285,65 +303,51 @@ test('原生模型留空时提示跟随 Chat，授权失败时直接显示原因
   assert.ok(!view.find({ text: '跟随原生 Chat 的模型选择' }))
 })
 
-test('原生服务切换需重新确认并生成独立 Antigravity Command', async () => {
-  const s = online()
-  s.native.command = command
+test('多智能体一次授权原生 Chat，仅提交此设备的可用服务，不沿用侧栏模型', async () => {
+  const s = prepared()
+  s.client.agents = ['pi', 'cursor', 'antigravity']
+  s.client.catalog = { agent: 'cursor', models: ['cursor-only'] }
   const { view, actions } = await render(s)
-  await view.select(surface, 'native')
-  await view.toggle(reviewConsent)
-  await view.toggle(advanced)
-  await view.select({ label: '原生服务' }, 'agy')
-  assert.equal(view.find(arm)?.disabled, true)
-  compactSetup(view)
-  await view.toggle(advanced)
-  assert.equal(
-    view.valueOf({ label: 'Antigravity Command' }),
-    command.replace('--orca-workspace', '--orca-antigravity')
-  )
-  await view.toggle(reviewConsent)
+  assert.ok(!view.find(setup))
+  assert.ok(!view.find({ label: /会话窗口|原生服务|获准模型|智能体/ }))
+  assert.ok(!view.find({ text: '从中心选择模型' }))
+  assert.ok(view.find({ text: /Codex Chat.*Pi、Cursor.*Antigravity Chat/ }))
+  assert.ok(view.find({ text: s.workspace!.path }))
+  assert.ok(view.find({ text: s.client.host }))
+  assert.ok(!view.find(reviewConsent))
+  assert.equal(view.find(arm)?.disabled, false)
   await view.press(arm)
-  assert.deepEqual(actions[0], {
-    type: 'armNative',
-    agy: true,
-    workspaceId: s.workspace!.id,
-    workspacePath: s.workspace!.path,
-    model: '',
-    host: s.client.host,
-    fullAccess: false
-  })
+  assert.deepEqual(actions, [
+    {
+      type: 'armNative',
+      providers: ['pi', 'cursor', 'antigravity'],
+      fullAccess: false,
+      host: s.client.host,
+      workspaceId: s.workspace!.id,
+      workspacePath: s.workspace!.path,
+      model: ''
+    }
+  ])
   await clean(view)
 })
 
-test('双服务需明确选择并独立配置两个启动命令', async () => {
+test('双入口同时准备，按当前中心的服务展示手工命令', async () => {
   const s = online()
   s.native.command = command
   const { view, actions } = await render(s)
-  await view.select(surface, 'native')
-  await view.toggle(reviewConsent)
-  await view.select({ label: '原生服务' }, 'both')
-  assert.equal(view.find(arm)?.disabled, true)
   compactSetup(view)
+  assert.ok(view.find({ text: /其他项目和本机 Antigravity/ }))
   await view.toggle(advanced)
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
   assert.equal(
     view.valueOf({ label: 'Antigravity Command' }),
     command.replace('--orca-workspace', '--orca-antigravity')
   )
-  assert.ok(!view.find({ label: '模型（可选）' }))
-  await view.toggle(reviewConsent)
-  await view.press(arm)
-  assert.deepEqual(actions[0], {
-    type: 'armNative',
-    agy: true,
-    both: true,
-    workspaceId: s.workspace!.id,
-    workspacePath: s.workspace!.path,
-    model: '',
-    host: s.client.host,
-    fullAccess: false
-  })
+  await view.press(setup)
+  assert.deepEqual(actions, [{ type: 'configureCommands', target: 'both' }])
   await clean(view)
 })
+
 test('中心仅在设备卡片内授权 Antigravity，两台同名设备互不影响', async () => {
   const s = sample()
   s.host.running = true
@@ -378,39 +382,34 @@ test('中心仅在设备卡片内授权 Antigravity，两台同名设备互不�
   await clean(view)
 })
 
-test('首次一键配置 Codex 会准备启动器并备份，检查和恢复都不自动授予会话权限', async () => {
+test('首次配置后仅显示授权，重新检查和恢复都不自动授权', async () => {
   const s = online()
+  s.client.agents = ['codex']
   const { view, actions } = await render(s)
-  assert.ok(!view.find(setup))
-  await view.select(surface, 'native')
   compactSetup(view)
   assert.ok(view.find({ type: 'Text', text: /其他项目/ }))
-  assert.ok(!view.find(arm))
   s.native.command = command
   s.nativeCommands = { codex: 'managed' }
   await view.press(setup)
   assert.deepEqual(actions, [{ type: 'configureCommands', target: 'codex' }])
-  compactSetup(view)
-  assert.ok(view.find({ text: '已配置' }))
+  assert.ok(!view.find(setup))
+  assert.equal(view.find(arm)?.disabled, false)
+  await view.select(permissions, 'full')
+  await view.toggle(fullConsent)
   await view.toggle(advanced)
   assert.ok(view.find({ text: 'Codex Command · 已备份原值' }))
-  assert.equal(view.find(arm)?.disabled, true)
-  await view.toggle(reviewConsent)
-  assert.equal(view.find(arm)?.disabled, false)
   await view.press(setup)
   assert.deepEqual(actions[1], { type: 'configureCommands', target: 'codex' })
-  compactSetup(view)
-  assert.equal(view.find(arm)?.disabled, true)
-  await view.toggle(reviewConsent)
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.equal(view.valueOf(advanced), false)
   await view.toggle(advanced)
   s.nativeCommands = {}
   await view.press({ text: '恢复 Codex Command' })
   assert.deepEqual(actions[2], { type: 'restoreCommand', target: 'codex' })
   assert.equal(view.valueOf(advanced), true)
-  assert.ok(!view.find({ text: '已配置' }))
   assert.ok(!view.find({ text: '恢复 Codex Command' }))
   assert.ok(view.find(setup))
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.ok(!view.find(arm))
   await clean(view)
 })
 
@@ -419,64 +418,59 @@ test('用户已另改命令时不显示已配置，保留高级设置中的备�
   s.native.command = command
   s.nativeCommands = { codex: 'changed' }
   const { view } = await render(s)
-  await view.select(surface, 'native')
-  assert.ok(!view.find({ text: '已配置' }))
+  compactSetup(view)
   await view.toggle(advanced)
   assert.ok(view.find({ text: 'Codex Command · 已手动更改，保留备份' }))
   assert.ok(view.find({ text: '恢复 Codex Command' }))
   assert.ok(view.find({ type: 'Text', text: /手动改过的命令会保留/ }))
 })
 
-test('原生服务限定一键配置目标，Cursor 和 Pi 使用 Codex，双服务一次配置', async () => {
+test('按设备获准列表配置工作机，Pi 或 Cursor 与 Antigravity 可共存且不依赖 Codex 授权', async () => {
   const s = online()
-  s.native.command = command
-  s.client.agents = ['codex', 'antigravity', 'cursor', 'pi']
-  const { view, actions } = await render(s)
-  await view.select(surface, 'native')
-  for (const [value, target] of [
-    ['agy', 'antigravity'],
-    ['cursor', 'codex'],
-    ['pi', 'codex'],
-    ['both', 'both']
+  const { view, actions, post } = await render(s)
+  for (const [agents, target] of [
+    [['antigravity'], 'antigravity'],
+    [['cursor'], 'codex'],
+    [['pi'], 'codex'],
+    [['pi', 'cursor'], 'codex'],
+    [['antigravity', 'pi'], 'both'],
+    [['cursor', 'antigravity'], 'both'],
+    [['codex', 'pi', 'cursor', 'antigravity'], 'both']
   ] as const) {
-    await view.select({ label: '原生服务' }, value)
+    s.client.agents = [...agents]
+    await post()
     compactSetup(view)
     await view.press(setup)
     assert.deepEqual(actions.at(-1), { type: 'configureCommands', target })
   }
-  assert.equal(actions.length, 4)
+  assert.equal(actions.length, 7)
   await clean(view)
 })
 
-test('已配置仅对应所选服务，切换窗口、中心或授权范围自动收起高级设置', async () => {
+test('两个入口需要同时配置，切换窗口、中心或服务会收起高级设置', async () => {
   const s = online()
   s.native.command = command
   s.nativeCommands = { codex: 'managed' }
   const { view, post, actions } = await render(s)
-  await view.select(surface, 'native')
   compactSetup(view)
-  assert.ok(view.find({ text: '已配置' }))
-  await view.select({ label: '原生服务' }, 'both')
-  compactSetup(view)
-  assert.ok(!view.find({ text: '已配置' }))
   s.nativeCommands.antigravity = 'existing'
   await post()
-  compactSetup(view)
-  assert.ok(view.find({ text: '已配置' }))
+  assert.ok(view.find(arm))
+  assert.ok(!view.find(setup))
   await view.toggle(advanced)
-  await view.select(surface, 'panel')
+  await view.press(sidebar)
   assert.ok(!view.find(setup))
   assert.equal(view.valueOf(advanced), false)
-  await view.select(surface, 'native')
+  await view.press(native)
   await view.toggle(advanced)
   s.client.host = '其他中心'
   await post()
-  compactSetup(view)
+  assert.equal(view.valueOf(advanced), false)
   await view.toggle(advanced)
   s.client.agents = ['pi']
   await post()
-  compactSetup(view)
-  assert.ok(view.find({ text: '已配置' }))
+  assert.equal(view.valueOf(advanced), false)
+  assert.ok(view.find(arm))
   assert.deepEqual(actions, [])
   await clean(view)
 })
@@ -489,7 +483,6 @@ test('离线、移除中心、无工作区和无获准服务时仍能分别恢�
   const { view, actions, post } = await render(s)
   const codex = { text: '恢复 Codex Command' },
     agy = { text: '恢复 Antigravity Command' }
-  await view.select(surface, 'native')
   assert.ok(!view.find(setup))
   assert.equal(view.valueOf(advanced), false)
   assert.ok(!view.find(codex))
@@ -529,10 +522,10 @@ test('已有相同命令且没有备份时不允许恢复，配置失败仍保�
   const s = online()
   s.native.command = command
   s.nativeCommands = { codex: 'existing' }
+  s.client.agents = ['codex']
   const { view, actions, post } = await render(s)
-  await view.select(surface, 'native')
-  compactSetup(view)
-  assert.ok(view.find({ text: '已配置' }))
+  assert.ok(view.find(arm))
+  assert.ok(!view.find(setup))
   await view.toggle(advanced)
   assert.ok(view.find({ text: 'Codex Command · 已配置，无原值备份' }))
   assert.ok(!view.find({ text: '恢复 Codex Command' }))
@@ -559,9 +552,6 @@ test('已有相同命令且没有备份时不允许恢复，配置失败仍保�
 test('首次使用原生 Chat 可复制完整命令，确认工作机权限后只授权下一次新会话', async () => {
   const s = online()
   const { view, actions, post } = await render(s)
-  assert.equal(view.valueOf(surface), 'panel')
-  await view.toggle(reviewConsent)
-  await view.select(surface, 'native')
   compactSetup(view)
   await view.toggle(advanced)
   assert.ok(view.find({ text: '准备启动器' }))
@@ -573,19 +563,17 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   assert.equal(view.valueOf(advanced), true)
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
   assert.ok(view.find({ text: /停用插件或手动断开中心时自动恢复已备份的设置/ }))
-  await view.toggle(advanced)
-  compactSetup(view)
-  assert.ok(view.find({ type: 'Text', text: /默认跟随(?:新建)?原生 Chat/ }))
-  assert.equal(view.find(arm)?.disabled, true)
-  assert.ok(view.find({ text: /Ask.*审批/ }))
+  await view.press({ text: '已手动配置，继续' })
+  assert.equal(view.valueOf(advanced), false)
+  assert.ok(!view.find(setup))
+  assert.equal(view.find(arm)?.disabled, false)
+  assert.ok(view.find({ text: /本机操作需逐次审批/ }))
   await view.select(permissions, 'full')
-  assert.ok(view.find({ text: /Full Access/ }))
+  assert.equal(view.find(arm)?.disabled, true)
   assert.ok(view.find({ text: /项目外.*联网/ }))
   s.client.catalog = { agent: 'codex', models: ['test-model'] }
   await post()
-  await view.toggle(fullConsent)
-  await view.select({ label: '获准模型' }, 'test-model')
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.ok(!view.find({ label: '获准模型' }))
   await view.toggle(fullConsent)
   s.native = nativeState('armed', true).native
   await view.press(arm)
@@ -594,7 +582,8 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
     fullAccess: true,
     workspaceId: 'w1',
     workspacePath: s.workspace!.path,
-    model: 'test-model',
+    model: '',
+    providers: s.client.agents,
     host: '个人中心'
   })
   assert.ok(view.find({ text: '等待原生 Chat' }))
@@ -609,38 +598,36 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   assert.deepEqual(actions[2], { type: 'stopChat' })
   await view.select({ label: '使用方式' }, 'work')
   assert.equal(view.valueOf(permissions), 'review')
-  assert.equal(view.find(arm)?.disabled, true)
-  await view.toggle(reviewConsent)
+  assert.equal(view.find(arm)?.disabled, false)
   await view.press(arm)
   assert.deepEqual(actions[3], {
     type: 'armNative',
     fullAccess: false,
     workspaceId: 'w1',
     workspacePath: s.workspace!.path,
-    model: 'test-model',
+    model: '',
+    providers: s.client.agents,
     host: '个人中心'
   })
   await post()
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.valueOf(permissions), 'review')
   await clean(view)
 })
 
 test('原生授权默认单次，记住项目或扩大范围必须重新同意', async () => {
-  const s = online()
-  s.native.command = command
+  const s = prepared()
   const { view, actions } = await render(s)
   const scope = { label: '授权范围' }
   const auto = { text: '开启自动授权' }
-  assert.ok(!view.find(scope))
-  await view.select(surface, 'native')
   assert.equal(view.valueOf(scope), 'once')
-  await view.toggle(reviewConsent)
+  assert.ok(!view.find(reviewConsent))
   await view.select(scope, 'project')
   assert.equal(view.find(auto)?.disabled, true)
   await view.toggle({ label: '我同意自动接入并逐次审批' })
   await view.press(auto)
   const expected = {
     type: 'armNative',
+    providers: s.client.agents,
     host: s.client.host,
     workspaceId: s.workspace!.id,
     workspacePath: s.workspace!.path,
@@ -767,27 +754,28 @@ test('异常断开后离线也可恢复本地 Codex，恢复不依赖中心重�
 })
 
 test('保护期间可给原项目重新授权，其他项目需先恢复本地 Codex，侧栏照常可用', async () => {
-  const s = online()
+  const s = prepared()
   const first = s.workspace!
   s.native = { ...s.native, command, blocked: first.path }
   s.workspace = { id: 'w2', name: '第二个项目', path: 'D:\\next' }
   const { view, post, actions } = await render(s)
   assert.ok(view.find({ text: first.path }))
   assert.ok(view.find({ text: /为其他项目授权前/ }))
+  await view.press(sidebar)
   await view.toggle(reviewConsent)
   assert.equal(view.find({ text: '新建会话' })?.disabled, false)
-  await view.select(surface, 'native')
-  assert.equal(view.find(reviewConsent)?.disabled, true)
+  await view.press(native)
+  assert.ok(!view.find(reviewConsent))
   assert.equal(view.find(arm)?.disabled, true)
   s.workspace = first
   await post()
-  await view.toggle(reviewConsent)
   assert.equal(view.find(arm)?.disabled, false)
   s.native = nativeState('armed', false).native
   await view.press(arm)
   assert.deepEqual(actions, [
     {
       type: 'armNative',
+      providers: s.client.agents,
       workspaceId: first.id,
       workspacePath: first.path,
       host: s.client.host,
@@ -801,28 +789,65 @@ test('保护期间可给原项目重新授权，其他项目需先恢复本地 C
   await clean(view)
 })
 
-test('切换会话窗口、更换启动命令和设备断线都会清除原生会话授权勾选', async () => {
-  const s = online()
-  s.native.command = command
+test('切换窗口、中心、服务、目录、配置和断线都会清空原生完全访问许可', async () => {
+  const s = prepared()
   const { view, actions, post } = await render(s)
-  await view.select(surface, 'native')
-  await view.select(permissions, 'full')
-  await view.toggle(fullConsent)
-  await view.select(surface, 'panel')
+  const full = async () => {
+    assert.equal(view.valueOf(permissions), 'review')
+    await view.select(permissions, 'full')
+    assert.equal(view.find(arm)?.disabled, true)
+    await view.toggle(fullConsent)
+    assert.equal(view.find(arm)?.disabled, false)
+  }
+  await full()
+  await view.press(sidebar)
   assert.equal(view.valueOf(permissions), 'review')
   assert.equal(view.find({ text: '新建会话' })?.disabled, true)
-  await view.select(surface, 'native')
-  await view.toggle(reviewConsent)
+  await view.press(native)
+  await full()
   s.native.command = 'launcher-next'
   await post()
-  assert.equal(view.find(arm)?.disabled, true)
-  await view.toggle(reviewConsent)
+  await full()
+  s.client.agents = ['codex', 'pi']
+  await post()
+  await full()
+  s.client.host = '另一个中心'
+  await post()
+  await full()
+  s.workspace!.path += '-changed'
+  await post()
+  await full()
   s.client.status = 'offline'
   await post()
   s.client.status = 'online'
   await post()
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.valueOf(permissions), 'review')
   assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('合并授权只提示本次可用入口，保留跨页撤销', async () => {
+  const s = nativeState('armed', false)
+  s.client.agents = ['cursor', 'pi', 'antigravity']
+  s.native.providers = ['cursor', 'pi']
+  s.native.model = ''
+  const { view, post } = await render(s)
+  assert.ok(view.find({ text: /Codex Chat.*Cursor、Pi/ }))
+  assert.ok(view.find({ text: 'Antigravity 暂不可用。' }))
+  assert.ok(!view.find({ text: /新建.*Antigravity/ }))
+  s.native.providers = ['antigravity']
+  await post()
+  assert.ok(view.find({ text: /新建 Antigravity Chat/ }))
+  assert.ok(view.find({ text: 'Cursor、Pi 暂不可用。' }))
+  s.native.automatic = true
+  s.native.agent = 'pi'
+  delete s.native.providers
+  await post()
+  assert.ok(view.find({ text: /Cursor、Antigravity 暂不可用。.*关闭自动授权后重新授权/ }))
+  assert.ok(view.find({ text: '关闭自动授权' }))
+  s.native.automatic = false
+  await post()
+  assert.ok(view.find({ text: '撤销原生授权' }))
   await clean(view)
 })
 
@@ -852,7 +877,8 @@ test('原生会话仅在侧栏保留状态与审批控件，可停止本轮并�
     { type: 'cancel' },
     { type: 'stopChat' }
   ])
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.ok(!view.find(fullConsent))
   await clean(view)
 })
 
@@ -861,7 +887,8 @@ test('原生完全访问只显示一个可跨页撤销的提示，等待状态�
   const { view, actions, post } = await render(s)
   s.native = { ...initialState().native, command }
   await post()
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.ok(!view.find(fullConsent))
   const fresh = nativeState('active', true)
   s.native = fresh.native
   s.chat = fresh.chat
@@ -878,6 +905,7 @@ test('原生完全访问只显示一个可跨页撤销的提示，等待状态�
 test('逐次审批的同意不适用于完全访问，按中心和目录明确授权，随时一键撤销', async () => {
   const s = online()
   const { view, actions } = await render(s)
+  await view.press(sidebar)
   assert.equal(view.valueOf(permissions), 'review')
   await view.toggle({ label: '允许此会话使用上方目录' })
   await view.select(permissions, 'full')
@@ -921,6 +949,7 @@ test('逐次审批的同意不适用于完全访问，按中心和目录明确�
 test('授权范围变化、连接断开和切回逐次审批后都不沿用完全访问许可', async () => {
   const s = online()
   const { view, actions, post } = await render(s)
+  await view.press(sidebar)
   const allow = async () => {
     assert.equal(view.valueOf(permissions), 'review')
     assert.equal(view.find({ text: '新建会话' })?.disabled, true)
@@ -1175,26 +1204,24 @@ test('设备权限只修改选中设备和智能体，指定模型由目录勾�
   await clean(view)
 })
 
-test('新配对未授权时无启动入口，授权后工作机只能选获准服务，切换智能体清除同意', async () => {
-  const s = online()
-  s.native.command = command
+test('新配对未授权无启动入口，授权后只向原生 Chat 转交可用的智能体', async () => {
+  const s = prepared()
   s.client.agents = []
   const { view, actions, post } = await render(s)
-  assert.ok(!view.find({ text: '新建会话' }))
+  assert.ok(!view.find(arm))
+  assert.ok(!view.find(setup))
+  assert.ok(!view.find(sidebar))
   s.client.agents = ['cursor', 'pi']
   await post()
-  await view.select(surface, 'native')
-  await view.toggle(reviewConsent)
-  await view.select({ label: '原生服务' }, 'pi')
-  assert.equal(view.find(arm)?.disabled, true)
-  compactSetup(view)
+  assert.ok(!view.find({ label: '原生服务' }))
+  assert.ok(view.find({ text: /Codex Chat.*Cursor、Pi/ }))
   await view.toggle(advanced)
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
-  await view.toggle(reviewConsent)
+  assert.ok(!view.find({ label: 'Antigravity Command' }))
   await view.press(arm)
   assert.deepEqual(actions[0], {
     type: 'armNative',
-    agent: 'pi',
+    providers: ['cursor', 'pi'],
     workspaceId: 'w1',
     workspacePath: s.workspace!.path,
     model: '',
@@ -1208,6 +1235,7 @@ test('工作机侧栏从中心选择获准模型，切换智能体不会继续�
   const s = online()
   s.client.agents = ['cursor', 'pi']
   const { view, actions, post } = await render(s)
+  await view.press(sidebar)
   await view.press({ text: '从中心选择模型' })
   assert.deepEqual(actions[0], { type: 'workModels', agent: 'cursor' })
   s.client.catalog = { agent: 'cursor', models: ['demo/one', 'demo/two'] }
@@ -1220,55 +1248,64 @@ test('工作机侧栏从中心选择获准模型，切换智能体不会继续�
   await clean(view)
 })
 
-test('工作机等待授权时不推测服务，撤回后不显示上一台中心或上一次的目录', async () => {
-  const s = online()
-  s.native.command = command
+test('工作机等待授权时不推测服务，撤回后不显示上一次的目录', async () => {
+  const s = prepared()
   delete s.client.agents
   s.client.catalog = { agent: 'codex', models: ['private-example'] }
   const { view, post, actions } = await render(s)
   assert.ok(!view.find({ label: '智能体' }))
-  assert.ok(!view.find({ text: '新建会话' }))
-  await view.select(surface, 'native')
-  assert.ok(!view.find({ label: '原生服务' }))
+  assert.ok(!view.find(arm))
+  assert.ok(!view.find(sidebar))
   assert.ok(!JSON.stringify(view.tree()).includes('private-example'))
   s.client.agents = ['pi']
   await post()
-  assert.deepEqual(view.find({ label: '原生服务' })?.props.options, [{ value: 'pi', label: 'Pi' }])
   assert.ok(!view.find({ label: '获准模型' }))
+  await view.press(sidebar)
+  assert.deepEqual(view.find({ label: '智能体' })?.props.options, [{ value: 'pi', label: 'Pi' }])
   s.client.catalog = { agent: 'pi', models: ['work/model'] }
   await post()
   await view.select({ label: '获准模型' }, 'work/model')
   await view.toggle(reviewConsent)
-  assert.equal(view.find(arm)?.disabled, false)
+  assert.equal(view.find({ text: '新建会话' })?.disabled, false)
   s.client.agents = []
   delete s.client.catalog
   await post()
-  assert.ok(!view.find({ label: '原生服务' }))
+  assert.ok(!view.find({ label: '智能体' }))
   assert.ok(!JSON.stringify(view.tree()).includes('work/model'))
   s.client.agents = ['pi']
   s.client.catalog = { agent: 'pi', models: ['work/model'] }
   await post()
   assert.equal(view.valueOf({ label: '获准模型' }), 'bridge-default')
-  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
   assert.deepEqual(actions, [])
   await clean(view)
 })
 
-test('仅授权 Antigravity 时只显示该原生服务', async () => {
+test('仅授权 Antigravity 时隐藏侧栏，使用专属配置并仅授权 Antigravity', async () => {
   const s = online()
   s.client.agents = ['antigravity']
   s.native.command = command
-  const { view } = await render(s)
+  const { view, actions, post } = await render(s)
   assert.ok(!view.find({ label: '智能体' }))
-  assert.ok(view.find({ text: /Antigravity 请使用原生 Chat/ }))
-  await view.select(surface, 'native')
-  assert.deepEqual(view.find({ label: '原生服务' })?.props.options, [
-    { value: 'agy', label: 'Antigravity' }
-  ])
+  assert.ok(!view.find(sidebar))
   compactSetup(view)
   await view.toggle(advanced)
   assert.ok(view.find({ label: 'Antigravity Command' }))
   assert.ok(!view.find({ label: 'Codex Command' }))
+  s.nativeCommands = { antigravity: 'managed' }
+  await post()
+  await view.press(arm)
+  assert.deepEqual(actions, [
+    {
+      type: 'armNative',
+      providers: ['antigravity'],
+      host: s.client.host,
+      workspaceId: 'w1',
+      workspacePath: s.workspace!.path,
+      model: '',
+      fullAccess: false
+    }
+  ])
   await clean(view)
 })
 
@@ -1278,6 +1315,7 @@ test('工作机可从大型授权目录中选择最后一项，模型被移除�
   const models = Array.from({ length: 252 }, (_, i) => 'family/item-' + i)
   s.client.catalog = { agent: 'cursor', models }
   const { view, post } = await render(s)
+  await view.press(sidebar)
   await view.select({ label: '获准模型' }, 'family/item-251')
   await view.toggle(reviewConsent)
   assert.equal(view.find({ text: '新建会话' })?.disabled, false)

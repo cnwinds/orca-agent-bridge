@@ -6,8 +6,9 @@ import type { Action, State, NativeCommands } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
-import { provider, extraAgent, grant } from './access.ts'
+import { provider, extraAgent, grant, denied } from './access.ts'
 import { serveConnection, safeModel, hostCatalog, type Runtime } from './center.ts'
+import { nativeCatalog } from './native-catalog.ts'
 import { NativeLease } from '../native/lease.ts'
 import {
   installNative,
@@ -282,16 +283,27 @@ export class Controller {
       )
         return
       try {
+        let providers = rule.providers
+        if (providers) {
+          const offered = await session.nativeProviders()
+          providers = providers.filter((id) => offered.includes(id))
+          if (!providers.length) throw Error(denied)
+          if (this.closed || ticket !== this.autoTicket) return
+        }
         // 记住项目不等于启动命令仍归设备桥管理。恢复后等用户再次配置，
         // 否则旧的自动授权会占住入口，导致一键配置无法使用。
         if (this.svc.commandSettings) {
           const live = await this.svc.commandSettings().read()
           const command = this.s.native.command
+          const needsCodex = providers
+            ? providers.some((id) => id !== 'antigravity')
+            : !rule.agy || rule.both
+          const needsAgy = providers ? providers.includes('antigravity') : rule.agy
           if (
             ticket !== this.autoTicket ||
             this.closed ||
-            ((!rule.agy || rule.both) && live.codex !== command) ||
-            (rule.agy &&
+            (needsCodex && live.codex !== command) ||
+            (needsAgy &&
               live.antigravity !== command.replace(/ --orca-workspace$/, ' --orca-antigravity'))
           )
             return
@@ -304,6 +316,7 @@ export class Controller {
             workspacePath: w.path,
             fullAccess: rule.fullAccess,
             model: rule.model,
+            ...(providers ? { providers } : {}),
             ...(rule.agent ? { agent: rule.agent } : {}),
             ...(rule.agy ? { agy: true } : {}),
             ...(rule.both ? { both: true } : {}),
@@ -463,7 +476,8 @@ export class Controller {
     this.autoTicket++
     this.updater?.close()
     this.updater = undefined
-    this.lease?.close('设备已断开。')
+    // 手动断开会恢复本机设置，按用户主动撤销处理。异常掉线仍保留项目失效保护。
+    this.lease?.close(this.closed ? '设备已断开。' : '')
     this.auto = false
     clearTimeout(this.retry)
     const a = this.attempt
@@ -540,7 +554,7 @@ export class Controller {
             ? canCodex
             : a.target === 'antigravity'
               ? canAgy
-              : a.target === 'both' && offered?.includes('codex') && canAgy)
+              : a.target === 'both' && canCodex && canAgy)
         )
           throw Error('请先连接中心并选择获准的原生服务。')
         // 命令仅来自本机已校验的启动器。面板和中心都不能指定可执行路径或参数。
@@ -623,17 +637,18 @@ export class Controller {
       if (!isCurrent() || this.s.updates.status === 'installing') throw Error('窗口已断开。')
       run()
     }
-    const agy = a.agy === true
-    const both = a.both === true
-    if (both && (!agy || model)) throw Error('同时授权两种服务时，请在各自的原生 Chat 中选择模型。')
     const agent = a.agent
-    if (agent !== undefined && (!extraAgent(agent) || agy || both)) throw Error('请选择单一智能体。')
-    const catalog = await session.nativeModels(agy && !both, agent)
+    const { agy, both, catalog, second, combined, providers } = await nativeCatalog(
+      session,
+      a,
+      () =>
+        !this.closed &&
+        session === this.conversation &&
+        this.s.workspace?.id === id &&
+        this.s.workspace.path === path &&
+        (ticket === undefined || ticket === this.autoTicket)
+    )
     if (ticket !== undefined && ticket !== this.autoTicket) return
-    const second = both ? await session.nativeModels(true) : undefined
-    if (ticket !== undefined && ticket !== this.autoTicket) return
-    if (model && !catalog.data.some((row) => row.model === model))
-      throw Error('当前设备无法使用此前选择的模型。请从获准模型中重新选择或跟随原生 Chat。')
     if (
       this.closed ||
       this.conversation !== session ||
@@ -645,6 +660,7 @@ export class Controller {
     const lease: NativeLease = new NativeLease(this.installed.directory, {
       ...(agy ? { agyVersion: verifiedAgy, agyCatalog: second } : {}),
       catalog,
+      combined,
       workspace: path,
       fullAccess,
       model,
@@ -666,6 +682,7 @@ export class Controller {
                 session.stop()
                 this.s.native.status = 'armed'
                 if (both) this.s.native.agy = true
+                if (providers) delete this.s.native.agent
                 this.s.native.model = model
                 delete this.s.native.effort
                 this.update()
@@ -673,14 +690,17 @@ export class Controller {
             }
           }
         : {}),
-      start: (requestedModel, isCurrent, launchAgy) =>
+      start: (requestedModel, isCurrent, launchAgy, provider) =>
         ensureCurrent(isCurrent, () => {
           this.s.error = ''
           this.s.native.status = 'active'
           this.s.native.expires = 0
           this.s.native.model = requestedModel
           if (both) this.s.native.agy = launchAgy
-          session.start(path, requestedModel, fullAccess, true, launchAgy, agent)
+          const selected = extraAgent(provider) ? provider : agent
+          if (selected) this.s.native.agent = selected
+          else delete this.s.native.agent
+          session.start(path, requestedModel, fullAccess, true, launchAgy, selected)
         }),
       send: (text, effort, nextModel, isCurrent) =>
         ensureCurrent(isCurrent, () => {
@@ -721,6 +741,7 @@ export class Controller {
       this.s.native = {
         command: this.installed.command,
         status: 'armed',
+        ...(providers ? { providers } : {}),
         ...(agent ? { agent } : {}),
         ...(agy ? { agy: true } : {}),
         ...(both ? { both: true } : {}),
@@ -734,10 +755,14 @@ export class Controller {
       if (continuous && ticket === undefined) {
         await this.remember(
           withRule(this.automation, {
-            ...(agent ? { agent } : {}),
-            ...(both ? { both: true } : {}),
+            ...(providers
+              ? { providers: [...providers] }
+              : {
+                  ...(agent ? { agent } : {}),
+                  ...(both ? { both: true } : {}),
+                  ...(agy ? { agy: true } : {})
+                }),
             id: a.remember === 'all' ? '' : id,
-            ...(agy ? { agy: true } : {}),
             path: a.remember === 'all' ? '' : path,
             model,
             fullAccess

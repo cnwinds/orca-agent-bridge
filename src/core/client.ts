@@ -65,7 +65,7 @@ export class Conversation {
     if (!offered.includes(agent ?? (agy ? 'antigravity' : 'codex')) || (agy && !this.hasAgy))
       throw Error(denied)
   }
-  async nativeModels(agy = false, agent?: ExtraAgent): Promise<ModelCatalog> {
+  async nativeProviders() {
     // 重连后自动接入可能先于权限公告。超时也不能以旧协议绕过授权。
     if (!this.controls && !this.stopped) {
       if (this.featuresReady) throw Error('正在等中心返回模型支持信息。')
@@ -79,6 +79,12 @@ export class Conversation {
         this.featuresReady = finish
       })
     }
+    if (this.stopped || !this.controls || !this.state.client.agents)
+      throw Error('请先连接中心并等待设备授权。')
+    return [...this.state.client.agents]
+  }
+  async nativeModels(agy = false, agent?: ExtraAgent): Promise<ModelCatalog> {
+    if (!this.controls) await this.nativeProviders()
     this.checkAccess(agy, agent)
     if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
     return new Promise((resolve, reject) => {

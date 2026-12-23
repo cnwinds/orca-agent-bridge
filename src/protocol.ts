@@ -56,6 +56,7 @@ export type State = {
     saved: boolean
   }
   native: {
+    providers?: Provider[]
     agent?: ExtraAgent
     agy?: boolean
     both?: boolean
@@ -91,6 +92,7 @@ export type Action =
   | { type: 'restoreNativeLocal' }
   | {
       type: 'armNative'
+      providers?: Provider[]
       agent?: ExtraAgent
       agy?: boolean
       both?: boolean

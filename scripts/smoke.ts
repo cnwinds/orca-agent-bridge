@@ -646,7 +646,7 @@ test(
           op = 'native'
           markerSeen = false
           nextTool = true
-          await action(work, arm)
+          await action(work, { ...arm, providers: ['codex'] })
           const { probeNativeHost } = await import('./' + 'native-host-probe.mjs')
           const index = i
           const prompt = '在工作机读取随机标记'

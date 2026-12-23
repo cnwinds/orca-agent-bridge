@@ -90,7 +90,8 @@ type Turn = ReturnType<typeof beginTurn>
 // 每个连接至多认领一次会话。探测模型、配置和版本不会占用或关闭设备桥。
 export function createNativeServer(target: NativeTarget, write: (packet: Packet) => void): NativeServer {
   const { workspace, fullAccess } = target
-  const catalog = target.catalog
+  const combined = target.combined
+  const catalog = combined?.catalog ?? target.catalog
   const preferred = target.model || catalog?.model
   const listed = catalog?.data.filter((row) => !target.model || row.model === target.model)
   const defaultLevel = (name: string) =>
@@ -269,7 +270,11 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     owned = true
     let result: { model: string; effort?: string }
     try {
-      result = await target.open(requested)
+      // 只在新建线程时选择智能体。对 Orca 保留带来源的 ID，中心只接收实际模型名。
+      const choice = combined?.resolve(requested)
+      result = choice ? await target.open(choice.model, choice.provider) : await target.open(requested)
+      if (choice && combined)
+        result = { ...result, model: combined.alias(choice.provider, result.model) }
     } catch {
       return end('无法建立设备桥会话，请在工作机检查项目、授权和中心状态。')
     }
@@ -306,7 +311,8 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     sending = id
     const t = (turn = beginTurn())
     try {
-      await target.send(text, effort, nextModel)
+      const raw = nextModel && combined ? combined.resolve(nextModel).model : nextModel
+      await target.send(text, effort, raw)
       if (nextModel) model = nextModel
     } catch {
       if (ended || exited) return
@@ -470,6 +476,8 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
         if (object(p.collaborationMode) && p.collaborationMode.mode !== 'default')
           return error(id, '设备桥当前只支持默认对话模式。')
         const nextModel = changing && desired ? desired : model
+        if (combined && combined.resolve(model).provider !== combined.resolve(nextModel).provider)
+          return reject('切换智能体请新建 Chat。当前对话可以切换同一智能体的模型。')
         const level =
           p.effort ??
           settings?.reasoning_effort ??

@@ -125,7 +125,7 @@ export async function fixture(dir, code) {
       await act(work, { type: 'stopChat' })
       console.log('已验证侧栏、Cursor 模拟适配器、限选模型和工作机工具。')
       await grant('pi', model)
-      const arm = { ...shared, type: 'armNative', agent: 'pi', remember: 'project' }
+      const arm = { ...shared, type: 'armNative', providers: ['cursor', 'pi'], remember: 'project' }
       const result = await probeNativeHost({
         cwd: workspace.path,
         configureHost: async (profile) => {
@@ -143,13 +143,15 @@ export async function fixture(dir, code) {
           assert.deepEqual(await localCommands(profile).read(), { codex: '', antigravity: '' })
           await act(work, { type: 'configureCommands', target: 'codex' })
           assert.ok((await work.act({ ...arm, model: 'local-probe/text-two' })).error)
-          await act(work, arm)
+          const armed = await act(work, arm)
+          assert.deepEqual(armed.native.providers, ['cursor', 'pi'])
           assert.ok((await work.act({ type: 'restoreCommand', target: 'codex' })).error)
           console.log('临时工作机已测试一键生成、配置、恢复和重新配置 Codex Command，已授权时拒绝还原。')
         },
         mode: 'ask',
-        nativeModel: model,
-        expectedModels: [model],
+        nativeModel: 'bridge-pi/' + model,
+        expectedModels: ['bridge-pi/' + model, 'bridge-cursor/cursor-local'],
+        expectedProviders: { ['bridge-pi/' + model]: 'Pi', 'bridge-cursor/cursor-local': 'Cursor' },
         effort: 'high',
         prompt: '读取 marker.txt，仅返回标记。',
         expected: code,
@@ -165,14 +167,17 @@ export async function fixture(dir, code) {
           await act(center, { type: 'setAccess', id, agent: 'pi', models: [] })
           await until(
             (s) =>
-              s.client.status === 'online' && s.client.agents?.length === 1 && s.error.includes('未授权')
+              s.client.status === 'online' &&
+              s.client.agents?.length === 1 &&
+              s.native.status === 'armed'
           )
-          assert.equal(work.snapshot().native.status, 'idle')
+          assert.deepEqual(work.snapshot().native.providers, ['cursor'])
           const settings = workServices.commandSettings()
           assert.equal((await settings.read()).codex, s.native.command)
           console.log('收紧权限后已重连，启动命令保留，原项目自动授权没有绕过新的限制。')
           const disconnected = await act(work, { type: 'disconnect' })
           assert.equal(disconnected.client.saved, true)
+          assert.equal(disconnected.native.blocked, undefined)
           assert.deepEqual(await settings.read(), { codex: '', antigravity: '' })
           assert.deepEqual(disconnected.nativeCommands, {})
           console.log('工作机手动断开后真实 Orca 已恢复原值，配对保留。')
