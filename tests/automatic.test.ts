@@ -59,14 +59,19 @@ test(
       (link) => {
         connection = link
         const features = setTimeout(
-          () => link.send({ kind: 'nativeFeatures', version: 1, release: '0.6.0' }),
+          () => link.send({ kind: 'nativeFeatures', version: 1, release: '0.6.0', agy: true }),
           100
         )
         link.onClose(() => clearTimeout(features))
         link.onMessage((data) => {
           const p = data as Record<string, unknown>
           if (p.kind === 'nativeModels')
-            link.send({ kind: 'nativeModels', sid: p.sid, catalog: { data: [{ model: 'test-model' }] } })
+            link.send({
+              kind: 'nativeModels',
+              sid: p.sid,
+              ...(p.agy ? { agy: true, version: '1.6.3' } : {}),
+              catalog: { data: [{ model: p.agy ? 'test-agy' : 'test-model' }] }
+            })
         })
       }
     )
@@ -144,6 +149,7 @@ test(
     assert.equal(reloaded.updates.mode, 'auto')
     assert.equal(reloaded.native.fullAccess, true)
     assert.equal(reloaded.native.legacy, false)
+    assert.equal(route().agyVersion, undefined)
     connection!.close()
     await until((s) => s.client.status === 'offline')
     assert.equal(route().expires, 0)
@@ -165,7 +171,16 @@ test(
     assert.equal(work.snapshot().remembered.count, 0)
     focus = first
     await work.focus()
-    await act(grant)
+    await act({ ...grant, agy: true, both: true })
+    assert.equal(route().both, true)
+    await work.shutdown()
+    work = make()
+    await work.init('test')
+    assert.equal((await armed()).native.both, true)
+    assert.equal(route().agyVersion, '1.6.3')
+    await act({ type: 'stopChat' })
+    await act({ ...grant, agy: true })
+    assert.equal(route().both, false)
     await work.shutdown()
     assert.ok(stored?.automation)
     stored.automation.pin = 'f'.repeat(64)

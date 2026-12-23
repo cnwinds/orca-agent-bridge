@@ -263,6 +263,70 @@ test('原生模型留空时提示跟随 Chat，授权失败时直接显示原因
   assert.ok(!view.find({ text: '跟随原生 Chat 的模型选择' }))
 })
 
+test('原生服务切换需重新确认并生成独立 Antigravity Command', async () => {
+  const s = online()
+  s.native.command = command
+  const { view, actions } = await render(s)
+  await view.select(surface, 'native')
+  await view.toggle(reviewConsent)
+  await view.select({ label: '原生服务' }, 'agy')
+  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(
+    view.valueOf({ label: 'Antigravity Command' }),
+    command.replace('--orca-workspace', '--orca-antigravity')
+  )
+  await view.toggle(reviewConsent)
+  await view.press(arm)
+  assert.deepEqual(actions[0], {
+    type: 'armNative',
+    agy: true,
+    workspaceId: s.workspace!.id,
+    workspacePath: s.workspace!.path,
+    model: '',
+    host: s.client.host,
+    fullAccess: false
+  })
+  await clean(view)
+})
+
+test('双服务需明确选择并独立配置两个启动命令', async () => {
+  const s = online()
+  s.native.command = command
+  const { view, actions } = await render(s)
+  await view.select(surface, 'native')
+  await view.toggle(reviewConsent)
+  await view.select({ label: '原生服务' }, 'both')
+  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.valueOf({ label: 'Codex Command' }), command)
+  assert.equal(
+    view.valueOf({ label: 'Antigravity Command' }),
+    command.replace('--orca-workspace', '--orca-antigravity')
+  )
+  assert.ok(!view.find({ label: '模型（可选）' }))
+  await view.toggle(reviewConsent)
+  await view.press(arm)
+  assert.deepEqual(actions[0], {
+    type: 'armNative',
+    agy: true,
+    both: true,
+    workspaceId: s.workspace!.id,
+    workspacePath: s.workspace!.path,
+    model: '',
+    host: s.client.host,
+    fullAccess: false
+  })
+  await clean(view)
+})
+test('中心单独启用 Antigravity', async () => {
+  const s = online()
+  s.host.running = true
+  s.client.status = 'idle'
+  const { view, actions } = await render(s)
+  await view.toggle({ label: '提供 Antigravity' })
+  assert.deepEqual(actions, [{ type: 'offerAntigravity', enabled: true }])
+  await clean(view)
+})
+
 test('首次使用原生 Chat 可复制完整命令，确认工作机权限后只授权下一次新会话', async () => {
   const s = online()
   const { view, actions, post } = await render(s)

@@ -43,6 +43,8 @@ const resumeHost = atom<boolean | null>(null)
 const port = atom<string | null>(null)
 const model = atom('')
 const nativeWindow = atom(false)
+const agyWindow = atom(false)
+const dualWindow = atom(false)
 const showCommand = atom(false)
 const remember = atom<Remember>('once')
 const showUpdates = atom(false)
@@ -69,6 +71,8 @@ function receive(state: State, force = false) {
   if (!force && old && state.rev < old.rev) return
   if (state.native.status !== 'idle') {
     set(nativeWindow, true)
+    set(agyWindow, state.native.agy === true || state.native.both === true)
+    set(dualWindow, state.native.both === true)
     set(showCommand, false)
   } else if (old?.native.command !== state.native.command) {
     set(showCommand, !!state.native.command)
@@ -385,6 +389,9 @@ function nativeProtection(s: State) {
 }
 
 function nativeSetup(s: State) {
+  const agy = read(agyWindow)
+  const both = read(dualWindow)
+  const provider = agy ? 'Antigravity' : 'Codex'
   if (!s.native.command)
     return (
       <Callout title="首次使用原生 Chat" icon="settings">
@@ -401,18 +408,31 @@ function nativeSetup(s: State) {
     )
   return (
     <Collapsible
-      title="配置 Codex Command"
+      title={both ? '配置两个启动命令' : '配置 ' + provider + ' Command'}
       open={read(showCommand)}
       onChange={(v) => set(showCommand, v)}
     >
       <Stack gap="xs">
         <Text size="sm">
-          在「设置 → Agents → Codex → Command」记下原值，再全选并复制下方整行作为启动命令。
+          {both
+            ? '在「设置 → Agents」中分别填写两个服务的 Command。已配置的 Codex 命令可保留。'
+            : '在「设置 → Agents → ' +
+              provider +
+              ' → Command」记下原值，再全选并复制下方整行作为启动命令。'}
         </Text>
-        <Input label="Codex Command" value={s.native.command} />
+        {both && <Input label="Codex Command" value={s.native.command} />}
+        <Input
+          label={provider + ' Command'}
+          value={
+            agy
+              ? s.native.command.replace(/ --orca-workspace$/, ' --orca-antigravity')
+              : s.native.command
+          }
+        />
         <Text size="xs" muted>
-          从 0.4.0 升级需重新复制，保留末尾的 --orca-workspace 参数。此设置影响本机其他 Codex
-          会话。停用插件前请恢复原值。
+          {agy
+            ? '保留末尾的 --orca-antigravity，登录方式选个人 Google 账号。只接入已授权项目的原生 Antigravity Chat。使用本机 Antigravity 或停用插件前请恢复原值。'
+            : '从 0.4.0 升级需重新复制，保留末尾的 --orca-workspace 参数。此设置影响本机其他 Codex 会话。停用插件前请恢复原值。'}
         </Text>
       </Stack>
     </Collapsible>
@@ -432,17 +452,19 @@ function newChat(s: State) {
   const full = read(fullAccess)
   const host = s.client.host
   const native = read(nativeWindow)
+  const agy = native && read(agyWindow)
+  const both = agy && read(dualWindow)
   const choice = native ? read(remember) : 'once'
   const keeps = choice !== 'once'
   const blockedElsewhere = native && !!s.native.blocked && s.native.blocked !== w.path
-  const chosen = read(model).trim()
+  const chosen = both ? '' : read(model).trim()
   // 原生会话由稍后启动的进程接入。切换窗口、模型或启动命令时需要重新确认。
   const scope = JSON.stringify([
     host,
     w.id,
     w.path,
     full,
-    native ? [s.native.command, chosen, choice] : null
+    native ? [s.native.command, chosen, choice, agy, both] : null
   ])
   const agreed = read(consent) === scope
   const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
@@ -475,27 +497,58 @@ function newChat(s: State) {
           set(nativeWindow, value === 'native')
         }}
       />
+      {native && (
+        <Select
+          label="原生服务"
+          value={both ? 'both' : agy ? 'agy' : 'codex'}
+          options={[
+            { value: 'codex', label: 'Codex' },
+            { value: 'agy', label: 'Antigravity' },
+            { value: 'both', label: '两者都用' }
+          ]}
+          disabled={read(waiting)}
+          onChange={(v) => {
+            resetAccess()
+            set(model, '')
+            set(agyWindow, v === 'agy' || v === 'both')
+            set(dualWindow, v === 'both')
+            set(showCommand, true)
+          }}
+        />
+      )}
       {native && nativeSetup(s)}
+      {agy && (
+        <Text size="xs" muted>
+          需由中心开启 Antigravity。使用中心的 Google 登录，文件和命令在工作机执行。只支持新建文本会话。
+        </Text>
+      )}
       {(!native || !!s.native.command) && (
         <Stack gap="sm">
-          {native && (
+          {both && (
+            <Text size="sm">
+              同时授权 Codex 和 Antigravity。在新建 Chat 时选择服务和模型，同一时间只接入一个窗口。
+            </Text>
+          )}
+          {native && !both && (
             <Text size="xs" muted>
               模型留空会跟随新建原生 Chat
               的选择。授权后可在输入框下方切换中心模型和推理强度。填入模型名会锁定模型。仅支持新文本会话。
             </Text>
           )}
-          <Input
-            label="模型（可选）"
-            placeholder={native ? '跟随原生 Chat' : '使用中心的默认模型'}
-            maxLength={96}
-            invalid={!valid}
-            value={read(model)}
-            disabled={read(waiting)}
-            onChange={(v) => {
-              if (native) set(consent, '')
-              set(model, v)
-            }}
-          />
+          {!both && (
+            <Input
+              label="模型（可选）"
+              placeholder={native ? '跟随原生 Chat' : '使用中心的默认模型'}
+              maxLength={96}
+              invalid={!valid}
+              value={read(model)}
+              disabled={read(waiting)}
+              onChange={(v) => {
+                if (native) set(consent, '')
+                set(model, v)
+              }}
+            />
+          )}
           {!valid && (
             <Text tone="danger" size="xs">
               请输入完整的模型 ID，或留空使用默认模型。
@@ -582,6 +635,8 @@ function newChat(s: State) {
               if (native)
                 return act({
                   type: 'armNative',
+                  ...(agy ? { agy: true } : {}),
+                  ...(both ? { both: true } : {}),
                   workspaceId: w.id,
                   workspacePath: w.path,
                   model: chosen,
@@ -791,7 +846,12 @@ function nativeNotice(s: State) {
                   : '结束原生会话'}
         </Button>
       </Row>
-      <Text size="sm">{s.client.host + ' · ' + (fullAccess ? '完全访问' : '逐次审批')}</Text>
+      <Text size="sm">
+        {s.client.host +
+          (s.native.both && armed ? ' · Codex / Antigravity' : s.native.agy ? ' · Antigravity' : '') +
+          ' · ' +
+          (fullAccess ? '完全访问' : '逐次审批')}
+      </Text>
       {armed && !automatic && s.native.expires > 0 && (
         <Text size="xs">
           授权到期时间 <RelativeTime at={s.native.expires} />
@@ -833,7 +893,7 @@ function nativeChat(s: State) {
       )}
       {n.legacy && (
         <Callout title="中心版本较旧" tone="warning">
-          <Text size="sm">请将中心升级到 0.6.0。旧中心使用默认推理强度，命令仍显示为文字。</Text>
+          <Text size="sm">请将中心升级到 0.7.0。旧中心使用默认推理强度，命令仍显示为文字。</Text>
         </Callout>
       )}
       {n.effort && (
@@ -849,9 +909,9 @@ function nativeChat(s: State) {
       {n.status === 'armed' ? (
         <Callout title="下一步" icon="agent">
           <Text size="sm">
-            {(n.automatic
-              ? '为上方项目新建 Codex Chat，权限选 '
-              : '请在 5 分钟内为上方项目新建 Codex Chat，权限选 ') +
+            {(n.automatic ? '为上方项目新建 ' : '请在 5 分钟内为上方项目新建 ') +
+              (n.both ? 'Codex 或 Antigravity' : n.agy ? 'Antigravity' : 'Codex') +
+              ' Chat，权限选 ' +
               (n.fullAccess ? 'Full Access（完全访问）' : 'Ask（询问）') +
               '。'}
           </Text>
@@ -886,7 +946,7 @@ function nativeChat(s: State) {
                   等待本机确认
                 </Text>
               ) : (
-                <Spinner label="Codex 正在处理" />
+                <Spinner label={n.agy ? 'Antigravity 正在处理' : 'Codex 正在处理'} />
               )}
               <Button
                 icon="stop"
@@ -1310,6 +1370,13 @@ function hostPanel(s: State) {
       ) : (
         startHost(s)
       )}
+      <Checkbox
+        label="提供 Antigravity"
+        checked={h.antigravity === true}
+        disabled={read(waiting)}
+        description="允许已配对设备使用本机 agy 登录。只转发工作机项目工具，关闭将结束 Antigravity 会话。"
+        onChange={(enabled) => act({ type: 'offerAntigravity', enabled })}
+      />
       <Separator />
       <Row justify="between">
         <Heading level={3}>已授权设备</Heading>

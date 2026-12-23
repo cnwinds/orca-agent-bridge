@@ -5,6 +5,8 @@ import { randomBytes } from 'node:crypto'
 import { join, win32, posix } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { Link } from './transport.ts'
+import { AntigravitySession } from '../antigravity/session.ts'
+import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
 import { CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
 import { publishRelease } from '../update/channel.ts'
@@ -13,6 +15,7 @@ import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 
 export type Runtime = {
   pluginDir?: string
+  antigravity?: boolean
   binary: string
   lab?: { env: NodeJS.ProcessEnv; endpoint: string }
 }
@@ -31,16 +34,47 @@ export function record(v: unknown): v is Record<string, unknown> {
 }
 
 // 每个获准连接至多开启一个独立的 app-server。不接受远端传入的可执行文件、环境变量、配置或 URL。
-export function serveConnection(link: Link, config: Runtime): void {
+export function serveConnection(link: Link, config: Runtime) {
+  let agyLookup: AbortController | undefined
+  let agyCache: { at: number; value: ModelCatalog } | undefined
   let current: Central | undefined
   let probe: CodexSession | undefined
   let cache: { at: number; value: ModelCatalog } | undefined
   let closed = false
   // 旧工作机会忽略与会话无关的能力公告。只在新工作机准备原生授权时启动受限查询。
   const publisher = publishRelease(link, config.pluginDir)
-  link.send({ kind: 'nativeFeatures', version: 1, release: publisher.version })
+  link.send({ kind: 'nativeFeatures', version: 1, release: publisher.version, agy: true })
+  async function listAgy(sid: string) {
+    const reject = (why: string) => {
+      if (!closed) link.send({ kind: 'nativeModels', sid, agy: true, error: why })
+    }
+    if (config.antigravity !== true) return reject('请先在中心「作为中心」中启用 Antigravity。')
+    if (agyLookup || current || probe) return reject('请等待中心空闲后重试。')
+    const ctrl = (agyLookup = new AbortController())
+    try {
+      if (!agyCache || Date.now() - agyCache.at > 60000)
+        agyCache = { at: Date.now(), value: await agyCatalog(ctrl.signal) }
+      if (!closed && !ctrl.signal.aborted && config.antigravity)
+        link.send({
+          kind: 'nativeModels',
+          sid,
+          agy: true,
+          version: verifiedAgy,
+          catalog: agyCache.value
+        })
+      else reject('中心已关闭 Antigravity。')
+    } catch (e) {
+      reject(
+        e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+          ? e.message
+          : '中心无法读取 Antigravity 模型。'
+      )
+    } finally {
+      agyLookup = undefined
+    }
+  }
   async function catalog(sid: string) {
-    if (probe || current) throw Error('中心正在处理其他请求。')
+    if (probe || current || agyLookup) throw Error('中心正在处理其他请求。')
     if (cache && Date.now() - cache.at < 60_000) {
       link.send({ kind: 'nativeModels', sid, catalog: cache.value })
       return
@@ -75,6 +109,7 @@ export function serveConnection(link: Link, config: Runtime): void {
   }
   link.onClose(() => {
     closed = true
+    agyLookup?.abort()
     probe?.close()
     stop()
   })
@@ -84,6 +119,10 @@ export function serveConnection(link: Link, config: Runtime): void {
       const sid = packet.sid
       if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
+        if (packet.agy === true) {
+          void listAgy(sid).catch(() => link.close())
+          return
+        }
         void catalog(sid).catch(() => {
           if (!closed)
             try {
@@ -95,7 +134,15 @@ export function serveConnection(link: Link, config: Runtime): void {
         return
       }
       if (packet.kind === 'start') {
-        if (current || probe || !validPath(packet.workspace) || !safeModel(packet.model))
+        if (packet.agy === true && (!config.antigravity || !agyCache)) {
+          link.send({
+            kind: 'event',
+            sid,
+            event: { type: 'closed', text: '请先在中心启用 Antigravity，再重新授权。' }
+          })
+          return
+        }
+        if (current || probe || agyLookup || !validPath(packet.workspace) || !safeModel(packet.model))
           throw Error('启动参数错误')
         const central = new Central(link, sid, () => {
           if (current === central) stop()
@@ -107,7 +154,8 @@ export function serveConnection(link: Link, config: Runtime): void {
             packet.workspace,
             packet.model,
             packet.fullAccess === true,
-            packet.nativeControls === true
+            packet.nativeControls === true,
+            packet.agy === true
           )
           .catch((e) =>
             central.fail(
@@ -129,6 +177,11 @@ export function serveConnection(link: Link, config: Runtime): void {
       link.close()
     }
   })
+  return () => {
+    agyLookup?.abort()
+    agyCache = undefined
+    current?.disableAgy()
+  }
 }
 
 class Central {
@@ -138,6 +191,10 @@ class Central {
   private server?: WebSocketServer
   private peer?: WebSocket
   private agent?: AgentSession
+  private agy?: AntigravitySession
+  disableAgy() {
+    if (this.agy) this.fail('中心已关闭 Antigravity。')
+  }
   private dir?: string
   private ended = false
   private state: 'starting' | 'ready' | 'busy' = 'starting'
@@ -171,8 +228,26 @@ class Central {
     workspace: string,
     model: string,
     fullAccess: boolean,
-    nativeControls: boolean
+    nativeControls: boolean,
+    agy: boolean
   ) {
+    if (agy) {
+      if (!nativeControls || config.antigravity !== true) throw Error('中心尚未启用 Antigravity。')
+      this.timer = setTimeout(() => this.fail('中心 Antigravity 准备超时。'), 45000)
+      this.agent = this.agy = new AntigravitySession({
+        fullAccess,
+        model,
+        windows: win32.isAbsolute(workspace) && !posix.isAbsolute(workspace),
+        emit: (e) => this.emit(e),
+        fatal: (reason) => this.fail(reason),
+        tool: (data) => {
+          if (this.ended || this.state !== 'busy' || !config.antigravity) throw Error()
+          this.link.send({ kind: 'agyTool', sid: this.sid, ...data })
+        }
+      })
+      await this.agent.start()
+      return
+    }
     // 此临时端口只绑定回环，鉴权材料仅供中心的原生 Codex 进程使用。
     const token = randomBytes(32).toString('base64url')
     const server = new WebSocketServer({
@@ -232,6 +307,10 @@ class Central {
   }
   receive(packet: Record<string, unknown>) {
     if (this.ended) return
+    if (packet.kind === 'agyResult' && this.agy) {
+      this.agy.result(packet)
+      return
+    }
     if (packet.kind === 'result') {
       const msg = packet.data
       // 整个执行器链路不允许被当作 app-server 的 RPC 入口。
@@ -266,9 +345,15 @@ class Central {
         throw Error('模型名无效。')
       if (packet.effort !== undefined && !safeEffort(packet.effort)) throw Error('推理强度无效。')
       this.state = 'busy'
-      a.send(packet.text, packet.effort, packet.model).catch(() =>
-        this.fail('对话启动失败，请检查中心环境。')
-      )
+      if (this.agy) {
+        if (!safeId(packet.turn)) throw Error()
+        this.agy
+          .send(packet.text, packet.effort, packet.model, packet.turn)
+          .catch(() => this.fail('Antigravity 会话或模型不可用，请重新授权。'))
+      } else
+        a.send(packet.text, packet.effort, packet.model).catch(() =>
+          this.fail('对话启动失败，请检查中心环境。')
+        )
     } else if (
       packet.kind === 'approve' &&
       this.state === 'busy' &&

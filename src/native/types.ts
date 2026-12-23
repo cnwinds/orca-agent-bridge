@@ -4,6 +4,7 @@ import type { ModelCatalog } from '../core/models.ts'
 export type NativeEvent =
   CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
 export type NativeTarget = {
+  agyVersion?: string
   workspace: string
   model: string
   fullAccess: boolean

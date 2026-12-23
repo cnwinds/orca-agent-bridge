@@ -15,7 +15,7 @@ import { serveConnection } from '../src/core/center.ts'
 
 const HELP = [
   '个人设备桥 · 无界面中心（仅限本人使用）',
-  '用法  node headless.mjs --address <本机私网 IPv4> [--port 47681] [--dir <独立绝对目录>] [--name <设备名>]',
+  '用法  node headless.mjs --address <本机私网 IPv4> [--port 47681] [--dir <独立绝对目录>] [--name <设备名>] [--antigravity]',
   '      node headless.mjs --check    仅检查系统和 Codex CLI，不监听网络、不检测账号',
   '可用环境变量 ORCA_BRIDGE_ADDRESS、ORCA_BRIDGE_PORT、ORCA_BRIDGE_DIR、ORCA_BRIDGE_NAME。',
   '默认私有目录 ~/.orca-device-bridge，建议以普通用户运行，先在同一系统用户下完成 codex login。',
@@ -176,6 +176,7 @@ async function main() {
       dir: { type: 'string' },
       name: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
+      antigravity: { type: 'boolean' },
       check: { type: 'boolean' }
     }
   })
@@ -230,6 +231,7 @@ async function main() {
     (link) =>
       serveConnection(link, {
         ...runtime,
+        antigravity: values.antigravity === true,
         pluginDir: join(dirname(fileURLToPath(import.meta.url)), 'device-bridge')
       })
   )

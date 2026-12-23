@@ -71,6 +71,11 @@ export function protectedWorkspace(directory: string, restore = false) {
   const info = JSON.parse(readFileSync(path, 'utf8'))
   if (typeof info.workspace !== 'string' || !isAbsolute(info.workspace))
     throw Error('启动器授权信息异常，请恢复本地设置。')
+  // Antigravity 启动器无路由本就会拒绝。仅该服务的失效路由不能误挡本机 Codex。
+  if (info.agyVersion && !info.both) {
+    unlinkSync(path)
+    return undefined
+  }
   // 上次意外退出遗留的授权不可复用，仅保留拒绝路由所需的目录。
   if (info.token) atomicWrite(path, JSON.stringify({ workspace: info.workspace, expires: 0 }))
   return info.workspace as string

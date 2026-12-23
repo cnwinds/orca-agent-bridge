@@ -1,7 +1,14 @@
 import { isAbsolute } from 'node:path'
 import type { State, UpdateMode } from '../protocol.ts'
 import { safeModel } from './models.ts'
-export type Rule = { id: string; path: string; model: string; fullAccess: boolean }
+export type Rule = {
+  agy?: boolean
+  both?: boolean
+  id: string
+  path: string
+  model: string
+  fullAccess: boolean
+}
 export type Automation = { pin: string; updates: UpdateMode; rules: Rule[] }
 export function emptyAutomation(pin = ''): Automation {
   return { pin, updates: 'off', rules: [] }
@@ -19,9 +26,18 @@ export function restoreAutomation(input?: Automation): Automation {
         typeof r.path === 'string' &&
         safeModel(r.model) &&
         typeof r.fullAccess === 'boolean' &&
+        (r.agy === undefined || typeof r.agy === 'boolean') &&
+        (r.both === undefined || r.both === false || (r.both === true && r.agy === true && !r.model)) &&
         ((r.id === '' && r.path === '') || (r.id && isAbsolute(r.path) && !/^[/\\]{2}/.test(r.path)))
       )
-        value.rules.push({ id: r.id, path: r.path, model: r.model, fullAccess: r.fullAccess })
+        value.rules.push({
+          ...(r.agy ? { agy: true } : {}),
+          ...(r.both ? { both: true } : {}),
+          id: r.id,
+          path: r.path,
+          model: r.model,
+          fullAccess: r.fullAccess
+        })
     }
   return value
 }

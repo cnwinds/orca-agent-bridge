@@ -40,11 +40,13 @@ async function stopHost(server) {
 
 export async function probeNativeHost({
   command,
+  agent = 'codex',
   cwd,
   prompt,
   expected,
   mode = 'full-access',
   nativeModel = '',
+  effort = 'xhigh',
   legacy = false,
   catalogOnly = false,
   beforeClose,
@@ -52,6 +54,7 @@ export async function probeNativeHost({
 }) {
   assert.equal(process.platform, 'win32', '该实验使用 Windows 桌面版 Orca')
   assert.ok(['full-access', 'ask'].includes(mode))
+  assert.ok(['codex', 'antigravity'].includes(agent))
   assert.ok(command && (catalogOnly || (prompt && expected)) && isAbsolute(cwd))
   const workspace = realpathSync.native(cwd)
   const orca = (process.env.PATH || '')
@@ -83,6 +86,10 @@ export async function probeNativeHost({
       TMP: home,
       TEMP: home,
       CODEX_HOME: codex,
+      // Windows 凭据管理器跨 HOME 共享，隔离夹具只许使用新目录下的文件存储。
+      ...(agent === 'antigravity'
+        ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', GEMINI_HOME: join(home, '.gemini') }
+        : {}),
       HTTP_PROXY: 'http://127.0.0.1:1',
       HTTPS_PROXY: 'http://127.0.0.1:1',
       NO_PROXY: '127.0.0.1,localhost'
@@ -91,13 +98,13 @@ export async function probeNativeHost({
       join(profile, 'orca-data.json'),
       JSON.stringify({
         settings: {
-          agentCmdOverrides: { codex: command },
+          agentCmdOverrides: { [agent]: command },
           ...(nativeModel
-            ? { agentLaunchChoices: { codex: { model: nativeModel, options: { effort: 'xhigh' } } } }
+            ? { agentLaunchChoices: { [agent]: { model: nativeModel, options: { effort } } } }
             : {}),
-          nativeChatProviders: { codex: true },
+          nativeChatProviders: { [agent]: true },
           agentPermissionDefault: 'ask',
-          agentPermissionOverrides: { codex: mode },
+          agentPermissionOverrides: { [agent]: mode },
           telemetryEnabled: false
         }
       }),
@@ -163,7 +170,7 @@ export async function probeNativeHost({
     assert.equal(status.runtime?.runtimeId, runtime)
     const { repo } = await cli('repo', 'add', '--kind', 'folder', '--path', workspace)
     assert.equal(realpathSync.native(repo.path), workspace)
-    const catalog = await cli('agent', 'models', '--agent', 'codex', '--worktree', 'path:' + workspace)
+    const catalog = await cli('agent', 'models', '--agent', agent, '--worktree', 'path:' + workspace)
     if (catalogOnly) return catalog.models
     assert.ok(
       catalog.models.some((m) => m.id === (legacy ? 'bridge-default' : nativeModel || 'orca-probe')),
@@ -177,7 +184,7 @@ export async function probeNativeHost({
       '--surface',
       'chat',
       '--agent',
-      'codex',
+      agent,
       '--prompt',
       prompt
     )
@@ -185,14 +192,16 @@ export async function probeNativeHost({
     const id = outcome.sessionId
     assert.ok(id)
     async function read(text, marker) {
-      const deadline = Date.now() + 30000
+      const deadline = Date.now() + (agent === 'antigravity' ? 90000 : 30000)
       let state = 'unknown'
       while (Date.now() < deadline) {
         const history = await cli('agent', 'read', id)
         assert.equal(history.orcaSessionId, id)
         assert.equal(history.kind, 'chat')
-        assert.equal(history.agent, 'codex')
+        assert.equal(history.agent, agent)
         state = history.state
+        if (agent === 'antigravity' && history.entries.some((e) => e.kind === 'error'))
+          throw Error('Antigravity 隔离会话失败')
         const input = history.entries.findLastIndex((e) => e.role === 'user' && e.text === text)
         const answer = history.entries.findLast((e) => e.role === 'assistant')
         if (state === 'done' && input >= 0 && history.entries.indexOf(answer) > input) {

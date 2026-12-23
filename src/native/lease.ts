@@ -5,17 +5,20 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { newIdentity } from '../core/transport.ts'
 import { atomicWrite } from './install.ts'
+import { createAgyServer } from '../antigravity/native.ts'
 import { createNativeServer } from './server.ts'
 import type { ModelCatalog } from '../core/models.ts'
 import type { NativeEvent, NativeServer } from './types.ts'
 
 type Binding = {
+  agyVersion?: string
+  agyCatalog?: ModelCatalog
   catalog?: ModelCatalog
   workspace: string
   model: string
   fullAccess: boolean
   continuous?: { canReplace: () => boolean; release: () => void }
-  start: (model: string, isCurrent: () => boolean) => Promise<void>
+  start: (model: string, isCurrent: () => boolean, agy: boolean) => Promise<void>
   rejected: (reason: string) => void
   send: (
     text: string,
@@ -70,6 +73,9 @@ export class NativeLease {
     const info = {
       workspace: this.binding.workspace,
       port: addr.port,
+      ...(this.binding.agyVersion
+        ? { agyVersion: this.binding.agyVersion, both: !!this.binding.agyCatalog }
+        : {}),
       token: this.token,
       certificate: identity.cert,
       expires: this.expires
@@ -127,71 +133,74 @@ export class NativeLease {
     let buffer = ''
     let api: NativeServer
     const applies = () => !this.closed && this.owner?.api === api && !socket.destroyed
-    api = createNativeServer(
-      {
-        workspace: this.binding.workspace,
-        model: this.binding.model,
-        catalog: this.binding.catalog,
-        fullAccess: this.binding.fullAccess,
-        rejected: (reason) => {
-          if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
-        },
-        open: (model) => {
-          if (this.closed || Date.now() >= this.expires || socket.destroyed)
-            return Promise.reject(Error('此次授权不可用。'))
-          if (this.owner) {
-            const continuous = this.binding.continuous
-            if (!continuous) return Promise.reject(Error('此次授权不可用。'))
-            if (this.waiting || this.owner.sending || !continuous.canReplace()) {
-              const reason = '原生 Chat 正在启动、执行任务或等待审批，请等当前任务结束后再新建对话。'
-              this.binding.rejected(reason)
-              return Promise.reject(Error(reason))
+    const create = (launchFull: boolean, agy: boolean) =>
+      (agy ? createAgyServer : createNativeServer)(
+        {
+          agyVersion: this.binding.agyVersion,
+          workspace: this.binding.workspace,
+          model: this.binding.model,
+          catalog: agy ? (this.binding.agyCatalog ?? this.binding.catalog) : this.binding.catalog,
+          fullAccess: this.binding.fullAccess,
+          rejected: (reason) => {
+            if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
+          },
+          open: (model) => {
+            if (this.closed || Date.now() >= this.expires || socket.destroyed)
+              return Promise.reject(Error('此次授权不可用。'))
+            if (this.owner) {
+              const continuous = this.binding.continuous
+              if (!continuous) return Promise.reject(Error('此次授权不可用。'))
+              if (this.waiting || this.owner.sending || !continuous.canReplace()) {
+                const reason = '原生 Chat 正在启动、执行任务或等待审批，请等当前任务结束后再新建对话。'
+                this.binding.rejected(reason)
+                return Promise.reject(Error(reason))
+              }
+              this.releaseOwner('已切换到新的原生 Chat。')
+              if (this.closed) return Promise.reject(Error('授权已结束。'))
             }
-            this.releaseOwner('已切换到新的原生 Chat。')
-            if (this.closed) return Promise.reject(Error('授权已结束。'))
-          }
-          this.owner = { api, socket, sending: false }
-          clearTimeout(this.timer)
-          socket.setTimeout(0)
-          return new Promise((resolve, reject) => {
-            this.waiting = { resolve, reject }
-            void this.binding.start(model, applies).catch(() => {
-              if (applies()) this.close('无法核对当前项目或设备，请重新授权。')
+            this.owner = { api, socket, sending: false }
+            clearTimeout(this.timer)
+            socket.setTimeout(0)
+            return new Promise((resolve, reject) => {
+              this.waiting = { resolve, reject }
+              void this.binding.start(model, applies, agy).catch(() => {
+                if (applies()) this.close('无法核对当前项目或设备，请重新授权。')
+              })
             })
-          })
-        },
-        send: async (text, effort, model) => {
-          const owner = this.owner
-          if (!owner || !applies()) throw Error('授权已结束。')
-          // 在工作区核对完成之前，控制器状态仍可能是空闲。此时不能让新窗口接管。
-          owner.sending = true
-          try {
-            await this.binding.send(text, effort, model, applies)
-          } finally {
-            owner.sending = false
+          },
+          send: async (text, effort, model) => {
+            const owner = this.owner
+            if (!owner || !applies()) throw Error('授权已结束。')
+            // 在工作区核对完成之前，控制器状态仍可能是空闲。此时不能让新窗口接管。
+            owner.sending = true
+            try {
+              await this.binding.send(text, effort, model, applies)
+            } finally {
+              owner.sending = false
+            }
+          },
+          cancel: () => {
+            if (applies()) this.binding.cancel()
+          },
+          stop: () => {
+            if (this.owner?.api === api) this.releaseOwner('')
           }
         },
-        cancel: () => {
-          if (applies()) this.binding.cancel()
+        (packet) => {
+          if (socket.destroyed || !socket.writable) return
+          const frame = JSON.stringify(packet) + '\n'
+          if (Buffer.byteLength(frame) > limit || socket.writableLength > 2 * limit) {
+            socket.destroy()
+            return
+          }
+          socket.write(frame)
         },
-        stop: () => {
-          if (this.owner?.api === api) this.releaseOwner('')
-        }
-      },
-      (packet) => {
-        if (socket.destroyed || !socket.writable) return
-        const frame = JSON.stringify(packet) + '\n'
-        if (Buffer.byteLength(frame) > limit || socket.writableLength > 2 * limit) {
-          socket.destroy()
-          return
-        }
-        socket.write(frame)
-      }
-    )
+        launchFull
+      )
     socket.once('close', () => {
       this.sockets.delete(socket)
       if (this.owner?.api === api) this.releaseOwner('原生 Chat 连接已断开，授权已停止。')
-      api.close()
+      api?.close()
     })
     socket.setTimeout(5000, () => socket.destroy())
     socket.setEncoding('utf8')
@@ -205,11 +214,18 @@ export class NativeLease {
           if (this.closed || Buffer.byteLength(line) > limit) return socket.destroy()
           if (!authenticated) {
             catalogOnly = line.startsWith('catalog ')
-            const bytes = Buffer.from(catalogOnly ? line.slice('catalog '.length) : line)
+            const full = line.startsWith('agy-full ')
+            const agy = full || line.startsWith('agy ')
+            if (agy ? !this.binding.agyVersion : this.binding.agyVersion && !this.binding.agyCatalog)
+              return socket.destroy()
+            const bytes = Buffer.from(
+              agy ? line.slice(full ? 9 : 4) : catalogOnly ? line.slice('catalog '.length) : line
+            )
             if (bytes.length !== this.token.length || !timingSafeEqual(bytes, Buffer.from(this.token)))
               return socket.destroy()
             authenticated = true
-            socket.setTimeout(45000)
+            api = create(full, agy)
+            socket.setTimeout(agy ? 0 : 45000)
             socket.write('OK\n')
           } else if (line.trim()) {
             const packet = JSON.parse(line)
@@ -252,7 +268,7 @@ export class NativeLease {
     // 只清理本次授权，防止重载时删除新实例的连接信息。
     try {
       if (JSON.parse(readFileSync(this.path, 'utf8')).token === this.token) {
-        if (reason)
+        if (reason && (!this.binding.agyVersion || this.binding.agyCatalog))
           atomicWrite(this.path, JSON.stringify({ workspace: this.binding.workspace, expires: 0 }))
         else unlinkSync(this.path)
       }

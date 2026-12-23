@@ -1,4 +1,4 @@
-// Orca 自定义 Codex 命令。普通请求交给本机 Codex，授权项目的 app-server 只连接工作机插件。
+// Orca 自定义命令。Codex 和 Antigravity 分开路由，后者仅连接明确授权的工作机。
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -24,6 +25,8 @@ type route struct {
 	Certificate string
 	Token       string
 	Expires     int64
+	AgyVersion  string
+	Both        bool
 }
 type localConfig struct{ Binary string }
 
@@ -46,7 +49,7 @@ func catalogProbe(args []string) bool {
 	return len(args) >= len(tail) && slices.Equal(args[len(args)-len(tail):], tail)
 }
 
-func remote(r route, catalog bool) error {
+func remote(r route, prefix string) error {
 	if r.Port < 1024 || r.Port > 65535 || len(r.Token) != 43 || time.Now().UnixMilli() >= r.Expires {
 		return errors.New("原生会话授权已失效，请在设备桥中重新授权")
 	}
@@ -63,10 +66,7 @@ func remote(r route, catalog bool) error {
 	}
 	defer connection.Close()
 	connection.SetDeadline(time.Now().Add(5 * time.Second))
-	header := r.Token
-	if catalog {
-		header = "catalog " + header
-	}
+	header := prefix + r.Token
 	if _, err = io.WriteString(connection, header+"\n"); err != nil {
 		return errors.New("工作机认证失败")
 	}
@@ -84,6 +84,39 @@ func remote(r route, catalog bool) error {
 	return nil
 }
 
+// Orca 在临时目录探测登录与模型。插件在第一条 prompt 前核验 session/new 的实际项目。
+// 探测标志不会转发到中心，也不会作为授权依据。
+func antigravity(dir string, args []string) error {
+	var r route
+	if read(filepath.Join(dir, "route.json"), &r) != nil || !regexp.MustCompile("^[0-9]+[.][0-9]+[.][0-9]+([-+][a-zA-Z0-9.+-]+)?$").MatchString(r.AgyVersion) || time.Now().UnixMilli() >= r.Expires {
+		return errors.New("请在个人设备桥中授权 Antigravity 原生会话")
+	}
+	if len(args) == 1 && args[0] == "--version" {
+		fmt.Println(r.AgyVersion)
+		return nil
+	}
+	if len(args) < 1 || args[0] != "acp" {
+		return errors.New("设备桥只接受 Antigravity ACP 会话")
+	}
+	prefix := "agy "
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--dangerously-skip-permissions":
+			prefix = "agy-full "
+		// Orca 还会传入 chat-scratch。仅消费参数，不向中心或工作机执行器授予额外目录权限。
+		case "--gemini-dir", "--app-data-dir", "--add-dir":
+			i++
+			if i >= len(args) || args[i] == "" {
+				return errors.New("Antigravity 探测目录无效")
+			}
+		case "--disable-telemetry":
+		default:
+			return errors.New("设备桥不支持此 Antigravity 启动参数或额外目录")
+		}
+	}
+	return remote(r, prefix)
+}
+
 func run() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -91,6 +124,9 @@ func run() error {
 	}
 	dir := filepath.Dir(exe)
 	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "--orca-antigravity" {
+		return antigravity(dir, args[1:])
+	}
 	// 此前缀表明命令依赖项目目录。它属于启动器，不能传给本机 Codex。
 	if len(args) > 0 && args[0] == "--orca-workspace" {
 		args = args[1:]
@@ -99,16 +135,19 @@ func run() error {
 	if len(args) > 0 && args[len(args)-1] == "app-server" {
 		var r route
 		err = read(filepath.Join(dir, "route.json"), &r)
-		if err == nil {
+		if err == nil && (r.AgyVersion == "" || r.Both) {
 			project, e1 := os.Stat(r.Workspace)
 			cwd, e2 := os.Stat(".")
 			if e1 != nil || e2 != nil || !filepath.IsAbs(r.Workspace) {
 				return errors.New("无法核对授权项目，请重新授权")
 			}
 			if os.SameFile(project, cwd) {
-				return remote(r, catalogProbe(args))
+				if catalogProbe(args) {
+					return remote(r, "catalog ")
+				}
+				return remote(r, "")
 			}
-		} else if !os.IsNotExist(err) {
+		} else if err != nil && !os.IsNotExist(err) {
 			return errors.New("无法读取工作机授权，请重新准备启动器")
 		}
 	}

@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { within } from './platform.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
-import { record, safeModel } from './center.ts'
+import { WorkTools } from '../antigravity/work.ts'
+import { verifiedAgy } from '../antigravity/catalog.ts'
+import { isWorkTool } from '../antigravity/mcp.ts'
+import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
 import type { Link } from './transport.ts'
 import type { State, Message } from '../protocol.ts'
@@ -16,6 +19,9 @@ import { prepareEdit } from './edit.ts'
 export class Conversation {
   private sid = ''
   private executor?: LocalExecutor
+  private work?: WorkTools
+  private turn = ''
+  private hasAgy = false
   private timer?: NodeJS.Timeout
   private decision?: (ok: boolean) => void
   private approvalTimer?: NodeJS.Timeout
@@ -28,7 +34,7 @@ export class Conversation {
   private featuresReady?: () => void
   private updates?: UpdateClient
   private usingControls = false
-  private probe?: { id: string; finish: (data?: unknown) => void }
+  private probe?: { id: string; finish: (data?: unknown, packet?: Record<string, unknown>) => void }
   private native?: (event: NativeEvent | { type: 'ready'; model: string; effort?: string }) => void
   private stopped = false
   private cancelling = false
@@ -49,7 +55,7 @@ export class Conversation {
     this.signal = signal
     link.onMessage((packet) => this.receive(packet))
   }
-  async nativeModels(): Promise<ModelCatalog | undefined> {
+  async nativeModels(agy = false): Promise<ModelCatalog | undefined> {
     // 重连后自动接入可能先于中心的能力公告。旧中心不发公告，短暂等待后仍可使用基础对话。
     if (!this.controls && !this.stopped) {
       if (this.featuresReady) throw Error('正在等中心返回模型支持信息。')
@@ -63,24 +69,39 @@ export class Conversation {
         this.featuresReady = finish
       })
     }
+    if (agy && !this.hasAgy) throw Error('请先把中心升级到支持 Antigravity 的版本。')
     if (!this.controls) return
     if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
     return new Promise((resolve, reject) => {
       const id = randomUUID()
-      const finish = (data?: unknown) => {
+      const finish = (data?: unknown, packet?: Record<string, unknown>) => {
         if (this.probe?.id !== id) return
         this.probe = undefined
         clearTimeout(timer)
+        if (agy && (packet?.agy !== true || packet.version !== verifiedAgy || packet.error)) {
+          reject(
+            Error(
+              typeof packet?.error === 'string'
+                ? packet.error.slice(0, 260)
+                : '中心未能提供 Antigravity 模型，请检查版本和登录。'
+            )
+          )
+          return
+        }
+        if (!agy && packet?.agy === true) {
+          reject(Error('中心返回了错误的模型来源。'))
+          return
+        }
         try {
           resolve(cleanCatalog(data))
         } catch {
           reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
         }
       }
-      const timer = setTimeout(() => finish(), 10500)
+      const timer = setTimeout(() => finish(), agy ? 22000 : 10500)
       this.probe = { id, finish }
       try {
-        this.link.send({ kind: 'nativeModels', sid: id })
+        this.link.send({ kind: 'nativeModels', sid: id, ...(agy ? { agy: true } : {}) })
       } catch {
         finish()
       }
@@ -94,16 +115,51 @@ export class Conversation {
     if (!record(packet) || this.stopped) return
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
       this.controls = true
+      this.hasAgy = packet.agy === true
       this.featuresReady?.()
       this.updates?.offer(packet.release)
       return
     }
     if (packet.kind === 'releasePart') return this.updates?.receive(packet)
     if (packet.kind === 'nativeModels' && this.probe && packet.sid === this.probe.id)
-      return this.probe.finish(packet.catalog)
+      return this.probe.finish(packet.catalog, packet)
     if (!this.sid || packet.sid !== this.sid) return
     try {
+      if (packet.kind === 'agyTool') {
+        const { turn, id, tool, args, sid } = packet
+        const work = this.work
+        if (
+          !work ||
+          !this.turn ||
+          this.turn !== turn ||
+          this.cancelling ||
+          this.state.chat.status !== 'busy' ||
+          !safeId(id) ||
+          !isWorkTool(tool)
+        )
+          return
+        const reply = (output: string, error: boolean) => {
+          if (this.work !== work || this.sid !== sid || turn !== this.turn || this.cancelling) return
+          try {
+            this.transmit({ kind: 'agyResult', turn, id, output, error })
+          } catch {
+            this.stop('工具响应发送失败。')
+          }
+        }
+        void work.run(tool, args).then(
+          (r) => reply(r, false),
+          (e) =>
+            reply(
+              e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+                ? e.message.slice(0, 500)
+                : '工作机工具执行失败。',
+              true
+            )
+        )
+        return
+      }
       if (packet.kind === 'exec') {
+        if (this.work) throw Error()
         this.executor?.receive(packet.request)
         return
       }
@@ -124,7 +180,7 @@ export class Conversation {
         chat.model = String(e.model).slice(0, 120)
         this.native?.({ type: 'ready', model: chat.model, effort: e.effort })
       } else if (chat.status === 'busy') {
-        if (chat.fullAccess && (e.type === 'approval' || e.type === 'edit')) {
+        if ((this.work || chat.fullAccess) && (e.type === 'approval' || e.type === 'edit')) {
           this.stop('权限协议不一致，已停止完全访问。')
           return
         }
@@ -258,6 +314,8 @@ export class Conversation {
     this.changed()
   }
   private finishTurn() {
+    this.turn = ''
+    this.work?.cancel()
     this.cancelling = false
     this.executor?.turn(false)
     clearTimeout(this.approvalTimer)
@@ -272,39 +330,53 @@ export class Conversation {
     while (a.length > 32 || (a.length > 1 && Buffer.byteLength(JSON.stringify(a)) > 130000)) a.shift()
     this.signal()
   }
-  start(workspace: string, model: string, fullAccess = false, nativeControls = false) {
+  start(workspace: string, model: string, fullAccess = false, nativeControls = false, agy = false) {
     if (this.sid || this.stopped) throw Error('请先结束现有会话。')
     if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
     this.usingControls = nativeControls && this.controls
     const sid = (this.sid = randomUUID())
     this.state.chat = { ...initialState().chat, status: 'starting', path: workspace, model, fullAccess }
     try {
-      this.executor = new LocalExecutor({
-        binary: this.binary,
-        workspace,
-        fullAccess,
-        active: () =>
-          this.sid === sid &&
-          !this.cancelling &&
-          this.state.workspace?.path === workspace &&
-          this.state.chat.status === 'busy' &&
-          this.state.chat.fullAccess === fullAccess,
-        trace: (text) => {
-          if (this.sid === sid) {
-            if (!this.usingControls || !text.startsWith('执行命令 · '))
-              this.native?.({ type: 'tool', text })
-            this.state.chat.messages.push({ role: 'tool', text })
-            this.changed()
+      const active = () =>
+        this.sid === sid &&
+        !this.cancelling &&
+        this.state.workspace?.path === workspace &&
+        this.state.chat.status === 'busy' &&
+        this.state.chat.fullAccess === fullAccess
+      if (agy) {
+        if (!this.hasAgy || !this.usingControls) throw Error()
+        this.work = new WorkTools({
+          binary: this.binary,
+          workspace,
+          fullAccess,
+          active,
+          request: (a, answer) => (active() ? this.ask(a, answer) : answer(false)),
+          event: (e) => {
+            if (active()) this.native?.(e)
           }
-        },
-        publish: (data) => {
-          if (this.sid === sid) this.transmit({ kind: 'result', data })
-        },
-        request: (a, answer) => (this.sid === sid ? this.ask(a, answer) : answer(false)),
-        failed: (why) => {
-          if (this.sid === sid) this.stop(why)
-        }
-      })
+        })
+      } else
+        this.executor = new LocalExecutor({
+          binary: this.binary,
+          workspace,
+          fullAccess,
+          active,
+          trace: (text) => {
+            if (this.sid === sid) {
+              if (!this.usingControls || !text.startsWith('执行命令 · '))
+                this.native?.({ type: 'tool', text })
+              this.state.chat.messages.push({ role: 'tool', text })
+              this.changed()
+            }
+          },
+          publish: (data) => {
+            if (this.sid === sid) this.transmit({ kind: 'result', data })
+          },
+          request: (a, answer) => (this.sid === sid ? this.ask(a, answer) : answer(false)),
+          failed: (why) => {
+            if (this.sid === sid) this.stop(why)
+          }
+        })
       this.timer = setTimeout(() => {
         if (this.sid === sid) this.stop('等待中心启动超时。')
       }, 50000)
@@ -313,7 +385,8 @@ export class Conversation {
         workspace,
         model,
         fullAccess,
-        ...(this.usingControls ? { nativeControls: true } : {})
+        ...(this.usingControls ? { nativeControls: true } : {}),
+        ...(agy ? { agy: true } : {})
       })
     } catch {
       this.stop('无法启动本机执行器或连接中心。')
@@ -328,6 +401,7 @@ export class Conversation {
     this.transmit({
       kind: 'prompt',
       text,
+      ...(this.work ? { turn: (this.turn = randomUUID()) } : {}),
       ...(this.usingControls && effort ? { effort } : {}),
       ...(this.usingControls && model ? { model } : {})
     })
@@ -340,6 +414,7 @@ export class Conversation {
   cancel() {
     if (this.state.chat.status !== 'busy' || this.cancelling) return
     this.cancelling = true
+    this.work?.cancel()
     this.executor?.turn(false)
     const a = this.state.chat.approval
     if (a) this.approve(a.id, false)
@@ -358,6 +433,9 @@ export class Conversation {
     }
     const previous = this.sid
     this.sid = ''
+    this.turn = ''
+    this.work?.close()
+    this.work = undefined
     this.executor?.close()
     this.executor = undefined
     this.state.chat = initialState().chat

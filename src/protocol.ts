@@ -29,6 +29,7 @@ export type State = {
   error: string
   workspace: { id: string; name: string; path: string } | null
   host: {
+    antigravity?: boolean
     running: boolean
     autoStart: boolean
     address: string
@@ -46,6 +47,8 @@ export type State = {
     saved: boolean
   }
   native: {
+    agy?: boolean
+    both?: boolean
     blocked?: string
     legacy?: boolean
     automatic?: boolean
@@ -68,12 +71,15 @@ export type State = {
 }
 export type Action =
   | { type: 'retryRuntime' }
+  | { type: 'offerAntigravity'; enabled: boolean }
   | { type: 'setUpdates'; mode: UpdateMode; host: string }
   | { type: 'installUpdate' | 'retryUpdate' | 'clearRemembered' }
   | { type: 'prepareNative' }
   | { type: 'restoreNativeLocal' }
   | {
       type: 'armNative'
+      agy?: boolean
+      both?: boolean
       remember?: Remember
       host: string
       workspaceId: string

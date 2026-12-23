@@ -1,4 +1,5 @@
 import { emptyAutomation, matchRule, restoreAutomation, withRule, type Automation } from './automatic.ts'
+import { verifiedAgy, agyCatalog } from '../antigravity/catalog.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { hostname } from 'node:os'
 import type { Action, State } from '../protocol.ts'
@@ -26,6 +27,7 @@ type Prefs = {
   autoStart: boolean
   nativeInstalled?: boolean
   automation?: Automation
+  antigravity?: boolean
 }
 export type Services = {
   prepare?: PrepareRuntime
@@ -72,13 +74,20 @@ export class Controller {
   private autoTicket = 0
   private saveQueue = Promise.resolve()
   private arming = false
+  private disableAgy = new Set<() => void>()
   constructor(cfg: Runtime, svc: Services) {
     this.svc = svc
     this.cfg = cfg
     this.hub = new Hub(
       svc.secrets,
       () => this.update(),
-      (link) => serveConnection(link, cfg)
+      (link) => {
+        const disable = serveConnection(link, cfg)
+        this.disableAgy.add(disable)
+        link.onClose(() => {
+          this.disableAgy.delete(disable)
+        })
+      }
     )
   }
   async init(version: string) {
@@ -86,6 +95,7 @@ export class Controller {
     this.s.updates.current = installedVersion(this.cfg.pluginDir)
     const old = await this.svc.getPrefs().catch(() => ({}) as Partial<Prefs>)
     this.automation = restoreAutomation(old.automation)
+    this.s.host.antigravity = this.cfg.antigravity = old.antigravity === true
     this.s.updates.mode = this.automation.updates
     this.s.name = old.name || hostname().slice(0, 40) || '本机'
     this.s.host.addresses = addresses()
@@ -172,6 +182,7 @@ export class Controller {
     const { name, host, client } = this.s
     const prefs = {
       automation: this.automation,
+      antigravity: host.antigravity === true,
       name,
       address: host.address,
       port: host.port,
@@ -266,6 +277,8 @@ export class Controller {
             workspacePath: w.path,
             fullAccess: rule.fullAccess,
             model: rule.model,
+            ...(rule.agy ? { agy: true } : {}),
+            ...(rule.both ? { both: true } : {}),
             remember: rule.id ? 'project' : 'all'
           },
           session,
@@ -509,7 +522,13 @@ export class Controller {
       if (!isCurrent() || this.s.updates.status === 'installing') throw Error('窗口已断开。')
       run()
     }
-    const catalog = await session.nativeModels()
+    const agy = a.agy === true
+    const both = a.both === true
+    if (both && (!agy || model)) throw Error('同时授权两种服务时，请在各自的原生 Chat 中选择模型。')
+    const catalog = await session.nativeModels(agy && !both)
+    if (ticket !== undefined && ticket !== this.autoTicket) return
+    const second = both ? await session.nativeModels(true) : undefined
+    if (both && (!catalog || !second)) throw Error('无法获取两个服务的模型列表。')
     if (ticket !== undefined && ticket !== this.autoTicket) return
     if (catalog && model && !catalog.data.some((row) => row.model === model))
       throw Error('中心没有列出该模型。请清空侧栏模型，在原生 Chat 中选择。')
@@ -522,6 +541,7 @@ export class Controller {
     )
       throw Error('读取模型期间项目或中心已变化，请重新授权。')
     const lease: NativeLease = new NativeLease(this.installed.directory, {
+      ...(agy ? { agyVersion: verifiedAgy, agyCatalog: second } : {}),
       catalog,
       workspace: path,
       fullAccess,
@@ -543,6 +563,7 @@ export class Controller {
                 if (this.lease !== lease) return
                 session.stop()
                 this.s.native.status = 'armed'
+                if (both) this.s.native.agy = true
                 this.s.native.model = model
                 delete this.s.native.effort
                 this.update()
@@ -550,13 +571,14 @@ export class Controller {
             }
           }
         : {}),
-      start: (requestedModel, isCurrent) =>
+      start: (requestedModel, isCurrent, launchAgy) =>
         ensureCurrent(isCurrent, () => {
           this.s.error = ''
           this.s.native.status = 'active'
           this.s.native.expires = 0
           this.s.native.model = requestedModel
-          session.start(path, requestedModel, fullAccess, !!catalog)
+          if (both) this.s.native.agy = launchAgy
+          session.start(path, requestedModel, fullAccess, !!catalog, launchAgy)
         }),
       send: (text, effort, nextModel, isCurrent) =>
         ensureCurrent(isCurrent, () => {
@@ -591,6 +613,8 @@ export class Controller {
       command: this.installed.command,
       status: 'armed',
       legacy: !catalog,
+      ...(agy ? { agy: true } : {}),
+      ...(both ? { both: true } : {}),
       automatic: continuous,
       expires: 0,
       fullAccess,
@@ -607,7 +631,9 @@ export class Controller {
       if (continuous && ticket === undefined) {
         await this.remember(
           withRule(this.automation, {
+            ...(both ? { both: true } : {}),
             id: a.remember === 'all' ? '' : id,
+            ...(agy ? { agy: true } : {}),
             path: a.remember === 'all' ? '' : path,
             model,
             fullAccess
@@ -684,6 +710,24 @@ export class Controller {
         this.s.runtime.status === 'error' ? this.s.runtime.message : '正在准备执行器，请稍候。'
       )
     switch (a.type) {
+      case 'offerAntigravity': {
+        if (typeof a.enabled !== 'boolean') throw Error('请确认 Antigravity 设置。')
+        if (a.enabled) await agyCatalog(this.shutdownSignal.signal)
+        if (this.closed) throw Error('插件正在停止。')
+        this.s.host.antigravity = a.enabled
+        if (!a.enabled) {
+          this.cfg.antigravity = false
+          for (const disable of this.disableAgy) disable()
+        }
+        try {
+          await this.save()
+        } catch {
+          this.s.host.antigravity = false
+          throw Error('Antigravity 设置保存失败，请重试。')
+        }
+        this.cfg.antigravity = a.enabled
+        break
+      }
       case 'setUpdates': {
         const updater = this.updater
         if (
