@@ -1,3 +1,4 @@
+import { pluginVersion } from '../core/version.ts'
 import { randomUUID } from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -195,7 +196,7 @@ export class AntigravitySession implements AgentSession {
     })
     const init = await this.rpc('initialize', {
       protocolVersion: 1,
-      clientInfo: { name: 'orca-device-bridge', version: '0.9.1' },
+      clientInfo: { name: 'orca-device-bridge', version: pluginVersion },
       clientCapabilities: {}
     })
     if (

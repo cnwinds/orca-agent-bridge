@@ -1,3 +1,4 @@
+import { pluginVersion } from './version.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { posix, win32 } from 'node:path'
@@ -202,7 +203,7 @@ export class CodexSession implements AgentSession {
     proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
 
     await this.rpc('initialize', {
-      clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.9.1' },
+      clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: pluginVersion },
       capabilities: { experimentalApi: true }
     })
     this.write({ method: 'initialized', params: {} })

@@ -1,4 +1,6 @@
-# 个人设备桥 · Orca 插件 0.9.1
+# Orca Agent Bridge · 个人设备桥
+
+[下载最新正式版](https://github.com/cnwinds/orca-agent-bridge/releases/latest) · [发布记录](https://github.com/cnwinds/orca-agent-bridge/releases)
 
 让家里和公司的电脑使用同一台个人中心上的 Codex、Antigravity、Pi 和 Cursor 服务。在工作机选择项目，可在 Orca 原生 Chat 或插件侧栏对话。每个新会话可以选「逐次审批」或「完全访问」。中心需要保持在线。**工作机仅需安装插件并配对，无须手动安装 Codex CLI、Node.js 或 npm，也无须在工作机登录。**
 
@@ -220,6 +222,20 @@ npm run smoke
 
 **签名发布**　正式版本先递增插件版本，在维护机器的 PowerShell 中设置 `$env:ORCA_SIGN_RELEASE='1'` 后运行 `npm run verify`，会生成六个启动器和 `release.json`。随后可运行 `node scripts/update-host-probe.mjs` 做 Windows 隔离宿主升级测试。签名使用本机 `.orca/signing/release.pem`，请单独加密备份并妥善保管。不得将私钥打包、提交或发给工作机。工作机只内置发布公钥，丢失密钥需要重新手动安装新信任版本。未签名的开发构建无法分发更新。
 
-维护者完成正式包验签并提交源码后，运行 `node --experimental-strip-types scripts/tag-release.mjs`。脚本检查签名和文件集合，把插件直接放在版本标签的根目录，保留 `main` 分支的源码。核对输出的提交后，按提示单独推送该标签。请勿直接给源码提交打版本标签。
+## 用标签自动发布
+
+把通过验证的源码推到 `main` 后，给要发布的提交打 `release-x.y.z` 标签并推送。下例发布 0.9.2，请将版本改为本次要发布的新版本。
+
+```bash
+git tag release-0.9.2
+git push origin release-0.9.2
+```
+
+普通分支推送不发版。GitHub Actions 从标签读取版本号，用它构建桌面插件、六个启动器和无界面中心。测试、签名和回读校验通过后，工作流自动推送供 Orca 使用的 `v0.9.2` 安装标签，创建 GitHub Release 并附上 ZIP 与 `SHA256SUMS.txt`。各个工作机安装时继续使用同一个 Git URL。
+
+- `release-*` 指向源码，`v*` 指向编译好的插件。不要直接给源码打 `v*` 标签。已发布的安装标签不会被覆盖。
+- 在 [Actions](https://github.com/cnwinds/orca-agent-bridge/actions/workflows/release.yml) 查看进度。遇到网络中断可在原运行记录中重试。源码需要修改时，修复后用更高版本号发布。
+- 签名步骤单独使用仓库 Secret `ORCA_RELEASE_KEY`。仅允许受信任的维护者修改工作流或推送发布标签。不要把发布私钥提交到 Git 或 Release 附件。
+- 可在本机用 `node scripts/tag-release.mjs` 验证已签名包的标签生成过程。脚本只创建本地标签，正常自动发版无需手工运行。
 
 可安装文件夹由 `npm run build` 生成在 `dist/device-bridge`。生成时会重建该目录和 `.orca/verify`，不要在这两个目录中保存手改内容。详细分层、复验标准和待验证项见源码仓库的 `docs/联调与验收.md`。

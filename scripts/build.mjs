@@ -1,7 +1,8 @@
 import { build } from 'esbuild'
 import { execFileSync } from 'node:child_process'
-import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto'
-import { describeRelease, files, readRelease, releaseKey, verifyRelease } from '../src/update/release.ts'
+import { createHash } from 'node:crypto'
+import { checkedKey, signDist } from './sign-dist.mjs'
+import { buildVersion } from './release-version.mjs'
 import { copyFile, cp, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +12,8 @@ const dist = join(root, 'dist')
 const plugin = join(dist, 'device-bridge')
 const verify = join(root, '.orca', 'verify')
 const source = join(root, 'src')
+const manifest = JSON.parse(await readFile(join(root, 'orca-plugin.json'), 'utf8'))
+manifest.version = buildVersion(manifest.version, process.env.ORCA_RELEASE_VERSION)
 
 // 正式构建开始前检查本机已有的签名密钥，避免缺失密钥时覆盖上一次发布包。
 async function signingKey() {
@@ -24,13 +27,7 @@ async function signingKey() {
     (process.platform !== 'win32' && (info.mode & 0o077) !== 0)
   )
     throw Error('本机发布密钥缺失或权限不符合要求。')
-  const key = createPrivateKey(await readFile(path))
-  if (
-    key.asymmetricKeyType !== 'ed25519' ||
-    createPublicKey(key).export({ type: 'spki', format: 'der' }).toString('base64') !== releaseKey
-  )
-    throw Error('发布密钥与插件公钥不匹配。')
-  return key
+  return checkedKey(await readFile(path))
 }
 const signing = process.env.ORCA_SIGN_RELEASE === '1' ? await signingKey() : undefined
 
@@ -73,7 +70,10 @@ for (const os of platforms)
   }
 await build({
   absWorkingDir: root,
-  define: { __BRIDGE_LAUNCHER_HASHES__: JSON.stringify(hashes) },
+  define: {
+    __BRIDGE_VERSION__: JSON.stringify(manifest.version),
+    __BRIDGE_LAUNCHER_HASHES__: JSON.stringify(hashes)
+  },
   entryPoints: { 'device-bridge/worker': 'src/worker.ts', headless: 'scripts/headless.ts' },
   outdir: dist,
   outExtension: { '.js': '.mjs' },
@@ -88,7 +88,6 @@ await build({
   }
 })
 
-const manifest = JSON.parse(await readFile(join(root, 'orca-plugin.json'), 'utf8'))
 manifest.main = 'worker.mjs'
 await writeFile(join(plugin, 'orca-plugin.json'), JSON.stringify(manifest, null, 2) + '\n')
 await mkdir(join(plugin, 'src'), { recursive: true })
@@ -114,19 +113,7 @@ for (const [path, info] of Object.entries(lock.packages)) {
 await writeFile(join(plugin, 'THIRD-PARTY-NOTICES.txt'), licenses.join('\n\n') + '\n')
 await copyFile(join(root, 'README.md'), join(dist, 'README.md'))
 
-if (signing) {
-  const data = new Map()
-  for (const path of files)
-    if (path !== 'release.json') data.set(path, await readFile(join(plugin, path)))
-  const body = describeRelease(data)
-  const signature = sign(null, Buffer.from(JSON.stringify(body)), signing).toString('base64')
-  const record = Buffer.from(JSON.stringify({ ...body, signature }) + '\n')
-  data.set('release.json', record)
-  verifyRelease(data)
-  await writeFile(join(plugin, 'release.json'), record, { flag: 'wx' })
-  readRelease(plugin)
-  console.log('已签名并核验个人设备桥正式包', body.version)
-}
+if (signing) await signDist(plugin, signing)
 
 // 验收使用同一份发布文件。场景与测试不随插件分发。
 await cp(plugin, verify, { recursive: true })
