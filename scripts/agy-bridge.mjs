@@ -13,7 +13,9 @@ import { Controller } from '../src/core/controller.ts'
 import { platformLauncher } from '../src/native/install.ts'
 import { probeNativeHost } from './native-host-probe.mjs'
 
-if (process.env.ORCA_TEST_AGY !== '1')
+const liveCursor = process.argv.includes('--cursor') && process.env.ORCA_TEST_CUSTOM_CURSOR === '1'
+const offline = process.argv.includes('--offline-text')
+if (!offline && !liveCursor && process.env.ORCA_TEST_AGY !== '1')
   console.log('跳过真实配对测试。设置 ORCA_TEST_AGY=1 可用本机登录调用一轮 Antigravity。')
 else await verify()
 
@@ -49,7 +51,47 @@ async function verify() {
       }
     }
   }
-  const center = new Controller({ binary }, services(null))
+  const text = offline ? await (await import('./text-bridge.mjs')).fixture(dir, code) : undefined
+  const adapters = text?.adapters ?? {}
+  if (liveCursor && !offline) {
+    const { cursor } = await import('../src/agents/cursor.ts')
+    adapters.cursor = {
+      ...cursor,
+      run: async (input) => {
+        console.log(
+          '请求 Cursor',
+          input.model,
+          input.effort,
+          '是否含文件结果',
+          input.prompt.includes(code)
+        )
+        try {
+          const result = await cursor.run(input)
+          console.log(
+            'Cursor 回执类型',
+            result.includes(code)
+              ? '含标记'
+              : result.startsWith('{')
+                ? 'JSON'
+                : result.startsWith('\x60')
+                  ? '代码块'
+                  : '其他',
+            result.length
+          )
+          return result
+        } catch (e) {
+          console.log(
+            'Cursor 运行结果',
+            e.message.startsWith('Cursor') || e.message.startsWith('中心')
+              ? e.message.slice(0, 75)
+              : '异常'
+          )
+          throw e
+        }
+      }
+    }
+  }
+  const center = new Controller({ binary, adapters }, services(null))
   const work = new Controller({ binary }, services(workspace))
   const act = async (c, action) => {
     const s = await c.act(action)
@@ -78,6 +120,60 @@ async function verify() {
     assert.equal(pending.code, work.snapshot().client.code)
     await act(center, { type: 'decide', id: pending.id, accept: true })
     await until((s) => s.client.status === 'online')
+    if (liveCursor && !offline) {
+      const agent = 'cursor',
+        model = 'grok-4.7'
+      const listing = await act(center, { type: 'hostModels', agent })
+      assert.ok(listing.host.catalog.models.some((r) => r.model === model))
+      await act(center, { type: 'setAccess', agent, id: pending.id, models: [model] })
+      await until((s) => s.client.agents?.includes(agent))
+      const {
+        native: { command }
+      } = await act(work, { type: 'prepareNative' })
+      await act(work, {
+        type: 'armNative',
+        agent,
+        workspaceId: workspace.id,
+        workspacePath: cwd,
+        host: '中心',
+        model: '',
+        fullAccess: false
+      })
+      const guard = setInterval(() => {
+        const a = work.snapshot().chat.approval
+        if (a) void work.act({ type: 'approve', id: a.id, accept: false })
+      }, 100)
+      try {
+        const result = await probeNativeHost({
+          command,
+          cwd,
+          nativeModel: model,
+          effort: 'medium',
+          mode: 'ask',
+          timeout: 240000,
+          prompt:
+            '通过上方工作机协议获取 marker.txt。没有结果时仅输出一条带本轮标记的 read_file JSON 请求，不要调用内置工具。有结果时仅回复文件内的随机字符串。',
+          expected: code,
+          beforeClose: async () => {
+            const s = work.snapshot()
+            assert.equal(s.native.agent, 'cursor')
+            assert.equal(s.chat.model, model)
+            assert.equal(s.native.effort, 'medium')
+            assert.equal(s.chat.fullAccess, false)
+          }
+        })
+        console.log(
+          '隔离 Orca 原生 Chat 通过自建 Cursor 命令与 Grok 4.7 Medium 读回工作机标记',
+          result.version
+        )
+      } finally {
+        clearInterval(guard)
+      }
+      return
+    }
+    if (text) return await text.verify({ center, work, act, until, id: pending.id, workspace })
+    await act(center, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
+    await act(center, { type: 'setAccess', id: pending.id, agent: 'antigravity', models: '*' })
     const setup = await act(work, { type: 'prepareNative' })
     const arm = {
       type: 'armNative',
@@ -89,8 +185,9 @@ async function verify() {
       host: '中心',
       fullAccess: false
     }
-    assert.match((await work.act(arm)).error, /中心.*启用 Antigravity/)
+    assert.match((await work.act(arm)).error, /未授权|中心.*启用 Antigravity/)
     await act(center, { type: 'offerAntigravity', enabled: true })
+    await until((s) => s.client.agents?.includes('antigravity'))
     const both = process.argv.includes('--both')
     const ready = await act(work, { ...arm, both })
     assert.equal(Boolean(ready.native.both), both)
@@ -129,8 +226,10 @@ async function verify() {
     await act(work, { type: 'clearRemembered' })
     await act(center, { type: 'offerAntigravity', enabled: false })
     assert.equal(work.snapshot().remembered.count, 0)
-    assert.match((await work.act(arm)).error, /中心.*启用 Antigravity/)
+    await until((s) => !s.client.agents?.includes('antigravity'))
+    assert.match((await work.act(arm)).error, /未授权|中心.*启用 Antigravity/)
   } finally {
+    text?.close()
     await work.shutdown()
     await center.shutdown()
     assert.ok(dirname(dir) === parent && basename(dir).startsWith('bridge-acp-test-'))

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.ts'
 import { addresses, probeCodex } from '../src/core/platform.ts'
+import { provider } from '../src/core/access.ts'
 import { serveConnection } from '../src/core/center.ts'
 
 const HELP = [
@@ -23,7 +24,7 @@ const HELP = [
   '数据目录仅保存设备密钥和授权记录。请保护该目录及终端中的一次性邀请。'
 ].join('\n')
 const COMMANDS =
-  'invite 生成邀请  ·  list 查看设备和核对码  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止'
+  'invite 生成邀请  ·  list 查看设备和核对码  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭'
 const LOCK = 'bridge-session.lock'
 const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed'])
 class UserError extends Error {}
@@ -139,11 +140,11 @@ function list(hub: Hub) {
   for (const row of hub.pending())
     console.log('待确认', row.id.slice(0, 12), row.name, '核对码', row.code)
   for (const row of hub.devices())
-    console.log(row.online ? '在线' : '离线', row.id.slice(0, 12), row.name)
+    console.log(row.online ? '在线' : '离线', row.id.slice(0, 12), row.name, JSON.stringify(row.access))
 }
 
 async function command(hub: Hub, line: string) {
-  const [verb, prefix, code, extra] = line.trim().split(/\s+/u)
+  const [verb, prefix, code, extra, surplus] = line.trim().split(/\s+/u)
   if (!verb || verb === 'help') return console.log(COMMANDS)
   if (verb === 'list') return list(hub)
   if (verb === 'invite' && !prefix) {
@@ -151,6 +152,12 @@ async function command(hub: Hub, line: string) {
     console.log('一次性邀请，5 分钟内有效。仅发送给自己的工作机。')
     console.log(invite.invitation)
     return
+  }
+  if (verb === 'access' && /^[a-f0-9]{12}$/i.test(prefix ?? '') && extra && !surplus && provider(code)) {
+    const rows = hub.devices().filter((d) => d.id.startsWith(prefix.toLowerCase()))
+    if (rows.length !== 1) return console.log('请用 list 核对设备编号。')
+    await hub.setAccess(rows[0].id, code, extra === 'off' ? [] : extra === '*' ? '*' : extra.split(','))
+    return list(hub)
   }
   if (!/^(approve|deny|revoke)$/.test(verb) || !/^[a-f0-9]{12}$/i.test(prefix ?? '') || extra) {
     return console.log(COMMANDS)
@@ -242,7 +249,7 @@ async function main() {
   process.once('SIGHUP', stop)
   try {
     await guard.writeFile(String(process.pid))
-    await hub.start(address, port, name)
+    await hub.start(address, port, name, values.antigravity === true)
     console.log('个人设备桥中心已启动，仅限本人设备。')
     if (stopped.signal.aborted) return
     if (!interactive) {

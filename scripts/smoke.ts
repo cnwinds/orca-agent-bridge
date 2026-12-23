@@ -385,6 +385,11 @@ test(
       assert.equal(pending.code, code)
       await action(host, { type: 'decide', id: pending.id, accept: true })
       await wait('等待上线', (s) => s.client.status === 'online')
+      if (!centerVersion) {
+        assert.deepEqual(host.snapshot().host.devices[0].access, {})
+        await action(host, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
+        await wait('等待中心授权', (s) => !!s.client.agents?.includes('codex'))
+      }
       assert.ok(
         (await work.act({ type: 'startChat', workspaceId: 'project', workspacePath: temp, model: '' }))
           .error

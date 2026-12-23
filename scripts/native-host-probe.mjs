@@ -49,6 +49,7 @@ export async function probeNativeHost({
   effort = 'xhigh',
   legacy = false,
   catalogOnly = false,
+  timeout,
   beforeClose,
   followup
 }) {
@@ -192,7 +193,7 @@ export async function probeNativeHost({
     const id = outcome.sessionId
     assert.ok(id)
     async function read(text, marker) {
-      const deadline = Date.now() + (agent === 'antigravity' ? 90000 : 30000)
+      const deadline = Date.now() + (timeout ?? (agent === 'antigravity' ? 90000 : 30000))
       let state = 'unknown'
       while (Date.now() < deadline) {
         const history = await cli('agent', 'read', id)
@@ -200,8 +201,7 @@ export async function probeNativeHost({
         assert.equal(history.kind, 'chat')
         assert.equal(history.agent, agent)
         state = history.state
-        if (agent === 'antigravity' && history.entries.some((e) => e.kind === 'error'))
-          throw Error('Antigravity 隔离会话失败')
+        if (history.entries.some((e) => e.kind === 'error')) throw Error(agent + ' 隔离会话失败')
         const input = history.entries.findLastIndex((e) => e.role === 'user' && e.text === text)
         const answer = history.entries.findLast((e) => e.role === 'assistant')
         if (state === 'done' && input >= 0 && history.entries.indexOf(answer) > input) {

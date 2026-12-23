@@ -2,7 +2,8 @@ import { randomBytes, randomInt, timingSafeEqual, X509Certificate } from 'node:c
 import { isIPv4, type Socket } from 'node:net'
 import * as tls from 'node:tls'
 import { generate } from 'selfsigned'
-import type { Device, Pending } from '../protocol.ts'
+import type { Access, Device, Pending, Provider, Grant } from '../protocol.ts'
+import { grant, provider, restoreAccess } from './access.ts'
 
 export type SecretStore = {
   get(key: string): Promise<string | null>
@@ -10,6 +11,8 @@ export type SecretStore = {
   delete(key: string): Promise<void>
 }
 export type Link = {
+  access?: Access
+  announce?: () => void
   id: string
   name: string
   send(data: unknown): void
@@ -21,7 +24,7 @@ export type Link = {
 type Identity = { key: string; cert: string }
 type Endpoint = { address: string; port: number; pin: string }
 type Invite = Endpoint & { token: string; expires: number }
-type RecordOfDevice = Pick<Device, 'name' | 'id'>
+type RecordOfDevice = Pick<Device, 'name' | 'id' | 'access'>
 type Packet = Record<string, unknown>
 const PROTOCOL = 'device-bridge/1'
 const PREFIX = 'DB1.'
@@ -134,6 +137,8 @@ function peer(socket: tls.TLSSocket): string {
 
 // 每条消息为 4 字节大端长度与一个 JSON 对象。认证前限制至 4 KiB，避免把未核对的连接当作数据通道。
 class Channel implements Link {
+  access?: Access
+  announce?: () => void
   readonly socket: tls.TLSSocket
   id = ''
   name = ''
@@ -295,7 +300,34 @@ export class Hub {
     this.connected = connected
   }
 
-  async start(address: string, port: number, name: string) {
+  async migrateAccess(legacyAgy: boolean, stored?: boolean) {
+    const devices = parseSaved<RecordOfDevice[]>((await this.store.get(KEY_ALLOW)) ?? '[]')
+    if (
+      !Array.isArray(devices) ||
+      (stored === false && devices.length) ||
+      devices.some((row) => !row || !/^[a-f0-9]{64}$/.test(row.id))
+    ) {
+      throw new Error('中心身份与已授权设备存储不一致')
+    }
+    // 只有旧版记录缺少授权字段。一次性冻结升级前的可用服务，之后的开关不再扩大权限。
+    const legacy: Access = legacyAgy ? { codex: '*', antigravity: '*' } : { codex: '*' }
+    const approved = new Map<string, RecordOfDevice>(
+      devices.map(({ id, name, access }) => [
+        id,
+        {
+          id,
+          name: deviceName(name),
+          access: access === undefined ? { ...legacy } : restoreAccess(access)
+        }
+      ])
+    )
+    if (devices.some((row) => row.access === undefined))
+      await this.store.set(KEY_ALLOW, JSON.stringify([...approved.values()]))
+
+    if (stored !== undefined) this.approved = approved
+  }
+
+  async start(address: string, port: number, name: string, legacyAgy = false) {
     if (this.server || this.starting) throw new Error('中心已启动')
     if (!isPrivateAddress(address) || (port !== 0 && !allowedPort(port))) {
       throw new Error('仅支持私网 IPv4 或 127.0.0.1，端口范围为 1024–65535')
@@ -308,16 +340,8 @@ export class Hub {
       const stored = await this.store.get(KEY_DEVICE)
       const identity = stored ? parseSaved<Identity>(stored) : await newIdentity()
       const pin = fingerprint(new X509Certificate(identity.cert))
-      const devices = parseSaved<RecordOfDevice[]>((await this.store.get(KEY_ALLOW)) ?? '[]')
-      if (
-        !Array.isArray(devices) ||
-        (!stored && devices.length) ||
-        devices.some((row) => !row || !/^[a-f0-9]{64}$/.test(row.id))
-      ) {
-        throw new Error('中心身份与已授权设备存储不一致')
-      }
+      await this.migrateAccess(legacyAgy, !!stored)
       if (!stored) await this.store.set(KEY_DEVICE, JSON.stringify(identity))
-      this.approved = new Map(devices.map(({ id, name }) => [id, { id, name: deviceName(name) }]))
       this.revoked.clear()
       if (this.revision !== current) throw new Error('已取消启动')
       const server = tls.createServer(
@@ -413,8 +437,9 @@ export class Hub {
   }
 
   devices(): Device[] {
-    return Array.from(this.approved.values(), ({ id, name }) => ({
+    return Array.from(this.approved.values(), ({ id, name, access }) => ({
       id,
+      access: restoreAccess(access),
       name,
       online: this.online.has(id)
     }))
@@ -458,7 +483,7 @@ export class Hub {
     this.changed()
   }
 
-  private admit({ id, name }: RecordOfDevice, channel: Channel) {
+  private admit({ id, name, access }: RecordOfDevice, channel: Channel) {
     if (channel.ended || !this.endpoint || this.revoked.has(id)) return channel.close()
     this.online.get(id)?.close()
     this.online.set(id, channel)
@@ -470,6 +495,7 @@ export class Hub {
     })
     try {
       channel.write({ kind: 'accepted', host: this.name })
+      channel.access = access
       channel.open(id, name)
       this.connected(channel)
       this.changed()
@@ -496,7 +522,7 @@ export class Hub {
     try {
       await this.update(async () => {
         if (channel.ended || this.revision !== revision) throw new Error('申请设备已离线')
-        const device = { id, name: pending.name }
+        const device = { id, name: pending.name, access: {} }
         await this.store.set(KEY_ALLOW, JSON.stringify([...this.approved.values(), device]))
         this.approved.set(id, device)
         if (this.revision === revision) this.admit(device, channel)
@@ -505,6 +531,36 @@ export class Hub {
       channel.close()
       throw error
     }
+  }
+
+  async setAccess(id: string, agent: Provider, models: Grant) {
+    if (!provider(agent)) throw Error('未知智能体。')
+    const next = grant(models)
+    await this.update(async () => {
+      const device = this.approved.get(id)
+      if (!device || this.revoked.has(id) || !this.endpoint) throw Error('设备未配对或中心已关闭。')
+      const old = device.access[agent]
+      const access = { ...device.access }
+      if (next.length) access[agent] = next
+      else delete access[agent]
+      const records = [...this.approved.values()].map((d) => (d === device ? { ...d, access } : d))
+      await this.store.set(KEY_ALLOW, JSON.stringify(records))
+      device.access = access
+      const link = this.online.get(id)
+      if (link) {
+        link.access = access
+        // 收紧时使已有会话、待处理请求和旧模型目录同时失效。放宽时仅刷新公告。
+        if (next !== '*' && (old === '*' || old?.some((m) => !next.includes(m)))) link.close()
+        else {
+          try {
+            link.announce?.()
+          } catch {
+            link.close()
+          }
+        }
+      }
+      this.changed()
+    })
   }
 
   async revoke(id: string) {

@@ -1,4 +1,8 @@
-export type Device = { id: string; name: string; online: boolean }
+export type ExtraAgent = 'cursor' | 'pi'
+export type Provider = 'codex' | 'antigravity' | ExtraAgent
+export type Grant = '*' | string[]
+export type Access = Partial<Record<Provider, Grant>>
+export type Device = { id: string; name: string; online: boolean; access: Access }
 export type Pending = { id: string; name: string; code: string }
 export type Message = { role: 'user' | 'assistant' | 'info' | 'tool'; text: string }
 export type RuntimeStatus = {
@@ -39,14 +43,18 @@ export type State = {
     expires: number
     pending: Pending[]
     devices: Device[]
+    catalog?: { agent: Provider; models: { model: string; displayName: string }[] }
   }
   client: {
+    agents?: Provider[]
+    catalog?: { agent: Provider; models: string[] }
     status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
     code: string
     host: string
     saved: boolean
   }
   native: {
+    agent?: ExtraAgent
     agy?: boolean
     both?: boolean
     blocked?: string
@@ -61,6 +69,7 @@ export type State = {
     path: string
   }
   chat: {
+    agent?: ExtraAgent
     fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
     path: string
@@ -71,6 +80,8 @@ export type State = {
 }
 export type Action =
   | { type: 'retryRuntime' }
+  | { type: 'hostModels' | 'workModels'; agent: Provider }
+  | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
   | { type: 'offerAntigravity'; enabled: boolean }
   | { type: 'setUpdates'; mode: UpdateMode; host: string }
   | { type: 'installUpdate' | 'retryUpdate' | 'clearRemembered' }
@@ -78,6 +89,7 @@ export type Action =
   | { type: 'restoreNativeLocal' }
   | {
       type: 'armNative'
+      agent?: ExtraAgent
       agy?: boolean
       both?: boolean
       remember?: Remember
@@ -105,6 +117,7 @@ export type Action =
   | { type: 'pair'; invitation: string; name: string }
   | {
       type: 'startChat'
+      agent?: ExtraAgent
       workspaceId: string
       workspacePath: string
       model: string

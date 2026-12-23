@@ -48,7 +48,8 @@ export default async function activate(orca: OrcaWorkerApi) {
               : s.host.pending.length
                 ? '配对待确认'
                 : s.chat.status === 'busy'
-                  ? 'Codex 工作中'
+                  ? (s.chat.agent === 'cursor' ? 'Cursor' : s.chat.agent === 'pi' ? 'Pi' : 'Codex') +
+                    ' 工作中'
                   : s.client.status === 'online'
                     ? '设备桥已连接'
                     : s.host.running

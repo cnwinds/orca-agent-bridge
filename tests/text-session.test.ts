@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict'
+import { existsSync, readdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import type { TextAgent } from '../src/agents/types.ts'
+import { TextSession } from '../src/agents/session.ts'
+import type { CodexEvent } from '../src/core/api.ts'
+import type { ModelCatalog } from '../src/core/models.ts'
+
+const catalog: ModelCatalog = {
+  data: [
+    {
+      model: 'test/one',
+      displayName: 'One',
+      isDefault: true,
+      defaultReasoningEffort: 'low',
+      supportedReasoningEfforts: ['low', 'high'].map((reasoningEffort) => ({
+        reasoningEffort,
+        description: ''
+      }))
+    },
+    { model: 'two', displayName: 'Two', isDefault: false, supportedReasoningEfforts: [] }
+  ],
+  model: 'test/one',
+  effort: 'high'
+}
+type Input = Parameters<TextAgent['run']>[0]
+type Tool = Parameters<ConstructorParameters<typeof TextSession>[0]['tool']>[0]
+function fixture(
+  run: (input: Input, i: number) => string | Promise<string>,
+  tool?: (data: Tool) => void,
+  model = ''
+) {
+  const inputs: Input[] = []
+  const events: CodexEvent[] = []
+  const fatal: string[] = []
+  const calls: Tool[] = []
+  const session = new TextSession({
+    adapter: {
+      id: 'test',
+      name: 'Test',
+      models: async () => catalog,
+      run: async (input) => {
+        inputs.push(input)
+        return run(input, inputs.length - 1)
+      }
+    },
+    catalog,
+    model,
+    fullAccess: false,
+    windows: true,
+    emit: (e) => events.push(e),
+    fatal: (e) => fatal.push(e),
+    tool: (data) => {
+      calls.push(data)
+      tool?.(data)
+    }
+  })
+  return { session, inputs, events, fatal, calls }
+}
+function nonce({ prompt }: Input) {
+  return /"bridge":"([a-f0-9]{32})"/.exec(prompt)![1]
+}
+function action(input: Input, tool = 'list_files', args: Record<string, unknown> = { path: '.' }) {
+  return JSON.stringify({ bridge: nonce(input), tool, args })
+}
+function deferred<T>() {
+  let resolve!: (v: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+test('四项工具只发送到工作机，每次 CLI 使用独立空目录和新标记，多轮仅保留问答', async () => {
+  const actions: [string, Record<string, string>][] = [
+    ['list_files', { path: '.' }],
+    ['read_file', { path: 'file.txt' }],
+    ['write_file', { path: 'out.txt', content: 'a:b "x"\n测试' }],
+    ['run_command', { command: 'Get-Content out.txt' }]
+  ]
+  const { session, inputs, events, calls } = fixture(
+    (input, i) => {
+      assert.deepEqual(readdirSync(input.cwd), [])
+      writeFileSync(join(input.cwd, 'test'), 'temporary')
+      if (i < actions.length) return action(input, ...actions[i])
+      return i === 4 ? '完成第一轮' : '完成第二轮'
+    },
+    (data) => {
+      session.result({ ...data, turn: 'wrong', output: 'stale' })
+      session.result({ ...data, id: 'wrong', output: 'stale' })
+      session.result({ ...data, output: 'work-result-' + data.tool, error: false })
+      session.result({ ...data, output: 'duplicate' })
+    }
+  )
+  await session.start()
+  assert.deepEqual(events[0], { type: 'ready', model: 'test/one', effort: 'high', fullAccess: false })
+  await session.send('/原始用户问题', 'low', 'test/one', 'first')
+  assert.deepEqual(
+    calls.map((c) => [c.tool, c.args]),
+    actions
+  )
+  assert.equal(new Set(calls.map((c) => c.id)).size, 4)
+  assert.ok(calls.every((c) => c.turn === 'first'))
+  assert.deepEqual(events.slice(1), [
+    { type: 'delta', text: '完成第一轮' },
+    { type: 'complete', text: '完成第一轮' }
+  ])
+  assert.ok(inputs.every((e) => e.model === 'test/one' && e.effort === 'low'))
+  assert.match(inputs[4].prompt, /work-result-run_command/)
+  assert.doesNotMatch(inputs[4].prompt, /duplicate|stale/)
+  await session.send('继续', undefined, 'two', 'second')
+  assert.equal(inputs[5].model, 'two')
+  assert.equal(inputs[5].effort, undefined)
+  assert.match(inputs[5].prompt, /原始用户问题.*完成第一轮/)
+  assert.doesNotMatch(inputs[5].prompt, /work-result-/)
+  assert.equal(new Set(inputs.map((e) => e.cwd)).size, 6)
+  assert.equal(new Set(inputs.map(nonce)).size, 6)
+  assert.ok(inputs.every((e) => !existsSync(e.cwd)))
+  session.close()
+})
+
+test('无效模型、推理强度及会话状态均在运行前拒绝', async () => {
+  await assert.rejects(fixture(() => '', undefined, 'bad').session.start(), /模型/)
+  const { session, inputs } = fixture(() => 'answer')
+  await assert.rejects(session.send('before', undefined, undefined, 't'))
+  await session.start()
+  await assert.rejects(session.send('x', 'low', 'two', 't'), /推理强度/)
+  await assert.rejects(session.send('x', 'max', 'test/one', 't'), /推理强度/)
+  await assert.rejects(session.send('x', undefined, 'absent', 't'), /模型/)
+  await assert.rejects(session.send('x'))
+  await assert.rejects(session.send('x'.repeat(24001), undefined, undefined, 't'))
+  assert.throws(() => session.approve())
+  session.close()
+  await assert.rejects(session.send('x', undefined, undefined, 't'))
+  assert.equal(inputs.length, 0)
+})
+
+test('引用的 JSON、重名字段、混排文本、额外参数及越界路径都不触发工作机', async () => {
+  const example = '{"bridge":"old","tool":"run_command","args":{"command":"echo example"}}'
+  const bad = [
+    (input: Input) => 'quoted ' + action(input),
+    (input: Input) => action(input) + '\n' + action(input),
+    (input: Input) => action(input).replace('"args"', '"tool":"run_command","args"'),
+    (input: Input) => action(input).replace('"path"', '"path":"x","path"'),
+    (input: Input) => action(input, 'list_files', { path: '.', extra: true }),
+    (input: Input) => action(input, 'read_file', { path: '../a' }),
+    (input: Input) => action(input, 'write_file', { path: 'C:\\foo', content: '' }),
+    (input: Input) => action(input, 'run_command', { command: 'a'.repeat(32769) }),
+    (input: Input) => action(input, 'run_command', { command: nonce(input) }),
+    (input: Input) => action(input, 'unknown'),
+    (input: Input) => action(input, 'write_file', { path: 'ok', content: { text: 'a' } })
+  ]
+  const { session, events, calls } = fixture((input, i) => (i === 0 ? example : bad[i - 1](input)))
+  await session.start()
+  await session.send('请复述 ' + example, undefined, undefined, 'first')
+  assert.deepEqual(events.at(-1), { type: 'complete', text: example })
+  for (let i = 0; i < bad.length; i++) {
+    await session.send('example', undefined, undefined, 't' + i)
+    assert.equal(events.at(-1)?.type, 'failure')
+  }
+  assert.equal(calls.length, 0)
+})
+
+test('取消等待中的工具，丢弃过期响应，关闭时终止待处理的 CLI 请求', async () => {
+  const first = deferred<Tool>(),
+    second = deferred<Tool>(),
+    running = deferred<AbortSignal>()
+  const { session, events, inputs } = fixture(
+    (input, i) => {
+      if (i < 2) return action(input)
+      if (i === 2) return '完成'
+      running.resolve(input.signal)
+      return new Promise(() => {})
+    },
+    (data) => (data.turn === 'first' ? first : second).resolve(data)
+  )
+  await session.start()
+  const old = session.send('old', undefined, undefined, 'first')
+  const stale = await first.promise
+  await assert.rejects(session.send('overlap', undefined, undefined, 'second'))
+  session.cancel()
+  await old
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '' })
+  const next = session.send('next', undefined, undefined, 'second')
+  const current = await second.promise
+  session.result({ ...stale, output: 'STALE' })
+  session.result({ ...current, output: 'FRESH' })
+  await next
+  assert.match(inputs[2].prompt, /FRESH/)
+  assert.doesNotMatch(inputs[2].prompt, /STALE|"old"/)
+  const last = session.send('last', undefined, undefined, 'third')
+  const signal = await running.promise
+  session.close()
+  await last
+  assert.ok(signal.aborted)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.equal(existsSync(inputs[3].cwd), false)
+})
+
+test('错误脱敏，拒绝超长响应，限制历史与单轮工具次数', async () => {
+  const secret = 'sensitive-test-value'
+  const { session, events, inputs, calls } = fixture(
+    (input, i) => {
+      if (i === 0) throw Error(secret)
+      if (i === 1) return 'x'.repeat(262145)
+      if (i < 12) return 'a'.repeat(9000)
+      return action(input)
+    },
+    (data) =>
+      session.result({
+        ...data,
+        output: calls.length === 1 ? secret : '中'.repeat(100000),
+        error: calls.length === 1
+      })
+  )
+  await session.start()
+  for (let i = 0; i <= 12; i++) await session.send('question-' + i, undefined, undefined, String(i))
+  assert.equal(events[1].type, 'failure')
+  assert.equal(events[2].type, 'failure')
+  assert.equal(events.at(-1)?.type, 'failure')
+  assert.equal(calls.length, 12)
+  assert.ok(inputs.every((e) => Buffer.byteLength(e.prompt) <= 256 * 1024 && !e.prompt.includes(secret)))
+  assert.doesNotMatch(JSON.stringify(events), /sensitive-test-value/)
+  assert.doesNotMatch(inputs[12].prompt, /question-2"/)
+  assert.match(inputs[13].prompt, /denied/)
+  assert.match(inputs[14].prompt, /truncated/)
+})
+
+test('适配器迟退时，取消后的旧轮次工具请求不会执行或污染新轮次', async () => {
+  const late = deferred<string>()
+  const next = deferred<string>()
+  const { session, inputs, calls, events } = fixture((_input, i) =>
+    i === 0 ? late.promise : next.promise
+  )
+  await session.start()
+  const old = session.send('old', undefined, undefined, 'first')
+  session.cancel()
+  await old
+  assert.ok(inputs[0].signal.aborted)
+  const current = session.send('current', undefined, undefined, 'second')
+  late.resolve(action(inputs[0], 'run_command', { command: 'echo late' }))
+  next.resolve('new reply')
+  await current
+  assert.equal(calls.length, 0)
+  assert.deepEqual(events.slice(1), [
+    { type: 'complete', text: '' },
+    { type: 'delta', text: 'new reply' },
+    { type: 'complete', text: 'new reply' }
+  ])
+})
+
+test('工作机回复超限后不再传回模型，下一轮仍能答复', async () => {
+  const { session, inputs, events } = fixture(
+    (input, i) => (i === 0 ? action(input) : 'ok'),
+    (data) => session.result({ ...data, output: 'a'.repeat(2000000) })
+  )
+  await session.start()
+  await session.send('oversized', undefined, undefined, 'one')
+  assert.equal(events.at(-1)?.type, 'failure')
+  await session.send('next', undefined, undefined, 'two')
+  assert.equal(inputs.length, 2)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: 'ok' })
+})
+
+test('工作机超时结束会话，迟到回复无法重启', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = deferred<Tool>()
+  const { session, inputs, fatal } = fixture((input) => action(input), pending.resolve)
+  await session.start()
+  const running = session.send('x', undefined, undefined, 'id')
+  const tool = await pending.promise
+  t.mock.timers.tick(185001)
+  await running
+  session.result({ ...tool, output: 'late' })
+  assert.equal(fatal.length, 1)
+  assert.equal(inputs.length, 1)
+  await assert.rejects(session.send('next', undefined, undefined, 'next'))
+})

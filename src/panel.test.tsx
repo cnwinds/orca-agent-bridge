@@ -185,7 +185,7 @@ test('中心按请求核对身份，撤销需明确二次确认', async () => {
   assert.ok(view.find({ text: '3456' }))
   s.host.pending = []
   s.host.invitation = ''
-  s.host.devices = [{ id: 'd1', name: '公司电脑', online: true }]
+  s.host.devices = [{ id: 'd1', name: '公司电脑', online: true, access: {} }]
   await view.press({ text: '号码一致，允许配对' })
   await view.press({ text: '撤销授权' })
   assert.deepEqual(actions, [{ type: 'invite' }, { type: 'decide', id: 'p1', accept: true }])
@@ -912,5 +912,72 @@ test('输入上限内的长消息发送完整', async () => {
   assert.ok(sent.type === 'send')
   assert.equal(sent.text.length, 12000)
   assert.ok(sent.text.endsWith('尾'))
+  await clean(view)
+})
+
+test('设备权限只修改选中设备和智能体，指定模型由目录勾选', async () => {
+  const s = sample()
+  s.host.running = true
+  s.host.devices = [{ id: 'device', name: '公司电脑', online: true, access: { codex: '*' } }]
+  const { view, actions, post } = await render(s)
+  await view.press({ text: '设备权限' })
+  await view.select({ label: '智能体' }, 'pi')
+  await view.select({ label: '允许使用' }, 'selected')
+  assert.deepEqual(actions, [{ type: 'hostModels', agent: 'pi' }])
+  s.host.catalog = {
+    agent: 'pi',
+    models: [
+      { model: 'family/aaa', displayName: 'A' },
+      { model: 'family/bbb', displayName: 'B' }
+    ]
+  }
+  await post()
+  assert.equal(view.find({ text: '保存 Pi 权限' })?.disabled, true)
+  await view.toggle({ label: 'family/bbb' })
+  await view.press({ text: '保存 Pi 权限' })
+  assert.deepEqual(actions[1], { type: 'setAccess', id: 'device', agent: 'pi', models: ['family/bbb'] })
+  await clean(view)
+})
+
+test('新配对未授权时无启动入口，授权后工作机只能选获准服务，切换智能体清除同意', async () => {
+  const s = online()
+  s.native.command = command
+  s.client.agents = []
+  const { view, actions, post } = await render(s)
+  assert.ok(!view.find({ text: '新建会话' }))
+  s.client.agents = ['cursor', 'pi']
+  await post()
+  await view.select(surface, 'native')
+  await view.toggle(reviewConsent)
+  await view.select({ label: '原生服务' }, 'pi')
+  assert.equal(view.find(arm)?.disabled, true)
+  assert.equal(view.valueOf({ label: 'Codex Command' }), command)
+  await view.toggle(reviewConsent)
+  await view.press(arm)
+  assert.deepEqual(actions[0], {
+    type: 'armNative',
+    agent: 'pi',
+    workspaceId: 'w1',
+    workspacePath: s.workspace!.path,
+    model: '',
+    host: s.client.host,
+    fullAccess: false
+  })
+  await clean(view)
+})
+
+test('工作机侧栏从中心选择获准模型，切换智能体不会继续使用先前的模型', async () => {
+  const s = online()
+  s.client.agents = ['cursor', 'pi']
+  const { view, actions, post } = await render(s)
+  await view.press({ text: '从中心选择模型' })
+  assert.deepEqual(actions[0], { type: 'workModels', agent: 'cursor' })
+  s.client.catalog = { agent: 'cursor', models: ['demo/one', 'demo/two'] }
+  await post()
+  await view.select({ label: '获准模型' }, 'demo/two')
+  assert.equal(view.valueOf({ label: '模型（可选）' }), 'demo/two')
+  await view.select({ label: '智能体' }, 'pi')
+  assert.equal(view.valueOf({ label: '模型（可选）' }), '')
+  assert.ok(!view.find({ label: '获准模型' }))
   await clean(view)
 })

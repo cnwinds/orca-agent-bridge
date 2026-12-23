@@ -31,7 +31,7 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { Action, Message, Remember, State } from './protocol'
+import type { Action, Message, Remember, State, Device, Provider, ExtraAgent } from './protocol'
 
 const current = atom<State | null>(null)
 const waiting = atom(false)
@@ -45,6 +45,7 @@ const model = atom('')
 const nativeWindow = atom(false)
 const agyWindow = atom(false)
 const dualWindow = atom(false)
+const extraWindow = atom<ExtraAgent | ''>('')
 const showCommand = atom(false)
 const remember = atom<Remember>('once')
 const showUpdates = atom(false)
@@ -73,6 +74,7 @@ function receive(state: State, force = false) {
     set(nativeWindow, true)
     set(agyWindow, state.native.agy === true || state.native.both === true)
     set(dualWindow, state.native.both === true)
+    set(extraWindow, state.native.agent ?? '')
     set(showCommand, false)
   } else if (old?.native.command !== state.native.command) {
     set(showCommand, !!state.native.command)
@@ -84,6 +86,9 @@ function receive(state: State, force = false) {
   )
     set(showUpdates, true)
   if (old?.host.running && !state.host.running) set(resumeHost, null)
+  const edit = read(editing)
+  if (edit && (!state.host.running || !state.host.devices.some((d) => d.id === edit.id)))
+    set(editing, null)
   if (
     !old &&
     (state.host.running || (state.host.autoStart && !state.client.saved)) &&
@@ -388,9 +393,7 @@ function nativeProtection(s: State) {
   )
 }
 
-function nativeSetup(s: State) {
-  const agy = read(agyWindow)
-  const both = read(dualWindow)
+function nativeSetup(s: State, agy: boolean, both: boolean) {
   const provider = agy ? 'Antigravity' : 'Codex'
   if (!s.native.command)
     return (
@@ -452,8 +455,27 @@ function newChat(s: State) {
   const full = read(fullAccess)
   const host = s.client.host
   const native = read(nativeWindow)
-  const agy = native && read(agyWindow)
-  const both = agy && read(dualWindow)
+  const offered = s.client.agents
+  const available = (id: Provider) =>
+    offered ? offered.includes(id) : id === 'codex' || id === 'antigravity'
+  const options = [
+    ...(available('codex') ? [{ value: 'codex', label: 'Codex' }] : []),
+    ...(native && available('antigravity') ? [{ value: 'agy', label: 'Antigravity' }] : []),
+    ...(available('cursor') ? [{ value: 'cursor', label: 'Cursor' }] : []),
+    ...(available('pi') ? [{ value: 'pi', label: 'Pi' }] : []),
+    ...(native && available('codex') && available('antigravity')
+      ? [{ value: 'both', label: 'Codex + Antigravity' }]
+      : [])
+  ]
+  const selected =
+    read(extraWindow) ||
+    (native && read(dualWindow) ? 'both' : native && read(agyWindow) ? 'agy' : 'codex')
+  const value = options.some((o) => o.value === selected) ? selected : options[0]?.value
+  const agent = value === 'cursor' || value === 'pi' ? value : undefined
+  const both = value === 'both'
+  const source = agent ?? (value === 'agy' ? 'antigravity' : 'codex')
+  const list = s.client.catalog?.agent === source ? s.client.catalog.models : undefined
+  const agy = value === 'agy' || both
   const choice = native ? read(remember) : 'once'
   const keeps = choice !== 'once'
   const blockedElsewhere = native && !!s.native.blocked && s.native.blocked !== w.path
@@ -464,11 +486,13 @@ function newChat(s: State) {
     w.id,
     w.path,
     full,
+    value,
     native ? [s.native.command, chosen, choice, agy, both] : null
   ])
   const agreed = read(consent) === scope
   const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
   const canStart =
+    !!value &&
     s.runtime.status === 'ready' &&
     agreed &&
     valid &&
@@ -497,32 +521,45 @@ function newChat(s: State) {
           set(nativeWindow, value === 'native')
         }}
       />
-      {native && (
+      {!value && (
+        <Callout title="暂无可用智能体">
+          <Text size="sm">
+            {offered?.includes('antigravity')
+              ? 'Antigravity 请使用原生 Chat。'
+              : '请在中心的「作为中心 → 设备权限」里授权这台工作机。'}
+          </Text>
+        </Callout>
+      )}
+      {!!value && (native || !!offered) && (
         <Select
-          label="原生服务"
-          value={both ? 'both' : agy ? 'agy' : 'codex'}
-          options={[
-            { value: 'codex', label: 'Codex' },
-            { value: 'agy', label: 'Antigravity' },
-            { value: 'both', label: '两者都用' }
-          ]}
+          label={native ? '原生服务' : '智能体'}
+          value={value}
+          options={options}
           disabled={read(waiting)}
           onChange={(v) => {
             resetAccess()
             set(model, '')
+            set(extraWindow, v === 'cursor' || v === 'pi' ? v : '')
             set(agyWindow, v === 'agy' || v === 'both')
             set(dualWindow, v === 'both')
             set(showCommand, true)
           }}
         />
       )}
-      {native && nativeSetup(s)}
+      {!!value && native && nativeSetup(s, agy, both)}
+      {agent && (
+        <Text size="xs" muted>
+          {agentNames[agent] +
+            ' 使用中心的模型，文件与命令在工作机执行。' +
+            (native ? '新建 Codex Chat 即可接入，沿用 Codex Command。' : '支持文本对话。')}
+        </Text>
+      )}
       {agy && (
         <Text size="xs" muted>
           需由中心开启 Antigravity。使用中心的 Google 登录，文件和命令在工作机执行。只支持新建文本会话。
         </Text>
       )}
-      {(!native || !!s.native.command) && (
+      {!!value && (!native || !!s.native.command) && (
         <Stack gap="sm">
           {both && (
             <Text size="sm">
@@ -548,6 +585,32 @@ function newChat(s: State) {
                 set(model, v)
               }}
             />
+          )}
+          {!both && !!offered && (
+            <Stack gap="xs">
+              <Button
+                size="sm"
+                disabled={read(waiting)}
+                onPress={() => act({ type: 'workModels', agent: source })}
+              >
+                {list ? '刷新可用模型' : '从中心选择模型'}
+              </Button>
+              {list && (
+                <Select
+                  label="获准模型"
+                  value={chosen && list.includes(chosen) ? chosen : 'bridge-default'}
+                  options={[
+                    { value: 'bridge-default', label: native ? '跟随原生 Chat' : '中心默认模型' },
+                    ...list.map((id) => ({ value: id, label: id }))
+                  ]}
+                  disabled={read(waiting)}
+                  onChange={(v) => {
+                    set(consent, '')
+                    set(model, v === 'bridge-default' ? '' : v)
+                  }}
+                />
+              )}
+            </Stack>
           )}
           {!valid && (
             <Text tone="danger" size="xs">
@@ -635,6 +698,7 @@ function newChat(s: State) {
               if (native)
                 return act({
                   type: 'armNative',
+                  ...(agent ? { agent } : {}),
                   ...(agy ? { agy: true } : {}),
                   ...(both ? { both: true } : {}),
                   workspaceId: w.id,
@@ -646,6 +710,7 @@ function newChat(s: State) {
                 })
               return act({
                 type: 'startChat',
+                ...(agent ? { agent } : {}),
                 workspaceId: w.id,
                 workspacePath: w.path,
                 model: chosen,
@@ -848,7 +913,13 @@ function nativeNotice(s: State) {
       </Row>
       <Text size="sm">
         {s.client.host +
-          (s.native.both && armed ? ' · Codex / Antigravity' : s.native.agy ? ' · Antigravity' : '') +
+          (s.native.both && armed
+            ? ' · Codex / Antigravity'
+            : s.native.agy
+              ? ' · Antigravity'
+              : s.native.agent
+                ? ' · ' + agentNames[s.native.agent]
+                : '') +
           ' · ' +
           (fullAccess ? '完全访问' : '逐次审批')}
       </Text>
@@ -946,7 +1017,15 @@ function nativeChat(s: State) {
                   等待本机确认
                 </Text>
               ) : (
-                <Spinner label={n.agy ? 'Antigravity 正在处理' : 'Codex 正在处理'} />
+                <Spinner
+                  label={
+                    n.agy
+                      ? 'Antigravity 正在处理'
+                      : n.agent
+                        ? agentNames[n.agent] + ' 正在处理'
+                        : 'Codex 正在处理'
+                  }
+                />
               )}
               <Button
                 icon="stop"
@@ -1008,7 +1087,7 @@ function chat(s: State) {
     <Stack gap="sm">
       <Row wrap justify="between">
         <Text size="sm" weight="semibold">
-          {c.model || '中心默认模型'}
+          {(c.agent ? agentNames[c.agent] + ' · ' : '') + (c.model || '中心默认模型')}
         </Text>
         {c.fullAccess ? (
           <Badge tone="warning">完全访问</Badge>
@@ -1038,7 +1117,11 @@ function chat(s: State) {
         labelHidden
         rows={3}
         maxLength={inputLimit}
-        placeholder={c.status === 'busy' ? '可以先写下一条消息…' : '告诉 Codex 你要做什么…'}
+        placeholder={
+          c.status === 'busy'
+            ? '可以先写下一条消息…'
+            : '告诉 ' + (c.agent ? agentNames[c.agent] : 'Codex') + ' 你要做什么…'
+        }
         value={read(draft)}
         disabled={c.status === 'starting' || switched || read(revoking)}
         onChange={(v) => set(draft, v)}
@@ -1051,7 +1134,7 @@ function chat(s: State) {
               等待本机确认
             </Text>
           ) : (
-            <Spinner label="Codex 正在处理" />
+            <Spinner label={c.agent ? agentNames[c.agent] + ' 正在处理' : 'Codex 正在处理'} />
           )
         ) : (
           read(draft).length < 10000 && (
@@ -1202,13 +1285,13 @@ function startHost(s: State) {
   const valid = /^\d{4,5}$/.test(digits) && Number(digits) >= 1024 && Number(digits) <= 65535
   const name = localName(s).trim()
   return (
-    <Card title="用这台电脑提供 Codex">
+    <Card title="用这台电脑提供智能体">
       <Stack gap="sm">
         <Text size="sm" muted>
           {s.runtime.source === 'managed'
-            ? '请按插件说明在终端用本人账号登录插件专用的 Codex CLI。'
-            : '请先在这台电脑上用本人账号登录 Codex CLI。'}
-          使用期间保持电脑在线。
+            ? '提供 Codex 时，请按插件说明在终端用本人账号登录插件专用的 Codex CLI。'
+            : '提供 Codex 时，请在这台电脑上用本人账号登录 Codex CLI。'}
+          只提供其他智能体时，登录对应的服务即可。使用期间保持电脑在线。
         </Text>
         {nameInput(s)}
         {ips.length === 0 ? (
@@ -1345,6 +1428,190 @@ function invites(h: State['host']) {
   )
 }
 
+const agentNames: Record<Provider, string> = {
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  cursor: 'Cursor',
+  pi: 'Pi'
+}
+const providerIds: Provider[] = ['codex', 'antigravity', 'cursor', 'pi']
+type Edit = {
+  id: string
+  agent: Provider
+  mode: 'off' | 'all' | 'selected'
+  selected: string[]
+  query: string
+  page: number
+}
+const editing = atom<Edit | null>(null)
+function editDevice(device: Device, agent: Provider) {
+  const rule = device.access[agent]
+  set(editing, {
+    id: device.id,
+    agent,
+    mode: rule === '*' ? 'all' : rule?.length ? 'selected' : 'off',
+    selected: Array.isArray(rule) ? rule : [],
+    query: '',
+    page: 0
+  })
+}
+function deviceAccess(h: State['host'], d: Device) {
+  const edit = read(editing)
+  const summary = providerIds
+    .filter((id) => d.access[id])
+    .map((id) => agentNames[id] + ' · ' + (d.access[id] === '*' ? '全部' : d.access[id]?.length + ' 个'))
+  if (!edit || edit.id !== d.id)
+    return (
+      <Stack gap="xs">
+        <Text muted size="xs">
+          {summary.join('，') || '尚未授权任何智能体'}
+        </Text>
+        <Button size="sm" disabled={!h.running || read(waiting)} onPress={() => editDevice(d, 'codex')}>
+          设备权限
+        </Button>
+      </Stack>
+    )
+  const agent = edit.agent
+  const listed = h.catalog?.agent === agent ? h.catalog.models : undefined
+  const missing = edit.selected.filter((id) => !listed?.some((m) => m.model === id))
+  const rows = [...missing.map((model) => ({ model, displayName: '已授权' })), ...(listed ?? [])].filter(
+    (m) => (m.model + ' ' + m.displayName).toLowerCase().includes(edit.query.trim().toLowerCase())
+  )
+  const size = 10
+  const pageIndex = Math.min(edit.page, Math.max(0, Math.ceil(rows.length / size) - 1))
+  const models = edit.mode === 'all' ? '*' : edit.mode === 'off' ? [] : edit.selected
+  const previous = d.access[agent]
+  const tight = models !== '*' && (previous === '*' || previous?.some((id) => !models.includes(id)))
+  const changed =
+    models === '*'
+      ? previous !== '*'
+      : previous === '*' ||
+        (previous?.length || 0) !== models.length ||
+        models.some((id) => !previous?.includes(id))
+  const pending = read(waiting)
+  return (
+    <Stack gap="sm">
+      <Text weight="medium">{'设备权限 · ' + d.name}</Text>
+      <Text muted size="xs">
+        {summary.join('，') || '尚未授权任何智能体'}
+      </Text>
+      <Select
+        label="智能体"
+        value={agent}
+        options={providerIds.map((value) => ({ value, label: agentNames[value] }))}
+        disabled={pending}
+        onChange={(id) => {
+          const choice = providerIds.find((p) => p === id)
+          if (choice) editDevice(d, choice)
+        }}
+      />
+      {agent === 'antigravity' && !h.antigravity && (
+        <Text size="xs" muted>
+          需同时打开上方「提供 Antigravity」。
+        </Text>
+      )}
+      {agent === 'cursor' && (
+        <Text size="xs" muted>
+          使用中心自建的 agent-orca.cmd。该脚本控制网络、代理和登录，请仅在信任时授权。
+        </Text>
+      )}
+      {agent === 'pi' && (
+        <Text size="xs" muted>
+          需在中心安装并登录 Pi 1.8.0。
+        </Text>
+      )}
+      <Select
+        label="允许使用"
+        value={edit.mode}
+        options={[
+          { value: 'off', label: '关闭' },
+          { value: 'selected', label: '指定模型' },
+          { value: 'all', label: '全部模型（含未来新增）' }
+        ]}
+        disabled={pending}
+        onChange={(mode) => {
+          if (mode === 'all' || mode === 'selected' || mode === 'off') {
+            set(editing, { ...edit, mode, page: 0, query: '' })
+            if (mode === 'selected' && !listed) return act({ type: 'hostModels', agent })
+          }
+        }}
+      />
+      <Button size="sm" disabled={pending} onPress={() => act({ type: 'hostModels', agent })}>
+        {listed ? '刷新模型（' + listed.length + '）' : '读取中心模型'}
+      </Button>
+      {edit.mode === 'selected' && (
+        <Stack gap="xs">
+          <Input
+            label="搜索模型"
+            value={edit.query}
+            maxLength={96}
+            onChange={(query) => set(editing, { ...edit, query, page: 0 })}
+          />
+          <Text size="xs" muted>
+            {'已选 ' + edit.selected.length + ' 个，匹配 ' + rows.length + ' 个'}
+          </Text>
+          {rows.slice(pageIndex * size, pageIndex * size + size).map((row) => (
+            <Checkbox
+              key={row.model}
+              label={row.model}
+              description={row.displayName !== row.model ? row.displayName : undefined}
+              checked={edit.selected.includes(row.model)}
+              disabled={pending}
+              onChange={(v) =>
+                set(editing, {
+                  ...edit,
+                  selected: v
+                    ? [...edit.selected, row.model]
+                    : edit.selected.filter((id) => id !== row.model)
+                })
+              }
+            />
+          ))}
+          {rows.length > size && (
+            <Row wrap>
+              <Button
+                size="sm"
+                disabled={pageIndex === 0}
+                onPress={() => set(editing, { ...edit, page: pageIndex - 1 })}
+              >
+                上一页
+              </Button>
+              <Text size="xs">
+                {pageIndex + 1} / {Math.ceil(rows.length / size)}
+              </Text>
+              <Button
+                size="sm"
+                disabled={(pageIndex + 1) * size >= rows.length}
+                onPress={() => set(editing, { ...edit, page: pageIndex + 1 })}
+              >
+                下一页
+              </Button>
+            </Row>
+          )}
+        </Stack>
+      )}
+      {tight && (
+        <Text size="xs" tone="warning">
+          收紧权限会立即断开这台工作机并结束它的会话。
+        </Text>
+      )}
+      <Row wrap>
+        <Button
+          size="sm"
+          tone={tight ? 'danger' : 'accent'}
+          disabled={pending || !changed || (edit.mode === 'selected' && !edit.selected.length)}
+          onPress={() => act({ type: 'setAccess', id: d.id, agent, models })}
+        >
+          {'保存 ' + agentNames[agent] + ' 权限'}
+        </Button>
+        <Button size="sm" disabled={pending} onPress={() => set(editing, null)}>
+          收起
+        </Button>
+      </Row>
+    </Stack>
+  )
+}
+
 function hostPanel(s: State) {
   const h = s.host
   return (
@@ -1374,7 +1641,7 @@ function hostPanel(s: State) {
         label="提供 Antigravity"
         checked={h.antigravity === true}
         disabled={read(waiting)}
-        description="允许已配对设备使用本机 agy 登录。只转发工作机项目工具，关闭将结束 Antigravity 会话。"
+        description="总开关。仅对已获该项授权的设备开放，关闭将结束 Antigravity 会话。"
         onChange={(enabled) => act({ type: 'offerAntigravity', enabled })}
       />
       <Separator />
@@ -1384,6 +1651,9 @@ function hostPanel(s: State) {
           {h.devices.filter((d) => d.online).length} / {h.devices.length} 在线
         </Text>
       </Row>
+      <Text size="xs" muted>
+        新设备配对后默认没有模型权限。在对应设备下按智能体分别保存。
+      </Text>
       {h.devices.length === 0 && (
         <Text muted size="sm">
           配对成功的电脑会显示在这里。
@@ -1408,6 +1678,7 @@ function hostPanel(s: State) {
               { type: 'revoke', id: d.id }
             )}
           </Row>
+          {deviceAccess(h, d)}
         </Box>
       ))}
     </Stack>

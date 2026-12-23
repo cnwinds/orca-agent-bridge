@@ -140,6 +140,8 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
       t.diagnostic('完整发行包已通过配对的 TLS 连接分片传输，工作机已验签且等待手动安装')
       await work.act('setUpdates', { host: '备用中心', mode: 'off' })
     }
+    assert.deepEqual((await center.state()).host.devices[0].access, {})
+    await center.act('setAccess', { id: pending.id, agent: 'pi', models: '*' })
     await work.stop()
     await center.stop()
     await work.start()
@@ -149,6 +151,7 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     assert.equal(saved.port, port)
     assert.equal(saved.running, true)
     assert.equal(saved.devices.length, 1)
+    assert.deepEqual(saved.devices[0].access, { pi: '*' })
     await work.until('online')
     await work.act('disconnect')
     await center.act('stopHost')

@@ -254,7 +254,7 @@ test('并发批准不会漏写授权，单台撤销不影响其他设备', { tim
   const down = closed(a)
   await hub.revoke(entries[0].id)
   await down
-  assert.deepEqual(hub.devices(), [{ id: entries[1].id, online: true, name: '公司电脑' }])
+  assert.deepEqual(hub.devices(), [{ id: entries[1].id, online: true, name: '公司电脑', access: {} }])
   b.close()
   await hub.stop()
   const newHub = new Hub(
@@ -298,4 +298,70 @@ test('授权无法持久化就拒绝连接，存储损坏不回显原文', { tim
     connect(client, '我的电脑', null, refusePair, signal),
     /^Error: 设备存储数据损坏，请检查配对信息$/
   )
+})
+
+test('旧授权按当时的全局开关迁移一次，新设备配对不提供任何智能体', async (t) => {
+  const { hub, center, accept } = await setup(t)
+  await accept(hub.invite().invitation)
+  const [entry] = hub.devices()
+  assert.deepEqual(entry.access, {})
+  await hub.stop()
+  const legacy = JSON.stringify([{ id: entry.id, name: entry.name }])
+  await center.set('bridge-allowed', legacy)
+  await hub.start('127.0.0.1', 0, '测试中心')
+  assert.deepEqual(hub.devices()[0].access, { codex: '*' })
+  await hub.stop()
+  await hub.start('127.0.0.1', 0, '测试中心', true)
+  assert.deepEqual(hub.devices()[0].access, { codex: '*' })
+  await hub.stop()
+  await center.set('bridge-allowed', legacy)
+  await hub.start('127.0.0.1', 0, '测试中心', true)
+  assert.deepEqual(hub.devices()[0].access, { codex: '*', antigravity: '*' })
+  await hub.stop()
+  await center.set(
+    'bridge-allowed',
+    JSON.stringify([{ ...entry, access: { pi: ['ok', ''], cursor: null, other: '*' } }])
+  )
+  await hub.start('127.0.0.1', 0, '测试中心', true)
+  assert.deepEqual(hub.devices()[0].access, {})
+})
+
+test('同名设备分别保存，新增权限不停会话，收紧权限只断对应设备，重连延续限制', async (t) => {
+  const { hub, center, client, signal, accept, links } = await setup(t)
+  const first = await accept(hub.invite().invitation)
+  const other = await connect(
+    new Memory(),
+    '我的电脑',
+    hub.invite().invitation,
+    () => {
+      void hub.decide(hub.pending()[0].id, true)
+    },
+    signal
+  )
+  const [a, b] = hub.devices()
+  assert.notEqual(a.id, b.id)
+  await Promise.all([
+    hub.setAccess(a.id, 'pi', ['x/a', 'x/b']),
+    hub.setAccess(a.id, 'codex', '*'),
+    hub.setAccess(b.id, 'cursor', '*')
+  ])
+  assert.deepEqual(links[0].access, { pi: ['x/a', 'x/b'], codex: '*' })
+  assert.deepEqual(links[1].access, { cursor: '*' })
+  assert.ok(hub.devices().every((d) => d.online))
+  await assert.rejects(hub.setAccess(a.id, 'pi', ['bridge-default']))
+  await assert.rejects(hub.setAccess(a.id, 'pi', ['a', '']))
+  await assert.rejects(hub.setAccess(a.id, 'other' as 'pi', '*'))
+  const end = closed(first)
+  await hub.setAccess(a.id, 'pi', ['x/b'])
+  await end
+  assert.equal(hub.devices()[1].online, true)
+  const after = await connect(client, '我的电脑', null, refusePair, signal)
+  assert.deepEqual(links[2].access, { pi: ['x/b'], codex: '*' })
+  center.set = async () => {
+    throw Error('磁盘不可用')
+  }
+  await assert.rejects(hub.setAccess(a.id, 'pi', '*'))
+  assert.deepEqual(links[2].access, { pi: ['x/b'], codex: '*' })
+  other.close()
+  after.close()
 })

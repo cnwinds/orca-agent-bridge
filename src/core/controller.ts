@@ -6,7 +6,8 @@ import type { Action, State } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
-import { serveConnection, safeModel, type Runtime } from './center.ts'
+import { provider, extraAgent, grant } from './access.ts'
+import { serveConnection, safeModel, hostCatalog, type Runtime } from './center.ts'
 import { NativeLease } from '../native/lease.ts'
 import {
   installNative,
@@ -162,7 +163,7 @@ export class Controller {
       // 仅在用户选过的同一地址恢复服务，网卡变化时不切换到其他接口。
       if (old.address && old.address === this.s.host.address && old.port) {
         try {
-          await this.hub.start(old.address, old.port, this.s.name)
+          await this.hub.start(old.address, old.port, this.s.name, this.cfg.antigravity)
           Object.assign(this.s.host, { running: true, autoStart: true })
         } catch (e) {
           this.s.error = friendly(e)
@@ -277,6 +278,7 @@ export class Controller {
             workspacePath: w.path,
             fullAccess: rule.fullAccess,
             model: rule.model,
+            ...(rule.agent ? { agent: rule.agent } : {}),
             ...(rule.agy ? { agy: true } : {}),
             ...(rule.both ? { both: true } : {}),
             remember: rule.id ? 'project' : 'all'
@@ -336,6 +338,8 @@ export class Controller {
       current: this.s.updates.current,
       mode: this.automation.updates
     }
+    delete this.s.client.agents
+    delete this.s.client.catalog
     this.s.client.status = this.s.client.saved ? 'offline' : 'idle'
     this.s.client.code = ''
     this.update()
@@ -525,7 +529,9 @@ export class Controller {
     const agy = a.agy === true
     const both = a.both === true
     if (both && (!agy || model)) throw Error('同时授权两种服务时，请在各自的原生 Chat 中选择模型。')
-    const catalog = await session.nativeModels(agy && !both)
+    const agent = a.agent
+    if (agent !== undefined && (!extraAgent(agent) || agy || both)) throw Error('请选择单一智能体。')
+    const catalog = await session.nativeModels(agy && !both, agent)
     if (ticket !== undefined && ticket !== this.autoTicket) return
     const second = both ? await session.nativeModels(true) : undefined
     if (both && (!catalog || !second)) throw Error('无法获取两个服务的模型列表。')
@@ -578,7 +584,7 @@ export class Controller {
           this.s.native.expires = 0
           this.s.native.model = requestedModel
           if (both) this.s.native.agy = launchAgy
-          session.start(path, requestedModel, fullAccess, !!catalog, launchAgy)
+          session.start(path, requestedModel, fullAccess, !!catalog, launchAgy, agent)
         }),
       send: (text, effort, nextModel, isCurrent) =>
         ensureCurrent(isCurrent, () => {
@@ -613,6 +619,7 @@ export class Controller {
       command: this.installed.command,
       status: 'armed',
       legacy: !catalog,
+      ...(agent ? { agent } : {}),
       ...(agy ? { agy: true } : {}),
       ...(both ? { both: true } : {}),
       automatic: continuous,
@@ -631,6 +638,7 @@ export class Controller {
       if (continuous && ticket === undefined) {
         await this.remember(
           withRule(this.automation, {
+            ...(agent ? { agent } : {}),
             ...(both ? { both: true } : {}),
             id: a.remember === 'all' ? '' : id,
             ...(agy ? { agy: true } : {}),
@@ -710,8 +718,50 @@ export class Controller {
         this.s.runtime.status === 'error' ? this.s.runtime.message : '正在准备执行器，请稍候。'
       )
     switch (a.type) {
+      case 'workModels': {
+        if (!provider(a.agent) || this.lease || this.s.chat.status !== 'idle')
+          throw Error('请先结束当前会话。')
+        const session = this.active()
+        delete this.s.client.catalog
+        const listing = await session.nativeModels(
+          a.agent === 'antigravity',
+          extraAgent(a.agent) ? a.agent : undefined
+        )
+        if (!listing || session !== this.conversation)
+          throw Error('无法从中心获取模型列表，请重连后再试。')
+        this.s.client.catalog = { agent: a.agent, models: listing.data.map((r) => r.model) }
+        break
+      }
+      case 'hostModels': {
+        if (!h.running || !provider(a.agent)) throw Error('请先启动中心并选择智能体。')
+        delete h.catalog
+        const listing = await hostCatalog(this.cfg, a.agent, this.shutdownSignal.signal)
+        h.catalog = {
+          agent: a.agent,
+          models: listing.data.map(({ model, displayName }) => ({ model, displayName }))
+        }
+        break
+      }
+      case 'setAccess': {
+        if (!provider(a.agent)) throw Error('未知智能体。')
+        const models = grant(a.models)
+        if (models !== '*' && models.length) {
+          const previous = h.devices.find((d) => d.id === a.id)?.access[a.agent]
+          const listed = h.catalog?.agent === a.agent ? h.catalog.models : []
+          if (
+            models.some(
+              (m) =>
+                !listed.some((r) => r.model === m) && !(Array.isArray(previous) && previous.includes(m))
+            )
+          )
+            throw Error('请刷新中心的模型列表后选择。')
+        }
+        await this.hub.setAccess(a.id, a.agent, models)
+        break
+      }
       case 'offerAntigravity': {
         if (typeof a.enabled !== 'boolean') throw Error('请确认 Antigravity 设置。')
+        if (!h.running) await this.hub.migrateAccess(this.cfg.antigravity === true)
         if (a.enabled) await agyCatalog(this.shutdownSignal.signal)
         if (this.closed) throw Error('插件正在停止。')
         this.s.host.antigravity = a.enabled
@@ -726,6 +776,7 @@ export class Controller {
           throw Error('Antigravity 设置保存失败，请重试。')
         }
         this.cfg.antigravity = a.enabled
+        if (a.enabled) for (const announce of this.disableAgy) announce()
         break
       }
       case 'setUpdates': {
@@ -762,7 +813,7 @@ export class Controller {
         )
           throw Error('请确认本机私网地址和端口。')
         this.s.name = label(a.name)
-        await this.hub.start(a.address, a.port, this.s.name)
+        await this.hub.start(a.address, a.port, this.s.name, this.cfg.antigravity)
         Object.assign(h, {
           running: true,
           address: a.address,
@@ -842,7 +893,20 @@ export class Controller {
         )
           throw Error('设备连接已变化，请核对中心后重新授权。')
         if (a.type === 'armNative') await this.armNative(a, session)
-        else session.start(this.s.workspace.path, a.model, a.fullAccess === true)
+        else if (a.agent !== undefined) {
+          const w = this.s.workspace
+          const catalog = await session.nativeModels(false, a.agent)
+          if (!catalog || (a.model && !catalog.data.some((r) => r.model === a.model)))
+            throw Error('中心未提供该模型，请核对模型授权。')
+          await this.focus(true)
+          if (
+            session !== this.conversation ||
+            this.s.workspace?.id !== w.id ||
+            this.s.workspace.path !== w.path
+          )
+            throw Error('工作区或中心已变化，请重试。')
+          session.start(w.path, a.model || catalog.model, a.fullAccess === true, true, false, a.agent)
+        } else session.start(this.s.workspace.path, a.model, a.fullAccess === true)
         break
       }
       case 'send':

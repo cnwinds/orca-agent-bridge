@@ -1,7 +1,9 @@
 import { isAbsolute } from 'node:path'
-import type { State, UpdateMode } from '../protocol.ts'
+import { extraAgent } from './access.ts'
+import type { State, UpdateMode, ExtraAgent } from '../protocol.ts'
 import { safeModel } from './models.ts'
 export type Rule = {
+  agent?: ExtraAgent
   agy?: boolean
   both?: boolean
   id: string
@@ -26,11 +28,13 @@ export function restoreAutomation(input?: Automation): Automation {
         typeof r.path === 'string' &&
         safeModel(r.model) &&
         typeof r.fullAccess === 'boolean' &&
+        (r.agent === undefined || (extraAgent(r.agent) && !r.agy && !r.both)) &&
         (r.agy === undefined || typeof r.agy === 'boolean') &&
         (r.both === undefined || r.both === false || (r.both === true && r.agy === true && !r.model)) &&
         ((r.id === '' && r.path === '') || (r.id && isAbsolute(r.path) && !/^[/\\]{2}/.test(r.path)))
       )
         value.rules.push({
+          ...(r.agent ? { agent: r.agent } : {}),
           ...(r.agy ? { agy: true } : {}),
           ...(r.both ? { both: true } : {}),
           id: r.id,

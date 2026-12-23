@@ -1,0 +1,159 @@
+// 回环模拟模型。使用临时工作机、中心、真实 Pi 和真实 Orca 原生宿主，不连接用户的模型服务。
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import assert from 'node:assert/strict'
+import { join } from 'node:path'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { createPi } from '../src/agents/pi.ts'
+import { probeNativeHost } from './native-host-probe.mjs'
+
+export async function fixture(dir, code) {
+  const home = join(dir, 'pi-home')
+  const path = join(home, '.pi', 'agent')
+  mkdirSync(path, { recursive: true })
+  const model = 'local-probe/text-one'
+  const seen = []
+  const reply = (text) => {
+    const bridge = /"bridge":"([0-9a-f]{32})"/.exec(text)?.[1]
+    if (!bridge) return 'missing'
+    if (text.includes(code)) return code
+    return JSON.stringify({ bridge, tool: 'read_file', args: { path: 'marker.txt' } })
+  }
+  const http = createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const packet = JSON.parse(body)
+    seen.push({ model: packet.model, effort: packet.reasoning_effort, tools: packet.tools })
+    const last = packet.messages.at(-1).content
+    const content = reply(Array.isArray(last) ? last.map((v) => v.text ?? '').join('') : last)
+    console.log(
+      '本地模型收到请求',
+      packet.model,
+      packet.reasoning_effort,
+      typeof last,
+      content === 'missing' ? '格式异常' : content === code ? '返回标记' : '读取文件'
+    )
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (const delta of [{ role: 'assistant', content }, {}])
+      res.write(
+        'data: ' +
+          JSON.stringify({
+            id: 'demo',
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: packet.model,
+            choices: [{ index: 0, delta, finish_reason: delta.content ? null : 'stop' }]
+          }) +
+          '\n\n'
+      )
+    res.end('data: [DONE]\n\n')
+  })
+  http.listen(0, '127.0.0.1')
+  await once(http, 'listening')
+  writeFileSync(
+    join(path, 'models.json'),
+    JSON.stringify({
+      providers: {
+        'local-probe': {
+          baseUrl: 'http://127.0.0.1:' + http.address().port + '/v1',
+          api: 'openai-completions',
+          apiKey: 'fixture',
+          models: [
+            { id: 'text-one', name: 'One', reasoning: true },
+            { id: 'text-two', name: 'Two' }
+          ]
+        }
+      }
+    })
+  )
+  writeFileSync(
+    join(path, 'settings.json'),
+    JSON.stringify({ defaultProvider: 'local-probe', defaultModel: 'text-two' })
+  )
+  const pi = createPi({
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: home,
+    LOCALAPPDATA: home,
+    TMP: home,
+    TEMP: home,
+    TMPDIR: home,
+    SystemRoot: process.env.SystemRoot,
+    windir: process.env.windir,
+    PATH: ''
+  })
+  const cursor = {
+    id: 'cursor',
+    name: 'Cursor',
+    models: async () => ({ model: 'other', data: [{ model: 'other' }, { model: 'cursor-local' }] }),
+    run: async ({ prompt, model }) => {
+      assert.equal(model, 'cursor-local')
+      return reply(prompt)
+    }
+  }
+  return {
+    adapters: { pi, cursor },
+    close() {
+      http.closeAllConnections()
+      http.close()
+    },
+    async verify({ center, work, act, until, id, workspace }) {
+      const shared = {
+        workspaceId: workspace.id,
+        workspacePath: workspace.path,
+        host: '中心',
+        fullAccess: false,
+        model: ''
+      }
+      const grant = async (agent, selected) => {
+        const s = await act(center, { type: 'hostModels', agent })
+        assert.equal(s.host.catalog.models.length, 2)
+        assert.ok((await center.act({ type: 'setAccess', id, agent, models: ['bogus'] })).error)
+        await act(center, { type: 'setAccess', id, agent, models: [selected] })
+        await until((s) => s.client.agents?.includes(agent))
+      }
+      await grant('cursor', 'cursor-local')
+      const menu = await act(work, { type: 'workModels', agent: 'cursor' })
+      assert.deepEqual(menu.client.catalog, { agent: 'cursor', models: ['cursor-local'] })
+      await act(work, { ...shared, type: 'startChat', agent: 'cursor' })
+      await until((s) => s.chat.status === 'ready')
+      assert.equal(work.snapshot().chat.model, 'cursor-local')
+      await act(work, { type: 'send', text: '读取 marker.txt' })
+      await until((s) => s.chat.status === 'ready')
+      assert.equal(work.snapshot().chat.messages.at(-1).text, code)
+      await act(work, { type: 'stopChat' })
+      console.log('已验证侧栏、Cursor 模拟适配器、限选模型和工作机工具。')
+      await grant('pi', model)
+      const setup = await act(work, { type: 'prepareNative' })
+      const arm = { ...shared, type: 'armNative', agent: 'pi', remember: 'project' }
+      assert.ok((await work.act({ ...arm, model: 'local-probe/text-two' })).error)
+      await act(work, arm)
+      const result = await probeNativeHost({
+        cwd: workspace.path,
+        command: setup.native.command,
+        mode: 'ask',
+        nativeModel: model,
+        effort: 'high',
+        prompt: '读取 marker.txt，仅返回标记。',
+        expected: code,
+        beforeClose: async () => {
+          const s = work.snapshot()
+          assert.equal(s.native.agent, 'pi')
+          assert.equal(s.native.status, 'active')
+          assert.equal(s.native.effort, 'high')
+          assert.equal(s.chat.model, model)
+          assert.equal(seen.length, 2)
+          assert.ok(seen.every((r) => r.model === 'text-one' && r.effort === 'high' && !r.tools?.length))
+        }
+      })
+      console.log('真实原生 Chat + 真实 Pi 1.8 + 回环模拟模型 + 工作机工具已通过', result.version)
+      await act(center, { type: 'setAccess', id, agent: 'pi', models: [] })
+      await until(
+        (s) =>
+          s.client.status === 'online' && s.client.agents?.length === 1 && s.error.includes('未授权')
+      )
+      assert.equal(work.snapshot().native.status, 'idle')
+      console.log('收紧权限后已重连，原项目自动授权没有绕过新的限制。')
+    }
+  }
+}

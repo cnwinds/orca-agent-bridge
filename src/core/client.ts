@@ -7,7 +7,8 @@ import { isWorkTool } from '../antigravity/mcp.ts'
 import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
 import type { Link } from './transport.ts'
-import type { State, Message } from '../protocol.ts'
+import { provider, denied, extraAgent } from './access.ts'
+import type { State, Message, ExtraAgent } from '../protocol.ts'
 import type { CodexEvent } from './api.ts'
 import type { NativeEvent } from '../native/types.ts'
 import { initialState } from '../protocol.ts'
@@ -47,6 +48,7 @@ export class Conversation {
     native?: Conversation['native'],
     updates?: UpdateClient
   ) {
+    delete state.client.agents
     this.updates = updates
     this.native = native
     this.link = link
@@ -55,7 +57,7 @@ export class Conversation {
     this.signal = signal
     link.onMessage((packet) => this.receive(packet))
   }
-  async nativeModels(agy = false): Promise<ModelCatalog | undefined> {
+  async nativeModels(agy = false, agent?: ExtraAgent): Promise<ModelCatalog | undefined> {
     // 重连后自动接入可能先于中心的能力公告。旧中心不发公告，短暂等待后仍可使用基础对话。
     if (!this.controls && !this.stopped) {
       if (this.featuresReady) throw Error('正在等中心返回模型支持信息。')
@@ -69,6 +71,10 @@ export class Conversation {
         this.featuresReady = finish
       })
     }
+    const offered = this.state.client.agents
+    if (agent !== undefined && (!extraAgent(agent) || agy || !offered))
+      throw Error('请升级中心到 0.8.0 并为该设备授权。')
+    if (offered && !offered.includes(agent ?? (agy ? 'antigravity' : 'codex'))) throw Error(denied)
     if (agy && !this.hasAgy) throw Error('请先把中心升级到支持 Antigravity 的版本。')
     if (!this.controls) return
     if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
@@ -78,6 +84,16 @@ export class Conversation {
         if (this.probe?.id !== id) return
         this.probe = undefined
         clearTimeout(timer)
+        if (packet?.agent !== agent || (packet?.error && !agy)) {
+          reject(
+            Error(
+              typeof packet?.error === 'string'
+                ? packet.error.slice(0, 260)
+                : '获取中心模型失败，请核对智能体和设备授权。'
+            )
+          )
+          return
+        }
         if (agy && (packet?.agy !== true || packet.version !== verifiedAgy || packet.error)) {
           reject(
             Error(
@@ -98,10 +114,15 @@ export class Conversation {
           reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
         }
       }
-      const timer = setTimeout(() => finish(), agy ? 22000 : 10500)
+      const timer = setTimeout(() => finish(), agent ? 35000 : agy ? 22000 : 10500)
       this.probe = { id, finish }
       try {
-        this.link.send({ kind: 'nativeModels', sid: id, ...(agy ? { agy: true } : {}) })
+        this.link.send({
+          kind: 'nativeModels',
+          sid: id,
+          ...(agent ? { agent } : {}),
+          ...(agy ? { agy: true } : {})
+        })
       } catch {
         finish()
       }
@@ -116,6 +137,11 @@ export class Conversation {
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
       this.controls = true
       this.hasAgy = packet.agy === true
+      if (Array.isArray(packet.agents)) {
+        delete this.state.client.catalog
+        this.state.client.agents = [...new Set(packet.agents.filter(provider))]
+        this.signal()
+      }
       this.featuresReady?.()
       this.updates?.offer(packet.release)
       return
@@ -330,12 +356,29 @@ export class Conversation {
     while (a.length > 32 || (a.length > 1 && Buffer.byteLength(JSON.stringify(a)) > 130000)) a.shift()
     this.signal()
   }
-  start(workspace: string, model: string, fullAccess = false, nativeControls = false, agy = false) {
+  start(
+    workspace: string,
+    model: string,
+    fullAccess = false,
+    nativeControls = false,
+    agy = false,
+    agent?: ExtraAgent
+  ) {
     if (this.sid || this.stopped) throw Error('请先结束现有会话。')
     if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
+    const offered = this.state.client.agents
+    if (agent !== undefined && (!extraAgent(agent) || !offered || agy)) throw Error(denied)
+    if (offered && !offered.includes(agent ?? (agy ? 'antigravity' : 'codex'))) throw Error(denied)
     this.usingControls = nativeControls && this.controls
     const sid = (this.sid = randomUUID())
-    this.state.chat = { ...initialState().chat, status: 'starting', path: workspace, model, fullAccess }
+    this.state.chat = {
+      ...initialState().chat,
+      status: 'starting',
+      path: workspace,
+      model,
+      fullAccess,
+      ...(agent ? { agent } : {})
+    }
     try {
       const active = () =>
         this.sid === sid &&
@@ -343,8 +386,8 @@ export class Conversation {
         this.state.workspace?.path === workspace &&
         this.state.chat.status === 'busy' &&
         this.state.chat.fullAccess === fullAccess
-      if (agy) {
-        if (!this.hasAgy || !this.usingControls) throw Error()
+      if (agy || agent) {
+        if ((agy && !this.hasAgy) || !this.usingControls) throw Error()
         this.work = new WorkTools({
           binary: this.binary,
           workspace,
@@ -352,7 +395,12 @@ export class Conversation {
           active,
           request: (a, answer) => (active() ? this.ask(a, answer) : answer(false)),
           event: (e) => {
-            if (active()) this.native?.(e)
+            if (!active()) return
+            if (this.state.native.status === 'active') this.native?.(e)
+            else {
+              this.state.chat.messages.push({ role: 'tool', text: e.text.slice(0, 2600) })
+              this.changed()
+            }
           }
         })
       } else
@@ -382,6 +430,7 @@ export class Conversation {
       }, 50000)
       this.transmit({
         kind: 'start',
+        ...(agent ? { agent } : {}),
         workspace,
         model,
         fullAccess,
