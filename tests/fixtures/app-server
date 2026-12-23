@@ -1,0 +1,200 @@
+// 仅供 node --test 使用的模拟进程。没有启动 Codex 或连接网络。
+import { createInterface } from 'node:readline'
+import { strict as assert } from 'node:assert'
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + '\n')
+const reply = (id, result) => send({ id, result })
+const request = (id, method, params) => send({ id, method, params })
+const threadId = 'thread-main',
+  environmentId = 'office',
+  cwd = 'D:\\company\\repo'
+const credential = 'token-must-not-go-to-ui'
+let turnId,
+  message,
+  count = 0
+function finish(status = 'completed', extra = {}) {
+  send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status, ...extra } } })
+}
+function item(method, payload) {
+  send({ method, params: { threadId, turnId, ...payload } })
+}
+function command(id, overrides = {}) {
+  request(id, 'item/commandExecution/requestApproval', {
+    kind: 'command',
+    threadId,
+    turnId,
+    itemId: 'read',
+    environmentId,
+    cwd,
+    command: 'Get-Content notes.txt',
+    ...overrides
+  })
+}
+const mode = process.env.SCENARIO
+assert.equal(process.env.CODEX_EXEC_SERVER_URL, 'none')
+for await (const data of createInterface({ input: process.stdin })) {
+  const { id, method, params, result, error } = JSON.parse(data)
+  switch (method) {
+    case 'initialize':
+      assert.equal(params.capabilities.experimentalApi, true)
+      reply(id, {})
+      break
+    case 'initialized':
+      break
+    case 'account/read':
+      assert.equal(params.refreshToken, false)
+      reply(id, { account: { type: mode === 'key' ? 'apiKey' : 'chatgpt' } })
+      break
+    case 'config/read':
+      reply(id, {
+        config: {
+          model_provider: mode === 'external' ? 'vendor' : mode === 'mock' ? 'mock' : 'openai',
+          model_providers: { mock: { base_url: 'http://127.0.0.1:13337/v1' } },
+          mcp_servers: { private: { secret: credential } }
+        }
+      })
+      break
+    case 'environment/add':
+      assert.equal(params.environmentId, environmentId)
+      assert.equal(params.authBearerToken, credential)
+      assert.equal(params.execServerUrl, 'ws://127.0.0.1:12345')
+      reply(id, {})
+      break
+    case 'thread/start':
+      assert.equal(params.ephemeral, true)
+      const [tool] = params.dynamicTools
+      assert.equal(params.dynamicTools.length, 1)
+      assert.equal(tool.name, 'propose_file_edit')
+      assert.deepEqual(tool.inputSchema.required, ['path', 'before', 'after'])
+      assert.equal(tool.inputSchema.additionalProperties, false)
+      assert.equal(params.sandbox, 'read-only')
+      assert.deepEqual(params.environments, [{ environmentId, cwd, runtimeWorkspaceRoots: [cwd] }])
+      assert.deepEqual(params.config.mcp_servers.private, { enabled: false })
+      reply(id, {
+        thread: { id: threadId },
+        model: 'test-codex',
+        modelProvider: params.modelProvider,
+        runtimeWorkspaceRoots: [mode === 'redirect' ? 'D:\\wrong' : cwd],
+        sandbox: { type: mode === 'unsafe' ? 'workspaceWrite' : 'readOnly', networkAccess: false },
+        approvalsReviewer: params.approvalsReviewer,
+        approvalPolicy: params.approvalPolicy
+      })
+      break
+    case 'turn/start': {
+      if (params.threadId !== threadId) process.exit(1)
+      message = params.input[0].text
+      turnId = 'turn-' + ++count
+      if (message === 'rpc-error') {
+        send({ id, error: { code: -32002, message: credential } })
+        break
+      }
+      reply(id, { turn: { id: turnId, status: 'inProgress' } })
+      item('turn/started', { turn: { id: turnId, status: 'inProgress' } })
+      if (message === 'exit') process.exit(0)
+      if (message === 'disconnect') {
+        send({ method: 'environment/disconnected', params: { environmentId } })
+        break
+      }
+      if (message === 'bad-frame') {
+        process.stdout.write('invalid\n')
+        break
+      }
+      if (message === 'failure') {
+        finish('failed', { error: { message: credential } })
+        break
+      }
+      if (message === 'wait') break
+      if (message.startsWith('edit')) {
+        const args = { path: 'src/main.ts', before: 'old', after: 'new' }
+        const call = { tool: 'propose_file_edit', threadId, turnId, arguments: args }
+        const invoke = (id, overrides = {}) => request(id, 'item/tool/call', { ...call, ...overrides })
+        if (message === 'edit-invalid') {
+          invoke(41, { threadId: 'other' })
+          invoke(42, { turnId: 'other' })
+          invoke(43, { tool: 'not_allowed' })
+          invoke(44, { environmentId: 'local' })
+          invoke(45, { arguments: { ...args, extra: 'test' } })
+          invoke(46, { arguments: { ...args, path: '../elsewhere' } })
+          invoke(47, { arguments: { ...args, path: 'ssh/id_rsa' } })
+          invoke(48, { arguments: { ...args, path: 'D:/project' } })
+          invoke(49, { arguments: { ...args, path: '.env' } })
+          invoke(50, { arguments: { ...args, after: 'a'.repeat(3001) } })
+          invoke(51, { arguments: { ...args, after: '' } })
+        } else {
+          if (message === 'edit-create') args.before = ''
+          invoke('edit-request')
+          invoke('concurrent-edit')
+        }
+        break
+      }
+      if (message === 'policy') {
+        command(15, { environmentId: 'local' })
+        command(16, { turnId: 'another-turn' })
+        command(17, { cwd: 'D:\\company\\repo-x' })
+        command(18, { additionalPermissions: { network: { enabled: true } } })
+        command(19, { networkApprovalContext: { host: 'private' } })
+        command(20, { kind: 'stdin' })
+        command(21, { availableDecisions: ['acceptForSession'] })
+        request(22, 'item/fileChange/requestApproval', { threadId, turnId, grantRoot: cwd })
+        request(23, 'mcpServer/elicitation/request', { threadId, turnId })
+        request(24, 'command/exec', { threadId, turnId })
+        break
+      }
+      if (message === 'approval') {
+        command('single')
+        break
+      }
+      if (message === 'double') {
+        command('single')
+        command(25)
+        break
+      }
+      if (message === 'stale') {
+        item('item/agentMessage/delta', { itemId: 'msg', delta: 'wrong turn', turnId: 'old' })
+        item('item/agentMessage/delta', { itemId: 'msg', delta: 'wrong thread', threadId: 'other' })
+      }
+      item('item/agentMessage/delta', { itemId: 'msg', delta: '状态' })
+      item('item/agentMessage/delta', { itemId: 'msg', delta: '正常' })
+      item('item/completed', { item: { type: 'agentMessage', id: 'msg', text: '状态正常 ' + count } })
+      finish()
+      break
+    }
+    case 'turn/interrupt':
+      assert.equal(params.threadId, threadId)
+      assert.equal(params.turnId, turnId)
+      reply(id, {})
+      finish('interrupted')
+      break
+    case undefined:
+      if (id === 'edit-request') {
+        assert.equal(result.contentItems[0].type, 'inputText')
+        if (message !== 'edit-cancel') {
+          item('item/completed', {
+            item: {
+              id: 'decision',
+              type: 'agentMessage',
+              text: result.success ? 'applied' : 'not applied'
+            }
+          })
+          finish()
+        } else assert.equal(result.success, false)
+      } else if (id === 'concurrent-edit' || (id >= 41 && id <= 51)) {
+        assert.equal(result.success, false)
+        if (id === 51) finish()
+      } else if (id === 'single') {
+        assert.ok(['accept', 'decline', 'cancel'].includes(result.decision))
+        if (result.decision !== 'cancel') {
+          item('item/completed', {
+            item: { id: 'decision', type: 'agentMessage', text: result.decision }
+          })
+          finish()
+        }
+      } else if ((id >= 15 && id <= 22) || id === 25) assert.equal(result.decision, 'decline')
+      else if (id === 23 || id === 24) {
+        assert.equal(error.code, -32601)
+        if (id === 24) finish()
+      } else process.exit(1)
+      break
+    default:
+      process.exit(1)
+  }
+}

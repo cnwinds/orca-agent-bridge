@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "device-bridge",
+  "name": "个人设备桥",
+  "version": "0.1.0",
+  "description": "在本人设备间配对，使用个人中心的 Codex 会话，在当前电脑审批并执行项目操作。",
+  "engines": {
+    "orca": ">=1.4.318"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "device-bridge",
+        "title": "个人设备桥",
+        "icon": "link",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bridge",
+        "text": "设备桥",
+        "icon": "link",
+        "tooltip": "个人设备桥 · 通过侧栏管理配对和会话"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "workspace:read"
+    }
+  ]
+}

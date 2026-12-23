@@ -1,0 +1,832 @@
+import {
+  atom,
+  Badge,
+  Box,
+  Button,
+  Callout,
+  Card,
+  Checkbox,
+  Code,
+  CodeView,
+  Collapsible,
+  EmptyState,
+  Heading,
+  IconButton,
+  Input,
+  Markdown,
+  plugin,
+  read,
+  RelativeTime,
+  Row,
+  Select,
+  Separator,
+  set,
+  Spinner,
+  Stack,
+  Tab,
+  Tabs,
+  Text,
+  Textarea,
+  type PanelContext
+} from 'orca'
+import type { Action, Message, State } from './protocol'
+
+const current = atom<State | null>(null)
+const waiting = atom(false)
+const failure = atom('')
+const page = atom('work')
+const deviceName = atom<string | null>(null)
+const address = atom('')
+const resumeHost = atom<boolean | null>(null)
+const port = atom<string | null>(null)
+const model = atom('')
+const consent = atom('')
+const confirm = atom('')
+
+// 配对、会话草稿和审批状态只存在当前面板内，均不存入插件或工作区偏好。
+const invitation = atom('')
+const revealed = atom('')
+const draft = atom('')
+const historyPage = atom<number | null>(null)
+const inputLimit = 12000
+
+function receive(state: State, force = false) {
+  const old = read(current)
+  if (!force && old && state.rev < old.rev) return
+  if (old?.host.running && !state.host.running) set(resumeHost, null)
+  if (!old && state.host.running && state.client.status !== 'online') set(page, 'host')
+  if (state.client.status !== 'idle' || state.client.saved) set(invitation, '')
+  if (state.host.invitation !== read(revealed) || state.host.pending.length) set(revealed, '')
+  if (state.chat.status === 'idle' || state.chat.path !== old?.chat.path) {
+    set(draft, '')
+    set(historyPage, null)
+  }
+  if (
+    state.chat.status !== 'idle' ||
+    state.client.status !== 'online' ||
+    old?.workspace?.id !== state.workspace?.id ||
+    old?.workspace?.path !== state.workspace?.path ||
+    old?.client.host !== state.client.host
+  )
+    set(consent, '')
+  if (
+    old &&
+    (state.client.status !== old.client.status ||
+      state.host.running !== old.host.running ||
+      state.chat.path !== old.chat.path)
+  )
+    set(confirm, '')
+  set(current, state)
+}
+
+function report(error: unknown) {
+  const detail = error instanceof Error ? error.message : String(error)
+  set(failure, detail.slice(0, 800) || '暂时无法连接插件。请刷新重试。')
+}
+
+export function setup(ctx: PanelContext) {
+  ctx.subscriptions.push(plugin.on('bridge.changed', receive))
+  void plugin
+    .request('bridge.state')
+    .then((state) => {
+      if (!ctx.signal.aborted) receive(state)
+    })
+    .catch((error: unknown) => {
+      if (!ctx.signal.aborted) report(error)
+    })
+}
+
+async function act(action: Action) {
+  if (read(waiting)) return
+  set(waiting, true)
+  set(failure, '')
+  set(confirm, '')
+  try {
+    const before = read(current)
+    const state = await plugin.request('bridge.act', action)
+    // Worker 重启后序号可能从零开始，手动刷新可接受没有更新事件打断的快照。
+    receive(state, action.type === 'refresh' && before === read(current))
+    if (!state.error) {
+      if (action.type === 'send') {
+        set(historyPage, null)
+        if (read(draft).trim() === action.text) set(draft, '')
+      }
+      if (action.type === 'invite' && state.host.invitation) set(revealed, state.host.invitation)
+    }
+  } catch (error) {
+    report(error)
+  } finally {
+    set(waiting, false)
+  }
+}
+
+function confirmAction(key: string, title: string, impact: string, action: Action) {
+  if (read(confirm) === key) {
+    return (
+      <Callout tone="warning" title={title + '？'}>
+        <Text size="sm">{impact}</Text>
+        <Row wrap>
+          <Button size="sm" tone="danger" disabled={read(waiting)} onPress={() => act(action)}>
+            {'确认' + title}
+          </Button>
+          <Button size="sm" variant="ghost" onPress={() => set(confirm, '')}>
+            取消
+          </Button>
+        </Row>
+      </Callout>
+    )
+  }
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      tone="danger"
+      disabled={read(waiting)}
+      onPress={() => set(confirm, key)}
+    >
+      {title}
+    </Button>
+  )
+}
+
+function localName(s: State) {
+  return read(deviceName) ?? s.name
+}
+
+function nameInput(s: State) {
+  return (
+    <Input
+      label="本机名称"
+      placeholder="便于在另一台电脑上辨认"
+      maxLength={40}
+      value={localName(s)}
+      disabled={read(waiting)}
+      onChange={(v) => set(deviceName, v)}
+    />
+  )
+}
+
+function pair(s: State) {
+  const text = read(invitation).trim()
+  const name = localName(s).trim()
+  return (
+    <Stack gap="md">
+      <Card title="连接个人中心">
+        <Stack gap="sm">
+          <Text size="sm" muted>
+            先在已登录 Codex 的电脑上打开「作为中心」，或从服务器终端生成邀请，再粘贴到这里。
+          </Text>
+          {nameInput(s)}
+          <Input
+            type="password"
+            maxLength={1024}
+            label="一次性邀请"
+            placeholder="粘贴中心生成的完整邀请"
+            value={read(invitation)}
+            onChange={(v) => set(invitation, v)}
+            disabled={read(waiting)}
+          />
+          <Button
+            icon="link"
+            tone="accent"
+            disabled={!text || !name || read(waiting)}
+            onPress={() => act({ type: 'pair', invitation: text, name })}
+          >
+            申请配对
+          </Button>
+        </Stack>
+      </Card>
+      <Text size="xs" muted>
+        本机需要安装兼容的 Codex CLI，无需再次登录。只与本人控制的设备配对。
+      </Text>
+    </Stack>
+  )
+}
+
+function connected(s: State) {
+  const online = s.client.status === 'online'
+  const pending = s.client.status === 'pending'
+  const connecting = s.client.status === 'connecting'
+  return (
+    <Box border radius="md" padding="sm" gap="sm">
+      <Row justify="between" wrap>
+        <Text weight="semibold">{s.client.host || '个人中心'}</Text>
+        <Badge tone={online ? 'success' : pending ? 'warning' : 'neutral'}>
+          {online ? '已连接' : pending ? '待确认' : connecting ? '连接中' : '已断开'}
+        </Badge>
+      </Row>
+      {pending && (
+        <Callout title="核对两台设备上的号码" tone="accent" icon="link">
+          <Heading>{s.client.code}</Heading>
+          <Text size="sm">请在中心核对本机名称和号码，完全一致后再批准。</Text>
+        </Callout>
+      )}
+      {connecting && <Spinner label="正在连接中心" />}
+      {online && s.chat.status !== 'idle' ? null : (
+        <Row wrap>
+          {online || pending || connecting ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={read(waiting)}
+              onPress={() => act({ type: 'disconnect' })}
+            >
+              {online ? '断开连接' : '取消连接'}
+            </Button>
+          ) : (
+            <Button
+              icon="link"
+              size="sm"
+              tone="accent"
+              disabled={read(waiting)}
+              onPress={() => act({ type: 'reconnect' })}
+            >
+              重新连接
+            </Button>
+          )}
+          {s.client.saved &&
+            !connecting &&
+            !pending &&
+            confirmAction('forget', '移除中心', '移除后需重新配对。', { type: 'forget' })}
+        </Row>
+      )}
+    </Box>
+  )
+}
+
+function newChat(s: State) {
+  const w = s.workspace
+  if (!w)
+    return (
+      <EmptyState
+        icon="folder"
+        title="还没有可用的本机工作区"
+        description="请在 Orca 打开本机项目，再刷新此面板。"
+      />
+    )
+  const agreed = read(consent) === w.id
+  const chosen = read(model).trim()
+  const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
+  return (
+    <Stack gap="sm">
+      <Heading level={3}>在本机工作</Heading>
+      <Box background="muted" radius="sm" padding="sm" gap="xs">
+        <Text weight="medium">{w.name}</Text>
+        <Text size="sm">
+          <Code>{w.path}</Code>
+        </Text>
+      </Box>
+      <Input
+        label="模型（可选）"
+        placeholder="使用中心的默认模型"
+        maxLength={96}
+        invalid={!valid}
+        value={read(model)}
+        onChange={(v) => set(model, v)}
+      />
+      {!valid && (
+        <Text tone="danger" size="xs">
+          请输入完整的模型 ID，或留空使用默认模型。
+        </Text>
+      )}
+      <Checkbox
+        label="允许此会话使用上方目录"
+        description="已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。"
+        checked={agreed}
+        onChange={(v) => set(consent, v ? w.id : '')}
+      />
+      <Button
+        tone="accent"
+        icon="add"
+        disabled={read(waiting) || !agreed || !valid}
+        onPress={() =>
+          act({ type: 'startChat', workspaceId: w.id, workspacePath: w.path, model: chosen })
+        }
+      >
+        新建会话
+      </Button>
+    </Stack>
+  )
+}
+
+// 单个文本节点不能超过 Orca 限制。按段切分长输出，避免截断审批内容。
+function parts(text: string): string[] {
+  const lines: string[] = []
+  while (text.length > 4000) {
+    const nl = text.lastIndexOf('\n', 3999)
+    const cut = nl > 2500 ? nl + 1 : /[\ud800-\udbff]/.test(text[3999]) ? 3999 : 4000
+    lines.push(text.slice(0, cut))
+    text = text.slice(cut)
+  }
+  lines.push(text)
+  return lines
+}
+
+function message(m: Message, index: number) {
+  if (m.role === 'tool')
+    return (
+      <Collapsible key={index} title="工具记录">
+        <CodeView code={m.text} wrap maxHeight="sm" />
+      </Collapsible>
+    )
+  if (m.role === 'info')
+    return (
+      <Text key={index} muted size="xs">
+        {m.text}
+      </Text>
+    )
+  const user = m.role === 'user'
+  return (
+    <Box
+      key={index}
+      radius="md"
+      padding={user ? 'sm' : 'xs'}
+      gap="xs"
+      background={user ? 'muted' : 'none'}
+    >
+      <Text weight="semibold" tone={user ? 'neutral' : 'accent'} size="xs">
+        {user ? '你' : 'Codex'}
+      </Text>
+      {user ? <Text size="sm">{m.text}</Text> : <Markdown content={m.text} />}
+    </Box>
+  )
+}
+
+// 翻页查看长会话。默认跟随最后一页，手动翻到旧消息后保持阅读位置。
+function transcript(messages: Message[]) {
+  if (!messages.length) return null
+  const pages: Message[][] = [[]]
+  let size = 0
+  for (const m of messages) {
+    for (const text of parts(m.text)) {
+      if (size + text.length > 8000 || pages[pages.length - 1].length >= 12) {
+        pages.push([])
+        size = 0
+      }
+      pages[pages.length - 1].push({ role: m.role, text })
+      size += text.length
+    }
+  }
+  const last = pages.length - 1
+  const n = Math.min(last, read(historyPage) ?? last)
+  return (
+    <Stack gap="xs">
+      {last > 0 && (
+        <Row justify="between" wrap>
+          <Button size="sm" variant="ghost" disabled={n === 0} onPress={() => set(historyPage, n - 1)}>
+            上一页
+          </Button>
+          <Text size="xs" muted>
+            {n + 1} / {last + 1}
+          </Text>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={n === last}
+            onPress={() => set(historyPage, n + 1 === last ? null : n + 1)}
+          >
+            下一页
+          </Button>
+          {n < last - 1 && (
+            <Button size="sm" variant="outline" onPress={() => set(historyPage, null)}>
+              回到最新
+            </Button>
+          )}
+        </Row>
+      )}
+      <Box key={n} gap="sm" maxHeight={380} scroll="y">
+        {pages[n].map(message)}
+      </Box>
+    </Stack>
+  )
+}
+
+function approval(s: State) {
+  const a = s.chat.approval
+  if (!a) return null
+  const safe =
+    a.command.trim() &&
+    a.cwd.trim() &&
+    !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(
+      a.command.replace(/\r\n/g, '\n') + a.cwd
+    )
+  return (
+    <Callout
+      tone="warning"
+      title={a.kind === 'edit' ? '允许修改本机文件？' : '允许在本机执行此命令？'}
+      icon={a.kind === 'edit' ? 'edit' : 'terminal'}
+    >
+      <Stack gap="sm">
+        <Text size="sm">
+          目录 <Code>{a.cwd}</Code>
+        </Text>
+        {parts(a.command).map((v, i) => (
+          <CodeView key={i} code={v} wrap maxHeight="none" />
+        ))}
+        {a.reason && <Text size="sm">{a.reason.slice(0, 2000)}</Text>}
+        {!safe ? (
+          <Text tone="danger" size="sm">
+            操作内容或路径为空或包含不可见控制字符，请拒绝此操作。
+          </Text>
+        ) : (
+          <Text size="xs" muted>
+            {a.kind === 'edit'
+              ? '请核对完整改动。'
+              : '命令可能读取项目外的文件，输出会发往中心。请核对完整命令。'}
+            超时将自动拒绝。
+          </Text>
+        )}
+        <Row wrap>
+          <Button
+            variant="outline"
+            disabled={read(waiting)}
+            onPress={() => act({ type: 'approve', id: a.id, accept: false })}
+          >
+            拒绝
+          </Button>
+          <Button
+            tone="accent"
+            disabled={
+              !safe || read(waiting) || s.workspace?.path !== s.chat.path || s.client.status !== 'online'
+            }
+            onPress={() => act({ type: 'approve', id: a.id, accept: true })}
+          >
+            仅允许这一次
+          </Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+function chat(s: State) {
+  const c = s.chat
+  const switched = s.workspace?.path !== c.path
+  const canSend = c.status === 'ready' && !c.approval && !switched && s.client.status === 'online'
+  const send = (v: string) => {
+    if (canSend && v.trim() && v.length <= inputLimit) return act({ type: 'send', text: v.trim() })
+  }
+  return (
+    <Stack gap="sm">
+      <Row wrap justify="between">
+        <Text size="sm" weight="semibold">
+          {c.model || '中心默认模型'}
+        </Text>
+        {confirmAction('close', '结束会话', '当前对话和未发送的草稿将从本面板移除。', {
+          type: 'stopChat'
+        })}
+      </Row>
+      <Text muted size="xs">
+        本机执行 · <Code>{c.path}</Code>
+      </Text>
+      {switched && (
+        <Callout tone="warning" title="当前工作区已切换">
+          <Text size="sm">请切回上方目录继续，或结束此会话后新建。</Text>
+        </Callout>
+      )}
+      {approval(s)}
+      {c.status === 'starting' ? <Spinner label="正在准备本机工具" /> : null}
+      {transcript(c.messages)}
+      {c.status === 'busy' && (
+        <Row justify="between">
+          {c.approval ? (
+            <Text size="sm" tone="warning">
+              等待本机确认
+            </Text>
+          ) : (
+            <Spinner label="Codex 正在处理" />
+          )}
+          <Button
+            size="sm"
+            icon="stop"
+            variant="outline"
+            disabled={read(waiting)}
+            onPress={() => act({ type: 'cancel' })}
+          >
+            停止
+          </Button>
+        </Row>
+      )}
+      <Textarea
+        label="发送消息"
+        labelHidden
+        rows={3}
+        maxLength={inputLimit}
+        placeholder="告诉 Codex 你要做什么…"
+        value={read(draft)}
+        disabled={c.status === 'starting' || switched}
+        onChange={(v) => set(draft, v)}
+        onSubmit={send}
+      />
+      <Row justify="between">
+        <Text muted size="xs">
+          {read(draft).length < 10000
+            ? 'Ctrl / ⌘ + Enter 发送'
+            : read(draft).length + ' / ' + inputLimit}
+        </Text>
+        <Button
+          tone="accent"
+          icon="upload"
+          disabled={read(waiting) || !canSend || !read(draft).trim()}
+          onPress={() => send(read(draft))}
+        >
+          发送
+        </Button>
+      </Row>
+    </Stack>
+  )
+}
+
+function work(s: State) {
+  const unpaired = !s.client.saved && (s.client.status === 'idle' || s.client.status === 'offline')
+  return (
+    <Stack gap="md">
+      {unpaired ? pair(s) : connected(s)}
+      {s.chat.status !== 'idle' ? chat(s) : s.client.status === 'online' && newChat(s)}
+    </Stack>
+  )
+}
+
+function startHost(s: State) {
+  const h = s.host
+  const ips = h.addresses
+  const selected =
+    [read(address), h.address].find((x) => ips.includes(x)) ||
+    ips.find((x) => x !== '127.0.0.1') ||
+    ips[0] ||
+    ''
+  const digits = read(port) ?? String(h.port)
+  const valid = /^\d{4,5}$/.test(digits) && Number(digits) >= 1024 && Number(digits) <= 65535
+  const name = localName(s).trim()
+  return (
+    <Card title="用这台电脑提供 Codex">
+      <Stack gap="sm">
+        <Text size="sm" muted>
+          请先在这台电脑上登录本人的 Codex CLI。使用期间保持电脑在线，避免进入睡眠。
+        </Text>
+        {nameInput(s)}
+        {ips.length === 0 ? (
+          <Callout tone="warning" title="没有可用的内网地址">
+            请连接局域网或 Tailscale 后刷新。
+          </Callout>
+        ) : (
+          <Select
+            label="监听地址"
+            value={selected}
+            disabled={read(waiting)}
+            options={ips.map((ip) => ({ value: ip, label: ip === '127.0.0.1' ? ip + ' · 仅本机' : ip }))}
+            onChange={(v) => set(address, v)}
+          />
+        )}
+        <Input
+          label="端口"
+          value={digits}
+          maxLength={5}
+          invalid={!valid}
+          disabled={read(waiting)}
+          onChange={(v) => set(port, v)}
+        />
+        {!valid && (
+          <Text size="xs" tone="danger">
+            请输入 1024 至 65535 的端口号。
+          </Text>
+        )}
+        <Text size="xs" muted>
+          {selected === '127.0.0.1'
+            ? '仅供本机测试。其他电脑需要可达的局域网或 Tailscale 地址。'
+            : '仅在受信的私网内使用。已授权设备的对话将消耗本人的订阅额度。'}
+        </Text>
+        <Checkbox
+          label="插件启动时恢复中心"
+          description="只使用本次选定的地址和端口。手动停止中心后取消自动启动。"
+          checked={read(resumeHost) ?? h.autoStart}
+          onChange={(v) => set(resumeHost, v)}
+          disabled={read(waiting)}
+        />
+        <Button
+          tone="accent"
+          icon="play"
+          disabled={!valid || !selected || !name || read(waiting)}
+          onPress={() =>
+            act({
+              type: 'startHost',
+              address: selected,
+              port: Number(digits),
+              name,
+              autoStart: read(resumeHost) ?? h.autoStart
+            })
+          }
+        >
+          启动中心
+        </Button>
+      </Stack>
+    </Card>
+  )
+}
+
+function invites(h: State['host']) {
+  if (h.pending.length) {
+    return (
+      <Stack gap="sm">
+        {h.pending.map((p) => (
+          <Callout key={p.id} title={p.name + ' 请求配对'} tone="warning" icon="link">
+            <Stack gap="sm">
+              <Heading>{p.code}</Heading>
+              <Text size="sm">请核对另一端显示的号码。仅允许本人使用的设备。</Text>
+              <Row wrap>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={read(waiting)}
+                  onPress={() => act({ type: 'decide', id: p.id, accept: false })}
+                >
+                  拒绝
+                </Button>
+                <Button
+                  size="sm"
+                  tone="accent"
+                  disabled={read(waiting) || !p.code}
+                  onPress={() => act({ type: 'decide', id: p.id, accept: true })}
+                >
+                  号码一致，允许配对
+                </Button>
+              </Row>
+            </Stack>
+          </Callout>
+        ))}
+      </Stack>
+    )
+  }
+  const show = h.invitation && read(revealed) === h.invitation
+  return (
+    <Card title="连接另一台电脑">
+      <Stack gap="sm">
+        {h.invitation ? (
+          <Text size="sm" muted>
+            邀请到期时间 <RelativeTime at={h.expires} />
+          </Text>
+        ) : (
+          <Text size="sm" muted>
+            在工作电脑的「本机工作」里粘贴一次性邀请，然后在这里核对号码。
+          </Text>
+        )}
+        {show && (
+          <Stack gap="xs">
+            <CodeView label="一次性邀请" code={h.invitation} wrap maxHeight="sm" />
+            <Text size="xs" tone="warning">
+              完整复制到本人的工作电脑，请勿公开或截图。
+            </Text>
+          </Stack>
+        )}
+        <Row wrap>
+          {h.invitation && (
+            <Button size="sm" variant="outline" onPress={() => set(revealed, show ? '' : h.invitation)}>
+              {show ? '隐藏邀请' : '显示邀请'}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            icon={h.invitation ? 'refresh' : 'link'}
+            tone="accent"
+            disabled={read(waiting)}
+            onPress={() => act({ type: 'invite' })}
+          >
+            {h.invitation ? '重新生成' : '生成邀请'}
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
+}
+
+function hostPanel(s: State) {
+  const h = s.host
+  return (
+    <Stack gap="md">
+      {h.running ? (
+        <Stack gap="sm">
+          <Row justify="between" wrap>
+            <Badge tone="success">中心已启动</Badge>
+            {confirmAction('stop', '停止中心', '连接中的设备将断开，正在运行的会话可能中止。', {
+              type: 'stopHost'
+            })}
+          </Row>
+          <Text size="sm">
+            <Code>{h.address + ':' + h.port}</Code>
+            {h.autoStart && (
+              <Text size="xs" muted>
+                插件启动时将在此地址恢复中心。
+              </Text>
+            )}
+          </Text>
+          {invites(h)}
+        </Stack>
+      ) : (
+        startHost(s)
+      )}
+      <Separator />
+      <Row justify="between">
+        <Heading level={3}>已授权设备</Heading>
+        <Text size="xs" muted>
+          {h.devices.filter((d) => d.online).length} / {h.devices.length} 在线
+        </Text>
+      </Row>
+      {h.devices.length === 0 && (
+        <Text muted size="sm">
+          配对成功的电脑会显示在这里。
+        </Text>
+      )}
+      {h.devices.map((d) => (
+        <Box key={d.id} padding="sm" gap="xs" border radius="sm">
+          <Row justify="between" wrap>
+            <Text weight="semibold" size="sm">
+              {d.name}
+            </Text>
+            <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>
+          </Row>
+          <Row justify="between" wrap>
+            <Text muted size="xs">
+              设备 {d.id.slice(0, 8)}
+            </Text>
+            {confirmAction(
+              'revoke/' + d.id,
+              '撤销授权',
+              '将断开「' + d.name + '」，再次使用需重新配对。',
+              { type: 'revoke', id: d.id }
+            )}
+          </Row>
+        </Box>
+      ))}
+    </Stack>
+  )
+}
+
+export default function Panel() {
+  const s = read(current)
+  const error = read(failure) || s?.error
+  const active = read(page)
+  return (
+    <Stack gap="sm">
+      <Row justify="between" wrap>
+        <Text size="sm" weight="semibold">
+          {s?.name || '个人设备桥'}
+        </Text>
+        <Row gap="xs">
+          {read(waiting) && <Spinner label="处理中" labelHidden />}
+          <IconButton
+            icon="refresh"
+            label="刷新状态"
+            size="sm"
+            variant="ghost"
+            disabled={read(waiting)}
+            onPress={() => act({ type: 'refresh' })}
+          />
+        </Row>
+      </Row>
+      {error && (
+        <Callout tone="danger" title="需要处理" icon="error">
+          <Text size="sm">{error.slice(0, 2000)}</Text>
+          {s && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={read(waiting)}
+              onPress={() => act({ type: 'clearError' })}
+            >
+              关闭提示
+            </Button>
+          )}
+        </Callout>
+      )}
+      {!s ? (
+        !error && <Spinner label="读取设备状态" />
+      ) : (
+        <Tabs
+          label="使用方式"
+          value={active}
+          onChange={(v) => {
+            set(page, v)
+            set(confirm, '')
+            set(revealed, '')
+          }}
+        >
+          <Tab value="work" label={s.chat.approval ? '本机工作 · 待批' : '本机工作'} icon="terminal">
+            {active === 'work' && work(s)}
+          </Tab>
+          <Tab
+            value="host"
+            label={s.host.pending.length ? '作为中心 · ' + s.host.pending.length : '作为中心'}
+            icon="cloud"
+          >
+            {active === 'host' && hostPanel(s)}
+          </Tab>
+        </Tabs>
+      )}
+      {s?.version && (
+        <Text size="xs" muted>
+          {s.version.startsWith('codex-cli') ? s.version : 'Codex CLI · ' + s.version}
+        </Text>
+      )}
+    </Stack>
+  )
+}

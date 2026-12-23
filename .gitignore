@@ -1,0 +1,11 @@
+node_modules/
+.orca/
+dist/
+tmp/
+tmp-selftest-*/
+*.log
+*.zip
+*.pem
+.env
+.env.*
+*.key

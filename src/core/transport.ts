@@ -1,0 +1,609 @@
+import { randomBytes, randomInt, timingSafeEqual, X509Certificate } from 'node:crypto'
+import { isIPv4, type Socket } from 'node:net'
+import * as tls from 'node:tls'
+import { generate } from 'selfsigned'
+import type { Device, Pending } from '../protocol.ts'
+
+export type SecretStore = {
+  get(key: string): Promise<string | null>
+  set(key: string, value: string): Promise<void>
+  delete(key: string): Promise<void>
+}
+export type Link = {
+  id: string
+  name: string
+  send(data: unknown): void
+  close(): void
+  onMessage(callback: (data: unknown) => void): void
+  onClose(callback: () => void): void
+}
+
+type Identity = { key: string; cert: string }
+type Endpoint = { address: string; port: number; pin: string }
+type Invite = Endpoint & { token: string; expires: number }
+type RecordOfDevice = Pick<Device, 'name' | 'id'>
+type Packet = Record<string, unknown>
+const PROTOCOL = 'device-bridge/1'
+const PREFIX = 'DB1.'
+const MAX_FRAME = 8 * 1024 * 1024
+const PENDING_MS = 120_000
+const HELLO_MS = 12_000
+const KEY_DEVICE = 'bridge-host-key'
+const KEY_ALLOW = 'bridge-allowed'
+const KEY_PAIR = 'pair'
+
+// 解析失败时不把 JSON 异常转交给面板，运行时的错误文本可能带有凭据原文片段。
+function parseSaved<T>(raw: string): T {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    throw new Error('设备存储数据损坏，请检查配对信息')
+  }
+}
+
+export function isPrivateAddress(address: string): boolean {
+  if (!isIPv4(address)) return false
+  const [a, b] = address.split('.').map(Number)
+  return (
+    address === '127.0.0.1' ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127)
+  )
+}
+
+function allowedPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1024 && port <= 65535
+}
+
+function deviceName(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !value.trim() ||
+    value.length > 64 ||
+    /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value)
+  ) {
+    throw new Error('设备名称需为 1 至 64 个可见字符')
+  }
+  return value.trim()
+}
+
+function checkEndpoint(item: Endpoint) {
+  if (
+    !item ||
+    !isPrivateAddress(item.address) ||
+    !allowedPort(item.port) ||
+    typeof item.pin !== 'string' ||
+    !/^[a-f0-9]{64}$/.test(item.pin)
+  ) {
+    throw new Error('中心地址或设备身份无效')
+  }
+}
+
+function parseInvitation(text: string): Invite {
+  const raw = text.trim()
+  if (raw.length > 1024 || !raw.startsWith(PREFIX) || !/^[\w-]+$/.test(raw.slice(PREFIX.length))) {
+    throw new Error('请粘贴完整的设备邀请')
+  }
+  let info: Invite
+  try {
+    info = JSON.parse(Buffer.from(raw.slice(PREFIX.length), 'base64url').toString('utf8'))
+  } catch {
+    throw new Error('邀请格式不正确')
+  }
+  checkEndpoint(info)
+  if (typeof info.token !== 'string' || !/^[\w-]{43}$/.test(info.token))
+    throw new Error('邀请缺少有效凭据')
+  if (!Number.isSafeInteger(info.expires) || Date.now() >= info.expires)
+    throw new Error('邀请已过期，请在中心重新生成')
+  return info
+}
+
+async function newIdentity(): Promise<Identity> {
+  const result = await generate([{ name: 'commonName', value: 'Device Bridge' }], {
+    keyType: 'ec',
+    curve: 'P-256',
+    algorithm: 'sha256',
+    notBeforeDate: new Date(Date.now() - 300_000),
+    notAfterDate: new Date(Date.now() + 5 * 365 * 86_400_000),
+    extensions: [
+      { name: 'basicConstraints', cA: false, critical: true },
+      { name: 'keyUsage', digitalSignature: true, critical: true },
+      { name: 'extKeyUsage', serverAuth: true, clientAuth: true }
+    ]
+  })
+  return { key: result.private, cert: result.cert }
+}
+
+// 双端自签名证书不使用系统 CA。TLS 证明私钥所有权，应用层在发送业务数据前核对证书、期限和配对记录。
+function fingerprint(x: X509Certificate | undefined) {
+  if (!x || Date.now() < Date.parse(x.validFrom) || Date.now() >= Date.parse(x.validTo)) {
+    throw new Error('设备证书缺失或超出有效期')
+  }
+  return x.fingerprint256.replaceAll(':', '').toLowerCase()
+}
+
+function peer(socket: tls.TLSSocket): string {
+  if (socket.alpnProtocol !== PROTOCOL || socket.isSessionReused()) throw new Error('设备连接协议不匹配')
+  return fingerprint(socket.getPeerX509Certificate())
+}
+
+// 每条消息为 4 字节大端长度与一个 JSON 对象。认证前限制至 4 KiB，避免把未核对的连接当作数据通道。
+class Channel implements Link {
+  readonly socket: tls.TLSSocket
+  id = ''
+  name = ''
+  private closed = false
+  private active = false
+  private header = Buffer.alloc(4)
+  private body: Buffer | null = null
+  private index = 0
+  private early: unknown[] = []
+  private receiver?: (data: unknown) => void
+  private listeners: Array<() => void> = []
+  private heartbeat?: ReturnType<typeof setInterval>
+  private deadline?: ReturnType<typeof setTimeout>
+  handshake?: (packet: Packet) => void
+
+  constructor(socket: tls.TLSSocket) {
+    this.socket = socket
+    socket.setNoDelay(true)
+    socket.on('data', (chunk: Buffer) => {
+      try {
+        this.consume(chunk)
+      } catch {
+        this.close()
+      }
+    })
+    socket.on('error', () => this.close())
+    socket.once('close', () => this.close())
+    this.limit(HELLO_MS)
+  }
+
+  get ended() {
+    return this.closed || this.socket.destroyed
+  }
+
+  limit(ms: number) {
+    clearTimeout(this.deadline)
+    this.deadline = setTimeout(() => this.close(), ms)
+    this.deadline.unref()
+  }
+
+  open(id: string, name: string) {
+    this.id = id
+    this.name = name
+    this.active = true
+    this.handshake = undefined
+    this.limit(55_000)
+    this.heartbeat = setInterval(() => {
+      try {
+        this.write({ kind: 'pulse' })
+      } catch {
+        this.close()
+      }
+    }, 18_000)
+    this.heartbeat.unref()
+  }
+
+  write(packet: Packet) {
+    if (this.ended) throw new Error('设备连接已断开')
+    const body = Buffer.from(JSON.stringify(packet))
+    if (body.length > (this.active ? MAX_FRAME : 4096) || this.socket.writableLength > MAX_FRAME * 2) {
+      this.close()
+      throw new Error('单条数据过长或设备连接拥堵')
+    }
+    const head = Buffer.alloc(4)
+    head.writeUInt32BE(body.length)
+    this.socket.write(Buffer.concat([head, body]))
+  }
+
+  private consume(data: Buffer) {
+    let pos = 0
+    while (pos < data.length && !this.ended) {
+      const target = this.body ?? this.header
+      const copied = data.copy(target, this.index, pos, pos + target.length - this.index)
+      this.index += copied
+      pos += copied
+      if (this.index < target.length) return
+      this.index = 0
+      if (!this.body) {
+        const size = this.header.readUInt32BE()
+        if (size < 2 || size > (this.active ? MAX_FRAME : 4096)) return this.close()
+        this.body = Buffer.allocUnsafe(size)
+        continue
+      }
+      const packet: Packet = JSON.parse(this.body.toString('utf8'))
+      this.body = null
+      if (!packet || typeof packet !== 'object' || Array.isArray(packet)) return this.close()
+      if (!this.active) {
+        if (!this.handshake) return this.close()
+        this.handshake(packet)
+        continue
+      }
+      this.deadline?.refresh()
+      if (packet.kind === 'pulse') continue
+      if (packet.kind !== 'data') return this.close()
+      if (this.receiver) this.receiver(packet.data)
+      else if (this.early.length < 4) this.early.push(packet.data)
+      else return this.close()
+    }
+  }
+
+  send(data: unknown) {
+    if (!this.active) throw new Error('设备尚未通过验证')
+    this.write({ kind: 'data', data })
+  }
+
+  onMessage(callback: (data: unknown) => void) {
+    this.receiver = callback
+    for (const data of this.early.splice(0)) {
+      if (this.ended) break
+      callback(data)
+    }
+  }
+
+  onClose(callback: () => void) {
+    if (this.closed) callback()
+    else this.listeners.push(callback)
+  }
+
+  close() {
+    if (this.closed) return
+    this.closed = true
+    clearInterval(this.heartbeat)
+    clearTimeout(this.deadline)
+    this.socket.destroy()
+    this.early = []
+    for (const cb of this.listeners.splice(0)) {
+      try {
+        cb()
+      } catch {
+        /* 不能让单个会话清理失败阻止其他监听器。 */
+      }
+    }
+  }
+}
+
+type Approval = { pending: Pending; channel: Channel }
+
+export class Hub {
+  private readonly store: SecretStore
+  private readonly changed: () => void
+  private readonly connected: (link: Link) => void
+  private server?: tls.Server
+  private endpoint?: Endpoint
+  private name = ''
+  private sockets = new Set<Socket>()
+  private waiting = new Map<string, Approval>()
+  private approved = new Map<string, RecordOfDevice>()
+  private online = new Map<string, Channel>()
+  private revoked = new Set<string>()
+  private request?: Invite
+  private timer?: ReturnType<typeof setTimeout>
+  private writes: Promise<void> = Promise.resolve()
+  private revision = 0
+  private starting = false
+
+  constructor(store: SecretStore, changed: () => void, connected: (link: Link) => void) {
+    this.store = store
+    this.changed = changed
+    this.connected = connected
+  }
+
+  async start(address: string, port: number, name: string) {
+    if (this.server || this.starting) throw new Error('中心已启动')
+    if (!isPrivateAddress(address) || (port !== 0 && !allowedPort(port))) {
+      throw new Error('仅支持私网 IPv4 或 127.0.0.1，端口范围为 1024–65535')
+    }
+    this.name = deviceName(name)
+    this.starting = true
+    const current = ++this.revision
+    try {
+      await this.writes
+      const stored = await this.store.get(KEY_DEVICE)
+      const identity = stored ? parseSaved<Identity>(stored) : await newIdentity()
+      const pin = fingerprint(new X509Certificate(identity.cert))
+      const devices = parseSaved<RecordOfDevice[]>((await this.store.get(KEY_ALLOW)) ?? '[]')
+      if (
+        !Array.isArray(devices) ||
+        (!stored && devices.length) ||
+        devices.some((row) => !row || !/^[a-f0-9]{64}$/.test(row.id))
+      ) {
+        throw new Error('中心身份与已授权设备存储不一致')
+      }
+      if (!stored) await this.store.set(KEY_DEVICE, JSON.stringify(identity))
+      this.approved = new Map(devices.map(({ id, name }) => [id, { id, name: deviceName(name) }]))
+      this.revoked.clear()
+      if (this.revision !== current) throw new Error('已取消启动')
+      const server = tls.createServer(
+        {
+          cert: identity.cert,
+          key: identity.key,
+          minVersion: 'TLSv1.3',
+          requestCert: true,
+          rejectUnauthorized: false,
+          ALPNProtocols: [PROTOCOL],
+          handshakeTimeout: HELLO_MS
+        },
+        (socket) => {
+          try {
+            if (this.server !== server || !this.endpoint) return socket.destroy()
+            const id = peer(socket)
+            const channel = new Channel(socket)
+            channel.handshake = (packet) => this.hello(id, channel, packet)
+          } catch {
+            socket.destroy()
+          }
+        }
+      )
+      server.maxConnections = 32
+      server.on('connection', (socket) => {
+        if (!socket.remoteAddress || !isPrivateAddress(socket.remoteAddress)) return socket.destroy()
+        this.sockets.add(socket)
+        socket.once('close', () => this.sockets.delete(socket))
+      })
+      this.server = server
+      await new Promise<void>((resolve, reject) => {
+        server.on('error', () => {
+          if (this.server !== server) return
+          if (!this.endpoint) {
+            this.server = undefined
+            reject(new Error('中心无法监听该地址，请检查本机私网地址及端口占用'))
+          } else {
+            void this.stop()
+          }
+        })
+        server.once('close', () => reject(new Error('中心已关闭')))
+        server.listen({ host: address, port, exclusive: true }, resolve)
+      })
+      const bound = server.address()
+      if (this.server !== server || !bound || typeof bound === 'string') throw new Error('中心启动失败')
+      this.endpoint = { address, port: bound.port, pin }
+    } finally {
+      this.starting = false
+    }
+  }
+
+  async stop() {
+    this.revision++
+    const server = this.server
+    this.server = undefined
+    this.endpoint = undefined
+    this.request = undefined
+    clearTimeout(this.timer)
+    for (const { channel } of this.waiting.values()) channel.close()
+    for (const link of this.online.values()) link.close()
+    for (const socket of this.sockets) socket.destroy()
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
+    await this.writes
+    this.changed()
+  }
+
+  currentInvite(): { invitation: string; expires: number } | null {
+    if (!this.request || this.request.expires <= Date.now()) return null
+    return {
+      invitation: PREFIX + Buffer.from(JSON.stringify(this.request)).toString('base64url'),
+      expires: this.request.expires
+    }
+  }
+
+  invite() {
+    if (!this.endpoint) throw new Error('请先启动中心')
+    clearTimeout(this.timer)
+    this.request = {
+      ...this.endpoint,
+      token: randomBytes(32).toString('base64url'),
+      expires: Date.now() + 300_000
+    }
+    this.timer = setTimeout(() => {
+      this.request = undefined
+      this.changed()
+    }, 300_000)
+    this.timer.unref()
+    return this.currentInvite()!
+  }
+
+  pending() {
+    return Array.from(this.waiting.values(), ({ pending }) => ({ ...pending }))
+  }
+
+  devices(): Device[] {
+    return Array.from(this.approved.values(), ({ id, name }) => ({
+      id,
+      name,
+      online: this.online.has(id)
+    }))
+  }
+
+  private hello(id: string, channel: Channel, packet: Packet) {
+    channel.handshake = undefined
+    if (!this.endpoint || this.revoked.has(id) || this.waiting.has(id)) return channel.close()
+    const known = this.approved.get(id)
+    if (packet.kind === 'resume' && known) {
+      this.admit(known, channel)
+      return
+    }
+    if (
+      packet.kind !== 'pair' ||
+      known ||
+      typeof packet.token !== 'string' ||
+      !this.request ||
+      Date.now() >= this.request.expires ||
+      this.approved.size + this.waiting.size >= 16 ||
+      !/^[\w-]{43}$/.test(packet.token) ||
+      !timingSafeEqual(Buffer.from(packet.token), Buffer.from(this.request.token))
+    )
+      return channel.close()
+    const pending = {
+      id,
+      name: deviceName(packet.name),
+      code: String(randomInt(1_000_000)).padStart(6, '0')
+    }
+    this.request = undefined
+    clearTimeout(this.timer)
+    this.waiting.set(id, { pending, channel })
+    channel.onClose(() => {
+      if (this.waiting.get(id)?.channel === channel) {
+        this.waiting.delete(id)
+        this.changed()
+      }
+    })
+    channel.limit(PENDING_MS)
+    channel.write({ kind: 'check', code: pending.code, host: this.name })
+    this.changed()
+  }
+
+  private admit({ id, name }: RecordOfDevice, channel: Channel) {
+    if (channel.ended || !this.endpoint || this.revoked.has(id)) return channel.close()
+    this.online.get(id)?.close()
+    this.online.set(id, channel)
+    channel.onClose(() => {
+      if (this.online.get(id) === channel) {
+        this.online.delete(id)
+        this.changed()
+      }
+    })
+    try {
+      channel.write({ kind: 'accepted', host: this.name })
+      channel.open(id, name)
+      this.connected(channel)
+      this.changed()
+    } catch {
+      channel.close()
+    }
+  }
+
+  // 顺序提交设备清单，避免同时批准和撤销时由较晚完成的写入覆盖较新决定。
+  private update(task: () => Promise<void>): Promise<void> {
+    const result = this.writes.then(task)
+    this.writes = result.catch(() => {})
+    return result
+  }
+
+  async decide(id: string, accept: boolean) {
+    const entry = this.waiting.get(id)
+    if (!entry) throw new Error('申请已过期或已处理')
+    this.waiting.delete(id)
+    const { channel, pending } = entry
+    this.changed()
+    if (!accept) return channel.close()
+    const revision = this.revision
+    try {
+      await this.update(async () => {
+        if (channel.ended || this.revision !== revision) throw new Error('申请设备已离线')
+        const device = { id, name: pending.name }
+        await this.store.set(KEY_ALLOW, JSON.stringify([...this.approved.values(), device]))
+        this.approved.set(id, device)
+        if (this.revision === revision) this.admit(device, channel)
+      })
+    } catch (error) {
+      channel.close()
+      throw error
+    }
+  }
+
+  async revoke(id: string) {
+    if (!this.approved.has(id)) throw new Error('设备不存在')
+    this.revoked.add(id)
+    this.online.get(id)?.close()
+    await this.update(async () => {
+      const remaining = Array.from(this.approved.values()).filter((device) => device.id !== id)
+      await this.store.set(KEY_ALLOW, JSON.stringify(remaining))
+      this.approved.delete(id)
+      this.changed()
+    })
+  }
+}
+
+export async function connect(
+  store: SecretStore,
+  name: string,
+  invitation: string | null,
+  pending: (code: string, host: string) => void,
+  signal: AbortSignal
+): Promise<Link> {
+  signal.throwIfAborted()
+  const invite = invitation === null ? null : parseInvitation(invitation)
+  const stored = invite ? null : await store.get(KEY_PAIR)
+  if (!invite && !stored) throw new Error('未保存配对，请先使用中心邀请')
+  const saved = stored ? parseSaved<Endpoint & Identity>(stored) : null
+  const { address, port, pin } = invite ?? saved!
+  checkEndpoint({ address, port, pin })
+  const { key, cert } = saved ?? (await newIdentity())
+  const localName = deviceName(name)
+  signal.throwIfAborted()
+  return new Promise<Link>((resolve, reject) => {
+    const socket = tls.connect({
+      host: address,
+      port,
+      cert,
+      key,
+      ALPNProtocols: [PROTOCOL],
+      minVersion: 'TLSv1.3',
+      rejectUnauthorized: false
+    })
+    const channel = new Channel(socket)
+    let status = '无法连接中心，请检查设备地址和网络'
+    const abort = () => {
+      status = '已取消连接'
+      channel.close()
+    }
+    signal.addEventListener('abort', abort, { once: true })
+    channel.onClose(() => {
+      signal.removeEventListener('abort', abort)
+      reject(new Error(status))
+    })
+    socket.once('secureConnect', () => {
+      try {
+        status = '中心证书指纹不匹配，请重新核对设备'
+        if (peer(socket) !== pin) return channel.close()
+        let checked = false
+        channel.handshake = (packet) => {
+          const host = deviceName(packet.host)
+          if (
+            invite &&
+            !checked &&
+            packet.kind === 'check' &&
+            typeof packet.code === 'string' &&
+            /^\d{6}$/.test(packet.code)
+          ) {
+            checked = true
+            status = '中心拒绝、申请超时或连接中断'
+            channel.limit(PENDING_MS + HELLO_MS)
+            pending(packet.code, host)
+            return
+          }
+          if (packet.kind !== 'accepted' || (invite && !checked)) return channel.close()
+          channel.open(pin, host)
+          if (!invite) {
+            resolve(channel)
+            return
+          }
+          // 只有确认成功才替换旧配对。设备身份保存在本机，续连不需要原邀请。
+          const value = JSON.stringify({ address, port, pin, key, cert })
+          void store
+            .set(KEY_PAIR, value)
+            .then(async () => {
+              if (channel.ended) {
+                if (signal.aborted && (await store.get(KEY_PAIR)) === value) await store.delete(KEY_PAIR)
+                return
+              }
+              resolve(channel)
+            })
+            .catch(() => {
+              status = '无法保存本机配对，请检查系统密钥存储'
+              channel.close()
+            })
+        }
+        status = invite ? '邀请无效、已用或已过期' : '中心拒绝续连，请确认授权仍然有效'
+        channel.write(
+          invite ? { kind: 'pair', token: invite.token, name: localName } : { kind: 'resume' }
+        )
+      } catch {
+        channel.close()
+      }
+    })
+  })
+}

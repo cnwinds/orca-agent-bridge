@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { createServer as netServer, type Server } from 'node:net'
+import { zstdDecompressSync } from 'node:zlib'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Controller, type Services } from '../src/core/controller.ts'
+import { cleanEnv, probeCodex } from '../src/core/platform.ts'
+import type { State, Action } from '../src/protocol.ts'
+
+async function listen(server: Server) {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const addr = server.address()
+  if (!addr || typeof addr === 'string') throw Error('没有可用回环端口')
+  return addr.port
+}
+function services(focus: Services['focus']): Services {
+  const store = new Map<string, string>()
+  return {
+    focus,
+    getPrefs: async () => ({}),
+    save: async () => {},
+    notify: () => {},
+    secrets: {
+      get: async (k) => store.get(k) ?? null,
+      set: async (k, v) => {
+        store.set(k, v)
+      },
+      delete: async (k) => {
+        store.delete(k)
+      }
+    }
+  }
+}
+async function action(c: Controller, a: Action) {
+  const result = await c.act(a)
+  assert.equal(result.error, '', a.type + ' ' + result.error)
+  return result
+}
+
+test(
+  '真实 Codex 双进程 + 回环模拟模型：工作区读文件、拒绝与批准修改、切换目录、撤销',
+  { timeout: 100000 },
+  async (t) => {
+    const { binary, version } = await probeCodex()
+    t.diagnostic(version)
+    const temp = realpathSync.native(mkdtempSync(join(process.cwd(), 'tmp-selftest-')))
+    const wd = join(temp, 'local-project'),
+      home = join(temp, 'codex-home')
+    mkdirSync(home)
+    mkdirSync(wd)
+    const marker = randomUUID()
+    const projectRules = randomUUID(),
+      outsideRules = randomUUID()
+    writeFileSync(join(wd, 'AGENTS.md'), '项目自检标记 ' + projectRules)
+    writeFileSync(join(temp, 'AGENTS.md'), '其他目录标记 ' + outsideRules)
+    writeFileSync(join(wd, 'probe-local.txt'), marker)
+    const note = join(wd, 'note.txt')
+    writeFileSync(note, '一段原文。\n')
+    let i = 0,
+      op = 'read',
+      markerSeen = false,
+      projectSeen = false
+    let nextTool = true
+    let failed = ''
+    const api = createServer(async (req, res) => {
+      try {
+        if (req.url != '/v1/responses' || req.method !== 'POST') {
+          res.writeHead(404)
+          res.end()
+          return
+        }
+        assert.ok(req.headers.authorization === 'Bearer fake-for-selftest')
+        const chunks: Buffer[] = []
+        for await (const chunk of req) chunks.push(chunk)
+        const raw = Buffer.concat(chunks)
+        const body = (
+          req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw
+        ).toString('utf8')
+        const data = JSON.parse(body)
+        assert.equal(data.model, 'orca-probe')
+        i++
+        if (body.includes(marker)) markerSeen = true
+        if (body.includes(projectRules)) projectSeen = true
+        assert.ok(!body.includes(outsideRules), '读取了选定工作区外的说明')
+        const tools = data.tools.map((x: { name: string }) => x.name)
+        const text = '模拟回复' + i
+        const read = op === 'read'
+        const name = read
+          ? ['exec_command', 'shell_command', 'shell'].find((x) => tools.includes(x))
+          : 'propose_file_edit'
+        assert.ok(tools.includes(name), '缺少工具 ' + name)
+        const cmd =
+          process.platform === 'win32'
+            ? 'Get-Content -LiteralPath .\\probe-local.txt'
+            : 'cat ./probe-local.txt'
+        const args = read
+          ? name === 'exec_command'
+            ? { cmd }
+            : name === 'shell_command'
+              ? { command: cmd }
+              : {
+                  command:
+                    process.platform === 'win32'
+                      ? ['powershell.exe', '-NoProfile', '-Command', cmd]
+                      : ['sh', '-c', cmd]
+                }
+          : {
+              path: 'note.txt',
+              before: op === 'switch' ? '新值' : '原文',
+              after: op === 'switch' ? '错误写入' : '新值'
+            }
+        const item = nextTool
+          ? {
+              type: 'function_call',
+              id: 'fc_' + i,
+              call_id: 'call_' + i,
+              name,
+              arguments: JSON.stringify(args),
+              status: 'completed'
+            }
+          : {
+              type: 'message',
+              role: 'assistant',
+              id: 'msg_' + i,
+              status: 'completed',
+              content: [{ type: 'output_text', text, annotations: [] }]
+            }
+        nextTool = false
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+        let seq = 0
+        function send(type: string, props: object) {
+          res.write(
+            'event: ' +
+              type +
+              '\ndata: ' +
+              JSON.stringify({ type, sequence_number: seq++, ...props }) +
+              '\n\n'
+          )
+        }
+        const response = {
+          id: 'resp_mock' + i,
+          object: 'response',
+          created_at: Math.floor(Date.now() / 1000),
+          model: 'orca-probe',
+          status: 'in_progress',
+          output: []
+        }
+        send('response.created', { response })
+        send('response.output_item.added', {
+          output_index: 0,
+          item: {
+            ...item,
+            status: 'in_progress',
+            ...(item.type === 'message' ? { content: [] } : { arguments: '' })
+          }
+        })
+        if (item.type === 'message')
+          send('response.output_text.delta', {
+            item_id: item.id,
+            output_index: 0,
+            content_index: 0,
+            delta: text
+          })
+        send('response.output_item.done', { output_index: 0, item })
+        send('response.completed', {
+          response: {
+            ...response,
+            status: 'completed',
+            output: [item],
+            usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 }
+          }
+        })
+        res.end()
+      } catch (e) {
+        failed = String(e)
+        res.writeHead(500)
+        res.end()
+      }
+    })
+    const endpoint = 'http://127.0.0.1:' + (await listen(api)) + '/v1'
+    const probe = netServer()
+    const port = await listen(probe)
+    await new Promise<void>((r) => probe.close(() => r()))
+    writeFileSync(
+      join(home, 'config.toml'),
+      [
+        'model = "orca-probe"',
+        'model_provider = "test-here"',
+        '[model_providers.test-here]',
+        'name = "Local test only"',
+        'base_url = "' + endpoint + '"',
+        'env_key = "MOCK_ORCA_PROBE"',
+        'wire_api = "responses"',
+        'request_max_retries = 0',
+        'stream_max_retries = 0',
+        ''
+      ].join('\n')
+    )
+    const env = {
+      ...cleanEnv(process.env, true),
+      HOME: temp,
+      USERPROFILE: temp,
+      APPDATA: temp,
+      LOCALAPPDATA: temp,
+      CODEX_HOME: home,
+      MOCK_ORCA_PROBE: 'fake-for-selftest',
+      HTTP_PROXY: 'http://127.0.0.1:1',
+      HTTPS_PROXY: 'http://127.0.0.1:1',
+      NO_PROXY: '127.0.0.1,localhost'
+    }
+    const host = new Controller(
+      { binary, lab: { env, endpoint } },
+      services(async () => null)
+    )
+    let dir = wd
+    const work = new Controller(
+      { binary },
+      services(async () => ({ id: 'project', name: '本机目录', path: dir }))
+    )
+    const wait = async (what: string, check: (s: State) => boolean) => {
+      const end = Date.now() + 18000
+      for (;;) {
+        const s = work.snapshot()
+        if (failed) assert.fail(failed)
+        if (check(s)) return s
+        if (s.error || host.snapshot().error || Date.now() > end)
+          assert.fail(
+            [
+              what,
+              s.client.status,
+              s.chat.status,
+              s.error,
+              host.snapshot().error,
+              JSON.stringify(s.chat.messages).replaceAll(marker, '随机标记'),
+              '请求数 ' + i
+            ].join(' ')
+          )
+        await delay(40)
+      }
+    }
+    try {
+      await Promise.all([host.init(version), work.init(version)])
+      await action(host, {
+        type: 'startHost',
+        address: '127.0.0.1',
+        port,
+        name: '测试中心',
+        autoStart: false
+      })
+      const { invitation } = (await action(host, { type: 'invite' })).host
+      await action(work, { type: 'pair', invitation, name: '测试工作机' })
+      const code = (await wait('等待配对', (s) => s.client.status === 'pending')).client.code
+      const pending = host.snapshot().host.pending[0]
+      assert.equal(pending.code, code)
+      await action(host, { type: 'decide', id: pending.id, accept: true })
+      await wait('等待上线', (s) => s.client.status === 'online')
+      assert.ok(
+        (await work.act({ type: 'startChat', workspaceId: 'project', workspacePath: temp, model: '' }))
+          .error
+      )
+      await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })
+      await wait('等待就绪', (s) => s.chat.status === 'ready')
+      await action(work, { type: 'send', text: '先拒绝一次读取' })
+      const denied = (await wait('等待命令审批', (s) => !!s.chat.approval || s.chat.status === 'ready'))
+        .chat.approval
+      assert.ok(denied)
+      await action(work, { type: 'approve', id: denied.id, accept: false })
+      await wait('拒绝读取', (s) => s.chat.status === 'ready')
+      assert.equal(markerSeen, false)
+      assert.ok(projectSeen, '没有收到工作区的 AGENTS.md')
+      nextTool = true
+      await action(work, { type: 'send', text: '在本机读取验证文件' })
+      let approvals = 0
+      for (;;) {
+        const status = await wait('命令审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+        const approval = status.chat.approval
+        if (!approval) break
+        assert.equal(approval.cwd, wd)
+        assert.match(approval.command, /probe-local\.txt/)
+        assert.ok(++approvals <= 2)
+        await action(work, { type: 'approve', id: approval.id, accept: true })
+      }
+      assert.ok(approvals > 0)
+      assert.ok(markerSeen, JSON.stringify(work.snapshot().chat.messages))
+      assert.ok(
+        work.snapshot().chat.messages.some((m) => m.role === 'assistant' && m.text.includes('模拟回复'))
+      )
+      t.diagnostic('随机标记已从工作机回传，命令审批次数 ' + approvals)
+      for (op of ['reject', 'accept', 'switch']) {
+        nextTool = true
+        await action(work, { type: 'send', text: '修改文本 ' + op })
+        const s = await wait('等待文件审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+        const edit = s.chat.approval
+        assert.equal(edit?.kind, 'edit', JSON.stringify(s.chat.messages))
+        assert.ok(edit)
+        assert.match(edit.command, /note\.txt/)
+        if (op === 'switch') {
+          dir = temp
+          const stale = await work.act({ type: 'approve', id: edit.id, accept: true })
+          assert.ok(stale.error)
+          assert.equal(stale.chat.status, 'idle')
+        } else {
+          assert.equal(readFileSync(note, 'utf8'), '一段原文。\n')
+          await action(work, { type: 'approve', id: edit.id, accept: op === 'accept' })
+          await wait('等待编辑结果', (s) => s.chat.status === 'ready')
+        }
+        assert.equal(readFileSync(note, 'utf8'), op === 'reject' ? '一段原文。\n' : '一段新值。\n')
+      }
+      dir = wd
+      await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })
+      await wait('再次启动会话', (s) => s.chat.status === 'ready')
+      nextTool = true
+      await action(work, { type: 'send', text: '提出修改后撤销本机' })
+      const pendingEdit = (
+        await wait('等待撤销时的审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+      ).chat.approval
+      assert.equal(pendingEdit?.kind, 'edit')
+      assert.ok(pendingEdit)
+      await action(host, { type: 'revoke', id: host.snapshot().host.devices[0].id })
+      await wait('撤销设备', (s) => s.client.status === 'offline')
+      assert.equal(work.snapshot().chat.status, 'idle')
+      assert.ok((await work.act({ type: 'approve', id: pendingEdit.id, accept: true })).error)
+      assert.equal(readFileSync(note, 'utf8'), '一段新值。\n')
+      assert.equal(host.snapshot().host.devices.length, 0)
+      t.diagnostic('项目说明、拒绝命令、拒绝与批准编辑、切换工作区和中心撤销时使旧审批失效均已验证')
+    } finally {
+      await Promise.all([work.shutdown(), host.shutdown()])
+      api.closeAllConnections()
+      api.close()
+      await delay(1900)
+      rmSync(temp, { force: true, recursive: true, maxRetries: 5 })
+    }
+  }
+)

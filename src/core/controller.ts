@@ -1,0 +1,336 @@
+import { hostname } from 'node:os'
+import type { Action, State } from '../protocol.ts'
+import { initialState } from '../protocol.ts'
+import { addresses, usableRoot } from './platform.ts'
+import { connect, Hub, type Link, type SecretStore } from './transport.ts'
+import { serveConnection, type Runtime } from './center.ts'
+import { Conversation } from './client.ts'
+
+type LocalWorkspace = State['workspace']
+type Prefs = {
+  name: string
+  address: string
+  port: number
+  auto: boolean
+  host: string
+  autoStart: boolean
+}
+export type Services = {
+  secrets: SecretStore
+  getPrefs: () => Promise<Partial<Prefs>>
+  save: (prefs: Prefs) => Promise<void>
+  focus: () => Promise<LocalWorkspace>
+  notify: (state: State) => void
+}
+function friendly(e: unknown) {
+  return e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+    ? e.message.slice(0, 480)
+    : '操作失败，请检查工作区、系统钥匙串和连接状态。'
+}
+function label(s: string) {
+  if (!s.trim() || s.trim().length > 40 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(s))
+    throw Error('请输入 1 到 40 个可见字符作为名称。')
+  return s.trim()
+}
+export class Controller {
+  private s = initialState()
+  private svc: Services
+  private cfg: Runtime
+  private hub: Hub
+  private client?: Link
+  private attempt?: AbortController
+  private retry?: NodeJS.Timeout
+  private delay = 3000
+  private conversation?: Conversation
+  private closed = false
+  private auto = false
+  private seq = 0
+  private timer?: NodeJS.Timeout
+  private queue = Promise.resolve()
+  constructor(cfg: Runtime, svc: Services) {
+    this.svc = svc
+    this.cfg = cfg
+    this.hub = new Hub(
+      svc.secrets,
+      () => this.update(),
+      (link) => serveConnection(link, cfg)
+    )
+  }
+  async init(version: string) {
+    this.s.version = version
+    const old = await this.svc.getPrefs().catch(() => ({}) as Partial<Prefs>)
+    this.s.name = old.name || hostname().slice(0, 40) || '本机'
+    this.s.host.addresses = addresses()
+    this.s.host.address = this.s.host.addresses.includes(old.address || '')
+      ? old.address!
+      : this.s.host.addresses[0] || ''
+    this.s.host.port = old.port || 47681
+    this.s.client.host = old.host || ''
+    try {
+      this.s.client.saved = !!(await this.svc.secrets.get('pair'))
+    } catch (e) {
+      this.s.error = friendly(e)
+    }
+    await this.focus()
+    if (!this.cfg.binary || this.closed) return
+    if (old.autoStart === true) {
+      // 仅在用户选过的同一地址恢复服务，网卡变化时不切换到其他接口。
+      if (old.address && old.address === this.s.host.address && old.port) {
+        try {
+          await this.hub.start(old.address, old.port, this.s.name)
+          Object.assign(this.s.host, { running: true, autoStart: true })
+        } catch (e) {
+          this.s.error = friendly(e)
+        }
+      } else this.s.error = '原监听地址已不可用。请在「作为中心」确认私网地址后重新启动。'
+      this.update()
+    }
+    if (old.auto && this.s.client.saved && !this.closed) {
+      this.auto = true
+      this.dial(null)
+    }
+  }
+  private save() {
+    const { name, host, client } = this.s
+    return this.svc.save({
+      name,
+      address: host.address,
+      port: host.port,
+      auto: this.auto,
+      host: client.host,
+      autoStart: host.autoStart
+    })
+  }
+  private update() {
+    if (this.closed) return
+    const h = this.s.host
+    const iv = this.hub.currentInvite()
+    h.invitation = iv?.invitation || ''
+    h.expires = iv?.expires || 0
+    h.pending = this.hub.pending()
+    h.devices = this.hub.devices()
+    this.s.rev++
+    if (!this.timer)
+      this.timer = setTimeout(() => {
+        this.timer = undefined
+        if (!this.closed) this.svc.notify(this.snapshot())
+      }, 80)
+  }
+  snapshot(): State {
+    return structuredClone(this.s)
+  }
+  async focus(requireCurrent = false) {
+    const seq = ++this.seq
+    let w: LocalWorkspace = null
+    try {
+      const current = await this.svc.focus()
+      if (current) w = { ...current, path: usableRoot(current.path) }
+    } catch {
+      /* 无法确定执行目录时不允许启动或审批。 */
+    }
+    if (this.closed || this.seq !== seq) {
+      if (requireCurrent) throw Error('工作区正在变化，请核对目录后重试。')
+      return
+    }
+    this.s.workspace = w
+    if (
+      this.s.chat.path !== w?.path &&
+      (this.s.chat.status === 'busy' || this.s.chat.status === 'starting')
+    ) {
+      this.conversation?.stop('工作区变更，本次会话已停止。')
+    }
+    this.update()
+  }
+  private offline() {
+    this.s.client.status = this.s.client.saved ? 'offline' : 'idle'
+    this.s.client.code = ''
+    this.update()
+    if (this.auto && !this.closed && this.s.client.saved) {
+      clearTimeout(this.retry)
+      this.retry = setTimeout(() => this.dial(null), this.delay)
+      this.delay = Math.min(60000, this.delay * 2)
+    }
+  }
+  private dial(invitation: string | null) {
+    clearTimeout(this.retry)
+    if (this.attempt || this.client || this.closed) throw Error('请先断开当前连接。')
+    const a = (this.attempt = new AbortController())
+    this.s.client.status = 'connecting'
+    this.s.client.code = ''
+    this.update()
+    void connect(
+      this.svc.secrets,
+      this.s.name,
+      invitation,
+      (code, host) => {
+        if (this.attempt !== a || this.closed) return
+        Object.assign(this.s.client, { code, host, status: 'pending' })
+        this.update()
+      },
+      a.signal
+    )
+      .then((link) => {
+        if (this.closed || this.attempt !== a) {
+          link.close()
+          return
+        }
+        this.attempt = undefined
+        this.client = link
+        this.auto = true
+        this.delay = 3000
+        this.s.error = ''
+        Object.assign(this.s.client, { status: 'online', host: link.name, code: '', saved: true })
+        this.conversation = new Conversation(link, this.s, this.cfg.binary, () => this.update())
+        link.onClose(() => {
+          if (this.client !== link) return
+          this.client = undefined
+          this.conversation?.dispose()
+          this.conversation = undefined
+          this.s.error = '与中心的连接已断开。本机会话已结束。'
+          this.offline()
+        })
+        void this.save().catch((e) => {
+          this.s.error = friendly(e)
+          this.update()
+        })
+        this.update()
+      })
+      .catch((e) => {
+        if (this.closed || this.attempt !== a) return
+        this.attempt = undefined
+        this.s.error = friendly(e)
+        this.offline()
+      })
+  }
+  private disconnect() {
+    this.auto = false
+    clearTimeout(this.retry)
+    const a = this.attempt
+    this.attempt = undefined
+    a?.abort()
+    const link = this.client
+    this.client = undefined
+    link?.close()
+    this.conversation?.dispose()
+    this.conversation = undefined
+    this.offline()
+  }
+  private active() {
+    if (!this.conversation || !this.client) throw Error('请先连接中心。')
+    return this.conversation
+  }
+  async act(action: Action) {
+    const doOne = this.queue.then(async () => {
+      if (this.closed) throw Error('插件正在停止。')
+      this.s.error = ''
+      try {
+        await this.perform(action)
+      } catch (e) {
+        this.s.error = friendly(e)
+      }
+      this.update()
+    })
+    this.queue = doOne.catch(() => {})
+    await doOne
+    return this.snapshot()
+  }
+  private async perform(a: Action) {
+    const h = this.s.host
+    if (['startHost', 'pair', 'reconnect', 'startChat'].includes(a.type) && !this.cfg.binary)
+      throw Error('未发现兼容的 Codex CLI，请安装或升级后重启 Orca。')
+    switch (a.type) {
+      case 'startHost': {
+        if (
+          h.running ||
+          !addresses().includes(a.address) ||
+          !Number.isInteger(a.port) ||
+          a.port < 1024 ||
+          a.port > 65535
+        )
+          throw Error('请确认本机私网地址和端口。')
+        this.s.name = label(a.name)
+        await this.hub.start(a.address, a.port, this.s.name)
+        Object.assign(h, {
+          running: true,
+          address: a.address,
+          port: a.port,
+          autoStart: a.autoStart === true
+        })
+        await this.save()
+        break
+      }
+      case 'stopHost':
+        await this.hub.stop()
+        h.running = false
+        h.autoStart = false
+        await this.save()
+        break
+      case 'invite':
+        this.hub.invite()
+        break
+      case 'decide':
+        await this.hub.decide(a.id, a.accept === true)
+        break
+      case 'revoke':
+        await this.hub.revoke(a.id)
+        break
+      case 'refresh':
+        h.addresses = addresses()
+        await this.focus()
+        break
+      case 'clearError':
+        break
+      case 'pair':
+        if (this.s.client.saved) throw Error('如要改用另一台中心，请先忘记配对。')
+        this.s.name = label(a.name)
+        this.dial(a.invitation)
+        break
+      case 'reconnect':
+        this.dial(null)
+        break
+      case 'disconnect':
+        this.disconnect()
+        await this.save()
+        break
+      case 'forget':
+        this.disconnect()
+        await this.svc.secrets.delete('pair')
+        this.s.client = initialState().client
+        await this.save()
+        break
+      case 'startChat':
+        await this.focus(true)
+        if (
+          !this.s.workspace ||
+          this.s.workspace.id !== a.workspaceId ||
+          this.s.workspace.path !== a.workspacePath
+        )
+          throw Error('工作区或目录已变更，请重新确认当前本机目录。')
+        this.active().start(this.s.workspace.path, a.model)
+        break
+      case 'send':
+        await this.focus(true)
+        this.active().send(a.text)
+        break
+      case 'approve':
+        if (a.accept) await this.focus(true)
+        this.active().approve(a.id, a.accept === true)
+        break
+      case 'cancel':
+        this.active().cancel()
+        break
+      case 'stopChat':
+        this.active().stop()
+        break
+      default:
+        throw Error('不支持此操作。')
+    }
+  }
+  async shutdown() {
+    this.closed = true
+    clearTimeout(this.timer)
+    this.disconnect()
+    await this.queue
+    await this.hub.stop()
+  }
+}

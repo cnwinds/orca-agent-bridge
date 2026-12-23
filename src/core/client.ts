@@ -1,0 +1,258 @@
+import { randomUUID } from 'node:crypto'
+import { within } from './platform.ts'
+import { LocalExecutor, type Ask } from './executor.ts'
+import { record, safeModel } from './center.ts'
+import type { Link } from './transport.ts'
+import type { State, Message } from '../protocol.ts'
+import type { CodexEvent } from './api.ts'
+import { initialState } from '../protocol.ts'
+import { isAbsolute } from 'node:path'
+import { prepareEdit } from './edit.ts'
+
+export class Conversation {
+  private sid = ''
+  private executor?: LocalExecutor
+  private timer?: NodeJS.Timeout
+  private decision?: (ok: boolean) => void
+  private approvalTimer?: NodeJS.Timeout
+  private activeText?: Message
+  private link: Link
+  private state: State
+  private signal: () => void
+  private binary: string
+  private stopped = false
+  private cancelling = false
+
+  constructor(link: Link, state: State, binary: string, signal: () => void) {
+    this.link = link
+    this.state = state
+    this.binary = binary
+    this.signal = signal
+    link.onMessage((packet) => this.receive(packet))
+  }
+  private transmit(data: Record<string, unknown>) {
+    if (!this.sid || this.stopped) throw Error('当前会话已结束。')
+    this.link.send({ ...data, sid: this.sid })
+  }
+  private receive(packet: unknown) {
+    if (!record(packet) || !this.sid || packet.sid !== this.sid || this.stopped) return
+    try {
+      if (packet.kind === 'exec') {
+        this.executor?.receive(packet.request)
+        return
+      }
+      if (packet.kind !== 'event' || !record(packet.event)) throw Error()
+      const e = packet.event as CodexEvent
+      const chat = this.state.chat
+      if (e.type === 'closed') {
+        this.stop(String(e.text).slice(0, 500))
+        return
+      }
+      if (e.type === 'ready' && chat.status === 'starting') {
+        clearTimeout(this.timer)
+        chat.status = 'ready'
+        chat.model = String(e.model).slice(0, 120)
+      } else if (chat.status === 'busy') {
+        if (e.type === 'edit') {
+          const reply = (accept: boolean) => this.transmit({ kind: 'approve', id: e.id, accept })
+          try {
+            const edit = prepareEdit(chat.path, e)
+            this.ask(
+              {
+                kind: 'edit',
+                id: randomUUID(),
+                cwd: chat.path,
+                command: edit.preview,
+                reason: '仅此处改动。确认时重新检查路径和原文。'
+              },
+              (ok) => {
+                if (ok) {
+                  try {
+                    edit.apply()
+                    chat.messages.push({ role: 'info', text: '已写入 ' + e.path })
+                  } catch {
+                    chat.messages.push({ role: 'info', text: '目标已更改或无法写入，修改未应用。' })
+                    ok = false
+                  }
+                }
+                reply(ok)
+              }
+            )
+          } catch (err) {
+            chat.messages.push({
+              role: 'info',
+              text:
+                err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+                  ? err.message
+                  : '文件不符合修改要求。'
+            })
+            reply(false)
+            this.changed()
+          }
+          return
+        }
+        if (e.type === 'approval') {
+          const { id, command, cwd, reason } = e
+          if (
+            typeof id !== 'string' ||
+            typeof command !== 'string' ||
+            typeof cwd !== 'string' ||
+            !isAbsolute(cwd) ||
+            !within(chat.path, cwd) ||
+            command.length > 6000 ||
+            !command.trim() ||
+            /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(command + cwd)
+          ) {
+            this.transmit({ kind: 'approve', id, accept: false })
+            return
+          }
+          this.ask(
+            { id: randomUUID(), cwd, command, reason: String(reason || '').slice(0, 512) },
+            (accept) => {
+              if (accept) this.executor?.allowOnce({ id, command, cwd, reason })
+              this.transmit({ kind: 'approve', id, accept })
+            }
+          )
+          return
+        }
+        if (!('text' in e) || typeof e.text !== 'string') throw Error()
+        if (e.type === 'delta' || e.type === 'complete') {
+          if (!this.activeText && e.text) {
+            this.activeText = { role: 'assistant', text: '' }
+            chat.messages.push(this.activeText)
+          }
+          if (this.activeText && e.text)
+            this.activeText.text = (
+              e.type === 'complete' ? e.text : this.activeText.text + e.text
+            ).slice(-20000)
+        }
+        if (e.type === 'tool') chat.messages.push({ role: 'tool', text: e.text.slice(0, 2600) })
+        if (e.type === 'complete' || e.type === 'failure') {
+          if (e.type === 'failure') chat.messages.push({ role: 'info', text: e.text.slice(0, 1000) })
+          this.finishTurn()
+        }
+      } else if (e.type === 'failure') {
+        this.stop(e.text)
+        return
+      }
+      this.changed()
+    } catch {
+      this.stop('收到无法核对的会话信息，已安全断开。')
+    }
+  }
+  private ask(a: Ask, answer: (ok: boolean) => void) {
+    const c = this.state.chat
+    if (
+      c.status !== 'busy' ||
+      this.cancelling ||
+      this.decision ||
+      this.state.workspace?.path !== c.path
+    ) {
+      answer(false)
+      return
+    }
+    c.approval = a
+    this.decision = answer
+    this.approvalTimer = setTimeout(() => {
+      try {
+        this.approve(a.id, false)
+      } catch {
+        this.stop('审批过期。')
+      }
+    }, 90000)
+    this.changed()
+  }
+  approve(id: string, accept: boolean) {
+    const c = this.state.chat
+    if (c.approval?.id !== id || !this.decision) throw Error('该审批已经失效。')
+    if (accept && this.state.workspace?.path !== c.path) throw Error('请切回本次会话的工作区。')
+    clearTimeout(this.approvalTimer)
+    const answer = this.decision
+    this.decision = undefined
+    c.approval = null
+    answer(accept === true)
+    this.changed()
+  }
+  private finishTurn() {
+    this.cancelling = false
+    this.executor?.turn(false)
+    clearTimeout(this.approvalTimer)
+    this.decision = undefined
+    this.activeText = undefined
+    this.state.chat.status = 'ready'
+    this.state.chat.approval = null
+  }
+  private changed() {
+    const a = this.state.chat.messages
+    // 对话只保留在内存，限制面板消息大小，给审批及配对状态留出余量。
+    while (a.length > 32 || (a.length > 1 && Buffer.byteLength(JSON.stringify(a)) > 130000)) a.shift()
+    this.signal()
+  }
+  start(workspace: string, model: string) {
+    if (this.sid || this.stopped) throw Error('请先结束现有会话。')
+    if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
+    const sid = (this.sid = randomUUID())
+    this.state.chat = { ...initialState().chat, status: 'starting', path: workspace, model }
+    try {
+      this.executor = new LocalExecutor({
+        binary: this.binary,
+        workspace,
+        publish: (data) => {
+          if (this.sid === sid) this.transmit({ kind: 'result', data })
+        },
+        request: (a, answer) => (this.sid === sid ? this.ask(a, answer) : answer(false)),
+        failed: (why) => {
+          if (this.sid === sid) this.stop(why)
+        }
+      })
+      this.timer = setTimeout(() => {
+        if (this.sid === sid) this.stop('等待中心启动超时。')
+      }, 50000)
+      this.transmit({ kind: 'start', workspace, model })
+    } catch {
+      this.stop('无法启动本机执行器或连接中心。')
+    }
+    this.changed()
+  }
+  send(text: string) {
+    const c = this.state.chat
+    if (c.status !== 'ready' || !this.sid || this.state.workspace?.path !== c.path)
+      throw Error('会话未就绪或工作区已切换。')
+    if (!text.trim() || text.length > 24000) throw Error('消息长度需为 1 到 24000 字符。')
+    this.transmit({ kind: 'prompt', text })
+    c.status = 'busy'
+    this.executor?.turn(true)
+    c.messages.push({ role: 'user', text })
+    this.changed()
+  }
+  cancel() {
+    if (this.state.chat.status !== 'busy' || this.cancelling) return
+    this.cancelling = true
+    this.executor?.turn(false)
+    const a = this.state.chat.approval
+    if (a) this.approve(a.id, false)
+    this.transmit({ kind: 'cancel' })
+  }
+  stop(reason = '') {
+    this.cancelling = false
+    clearTimeout(this.timer)
+    clearTimeout(this.approvalTimer)
+    this.decision = undefined
+    this.activeText = undefined
+    if (this.sid && !this.stopped) {
+      try {
+        this.transmit({ kind: 'stop' })
+      } catch {}
+    }
+    this.sid = ''
+    this.executor?.close()
+    this.executor = undefined
+    this.state.chat = initialState().chat
+    if (reason) this.state.error = reason
+    this.changed()
+  }
+  dispose() {
+    this.stopped = true
+    this.stop()
+  }
+}
