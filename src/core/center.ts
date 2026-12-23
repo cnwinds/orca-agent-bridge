@@ -7,10 +7,15 @@ import { tmpdir } from 'node:os'
 import type { Link } from './transport.ts'
 import { CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
+import { publishRelease } from '../update/channel.ts'
 import { cleanEnv } from './platform.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 
-export type Runtime = { binary: string; lab?: { env: NodeJS.ProcessEnv; endpoint: string } }
+export type Runtime = {
+  pluginDir?: string
+  binary: string
+  lab?: { env: NodeJS.ProcessEnv; endpoint: string }
+}
 export const safeId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)
 export { safeModel } from './models.ts'
 export function validPath(path: unknown): path is string {
@@ -32,7 +37,8 @@ export function serveConnection(link: Link, config: Runtime): void {
   let cache: { at: number; value: ModelCatalog } | undefined
   let closed = false
   // 旧工作机会忽略与会话无关的能力公告。只在新工作机准备原生授权时启动受限查询。
-  link.send({ kind: 'nativeFeatures', version: 1 })
+  const publisher = publishRelease(link, config.pluginDir)
+  link.send({ kind: 'nativeFeatures', version: 1, release: publisher.version })
   async function catalog(sid: string) {
     if (probe || current) throw Error('中心正在处理其他请求。')
     if (cache && Date.now() - cache.at < 60_000) {
@@ -76,6 +82,7 @@ export function serveConnection(link: Link, config: Runtime): void {
     try {
       if (!record(packet) || !safeId(packet.sid)) throw Error('未知会话')
       const sid = packet.sid
+      if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
         void catalog(sid).catch(() => {
           if (!closed)

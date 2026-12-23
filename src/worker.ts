@@ -1,3 +1,6 @@
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { installUpdate } from './update/installer.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Controller, type Services } from './core/controller.ts'
 import { prepareRuntime } from './core/runtime.ts'
@@ -9,6 +12,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   let previous = ''
   const services: Services = {
     prepare: prepareRuntime,
+    installUpdate,
     secrets: orca.secrets,
     getPrefs: async () => {
       const p = await orca.storage.get('preferences')
@@ -28,7 +32,11 @@ export default async function activate(orca: OrcaWorkerApi) {
       const text = s.chat.approval
         ? '等待审批'
         : s.native.status === 'armed'
-          ? '原生 Chat 待接入'
+          ? s.native.automatic
+            ? s.native.fullAccess
+              ? '自动接入 · 完全访问'
+              : '原生 Chat · 自动接入'
+            : '原生 Chat 待接入'
           : s.native.status === 'active'
             ? s.chat.fullAccess
               ? '原生 Chat · 完全访问'
@@ -72,7 +80,10 @@ export default async function activate(orca: OrcaWorkerApi) {
         .catch(() => {})
     }
   }
-  const c = (current = new Controller({ binary: '' }, services))
+  const c = (current = new Controller(
+    { binary: '', pluginDir: dirname(fileURLToPath(import.meta.url)) },
+    services
+  ))
   await c.init('')
   orca.events.on('workspace.changed', ({ context }) => c.workspaceChanged(context?.workspaceId))
   orca.panels.handle('bridge.state', async () => {

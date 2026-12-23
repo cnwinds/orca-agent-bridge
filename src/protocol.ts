@@ -8,7 +8,20 @@ export type RuntimeStatus = {
   total: number
   message: string
 }
+export type Remember = 'once' | 'project' | 'all'
+export type UpdateMode = 'off' | 'download' | 'auto'
+export type UpdateState = {
+  mode: UpdateMode
+  current: string
+  offered: string
+  status: 'idle' | 'downloading' | 'ready' | 'installing' | 'error'
+  message: string
+  percent: number
+}
 export type State = {
+  updates: UpdateState
+  remembered: { count: number; all: boolean; current: boolean }
+
   runtime: RuntimeStatus
   rev: number
   name: string
@@ -35,6 +48,7 @@ export type State = {
   native: {
     blocked?: string
     legacy?: boolean
+    automatic?: boolean
     effort?: string
     command: string
     status: 'idle' | 'armed' | 'active'
@@ -54,10 +68,13 @@ export type State = {
 }
 export type Action =
   | { type: 'retryRuntime' }
+  | { type: 'setUpdates'; mode: UpdateMode; host: string }
+  | { type: 'installUpdate' | 'retryUpdate' | 'clearRemembered' }
   | { type: 'prepareNative' }
   | { type: 'restoreNativeLocal' }
   | {
       type: 'armNative'
+      remember?: Remember
       host: string
       workspaceId: string
       workspacePath: string
@@ -92,6 +109,8 @@ export type Action =
   | { type: 'approve'; id: string; accept: boolean }
 export function initialState(): State {
   return {
+    updates: { mode: 'off', current: '', offered: '', status: 'idle', message: '', percent: 0 },
+    remembered: { count: 0, all: false, current: false },
     runtime: { status: 'checking', source: '', received: 0, total: 0, message: '' },
     rev: 0,
     name: '',

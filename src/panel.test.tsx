@@ -270,6 +270,7 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   await view.toggle(reviewConsent)
   await view.select(surface, 'native')
   assert.ok(view.find({ label: '首次使用原生 Chat' }))
+  assert.ok(!view.find({ label: '授权范围' }))
   assert.ok(!view.find(arm))
   s.native.command = command
   await view.press({ text: '准备启动器' })
@@ -321,6 +322,130 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   })
   await post()
   assert.equal(view.find(arm)?.disabled, true)
+  await clean(view)
+})
+
+test('原生授权默认单次，记住项目或扩大范围必须重新同意', async () => {
+  const s = online()
+  s.native.command = command
+  const { view, actions } = await render(s)
+  const scope = { label: '授权范围' }
+  const auto = { text: '开启自动授权' }
+  assert.ok(!view.find(scope))
+  await view.select(surface, 'native')
+  assert.equal(view.valueOf(scope), 'once')
+  await view.toggle(reviewConsent)
+  await view.select(scope, 'project')
+  assert.equal(view.find(auto)?.disabled, true)
+  await view.toggle({ label: '我同意自动接入并逐次审批' })
+  await view.press(auto)
+  const expected = {
+    type: 'armNative',
+    host: s.client.host,
+    workspaceId: s.workspace!.id,
+    workspacePath: s.workspace!.path,
+    model: ''
+  }
+  assert.deepEqual(actions[0], { ...expected, fullAccess: false, remember: 'project' })
+  assert.equal(view.valueOf(scope), 'once')
+  await view.select(permissions, 'full')
+  await view.toggle(fullConsent)
+  await view.select(scope, 'project')
+  assert.equal(view.find(auto)?.disabled, true)
+  const allow = { label: '我同意自动授予完全访问' }
+  await view.toggle(allow)
+  await view.select(scope, 'all')
+  assert.equal(view.find(auto)?.disabled, true)
+  assert.ok(String(view.find(allow)?.props.description).includes('包括以后新建的项目'))
+  assert.ok(view.find({ text: /项目外.*联网/ }))
+  await view.toggle(allow)
+  await view.press(auto)
+  assert.deepEqual(actions[1], { ...expected, fullAccess: true, remember: 'all' })
+  await clean(view)
+})
+
+test('持续授权不显示单次到期提示，等待与接入状态都允许跨页关闭', async () => {
+  const s = nativeState('armed', true)
+  s.native.automatic = true
+  s.remembered = { count: 1, current: true, all: true }
+  const { view, actions, post } = await render(s)
+  assert.ok(!view.find({ type: 'RelativeTime' }))
+  assert.ok(!view.find({ text: /5 分钟|授权超时/ }))
+  assert.ok(view.find({ text: /所有本机项目已开启自动授权/ }))
+  assert.ok(view.find({ text: /新窗口可接替空闲会话/ }))
+  assert.ok(view.find({ text: /Full Access/ }))
+  assert.ok(view.find({ text: '关闭自动授权' }))
+  assert.ok(!view.find({ text: '清除全部自动授权' }))
+  s.native.status = 'active'
+  s.chat.status = 'busy'
+  s.remembered = { count: 2, current: true, all: false }
+  await post()
+  assert.ok(view.find({ text: /此项目已开启自动授权/ }))
+  assert.ok(view.find({ text: '清除全部自动授权' }))
+  assert.ok(view.find({ text: '停止本轮' }))
+  await view.select({ label: '使用方式' }, 'host')
+  await view.press({ text: '关闭自动授权' })
+  assert.deepEqual(actions, [{ type: 'stopChat' }])
+  await clean(view)
+})
+
+test('中心离线也能清除已记住的项目授权，更新设置仅在连接时可用', async () => {
+  const s = online()
+  s.client.status = 'offline'
+  s.remembered = { count: 2, all: false, current: false }
+  const { view, actions } = await render(s)
+  assert.ok(!view.find({ label: '从中心更新' }))
+  assert.ok(view.find({ text: '已记住 2 个项目的授权' }))
+  s.remembered.count = 0
+  await view.press({ text: '清除全部自动授权' })
+  assert.deepEqual(actions, [{ type: 'clearRemembered' }])
+  assert.ok(!view.find({ text: '清除全部自动授权' }))
+  await clean(view)
+})
+
+test('原生会话中能更改更新方式，空闲前禁止安装，更新失败可重试', async () => {
+  const s = nativeState('active', false)
+  s.updates.current = '0.6.0'
+  s.updates.offered = '0.6.1'
+  const { view, actions, post } = await render(s)
+  const mode = { label: '更新方式' }
+  const details = { label: '从中心更新' }
+  const install = { text: '安装更新' }
+  assert.ok(!view.find(mode))
+  await view.toggle(details)
+  assert.equal(view.valueOf(mode), 'off')
+  assert.ok(view.find({ text: /新增权限.*Orca/ }))
+  for (const option of ['auto', 'off', 'download'] as const) {
+    s.updates.mode = option
+    await view.select(mode, option)
+    assert.deepEqual(actions.at(-1), { type: 'setUpdates', host: s.client.host, mode: option })
+  }
+  s.updates.status = 'downloading'
+  s.updates.percent = 42
+  await post()
+  assert.equal(view.find({ label: '插件下载进度' })?.props.value, 42)
+  await view.toggle(details)
+  s.updates.status = 'ready'
+  s.updates.message = '更新已就绪'
+  await post()
+  assert.ok(view.find({ text: s.updates.message }))
+  assert.equal(view.find(install)?.disabled, true)
+  s.native = nativeState('armed', false).native
+  s.chat.status = 'idle'
+  await post()
+  assert.equal(view.find(install)?.disabled, true)
+  s.native.automatic = true
+  await post()
+  s.updates.status = 'installing'
+  await view.press(install)
+  assert.deepEqual(actions.at(-1), { type: 'installUpdate' })
+  assert.equal(view.find(mode)?.disabled, true)
+  s.updates.status = 'error'
+  s.updates.message = '安装失败，请重试。'
+  await post()
+  assert.ok(view.find({ text: s.updates.message }))
+  await view.press({ text: '重试更新' })
+  assert.deepEqual(actions.at(-1), { type: 'retryUpdate' })
   await clean(view)
 })
 

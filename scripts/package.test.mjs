@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { cp, mkdtemp, rm } from 'node:fs/promises'
+import { cp, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
@@ -81,14 +81,26 @@ function machine(url, role) {
 }
 test('发布包独立运行、批准配对、两端重启后恢复、主动停止后不再监听', { timeout: 40000 }, async (t) => {
   const path = await mkdtemp(join(tmpdir(), 'device-plugin-check-'))
-  const url = pathToFileURL(join(path, 'worker.mjs')).href
+  const centerDir = join(path, 'center'),
+    workDir = join(path, 'work')
+  const url = pathToFileURL(join(centerDir, 'worker.mjs')).href
   const originalProfile = process.env.ORCA_USER_DATA_PATH,
     originalAppData = process.env.LOCALAPPDATA,
     originalHome = process.env.HOME
   const center = machine(url, 'host'),
-    work = machine(url, 'work')
+    work = machine(pathToFileURL(join(workDir, 'worker.mjs')).href, 'work')
   try {
-    await cp(new URL('../dist/device-bridge/', import.meta.url), path, { recursive: true })
+    await cp(new URL('../dist/device-bridge/', import.meta.url), centerDir, { recursive: true })
+    await cp(centerDir, workDir, { recursive: true })
+    const signed = await readFile(join(centerDir, 'release.json'), 'utf8').catch((e) => {
+      if (e.code !== 'ENOENT') throw e
+    })
+    if (signed) {
+      // 仅模拟低版本号，验证完整签名包经实际配对连接下载，不调用系统安装程序。
+      const manifestPath = join(workDir, 'orca-plugin.json')
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+      await writeFile(manifestPath, JSON.stringify({ ...manifest, version: '0.0.1' }))
+    }
     const probe = createServer()
     probe.listen(0, '127.0.0.1')
     await once(probe, 'listening')
@@ -114,6 +126,20 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     assert.equal(client.code, pending.code)
     await center.act('decide', { id: pending.id, accept: true })
     await work.until('online')
+    if (signed) {
+      await work.act('setUpdates', { host: '备用中心', mode: 'download' })
+      for (let i = 0; i < 240; i++) {
+        const { updates } = await work.state()
+        if (updates.status === 'ready' || updates.status === 'error') break
+        await sleep(50)
+      }
+      const { updates } = await work.state()
+      assert.equal(updates.offered, JSON.parse(signed).version)
+      assert.equal(updates.current, '0.0.1')
+      assert.equal(updates.status, 'ready', updates.message || '下载未完成')
+      t.diagnostic('完整发行包已通过配对的 TLS 连接分片传输，工作机已验签且等待手动安装')
+      await work.act('setUpdates', { host: '备用中心', mode: 'off' })
+    }
     await work.stop()
     await center.stop()
     await work.start()

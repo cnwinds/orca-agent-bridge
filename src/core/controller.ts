@@ -1,3 +1,5 @@
+import { emptyAutomation, matchRule, restoreAutomation, withRule, type Automation } from './automatic.ts'
+import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { hostname } from 'node:os'
 import type { Action, State } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
@@ -23,9 +25,11 @@ type Prefs = {
   host: string
   autoStart: boolean
   nativeInstalled?: boolean
+  automation?: Automation
 }
 export type Services = {
   prepare?: PrepareRuntime
+  installUpdate?: Install
   nativeInstall?: NativeInstall
   secrets: SecretStore
   getPrefs: () => Promise<Partial<Prefs>>
@@ -63,6 +67,11 @@ export class Controller {
   private preparing?: Promise<void>
   private shutdownSignal = new AbortController()
   private restore: Partial<Prefs> = {}
+  private automation = emptyAutomation()
+  private updater?: UpdateClient
+  private autoTicket = 0
+  private saveQueue = Promise.resolve()
+  private arming = false
   constructor(cfg: Runtime, svc: Services) {
     this.svc = svc
     this.cfg = cfg
@@ -74,7 +83,10 @@ export class Controller {
   }
   async init(version: string) {
     this.s.version = version
+    this.s.updates.current = installedVersion(this.cfg.pluginDir)
     const old = await this.svc.getPrefs().catch(() => ({}) as Partial<Prefs>)
+    this.automation = restoreAutomation(old.automation)
+    this.s.updates.mode = this.automation.updates
     this.s.name = old.name || hostname().slice(0, 40) || '本机'
     this.s.host.addresses = addresses()
     this.s.host.address = this.s.host.addresses.includes(old.address || '')
@@ -158,7 +170,8 @@ export class Controller {
   }
   private save() {
     const { name, host, client } = this.s
-    return this.svc.save({
+    const prefs = {
+      automation: this.automation,
       name,
       address: host.address,
       port: host.port,
@@ -166,7 +179,10 @@ export class Controller {
       host: client.host,
       autoStart: host.autoStart,
       ...(this.installed ? { nativeInstalled: true } : {})
-    })
+    }
+    const write = this.saveQueue.then(() => this.svc.save(prefs))
+    this.saveQueue = write.catch(() => {})
+    return write
   }
   private update() {
     if (this.closed) return
@@ -176,6 +192,12 @@ export class Controller {
     h.expires = iv?.expires || 0
     h.pending = this.hub.pending()
     h.devices = this.hub.devices()
+    this.s.remembered = {
+      count: this.automation.rules.length,
+      all: this.automation.rules.some((r) => !r.id),
+      current: !!matchRule(this.automation, this.s.workspace)
+    }
+    this.updater?.idleChanged()
     this.s.rev++
     if (!this.timer)
       this.timer = setTimeout(() => {
@@ -186,10 +208,81 @@ export class Controller {
   snapshot(): State {
     return structuredClone(this.s)
   }
+  private idleForUpdate() {
+    return (
+      !this.closed &&
+      !this.arming &&
+      !!this.client &&
+      this.s.chat.status === 'idle' &&
+      (!this.lease || (!!this.s.native.automatic && !this.lease.claimed)) &&
+      !this.s.host.pending.length &&
+      !this.s.host.devices.some((d) => d.online) &&
+      !this.s.host.invitation
+    )
+  }
+  private async remember(next: Automation) {
+    const old = this.automation
+    this.automation = next
+    try {
+      await this.save()
+    } catch (e) {
+      if (this.automation === next) this.automation = old
+      throw e
+    }
+  }
+  private autoArm() {
+    const w = this.s.workspace
+    const session = this.conversation
+    const rule = matchRule(this.automation, w)
+    if (
+      !w ||
+      !session ||
+      !rule ||
+      this.lease ||
+      !this.installed ||
+      this.closed ||
+      this.client?.id !== this.automation.pin
+    )
+      return
+    const ticket = ++this.autoTicket
+    const run = this.queue.then(async () => {
+      if (
+        ticket !== this.autoTicket ||
+        this.lease ||
+        this.closed ||
+        session !== this.conversation ||
+        this.s.chat.status !== 'idle' ||
+        this.s.updates.status === 'installing' ||
+        this.client?.id !== this.automation.pin ||
+        rule !== matchRule(this.automation, this.s.workspace)
+      )
+        return
+      try {
+        await this.armNative(
+          {
+            type: 'armNative',
+            host: this.s.client.host,
+            workspaceId: w.id,
+            workspacePath: w.path,
+            fullAccess: rule.fullAccess,
+            model: rule.model,
+            remember: rule.id ? 'project' : 'all'
+          },
+          session,
+          ticket
+        )
+      } catch (e) {
+        if (ticket === this.autoTicket) this.s.error = friendly(e)
+      }
+      this.update()
+    })
+    this.queue = run.catch(() => {})
+  }
   workspaceChanged(id: string | undefined) {
+    if (!id || id !== this.s.workspace?.id) this.autoTicket++
     // 先处理事件中的工作区变化，不能等异步查询结束后才撤销。终端改名也会触发同一事件。
     if (this.lease && (!id || id !== this.s.workspace?.id))
-      this.lease.close('工作区已切换，原生会话授权已撤销。')
+      this.lease.close(this.s.native.automatic ? '' : '工作区已切换，原生会话授权已撤销。')
     if (this.s.chat.fullAccess && (!id || id !== this.s.workspace?.id))
       this.conversation?.stop('工作区变更，本次会话已停止。')
     return this.focus()
@@ -209,8 +302,10 @@ export class Controller {
     }
     const changed =
       this.s.chat.path !== w?.path || (this.s.chat.fullAccess && this.s.workspace?.id !== w?.id)
-    if (this.lease && (this.s.workspace?.id !== w?.id || this.s.native.path !== w?.path))
-      this.lease.close('工作区已变化，原生会话授权已撤销。')
+    const moved = this.s.workspace?.id !== w?.id || this.s.workspace?.path !== w?.path
+    if (moved) this.autoTicket++
+    if (this.lease && moved)
+      this.lease.close(this.s.native.automatic ? '' : '工作区已变化，原生会话授权已撤销。')
     this.s.workspace = w
     if (
       changed &&
@@ -219,8 +314,15 @@ export class Controller {
       this.conversation?.stop('工作区变更，本次会话已停止。')
     }
     this.update()
+    if (moved || (!requireCurrent && !this.lease && !this.arming && !this.s.error)) this.autoArm()
   }
   private offline() {
+    // 已关闭的下载器不会再回写状态，重连时由新中心重新发布版本。
+    this.s.updates = {
+      ...initialState().updates,
+      current: this.s.updates.current,
+      mode: this.automation.updates
+    }
     this.s.client.status = this.s.client.saved ? 'offline' : 'idle'
     this.s.client.code = ''
     this.update()
@@ -259,6 +361,22 @@ export class Controller {
         this.delay = 3000
         this.s.error = ''
         Object.assign(this.s.client, { status: 'online', host: link.name, code: '', saved: true })
+        if (this.automation.pin !== link.id) this.automation = emptyAutomation(link.id)
+        this.s.updates = {
+          ...initialState().updates,
+          current: this.s.updates.current,
+          mode: this.automation.updates
+        }
+        if (this.cfg.pluginDir && this.svc.installUpdate) {
+          this.updater = new UpdateClient(
+            link,
+            this.cfg.pluginDir,
+            this.svc.installUpdate,
+            this.s.updates,
+            () => this.client === link && this.idleForUpdate(),
+            () => this.update()
+          )
+        }
         this.conversation = new Conversation(
           link,
           this.s,
@@ -270,10 +388,13 @@ export class Controller {
             if (e.type === 'ready') lease.ready(e.model, e.effort)
             else if (e.type === 'closed') lease.close(e.text)
             else lease.event(e)
-          }
+          },
+          this.updater
         )
         link.onClose(() => {
           if (this.client !== link) return
+          this.autoTicket++
+          this.updater = undefined
           this.lease?.close('设备已断开。')
           this.client = undefined
           this.conversation?.dispose()
@@ -281,6 +402,7 @@ export class Controller {
           this.s.error = '与中心的连接已断开。本机会话已结束。'
           this.offline()
         })
+        this.autoArm()
         void this.save().catch((e) => {
           this.s.error = friendly(e)
           this.update()
@@ -295,6 +417,9 @@ export class Controller {
       })
   }
   private disconnect() {
+    this.autoTicket++
+    this.updater?.close()
+    this.updater = undefined
     this.lease?.close('设备已断开。')
     this.auto = false
     clearTimeout(this.retry)
@@ -326,7 +451,26 @@ export class Controller {
     this.syncNativeProtection()
   }
 
-  private async armNative(a: Extract<Action, { type: 'armNative' }>, session: Conversation) {
+  private async armNative(
+    a: Extract<Action, { type: 'armNative' }>,
+    session: Conversation,
+    ticket?: number
+  ) {
+    this.arming = true
+    this.updater?.idleChanged()
+    try {
+      await this.prepareLease(a, session, ticket)
+    } finally {
+      this.arming = false
+      this.updater?.idleChanged()
+    }
+  }
+  private async prepareLease(
+    a: Extract<Action, { type: 'armNative' }>,
+    session: Conversation,
+    ticket?: number
+  ) {
+    const continuous = a.remember === 'project' || a.remember === 'all'
     if (!this.installed || this.lease || this.s.chat.status !== 'idle')
       throw Error('请准备启动器并结束现有会话。')
     if (
@@ -337,9 +481,14 @@ export class Controller {
     )
       throw Error('请核对中心、模型和权限。')
     const { workspacePath: path, workspaceId: id, fullAccess, model } = a
-    if (this.s.native.blocked && this.s.native.blocked !== path)
+    const blocked = this.s.native.blocked
+    if (
+      blocked &&
+      blocked !== path &&
+      (ticket === undefined || !this.automation.rules.some((r) => !r.id || r.path === blocked))
+    )
       throw Error('请先恢复上一个项目的本地 Codex。')
-    const ensureCurrent = async (run: () => void) => {
+    const ensureCurrent = async (isCurrent: () => boolean, run: () => void) => {
       try {
         const w = await this.svc.focus()
         if (
@@ -354,12 +503,14 @@ export class Controller {
         )
           throw Error()
       } catch {
-        lease.close('原生会话的设备或项目已变化，请重新授权。')
+        if (isCurrent()) lease.close('原生会话的设备或项目已变化，请重新授权。')
         throw Error('原生会话已失效。')
       }
+      if (!isCurrent() || this.s.updates.status === 'installing') throw Error('窗口已断开。')
       run()
     }
     const catalog = await session.nativeModels()
+    if (ticket !== undefined && ticket !== this.autoTicket) return
     if (catalog && model && !catalog.data.some((row) => row.model === model))
       throw Error('中心没有列出该模型。请清空侧栏模型，在原生 Chat 中选择。')
     if (
@@ -380,16 +531,35 @@ export class Controller {
         this.s.error = reason
         this.update()
       },
-      start: (requestedModel) =>
-        ensureCurrent(() => {
+      ...(continuous
+        ? {
+            continuous: {
+              canReplace: () =>
+                this.lease === lease &&
+                this.s.chat.status === 'ready' &&
+                !this.s.chat.approval &&
+                !this.closed,
+              release: () => {
+                if (this.lease !== lease) return
+                session.stop()
+                this.s.native.status = 'armed'
+                this.s.native.model = model
+                delete this.s.native.effort
+                this.update()
+              }
+            }
+          }
+        : {}),
+      start: (requestedModel, isCurrent) =>
+        ensureCurrent(isCurrent, () => {
           this.s.error = ''
           this.s.native.status = 'active'
           this.s.native.expires = 0
           this.s.native.model = requestedModel
           session.start(path, requestedModel, fullAccess, !!catalog)
         }),
-      send: (text, effort, nextModel) =>
-        ensureCurrent(() => {
+      send: (text, effort, nextModel, isCurrent) =>
+        ensureCurrent(isCurrent, () => {
           session.send(text, effort, nextModel)
           if (catalog) {
             if (nextModel && this.s.native.model !== nextModel) {
@@ -421,6 +591,7 @@ export class Controller {
       command: this.installed.command,
       status: 'armed',
       legacy: !catalog,
+      automatic: continuous,
       expires: 0,
       fullAccess,
       path,
@@ -428,7 +599,22 @@ export class Controller {
     }
     try {
       const expires = await lease.listen()
-      if (this.lease === lease && this.s.native.status === 'armed') this.s.native.expires = expires
+      if (this.lease !== lease || this.closed || (ticket !== undefined && ticket !== this.autoTicket)) {
+        lease.close()
+        return
+      }
+      this.s.error = ''
+      if (continuous && ticket === undefined) {
+        await this.remember(
+          withRule(this.automation, {
+            id: a.remember === 'all' ? '' : id,
+            path: a.remember === 'all' ? '' : path,
+            model,
+            fullAccess
+          })
+        )
+      }
+      if (!continuous && this.s.native.status === 'armed') this.s.native.expires = expires
     } catch (e) {
       lease.close()
       throw e
@@ -436,6 +622,23 @@ export class Controller {
   }
   async act(action: Action) {
     // 撤销优先于正在等待宿主查询的动作，先关闭执行器。
+    if (action.type === 'clearRemembered' || (action.type === 'stopChat' && this.s.native.automatic)) {
+      this.autoTicket++
+      this.s.error = ''
+      const rule = matchRule(this.automation, this.s.workspace)
+      this.automation = {
+        ...this.automation,
+        rules: action.type === 'clearRemembered' ? [] : this.automation.rules.filter((r) => r !== rule)
+      }
+      if (this.s.native.automatic) this.lease?.close()
+      try {
+        await this.save()
+      } catch {
+        this.s.error = '已在本次运行中关闭，设置保存失败。请重试清除自动授权。'
+      }
+      this.update()
+      return this.snapshot()
+    }
     if (action.type === 'stopChat' && this.lease) {
       this.s.error = ''
       this.lease.close()
@@ -469,6 +672,11 @@ export class Controller {
   private async perform(a: Action) {
     const h = this.s.host
     if (
+      this.s.updates.status === 'installing' &&
+      ['startHost', 'invite', 'startChat', 'armNative', 'setUpdates'].includes(a.type)
+    )
+      throw Error('更新安装中，请等待插件重载。')
+    if (
       ['startHost', 'pair', 'reconnect', 'startChat', 'prepareNative', 'armNative'].includes(a.type) &&
       this.s.runtime.status !== 'ready'
     )
@@ -476,6 +684,27 @@ export class Controller {
         this.s.runtime.status === 'error' ? this.s.runtime.message : '正在准备执行器，请稍候。'
       )
     switch (a.type) {
+      case 'setUpdates': {
+        const updater = this.updater
+        if (
+          !updater ||
+          !this.client ||
+          this.client.id !== this.automation.pin ||
+          a.host !== this.s.client.host ||
+          !['off', 'auto', 'download'].includes(a.mode)
+        )
+          throw Error('请先核对当前中心和更新方式。')
+        await this.remember({ ...this.automation, updates: a.mode })
+        this.s.updates.mode = a.mode
+        if (this.updater === updater) updater.configure(a.mode)
+        break
+      }
+      case 'installUpdate':
+      case 'retryUpdate':
+        if (!this.updater || !this.client) throw Error('请先连接中心。')
+        if (a.type === 'installUpdate') this.updater.apply()
+        else this.updater.configure(this.automation.updates)
+        break
       case 'retryRuntime':
         if (this.s.runtime.status === 'error') this.prepare()
         break
@@ -537,12 +766,15 @@ export class Controller {
         this.restore.auto = false
         this.disconnect()
         await this.svc.secrets.delete('pair')
+        this.automation = emptyAutomation()
+        this.s.updates = { ...initialState().updates, current: this.s.updates.current }
         this.s.client = initialState().client
         await this.save()
         break
       case 'restoreNativeLocal':
         if (this.lease || !this.installed || !this.s.native.blocked) throw Error('请先结束原生会话。')
         this.syncNativeProtection(true)
+        this.autoArm()
         break
       case 'prepareNative':
         if (this.lease) throw Error('请先结束原生会话。')
@@ -595,6 +827,7 @@ export class Controller {
     this.disconnect()
     await this.queue
     await this.preparing
+    await this.saveQueue
     await this.hub.stop()
   }
 }

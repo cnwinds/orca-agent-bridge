@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { within } from './platform.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
 import { record, safeModel } from './center.ts'
+import type { UpdateClient } from '../update/channel.ts'
 import type { Link } from './transport.ts'
 import type { State, Message } from '../protocol.ts'
 import type { CodexEvent } from './api.ts'
@@ -24,6 +25,8 @@ export class Conversation {
   private signal: () => void
   private binary: string
   private controls = false
+  private featuresReady?: () => void
+  private updates?: UpdateClient
   private usingControls = false
   private probe?: { id: string; finish: (data?: unknown) => void }
   private native?: (event: NativeEvent | { type: 'ready'; model: string; effort?: string }) => void
@@ -35,8 +38,10 @@ export class Conversation {
     state: State,
     binary: string,
     signal: () => void,
-    native?: Conversation['native']
+    native?: Conversation['native'],
+    updates?: UpdateClient
   ) {
+    this.updates = updates
     this.native = native
     this.link = link
     this.state = state
@@ -45,6 +50,19 @@ export class Conversation {
     link.onMessage((packet) => this.receive(packet))
   }
   async nativeModels(): Promise<ModelCatalog | undefined> {
+    // 重连后自动接入可能先于中心的能力公告。旧中心不发公告，短暂等待后仍可使用基础对话。
+    if (!this.controls && !this.stopped) {
+      if (this.featuresReady) throw Error('正在等中心返回模型支持信息。')
+      await new Promise<void>((resolve) => {
+        const finish = () => {
+          clearTimeout(timer)
+          this.featuresReady = undefined
+          resolve()
+        }
+        const timer = setTimeout(finish, 1500)
+        this.featuresReady = finish
+      })
+    }
     if (!this.controls) return
     if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
     return new Promise((resolve, reject) => {
@@ -76,8 +94,11 @@ export class Conversation {
     if (!record(packet) || this.stopped) return
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
       this.controls = true
+      this.featuresReady?.()
+      this.updates?.offer(packet.release)
       return
     }
+    if (packet.kind === 'releasePart') return this.updates?.receive(packet)
     if (packet.kind === 'nativeModels' && this.probe && packet.sid === this.probe.id)
       return this.probe.finish(packet.catalog)
     if (!this.sid || packet.sid !== this.sid) return
@@ -346,6 +367,7 @@ export class Conversation {
   }
   dispose() {
     this.stopped = true
+    this.featuresReady?.()
     this.probe?.finish()
     this.stop()
   }

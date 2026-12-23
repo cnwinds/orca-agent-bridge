@@ -14,26 +14,33 @@ type Binding = {
   workspace: string
   model: string
   fullAccess: boolean
-  start: (model: string) => Promise<void>
+  continuous?: { canReplace: () => boolean; release: () => void }
+  start: (model: string, isCurrent: () => boolean) => Promise<void>
   rejected: (reason: string) => void
-  send: (text: string, effort?: string, model?: string) => Promise<void>
+  send: (
+    text: string,
+    effort: string | undefined,
+    model: string | undefined,
+    isCurrent: () => boolean
+  ) => Promise<void>
   cancel: () => void
   release: (reason: string) => void
 }
 const limit = 2 * 1024 * 1024
 const waitMs = 5 * 60 * 1000
-// 一个授权只认领一个 thread/start。Orca 的模型目录探测可能使用另一个短连接。
+// 同时只服务一个原生会话。持续模式允许下个窗口接替空闲会话。目录探测不占用会话。
 export class NativeLease {
   private listener?: Server
   private abort = new AbortController()
   private sockets = new Set<TLSSocket>()
-  private owner?: NativeServer
+  private owner?: { api: NativeServer; socket: TLSSocket; sending: boolean }
   private waiting?: {
     resolve: (x: { model: string; effort?: string }) => void
     reject: (e: Error) => void
   }
   private token = randomBytes(32).toString('base64url')
   private timer?: NodeJS.Timeout
+  private renewal?: NodeJS.Timeout
   private closed = false
   private path: string
   private binding: Binding
@@ -68,8 +75,24 @@ export class NativeLease {
       expires: this.expires
     }
     atomicWrite(this.path, JSON.stringify(info))
-    this.timer = setTimeout(() => this.close('等待原生会话超时，请重新授权。'), waitMs)
-    this.timer.unref()
+    if (this.binding.continuous) {
+      // 进程崩溃时路由仍在五分钟内过期。重载后的实例有自己的令牌，旧实例不能覆盖它。
+      this.renewal = setInterval(() => {
+        if (this.closed) return
+        try {
+          if (JSON.parse(readFileSync(this.path, 'utf8')).token !== this.token)
+            return this.close('原生会话授权已被替换。')
+          this.expires = Date.now() + waitMs
+          atomicWrite(this.path, JSON.stringify({ ...info, expires: this.expires }))
+        } catch {
+          this.close('无法续期原生会话授权，请检查启动器目录。')
+        }
+      }, waitMs / 2)
+      this.renewal.unref()
+    } else {
+      this.timer = setTimeout(() => this.close('等待原生会话超时，请重新授权。'), waitMs)
+      this.timer.unref()
+    }
     return this.expires
   }
   get claimed() {
@@ -80,7 +103,20 @@ export class NativeLease {
     this.waiting = undefined
   }
   event(event: NativeEvent) {
-    if (!this.closed) this.owner?.event(event)
+    if (!this.closed) this.owner?.api.event(event)
+  }
+  private releaseOwner(reason: string) {
+    if (this.closed || !this.owner) return
+    if (!this.binding.continuous) return this.close(reason)
+    // 先使旧窗口所有回调失效。关闭旧线程和执行器时可能同步触发 stop 或 closed。
+    const { api, socket } = this.owner
+    this.owner = undefined
+    this.waiting?.reject(Error(reason || '原生窗口已关闭。'))
+    this.waiting = undefined
+    api.event({ type: 'closed', text: reason || '原生窗口已关闭。' })
+    if (socket.writable) socket.end()
+    if (!socket.destroyed) socket.setTimeout(1000, () => socket.destroy())
+    this.binding.continuous.release()
   }
   private connect(socket: TLSSocket) {
     socket.on('error', () => socket.destroy())
@@ -90,7 +126,7 @@ export class NativeLease {
     let catalogOnly = false
     let buffer = ''
     let api: NativeServer
-    const applies = () => !this.closed && this.owner === api && !socket.destroyed
+    const applies = () => !this.closed && this.owner?.api === api && !socket.destroyed
     api = createNativeServer(
       {
         workspace: this.binding.workspace,
@@ -101,27 +137,45 @@ export class NativeLease {
           if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
         },
         open: (model) => {
-          if (this.owner || this.closed || Date.now() >= this.expires || socket.destroyed)
+          if (this.closed || Date.now() >= this.expires || socket.destroyed)
             return Promise.reject(Error('此次授权不可用。'))
-          this.owner = api
+          if (this.owner) {
+            const continuous = this.binding.continuous
+            if (!continuous) return Promise.reject(Error('此次授权不可用。'))
+            if (this.waiting || this.owner.sending || !continuous.canReplace()) {
+              const reason = '原生 Chat 正在启动、执行任务或等待审批，请等当前任务结束后再新建对话。'
+              this.binding.rejected(reason)
+              return Promise.reject(Error(reason))
+            }
+            this.releaseOwner('已切换到新的原生 Chat。')
+            if (this.closed) return Promise.reject(Error('授权已结束。'))
+          }
+          this.owner = { api, socket, sending: false }
           clearTimeout(this.timer)
           socket.setTimeout(0)
           return new Promise((resolve, reject) => {
             this.waiting = { resolve, reject }
-            void this.binding
-              .start(model)
-              .catch(() => this.close('无法核对当前项目或设备，请重新授权。'))
+            void this.binding.start(model, applies).catch(() => {
+              if (applies()) this.close('无法核对当前项目或设备，请重新授权。')
+            })
           })
         },
         send: async (text, effort, model) => {
-          if (!applies()) throw Error('授权已结束。')
-          await this.binding.send(text, effort, model)
+          const owner = this.owner
+          if (!owner || !applies()) throw Error('授权已结束。')
+          // 在工作区核对完成之前，控制器状态仍可能是空闲。此时不能让新窗口接管。
+          owner.sending = true
+          try {
+            await this.binding.send(text, effort, model, applies)
+          } finally {
+            owner.sending = false
+          }
         },
         cancel: () => {
           if (applies()) this.binding.cancel()
         },
         stop: () => {
-          if (this.owner === api) this.close()
+          if (this.owner?.api === api) this.releaseOwner('')
         }
       },
       (packet) => {
@@ -136,7 +190,7 @@ export class NativeLease {
     )
     socket.once('close', () => {
       this.sockets.delete(socket)
-      if (this.owner === api) this.close('原生 Chat 连接已断开，授权已停止。')
+      if (this.owner?.api === api) this.releaseOwner('原生 Chat 连接已断开，授权已停止。')
       api.close()
     })
     socket.setTimeout(5000, () => socket.destroy())
@@ -192,6 +246,7 @@ export class NativeLease {
     if (this.closed) return
     this.closed = true
     clearTimeout(this.timer)
+    clearInterval(this.renewal)
     this.abort.abort()
     if (this.listener?.listening) this.listener.close()
     // 只清理本次授权，防止重载时删除新实例的连接信息。
@@ -206,7 +261,9 @@ export class NativeLease {
     }
     this.waiting?.reject(Error(reason || '授权已结束。'))
     this.waiting = undefined
-    this.owner?.event({ type: 'closed', text: reason || '设备桥已结束此次会话。' })
+    const owner = this.owner
+    this.owner = undefined
+    owner?.api.event({ type: 'closed', text: reason || '设备桥已结束此次会话。' })
     for (const socket of this.sockets) {
       if (socket.writable) socket.end()
       socket.setTimeout(1000, () => socket.destroy())

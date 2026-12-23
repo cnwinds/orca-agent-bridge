@@ -529,8 +529,9 @@ test(
       t.diagnostic('真实启动器已验证本机分流、失效保护、权限不符、重复连接、逐次审批和原生中断')
       if (!centerVersion) {
         // 真实启动器和双 Codex 进程，在同一线程改变模型和推理强度。HTTP 模拟服务逐请求核对两项。
-        const armed = await action(work, arm)
+        const armed = await action(work, { ...arm, remember: 'project' })
         assert.equal(armed.native.legacy, false)
+        assert.equal(armed.native.automatic, true)
         const cli = launcher(command.split('"')[1], wd, env)
         try {
           await cli.init()
@@ -581,7 +582,37 @@ test(
           assert.equal(start?.id, done?.id)
           assert.equal(done?.exitCode, 0)
           assert.ok(done?.aggregatedOutput?.includes(marker))
-          assert.equal((await cli.rpc('thread/unsubscribe', { threadId })).error, undefined)
+          const next = launcher(command.split('"')[1], wd, env)
+          try {
+            await next.init()
+            const params = {
+              cwd: wd,
+              model: savedModel,
+              approvalPolicy: 'never',
+              sandbox: 'danger-full-access'
+            }
+            const b = (await next.rpc('thread/start', params)).result?.thread?.id
+            assert.ok(b && b !== threadId)
+            assert.equal(work.snapshot().native.status, 'active')
+            assert.equal((await next.rpc('thread/unsubscribe', { threadId: b })).error, undefined)
+            await wait('结束后自动等待新窗口', (s) => s.native.status === 'armed')
+            const third = launcher(command.split('"')[1], wd, env)
+            try {
+              await third.init()
+              const c = (await third.rpc('thread/start', params)).result?.thread?.id
+              assert.ok(c && c !== b)
+              await action(work, { type: 'stopChat' })
+              assert.equal(work.snapshot().remembered.count, 0)
+              assert.equal(work.snapshot().native.status, 'idle')
+            } finally {
+              await third.close()
+            }
+          } finally {
+            await next.close()
+          }
+          t.diagnostic(
+            '仅授权一次，三个真实启动器依次创建独立窗口，空闲接替、正常结束后再次接入和主动关闭均通过。'
+          )
           t.diagnostic(
             '同一原生线程跨模型、跨强度三轮，已在模拟服务逐条验证。可展开命令包含输出与退出码。'
           )

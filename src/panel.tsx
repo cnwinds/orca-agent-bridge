@@ -31,7 +31,7 @@ import {
   Textarea,
   type PanelContext
 } from 'orca'
-import type { Action, Message, State } from './protocol'
+import type { Action, Message, Remember, State } from './protocol'
 
 const current = atom<State | null>(null)
 const waiting = atom(false)
@@ -44,6 +44,8 @@ const port = atom<string | null>(null)
 const model = atom('')
 const nativeWindow = atom(false)
 const showCommand = atom(false)
+const remember = atom<Remember>('once')
+const showUpdates = atom(false)
 const fullAccess = atom(false)
 const consent = atom('')
 const confirm = atom('')
@@ -57,6 +59,7 @@ const historyPage = atom<number | null>(null)
 const inputLimit = 12000
 
 function resetAccess() {
+  set(remember, 'once')
   set(fullAccess, false)
   set(consent, '')
 }
@@ -70,6 +73,12 @@ function receive(state: State, force = false) {
   } else if (old?.native.command !== state.native.command) {
     set(showCommand, !!state.native.command)
   }
+  if (state.client.status !== 'online' || old?.client.host !== state.client.host) set(showUpdates, false)
+  if (
+    old?.updates.status !== state.updates.status &&
+    (state.updates.status === 'ready' || state.updates.status === 'error')
+  )
+    set(showUpdates, true)
   if (old?.host.running && !state.host.running) set(resumeHost, null)
   if (
     !old &&
@@ -423,10 +432,18 @@ function newChat(s: State) {
   const full = read(fullAccess)
   const host = s.client.host
   const native = read(nativeWindow)
+  const choice = native ? read(remember) : 'once'
+  const keeps = choice !== 'once'
   const blockedElsewhere = native && !!s.native.blocked && s.native.blocked !== w.path
   const chosen = read(model).trim()
   // 原生会话由稍后启动的进程接入。切换窗口、模型或启动命令时需要重新确认。
-  const scope = JSON.stringify([host, w.id, w.path, full, native ? [s.native.command, chosen] : null])
+  const scope = JSON.stringify([
+    host,
+    w.id,
+    w.path,
+    full,
+    native ? [s.native.command, chosen, choice] : null
+  ])
   const agreed = read(consent) === scope
   const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
   const canStart =
@@ -464,7 +481,7 @@ function newChat(s: State) {
           {native && (
             <Text size="xs" muted>
               模型留空会跟随新建原生 Chat
-              的选择。授权后可在输入框下方切换中心模型和推理强度。填入模型名会锁定本次选择。仅支持新文本会话。
+              的选择。授权后可在输入框下方切换中心模型和推理强度。填入模型名会锁定模型。仅支持新文本会话。
             </Text>
           )}
           <Input
@@ -484,8 +501,25 @@ function newChat(s: State) {
               请输入完整的模型 ID，或留空使用默认模型。
             </Text>
           )}
+          {native && (
+            <Select
+              label="授权范围"
+              value={choice}
+              options={[
+                { value: 'once', label: '仅下一次会话' },
+                { value: 'project', label: '记住此项目' },
+                { value: 'all', label: '此中心的所有本机项目' }
+              ]}
+              disabled={read(waiting)}
+              onChange={(value) => {
+                if (value !== 'once' && value !== 'project' && value !== 'all') return
+                set(consent, '')
+                set(remember, value)
+              }}
+            />
+          )}
           <RadioGroup
-            label="本次会话权限"
+            label={keeps ? '自动接入权限' : '本次会话权限'}
             orientation="horizontal"
             value={full ? 'full' : 'review'}
             options={[
@@ -513,12 +547,27 @@ function newChat(s: State) {
             </Callout>
           )}
           <Checkbox
-            key={full ? 'full' : 'review'}
-            label={full ? '我同意本次会话完全访问本机' : '允许此会话使用上方目录'}
+            key={choice + (full ? 'full' : 'review')}
+            label={
+              keeps
+                ? full
+                  ? '我同意自动授予完全访问'
+                  : '我同意自动接入并逐次审批'
+                : full
+                  ? '我同意本次会话完全访问本机'
+                  : '允许此会话使用上方目录'
+            }
             description={
-              full
-                ? '仅本次有效。结束会话、切换项目或断线后自动失效。'
-                : '已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。'
+              keeps
+                ? '「' +
+                  host +
+                  '」将自动接入' +
+                  (choice === 'all' ? '所有本机项目，包括以后新建的项目。' : '此项目的新会话。') +
+                  '重连或重启后仍有效，直到手动关闭。' +
+                  (full ? '' : '中心会收到会话内容和必要的文件片段。')
+                : full
+                  ? '仅本次有效。结束会话、切换项目或断线后自动失效。'
+                  : '已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。'
             }
             checked={agreed}
             disabled={read(waiting) || blockedElsewhere}
@@ -537,6 +586,7 @@ function newChat(s: State) {
                   workspacePath: w.path,
                   model: chosen,
                   fullAccess: full,
+                  ...(keeps ? { remember: choice } : {}),
                   host
                 })
               return act({
@@ -548,7 +598,13 @@ function newChat(s: State) {
               })
             }}
           >
-            {native ? '授权下一次原生会话' : full ? '以完全访问新建会话' : '新建会话'}
+            {keeps
+              ? '开启自动授权'
+              : native
+                ? '授权下一次原生会话'
+                : full
+                  ? '以完全访问新建会话'
+                  : '新建会话'}
           </Button>
         </Stack>
       )}
@@ -708,7 +764,7 @@ function approval(s: State) {
 
 // 等待接入与使用中都保留跨页撤销入口，避免把尚未使用的一次授权误认为已开始执行。
 function nativeNotice(s: State) {
-  const { fullAccess, status } = s.native
+  const { fullAccess, status, automatic } = s.native
   const armed = status === 'armed'
   const connecting = !armed && (s.chat.status === 'starting' || s.chat.status === 'idle')
   return (
@@ -726,21 +782,27 @@ function nativeNotice(s: State) {
         >
           {read(revoking)
             ? '正在撤销…'
-            : armed
-              ? '撤销原生授权'
-              : fullAccess
-                ? '撤销完全访问'
-                : '结束原生会话'}
+            : automatic
+              ? '关闭自动授权'
+              : armed
+                ? '撤销原生授权'
+                : fullAccess
+                  ? '撤销完全访问'
+                  : '结束原生会话'}
         </Button>
       </Row>
       <Text size="sm">{s.client.host + ' · ' + (fullAccess ? '完全访问' : '逐次审批')}</Text>
-      {armed && s.native.expires > 0 && (
+      {armed && !automatic && s.native.expires > 0 && (
         <Text size="xs">
           授权到期时间 <RelativeTime at={s.native.expires} />
         </Text>
       )}
       <Text size="xs" muted>
-        主动撤销授权或正常结束会话后，新会话将使用本地 Codex。
+        {automatic
+          ? (s.remembered.all ? '所有本机项目' : '此项目') +
+            '已开启自动授权。' +
+            (armed ? '关闭后新会话将使用本地 Codex。' : '关闭会结束当前会话。')
+          : '主动撤销授权或正常结束会话后，新会话将使用本地 Codex。'}
       </Text>
       {fullAccess && (
         <Text size="xs">
@@ -771,7 +833,7 @@ function nativeChat(s: State) {
       )}
       {n.legacy && (
         <Callout title="中心版本较旧" tone="warning">
-          <Text size="sm">请将中心升级到 0.5.0，旧中心使用默认推理强度，命令仍显示为文字。</Text>
+          <Text size="sm">请将中心升级到 0.6.0。旧中心使用默认推理强度，命令仍显示为文字。</Text>
         </Callout>
       )}
       {n.effort && (
@@ -779,17 +841,26 @@ function nativeChat(s: State) {
           {'本轮推理强度 · ' + n.effort}
         </Text>
       )}
+      {n.automatic && (
+        <Text size="xs" muted>
+          同时只能接入一个 Chat。新窗口可接替空闲会话，旧窗口无法续聊。
+        </Text>
+      )}
       {n.status === 'armed' ? (
         <Callout title="下一步" icon="agent">
           <Text size="sm">
-            {'请在 5 分钟内为上方项目新建 Codex Chat，权限选 ' +
+            {(n.automatic
+              ? '为上方项目新建 Codex Chat，权限选 '
+              : '请在 5 分钟内为上方项目新建 Codex Chat，权限选 ') +
               (n.fullAccess ? 'Full Access（完全访问）' : 'Ask（询问）') +
               '。'}
           </Text>
-          <Text size="xs">
-            不要继续使用旧对话。先发送「你好」，确认这里显示「原生 Chat
-            已接入」再提交任务。授权超时后，此项目会暂停使用本地 Codex。
-          </Text>
+          {!n.automatic && (
+            <Text size="xs">
+              不要继续使用旧对话。先发送「你好」，确认这里显示「原生 Chat
+              已接入」再提交任务。授权超时后，此项目会暂停使用本地 Codex。
+            </Text>
+          )}
         </Callout>
       ) : (
         <Stack gap="sm">
@@ -801,7 +872,9 @@ function nativeChat(s: State) {
           {approval(s)}
           {c.status === 'busy' && (
             <Text muted size="xs">
-              停止本轮后仍可继续对话，本次授权保留。
+              {n.automatic
+                ? '停止本轮后仍可继续对话，自动授权仍有效。'
+                : '停止本轮后仍可继续对话，本次授权保留。'}
             </Text>
           )}
           {c.status === 'starting' || c.status === 'idle' ? (
@@ -958,13 +1031,101 @@ function chat(s: State) {
   )
 }
 
-function work(s: State) {
+function workSession(s: State) {
   if (s.native.status !== 'idle') return nativeChat(s)
   const unpaired = !s.client.saved && (s.client.status === 'idle' || s.client.status === 'offline')
   return (
     <Stack gap="md">
       {s.chat.fullAccess && s.chat.status !== 'idle' ? null : unpaired ? pair(s) : connected(s)}
       {s.chat.status !== 'idle' ? chat(s) : s.client.status === 'online' && newChat(s)}
+    </Stack>
+  )
+}
+
+function updateSettings(s: State) {
+  const u = s.updates
+  const pending = read(waiting) || read(revoking)
+  const busy =
+    s.chat.status !== 'idle' ||
+    s.native.status === 'active' ||
+    (s.native.status === 'armed' && !s.native.automatic) ||
+    !!s.host.pending.length ||
+    !!s.host.invitation ||
+    s.host.devices.some((device) => device.online)
+  return (
+    <Collapsible title="从中心更新" open={read(showUpdates)} onChange={(v) => set(showUpdates, v)}>
+      <Stack gap="xs">
+        {u.current && (
+          <Text size="xs" muted>
+            {'本机插件 ' + u.current + (u.offered ? ' · 中心 ' + u.offered : '')}
+          </Text>
+        )}
+        <Text size="xs">仅信任自己的中心。安装会重载插件，新增权限需按 Orca 提示批准。</Text>
+        <Select
+          label="更新方式"
+          value={u.mode}
+          options={[
+            { value: 'off', label: '关闭' },
+            { value: 'download', label: '自动下载，手动安装' },
+            { value: 'auto', label: '自动下载，空闲时安装' }
+          ]}
+          disabled={pending || u.status === 'installing'}
+          onChange={(mode) => {
+            if (mode !== u.mode && (mode === 'off' || mode === 'download' || mode === 'auto'))
+              return act({ type: 'setUpdates', host: s.client.host, mode })
+          }}
+        />
+        {u.status === 'downloading' && <Progress label="插件下载进度" value={u.percent} />}
+        {u.message && (
+          <Text size="sm" tone={u.status === 'error' ? 'danger' : undefined}>
+            {u.message}
+          </Text>
+        )}
+        {u.status === 'ready' && (
+          <Stack gap="xs">
+            {busy && (
+              <Text size="xs" muted>
+                请等设备桥空闲后安装。关闭原生 Chat 可释放会话。
+              </Text>
+            )}
+            <Button size="sm" disabled={pending || busy} onPress={() => act({ type: 'installUpdate' })}>
+              安装更新
+            </Button>
+          </Stack>
+        )}
+        {u.status === 'error' && (
+          <Button size="sm" disabled={pending} onPress={() => act({ type: 'retryUpdate' })}>
+            重试更新
+          </Button>
+        )}
+        {u.status === 'installing' && <Spinner label="正在安装更新" />}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function work(s: State) {
+  const rules = s.remembered
+  return (
+    <Stack gap="sm">
+      {workSession(s)}
+      {rules.count > (s.native.automatic ? 1 : 0) && (
+        <Row justify="between" wrap>
+          <Text size="xs">
+            {rules.all ? '所有本机项目已自动授权' : '已记住 ' + rules.count + ' 个项目的授权'}
+          </Text>
+          <Button
+            size="sm"
+            tone="danger"
+            variant="ghost"
+            disabled={read(waiting) || read(revoking)}
+            onPress={() => act({ type: 'clearRemembered' })}
+          >
+            清除全部自动授权
+          </Button>
+        </Row>
+      )}
+      {s.client.status === 'online' && updateSettings(s)}
     </Stack>
   )
 }

@@ -7,6 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.ts'
 import { addresses, probeCodex } from '../src/core/platform.ts'
@@ -226,7 +227,11 @@ async function main() {
         }
       seen = new Set(pending.map((d) => d.id))
     },
-    (link) => serveConnection(link, runtime)
+    (link) =>
+      serveConnection(link, {
+        ...runtime,
+        pluginDir: join(dirname(fileURLToPath(import.meta.url)), 'device-bridge')
+      })
   )
   const stopped = new AbortController()
   const stop = () => stopped.abort()
