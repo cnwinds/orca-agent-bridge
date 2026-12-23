@@ -21,7 +21,11 @@ type Frame = {
   method?: string
   error?: unknown
   result?: { userAgent?: string; thread?: { id: string }; turn?: { id: string } }
-  params?: { turn?: { status: string }; delta?: string }
+  params?: {
+    turn?: { status: string }
+    delta?: string
+    item?: { id: string; type: string; exitCode?: number; aggregatedOutput?: string }
+  }
 }
 export function launcher(
   exe: string,

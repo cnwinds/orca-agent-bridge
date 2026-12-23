@@ -45,12 +45,14 @@ export async function probeNativeHost({
   expected,
   mode = 'full-access',
   nativeModel = '',
+  legacy = false,
+  catalogOnly = false,
   beforeClose,
   followup
 }) {
   assert.equal(process.platform, 'win32', '该实验使用 Windows 桌面版 Orca')
   assert.ok(['full-access', 'ask'].includes(mode))
-  assert.ok(command && prompt && expected && isAbsolute(cwd))
+  assert.ok(command && (catalogOnly || (prompt && expected)) && isAbsolute(cwd))
   const workspace = realpathSync.native(cwd)
   const orca = (process.env.PATH || '')
     .split(delimiter)
@@ -162,8 +164,9 @@ export async function probeNativeHost({
     const { repo } = await cli('repo', 'add', '--kind', 'folder', '--path', workspace)
     assert.equal(realpathSync.native(repo.path), workspace)
     const catalog = await cli('agent', 'models', '--agent', 'codex', '--worktree', 'path:' + workspace)
+    if (catalogOnly) return catalog.models
     assert.ok(
-      catalog.models.some((m) => m.id === 'bridge-default'),
+      catalog.models.some((m) => m.id === (legacy ? 'bridge-default' : nativeModel || 'orca-probe')),
       '工作机未返回个人设备桥的默认模型'
     )
     const { outcome } = await cli(

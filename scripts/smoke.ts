@@ -3,7 +3,7 @@ import { z } from 'zod'
 import { test } from 'node:test'
 import { randomUUID, createHash } from 'node:crypto'
 import { platformLauncher } from '../src/native/install.ts'
-import { checkInterruption, checkLauncher } from './native-launcher.ts'
+import { checkInterruption, checkLauncher, launcher } from './native-launcher.ts'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, realpathSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
@@ -83,6 +83,7 @@ test(
     let failed = ''
     const savedModel = 'gpt-6.3-astra'
     let expectedModel = 'orca-probe'
+    let expectedEffort = ''
     const api = createServer(async (req, res) => {
       try {
         if (req.url === '/network-check' && req.method === 'GET') {
@@ -105,6 +106,7 @@ test(
         ).toString('utf8')
         const data = JSON.parse(body)
         assert.equal(data.model, expectedModel)
+        if (op === 'native' && expectedEffort) assert.equal(data.reasoning?.effort, expectedEffort)
         i++
         if (body.includes(marker)) markerSeen = true
         if (body.includes(netMarker)) netSeen = true
@@ -263,7 +265,10 @@ test(
           display_name: 'Offline test ' + slug,
           description: 'mock',
           default_reasoning_level: 'medium',
-          supported_reasoning_levels: [{ effort: 'medium', description: 'test' }],
+          supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh'].map((effort) => ({
+            effort,
+            description: effort
+          })),
           shell_type: 'unified_exec',
           visibility: 'list',
           minimal_client_version: [0, 1, 0],
@@ -522,9 +527,74 @@ test(
       await action(work, { ...arm, fullAccess: false })
       await checkInterruption(command, wd, env, work)
       t.diagnostic('真实启动器已验证本机分流、失效保护、权限不符、重复连接、逐次审批和原生中断')
+      if (!centerVersion) {
+        // 真实启动器和双 Codex 进程，在同一线程改变模型和推理强度。HTTP 模拟服务逐请求核对两项。
+        const armed = await action(work, arm)
+        assert.equal(armed.native.legacy, false)
+        const cli = launcher(command.split('"')[1], wd, env)
+        try {
+          await cli.init()
+          const session = await cli.rpc('thread/start', {
+            cwd: wd,
+            model: savedModel,
+            approvalPolicy: 'never',
+            sandbox: 'danger-full-access'
+          })
+          const threadId = session.result?.thread?.id
+          assert.ok(threadId)
+          op = 'native'
+          nextTool = true
+          markerSeen = false
+          for (const [model, effort] of [
+            [savedModel, 'low'],
+            ['orca-probe', 'high'],
+            [savedModel, 'xhigh']
+          ]) {
+            expectedModel = model
+            expectedEffort = effort
+            const submitted = await cli.rpc('turn/start', {
+              threadId,
+              model,
+              effort,
+              input: [{ type: 'text', text: '验证模型和推理强度' }],
+              approvalPolicy: 'never',
+              sandboxPolicy: { type: 'dangerFullAccess' }
+            })
+            assert.ok(submitted.result?.turn?.id, JSON.stringify(submitted.error))
+            const result = await cli.wait((x) => x.method === 'turn/completed')
+            assert.equal(failed, '')
+            assert.equal(result.params?.turn?.status, 'completed')
+            assert.equal(work.snapshot().chat.model, model)
+            assert.equal(work.snapshot().native.effort, effort)
+          }
+          assert.ok(markerSeen)
+          const start = (
+            await cli.wait(
+              (f) => f.method === 'item/started' && f.params?.item?.type === 'commandExecution'
+            )
+          ).params?.item
+          const done = (
+            await cli.wait(
+              (f) => f.method === 'item/completed' && f.params?.item?.type === 'commandExecution'
+            )
+          ).params?.item
+          assert.equal(start?.id, done?.id)
+          assert.equal(done?.exitCode, 0)
+          assert.ok(done?.aggregatedOutput?.includes(marker))
+          assert.equal((await cli.rpc('thread/unsubscribe', { threadId })).error, undefined)
+          t.diagnostic(
+            '同一原生线程跨模型、跨强度三轮，已在模拟服务逐条验证。可展开命令包含输出与退出码。'
+          )
+        } finally {
+          await cli.close()
+        }
+        expectedModel = 'orca-probe'
+        expectedEffort = ''
+      }
       if (process.env.ORCA_TEST_NATIVE === '1') {
         for (const nativeModel of [savedModel, '']) {
           expectedModel = nativeModel || 'orca-probe'
+          expectedEffort = nativeModel && !centerVersion ? 'xhigh' : 'medium'
           op = 'native'
           markerSeen = false
           nextTool = true
@@ -537,10 +607,23 @@ test(
             command,
             cwd: wd,
             nativeModel,
+            legacy: !!centerVersion,
             prompt,
             expected: '原生回传 ' + marker + ' 序号 ' + (index + 2),
             followup: { prompt: second, expected: '原生回传 ' + marker + ' 序号 ' + (index + 3) },
-            beforeClose: async () => {
+            beforeClose: async (history: {
+              entries: { kind: string; name?: string; state?: string }[]
+            }) => {
+              if (!centerVersion) {
+                assert.deepEqual(
+                  history.entries.filter((e) => e.kind === 'tool').map((e) => [e.name, e.state]),
+                  [['shell', 'completed']]
+                )
+                assert.doesNotMatch(
+                  JSON.stringify(history.entries),
+                  /设备桥 · (执行命令|命令已完成|命令执行失败)/
+                )
+              }
               assert.ok(markerSeen)
               const s = work.snapshot()
               assert.equal(s.native.status, 'active')

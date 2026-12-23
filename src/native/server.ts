@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative } from 'node:path'
-import { safeModel } from '../core/center.ts'
+import { safeEffort, safeModel, supportsEffort } from '../core/models.ts'
 import { CODEX_VERSION } from '../core/releases.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
@@ -80,6 +80,7 @@ function beginTurn() {
     messageId: '',
     text: '',
     lastText: '',
+    commands: new Map<string, { id: string; command: string; cwd: string }>(),
     pending: [] as NativeEvent[] | null,
     queuedSize: 0
   }
@@ -89,6 +90,13 @@ type Turn = ReturnType<typeof beginTurn>
 // 每个连接至多认领一次会话。探测模型、配置和版本不会占用或关闭设备桥。
 export function createNativeServer(target: NativeTarget, write: (packet: Packet) => void): NativeServer {
   const { workspace, fullAccess } = target
+  const catalog = target.catalog
+  const preferred = target.model || catalog?.model
+  const listed = catalog?.data.filter((row) => !target.model || row.model === target.model)
+  const defaultLevel = (name: string) =>
+    name === catalog?.model
+      ? catalog?.effort
+      : listed?.find((row) => row.model === name)?.defaultReasoningEffort
   const fallback = 'bridge-default'
   let selected = target.model || fallback
   let model = selected
@@ -151,6 +159,27 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     t.messageId = ''
     t.text = ''
   }
+  // Orca 将同一 id 的两次通知合并为一条可展开的 shell 工具记录。
+  function commandItem(t: Turn, e: Extract<NativeEvent, { type: 'command' }>) {
+    const started = t.commands.get(e.id)
+    const running = e.status === 'inProgress'
+    if (running && started) return
+    if (!started) finishText(t, 'commentary')
+    const info = started ?? { id: randomUUID(), command: e.text, cwd: e.cwd }
+    if (running) t.commands.set(e.id, info)
+    else t.commands.delete(e.id)
+    item(t, running ? 'started' : 'completed', {
+      ...info,
+      type: 'commandExecution',
+      source: 'agent',
+      processId: null,
+      commandActions: [],
+      status: e.status,
+      exitCode: e.exitCode ?? null,
+      durationMs: e.durationMs ?? null,
+      aggregatedOutput: e.output ?? null
+    })
+  }
   function finish(t: Turn, status: 'completed' | 'failed' | 'interrupted', message = '') {
     finishText(t, 'final_answer')
     turn = undefined
@@ -189,7 +218,11 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     if (!t) return
     // 即便中心同步返回事件，也必须先让 Orca 收到 turn/start 应答和用户消息回显。
     if (t.pending) {
-      t.queuedSize += e.text.length
+      t.queuedSize += Buffer.byteLength(e.text)
+      if (e.type === 'command') {
+        t.queuedSize +=
+          Buffer.byteLength(e.id) + Buffer.byteLength(e.cwd) + Buffer.byteLength(e.output ?? '')
+      }
       if (t.pending.length >= 4096 || t.queuedSize > 1024 * 1024)
         return end('等待发送确认时收到过多事件。')
       t.pending.push(e)
@@ -204,7 +237,10 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
       }
       return finish(t, 'completed')
     }
-    if (t.cancelling || !e.text) return
+    // 中断后保留命令的运行态，Orca 在 turn/completed 时会把未完成项标为中断。
+    if (t.cancelling) return
+    if (e.type === 'command') return commandItem(t, e)
+    if (!e.text) return
     if (e.type === 'tool') {
       finishText(t, 'commentary')
       const id = randomUUID()
@@ -231,7 +267,7 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
   async function open(id: Id, requested: string) {
     opening = id
     owned = true
-    let result: { model: string }
+    let result: { model: string; effort?: string }
     try {
       result = await target.open(requested)
     } catch {
@@ -249,7 +285,7 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
       model,
       modelProvider: 'device-bridge',
       serviceTier: null,
-      reasoningEffort: null,
+      reasoningEffort: result.effort ?? defaultLevel(model) ?? null,
       cwd: workspace,
       runtimeWorkspaceRoots: [workspace],
       instructionSources: [],
@@ -260,11 +296,18 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     })
     notify('thread/started', { thread: data })
   }
-  async function send(id: Id, text: string, clientId: string | null) {
+  async function send(
+    id: Id,
+    text: string,
+    clientId: string | null,
+    effort?: string,
+    nextModel?: string
+  ) {
     sending = id
     const t = (turn = beginTurn())
     try {
-      await target.send(text)
+      await target.send(text, effort, nextModel)
+      if (nextModel) model = nextModel
     } catch {
       if (ended || exited) return
       sending = undefined
@@ -315,6 +358,27 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
       case 'account/read':
         return reply(id, { account: null, userId: null, requiresOpenaiAuth: false })
       case 'model/list':
+        if (listed?.length) {
+          const offset = p.cursor == null ? 0 : Number(p.cursor)
+          if (!Number.isSafeInteger(offset) || offset < 0 || offset > listed.length)
+            return error(id, '无效的模型页码。')
+          const limit =
+            typeof p.limit === 'number' && Number.isInteger(p.limit) && p.limit > 0
+              ? Math.min(p.limit, 100)
+              : 100
+          return reply(id, {
+            data: listed.slice(offset, offset + limit).map((row) => ({
+              ...row,
+              id: row.model,
+              isDefault: row.model === preferred,
+              hidden: false,
+              inputModalities: ['text'],
+              supportsPersonality: false,
+              serviceTiers: []
+            })),
+            nextCursor: offset + limit < listed.length ? String(offset + limit) : null
+          })
+        }
         return reply(id, {
           data: [
             {
@@ -333,7 +397,17 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
           nextCursor: null
         })
       case 'config/read':
-        return reply(id, { config: { model, model_provider: 'device-bridge' }, origins: {}, layers: [] })
+        return reply(id, {
+          config: {
+            model: preferred || model,
+            model_provider: 'device-bridge',
+            ...(preferred && defaultLevel(preferred)
+              ? { model_reasoning_effort: defaultLevel(preferred) }
+              : {})
+          },
+          origins: {},
+          layers: []
+        })
       case 'configRequirements/read':
         return reply(id, { requirements: null })
       case 'skills/list':
@@ -366,11 +440,23 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
               : '请将原生 Chat 权限设为逐次询问（Ask），或在侧栏重新授权。'
           )
         // Orca 新窗口会带上上次选用的模型。只在新建且面板未锁定模型时采纳该选择。
-        if (p.model != null && !safeModel(p.model))
-          return reject('原生 Chat 传入的模型标识无效，请重新选择模型。')
+        const settings =
+          object(p.collaborationMode) && object(p.collaborationMode.settings)
+            ? p.collaborationMode.settings
+            : null
+        const requested = p.model ?? settings?.model
+        if (
+          (requested != null && !safeModel(requested)) ||
+          (p.model != null && settings?.model != null && p.model !== settings.model)
+        )
+          return reject('原生 Chat 传入的模型标识无效或冲突，请重新选择模型。')
+        const changing = !!catalog && !target.model
+        const desired = requested === fallback && changing ? catalog.model : requested
+        if (changing && desired && !catalog.data.some((row) => row.model === desired))
+          return reject('中心没有列出该模型，请在原生 Chat 中选择中心提供的模型。')
         if (starting && !target.model)
-          return void open(id, p.model && p.model !== fallback ? p.model : '')
-        if (p.model != null && p.model !== model && p.model !== selected)
+          return void open(id, desired && desired !== fallback ? desired : '')
+        if (!changing && desired != null && desired !== model && desired !== selected)
           return reject(
             starting
               ? '侧栏已指定模型。请选择同一模型，或撤销授权、清空侧栏模型后重新授权。'
@@ -383,13 +469,40 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
           return error(id, '设备桥当前仅接受 1 至 24000 字符的纯文本，请移除图片、附件或技能引用。')
         if (object(p.collaborationMode) && p.collaborationMode.mode !== 'default')
           return error(id, '设备桥当前只支持默认对话模式。')
+        const nextModel = changing && desired ? desired : model
+        const level =
+          p.effort ??
+          settings?.reasoning_effort ??
+          (nextModel !== model ? defaultLevel(nextModel) : undefined)
+        if (
+          p.effort != null &&
+          settings?.reasoning_effort != null &&
+          p.effort !== settings.reasoning_effort
+        )
+          return reject('本轮的推理强度冲突，请重新选择。')
+        if (
+          level != null &&
+          (!safeEffort(level) ||
+            (catalog &&
+              !supportsEffort(
+                catalog.data.find((row) => row.model === nextModel),
+                level
+              )))
+        )
+          return reject('中心当前模型不支持此推理强度，请在原生 Chat 中重新选择。')
         const clientId = p.clientUserMessageId
         if (
           clientId != null &&
           (typeof clientId !== 'string' || !clientId || clientId.length > 1024 || sent.has(clientId))
         )
           return error(id, '用户消息标识无效或已接收，未重复发送。')
-        return void send(id, text, clientId ?? null)
+        return void send(
+          id,
+          text,
+          clientId ?? null,
+          level ?? undefined,
+          changing ? nextModel : undefined
+        )
       }
       case 'thread/read':
       case 'thread/goal/get':

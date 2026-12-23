@@ -1,7 +1,18 @@
 // 中心仅允许工作机请求本人在此电脑上的会话，不暴露通用 RPC。
+export type CommandEvent = {
+  type: 'command'
+  text: string
+  id: string
+  cwd: string
+  status: 'inProgress' | 'completed' | 'failed' | 'declined'
+  exitCode?: number
+  durationMs?: number
+  output?: string
+}
 export type CodexEvent =
+  | CommandEvent
   | { type: 'edit'; id: string; path: string; before: string; after: string }
-  | { type: 'ready'; model: string; fullAccess?: boolean }
+  | { type: 'ready'; model: string; fullAccess?: boolean; effort?: string }
   | { type: 'delta'; text: string }
   | { type: 'tool'; text: string }
   | { type: 'approval'; id: string; command: string; cwd: string; reason: string }
@@ -10,6 +21,7 @@ export type CodexEvent =
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
+  nativeControls?: boolean
   fullAccess?: boolean
   testEndpoint?: string
   binary: string
@@ -25,7 +37,7 @@ export type StartOptions = {
 
 export interface AgentSession {
   start(): Promise<void>
-  send(text: string): Promise<void>
+  send(text: string, effort?: string, model?: string): Promise<void>
   approve(id: string, accept: boolean): void
   cancel(): void
   close(): void

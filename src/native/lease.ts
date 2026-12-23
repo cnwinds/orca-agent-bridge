@@ -6,15 +6,17 @@ import { once } from 'node:events'
 import { newIdentity } from '../core/transport.ts'
 import { atomicWrite } from './install.ts'
 import { createNativeServer } from './server.ts'
+import type { ModelCatalog } from '../core/models.ts'
 import type { NativeEvent, NativeServer } from './types.ts'
 
 type Binding = {
+  catalog?: ModelCatalog
   workspace: string
   model: string
   fullAccess: boolean
   start: (model: string) => Promise<void>
   rejected: (reason: string) => void
-  send: (text: string) => Promise<void>
+  send: (text: string, effort?: string, model?: string) => Promise<void>
   cancel: () => void
   release: (reason: string) => void
 }
@@ -26,7 +28,10 @@ export class NativeLease {
   private abort = new AbortController()
   private sockets = new Set<TLSSocket>()
   private owner?: NativeServer
-  private waiting?: { resolve: (x: { model: string }) => void; reject: (e: Error) => void }
+  private waiting?: {
+    resolve: (x: { model: string; effort?: string }) => void
+    reject: (e: Error) => void
+  }
   private token = randomBytes(32).toString('base64url')
   private timer?: NodeJS.Timeout
   private closed = false
@@ -70,8 +75,8 @@ export class NativeLease {
   get claimed() {
     return !!this.owner
   }
-  ready(model: string) {
-    this.waiting?.resolve({ model })
+  ready(model: string, effort?: string) {
+    this.waiting?.resolve({ model, effort })
     this.waiting = undefined
   }
   event(event: NativeEvent) {
@@ -90,6 +95,7 @@ export class NativeLease {
       {
         workspace: this.binding.workspace,
         model: this.binding.model,
+        catalog: this.binding.catalog,
         fullAccess: this.binding.fullAccess,
         rejected: (reason) => {
           if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
@@ -107,9 +113,9 @@ export class NativeLease {
               .catch(() => this.close('无法核对当前项目或设备，请重新授权。'))
           })
         },
-        send: async (text) => {
+        send: async (text, effort, model) => {
           if (!applies()) throw Error('授权已结束。')
-          await this.binding.send(text)
+          await this.binding.send(text, effort, model)
         },
         cancel: () => {
           if (applies()) this.binding.cancel()

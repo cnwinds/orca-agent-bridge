@@ -464,7 +464,7 @@ function newChat(s: State) {
           {native && (
             <Text size="xs" muted>
               模型留空会跟随新建原生 Chat
-              的选择。两边都未指定时使用中心默认模型。填入模型名会锁定本次选择。仅支持新文本会话。
+              的选择。授权后可在输入框下方切换中心模型和推理强度。填入模型名会锁定本次选择。仅支持新文本会话。
             </Text>
           )}
           <Input
@@ -764,6 +764,21 @@ function nativeChat(s: State) {
       <Text size="sm" muted>
         {c.model || n.model || (n.status === 'armed' ? '跟随原生 Chat 的模型选择' : '中心默认模型')}
       </Text>
+      {n.status === 'armed' && !n.legacy && !n.model && (
+        <Text size="xs" muted>
+          在原生 Chat 输入框下方点模型名，可切换模型和推理强度。
+        </Text>
+      )}
+      {n.legacy && (
+        <Callout title="中心版本较旧" tone="warning">
+          <Text size="sm">请将中心升级到 0.5.0，旧中心使用默认推理强度，命令仍显示为文字。</Text>
+        </Callout>
+      )}
+      {n.effort && (
+        <Text size="xs" muted>
+          {'本轮推理强度 · ' + n.effort}
+        </Text>
+      )}
       {n.status === 'armed' ? (
         <Callout title="下一步" icon="agent">
           <Text size="sm">

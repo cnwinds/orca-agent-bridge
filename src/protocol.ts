@@ -34,6 +34,8 @@ export type State = {
   }
   native: {
     blocked?: string
+    legacy?: boolean
+    effort?: string
     command: string
     status: 'idle' | 'armed' | 'active'
     expires: number

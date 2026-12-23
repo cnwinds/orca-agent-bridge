@@ -2,6 +2,13 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { posix, win32 } from 'node:path'
 import type { AgentSession, CodexEvent, StartOptions } from './api.ts'
+import { cleanCatalog, safeEffort, safeModel, type ModelCatalog } from './models.ts'
+import { commandEvent } from './commands.ts'
+type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint'> & {
+  catalogOnly: true
+  emit?: never
+  environmentId?: never
+}
 
 type JsonObject = Record<string, unknown>
 type RpcId = number | string
@@ -142,7 +149,7 @@ function checkOptions(opts: StartOptions): void {
 
 // 每个工作机会话独享一个进程。仅向插件暴露高层操作，拒绝通过网络转发任意 RPC。
 export class CodexSession implements AgentSession {
-  private readonly opts: StartOptions
+  private readonly opts: StartOptions | CatalogOptions
   private child?: ChildProcessWithoutNullStreams
   private closed = false
   private threadId = ''
@@ -153,55 +160,87 @@ export class CodexSession implements AgentSession {
   private idle?: NodeJS.Timeout
   private buffer = ''
 
-  constructor(options: StartOptions) {
+  constructor(options: StartOptions | CatalogOptions) {
     this.opts = options
   }
 
   private emit(event: CodexEvent): void {
     if (this.closed) return
     try {
-      this.opts.emit(event)
+      this.opts.emit?.(event)
     } catch {
       this.close()
     }
   }
 
-  async start(): Promise<void> {
+  private async initialize() {
     if (this.child || this.closed) throw new Error('会话已启动或已关闭。')
     const opts = this.opts
+    const args = [
+      'app-server',
+      '--listen',
+      'stdio://',
+      '-c',
+      'notify=[]',
+      ...FEATURE_OFF.flatMap((key) => ['-c', key + '=false'])
+    ]
+    const proc = (this.child = spawn(opts.binary, args, {
+      cwd: opts.cwd,
+      env: { ...opts.env, CODEX_EXEC_SERVER_URL: 'none' },
+      shell: false,
+      windowsHide: true,
+      stdio: 'pipe'
+    }))
+    proc.stderr.resume()
+    proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。'))
+    proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。'))
+    proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。'))
+    proc.on('error', () => this.fatal('无法启动中心端 Codex，请检查命令路径。'))
+    proc.once('exit', () => this.fatal('中心端 Codex 进程已退出。'))
+    proc.stdout.setEncoding('utf8')
+    proc.stdout.on('data', (chunk: string) => this.read(chunk))
+    proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
+
+    await this.rpc('initialize', {
+      clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.5.0' },
+      capabilities: { experimentalApi: true }
+    })
+    this.write({ method: 'initialized', params: {} })
+    return this.sessionPolicy()
+  }
+  // 独立的目录探测不绑定执行器、不创建线程，且不接受任何来自工作机的 RPC 参数。
+  async models(): Promise<ModelCatalog> {
+    if (!('catalogOnly' in this.opts)) throw Error('当前不是模型探测进程。')
+    try {
+      const { config } = await this.initialize()
+      const rows: unknown[] = []
+      let cursor: string | undefined
+      const cursors = new Set<string>()
+      for (let i = 0; i < 20; i++) {
+        const page = await this.rpc('model/list', {
+          limit: 100,
+          includeHidden: false,
+          ...(cursor ? { cursor } : {})
+        })
+        if (!Array.isArray(page.data)) throw Error('中心模型列表不可用。')
+        rows.push(...page.data.slice(0, 100))
+        const next = text(page.nextCursor)
+        if (!next) break
+        if (cursors.has(next) || i === 19) throw Error('中心模型目录分页异常。')
+        cursors.add(next)
+        cursor = next
+      }
+      return cleanCatalog({ data: rows, model: config.model, effort: config.model_reasoning_effort })
+    } finally {
+      this.close()
+    }
+  }
+  async start(): Promise<void> {
+    const opts = this.opts
+    if ('catalogOnly' in opts) throw Error('模型目录查询不允许创建会话。')
     checkOptions(opts)
     try {
-      const args = [
-        'app-server',
-        '--listen',
-        'stdio://',
-        '-c',
-        'notify=[]',
-        ...FEATURE_OFF.flatMap((key) => ['-c', key + '=false'])
-      ]
-      const proc = (this.child = spawn(opts.binary, args, {
-        cwd: opts.cwd,
-        env: { ...opts.env, CODEX_EXEC_SERVER_URL: 'none' },
-        shell: false,
-        windowsHide: true,
-        stdio: 'pipe'
-      }))
-      proc.stderr.resume()
-      proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。'))
-      proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。'))
-      proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。'))
-      proc.on('error', () => this.fatal('无法启动中心端 Codex，请检查命令路径。'))
-      proc.once('exit', () => this.fatal('中心端 Codex 进程已退出。'))
-      proc.stdout.setEncoding('utf8')
-      proc.stdout.on('data', (chunk: string) => this.read(chunk))
-      proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
-
-      await this.rpc('initialize', {
-        clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.4.2' },
-        capabilities: { experimentalApi: true }
-      })
-      this.write({ method: 'initialized', params: {} })
-      const { provider, mcpServers } = await this.sessionPolicy()
+      const { provider, mcpServers } = await this.initialize()
       await this.rpc('environment/add', {
         environmentId: opts.environmentId,
         execServerUrl: opts.endpoint,
@@ -251,6 +290,9 @@ export class CodexSession implements AgentSession {
       this.emit({
         type: 'ready',
         model: text(reply.model) || opts.model,
+        ...(opts.nativeControls && safeEffort(reply.reasoningEffort)
+          ? { effort: reply.reasoningEffort }
+          : {}),
         ...(full ? { fullAccess: true } : {})
       })
     } catch (error) {
@@ -286,7 +328,7 @@ export class CodexSession implements AgentSession {
         { enabled: false }
       ])
     )
-    return { provider, mcpServers }
+    return { provider, mcpServers, config }
   }
 
   private write(value: JsonObject): void {
@@ -351,7 +393,9 @@ export class CodexSession implements AgentSession {
     }
   }
 
-  async send(prompt: string): Promise<void> {
+  async send(prompt: string, effort?: string, model?: string): Promise<void> {
+    if (model !== undefined && (!safeModel(model) || !model)) throw Error('模型名称无效。')
+    if (effort !== undefined && !safeEffort(effort)) throw Error('无效的推理强度。')
     if (this.closed || !this.threadId) throw new Error('请先建立会话。')
     if (this.turn) throw new Error('本轮仍在进行。')
     if (!prompt.trim() || Buffer.byteLength(prompt) > 128 * 1024)
@@ -362,7 +406,9 @@ export class CodexSession implements AgentSession {
     try {
       const result = await this.rpc('turn/start', {
         threadId: this.threadId,
-        input: [{ type: 'text', text: prompt }]
+        input: [{ type: 'text', text: prompt }],
+        ...(effort ? { effort } : {}),
+        ...(model ? { model } : {})
       })
       if (this.turn !== current) return
       const id = object(result.turn) ? text(result.turn.id) : ''
@@ -417,6 +463,29 @@ export class CodexSession implements AgentSession {
       if (turn.text.length > 512 * 1024) return this.fatal('消息过长，请缩小处理范围。')
       this.emit({ type: 'delta', text: p.delta })
     }
+    if (
+      (method === 'item/started' || method === 'item/completed') &&
+      object(p.item) &&
+      p.item.type === 'commandExecution' &&
+      !('catalogOnly' in this.opts) &&
+      this.opts.nativeControls
+    ) {
+      const it = p.item
+      const cwd = text(it.cwd)
+      if (!inRoot(this.opts.workspace, cwd)) return
+      const command = commandEvent({
+        type: 'command',
+        id: it.id,
+        cwd,
+        text: it.command,
+        status: method === 'item/started' ? 'inProgress' : it.status,
+        output: it.aggregatedOutput,
+        durationMs: it.durationMs,
+        exitCode: it.exitCode
+      })
+      if (command) this.emit(command)
+      return
+    }
     if (method === 'item/completed' && object(p.item)) {
       const item = p.item
       if (item.type === 'agentMessage' && typeof item.text === 'string') {
@@ -435,6 +504,10 @@ export class CodexSession implements AgentSession {
   }
 
   private serverRequest(id: RpcId, method: string, p: JsonObject): void {
+    if ('catalogOnly' in this.opts) {
+      this.write({ id, error: { code: -32601, message: '查询模型时不能执行工具。' } })
+      return
+    }
     if (method === 'item/tool/call') {
       const args = p.arguments
       const turn = this.turn
@@ -579,7 +652,7 @@ export class CodexSession implements AgentSession {
     this.close(reason)
     if (started) {
       try {
-        this.opts.emit({ type: 'closed', text: reason })
+        this.opts.emit?.({ type: 'closed', text: reason })
       } catch {
         /* 通道已关闭。 */
       }

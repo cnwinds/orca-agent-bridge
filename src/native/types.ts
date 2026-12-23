@@ -1,12 +1,16 @@
 // 原生适配器仅能操作当前工作机明确授予的会话。
-export type NativeEvent = { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
+import type { CommandEvent } from '../core/api.ts'
+import type { ModelCatalog } from '../core/models.ts'
+export type NativeEvent =
+  CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
 export type NativeTarget = {
   workspace: string
   model: string
   fullAccess: boolean
-  open: (model: string) => Promise<{ model: string }>
+  catalog?: ModelCatalog
+  open: (model: string) => Promise<{ model: string; effort?: string }>
   rejected?: (reason: string) => void
-  send: (text: string) => Promise<void>
+  send: (text: string, effort?: string, model?: string) => Promise<void>
   cancel: () => void
   stop: () => void
 }

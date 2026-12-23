@@ -267,7 +267,7 @@ export class Controller {
           (e) => {
             const lease = this.lease
             if (!lease?.claimed || this.client !== link) return
-            if (e.type === 'ready') lease.ready(e.model)
+            if (e.type === 'ready') lease.ready(e.model, e.effort)
             else if (e.type === 'closed') lease.close(e.text)
             else lease.event(e)
           }
@@ -359,7 +359,19 @@ export class Controller {
       }
       run()
     }
+    const catalog = await session.nativeModels()
+    if (catalog && model && !catalog.data.some((row) => row.model === model))
+      throw Error('中心没有列出该模型。请清空侧栏模型，在原生 Chat 中选择。')
+    if (
+      this.closed ||
+      this.conversation !== session ||
+      this.lease ||
+      this.s.workspace?.id !== id ||
+      this.s.workspace.path !== path
+    )
+      throw Error('读取模型期间项目或中心已变化，请重新授权。')
     const lease: NativeLease = new NativeLease(this.installed.directory, {
+      catalog,
       workspace: path,
       fullAccess,
       model,
@@ -374,9 +386,19 @@ export class Controller {
           this.s.native.status = 'active'
           this.s.native.expires = 0
           this.s.native.model = requestedModel
-          session.start(path, requestedModel, fullAccess)
+          session.start(path, requestedModel, fullAccess, !!catalog)
         }),
-      send: (text) => ensureCurrent(() => session.send(text)),
+      send: (text, effort, nextModel) =>
+        ensureCurrent(() => {
+          session.send(text, effort, nextModel)
+          if (catalog) {
+            if (nextModel && this.s.native.model !== nextModel) {
+              this.s.native.model = nextModel
+              delete this.s.native.effort
+            }
+            if (effort) this.s.native.effort = effort
+          }
+        }),
       cancel: () => {
         if (this.lease === lease) session.cancel()
       },
@@ -398,6 +420,7 @@ export class Controller {
     this.s.native = {
       command: this.installed.command,
       status: 'armed',
+      legacy: !catalog,
       expires: 0,
       fullAccess,
       path,

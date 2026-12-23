@@ -8,6 +8,8 @@ import type { CodexEvent } from './api.ts'
 import type { NativeEvent } from '../native/types.ts'
 import { initialState } from '../protocol.ts'
 import { isAbsolute } from 'node:path'
+import { cleanCatalog, type ModelCatalog } from './models.ts'
+import { commandEvent } from './commands.ts'
 import { prepareEdit } from './edit.ts'
 
 export class Conversation {
@@ -21,7 +23,10 @@ export class Conversation {
   private state: State
   private signal: () => void
   private binary: string
-  private native?: (event: NativeEvent | { type: 'ready'; model: string }) => void
+  private controls = false
+  private usingControls = false
+  private probe?: { id: string; finish: (data?: unknown) => void }
+  private native?: (event: NativeEvent | { type: 'ready'; model: string; effort?: string }) => void
   private stopped = false
   private cancelling = false
 
@@ -39,12 +44,43 @@ export class Conversation {
     this.signal = signal
     link.onMessage((packet) => this.receive(packet))
   }
+  async nativeModels(): Promise<ModelCatalog | undefined> {
+    if (!this.controls) return
+    if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
+    return new Promise((resolve, reject) => {
+      const id = randomUUID()
+      const finish = (data?: unknown) => {
+        if (this.probe?.id !== id) return
+        this.probe = undefined
+        clearTimeout(timer)
+        try {
+          resolve(cleanCatalog(data))
+        } catch {
+          reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
+        }
+      }
+      const timer = setTimeout(() => finish(), 10500)
+      this.probe = { id, finish }
+      try {
+        this.link.send({ kind: 'nativeModels', sid: id })
+      } catch {
+        finish()
+      }
+    })
+  }
   private transmit(data: Record<string, unknown>) {
     if (!this.sid || this.stopped) throw Error('当前会话已结束。')
     this.link.send({ ...data, sid: this.sid })
   }
   private receive(packet: unknown) {
-    if (!record(packet) || !this.sid || packet.sid !== this.sid || this.stopped) return
+    if (!record(packet) || this.stopped) return
+    if (packet.kind === 'nativeFeatures' && packet.version === 1) {
+      this.controls = true
+      return
+    }
+    if (packet.kind === 'nativeModels' && this.probe && packet.sid === this.probe.id)
+      return this.probe.finish(packet.catalog)
+    if (!this.sid || packet.sid !== this.sid) return
     try {
       if (packet.kind === 'exec') {
         this.executor?.receive(packet.request)
@@ -65,7 +101,7 @@ export class Conversation {
         clearTimeout(this.timer)
         chat.status = 'ready'
         chat.model = String(e.model).slice(0, 120)
-        this.native?.({ type: 'ready', model: chat.model })
+        this.native?.({ type: 'ready', model: chat.model, effort: e.effort })
       } else if (chat.status === 'busy') {
         if (chat.fullAccess && (e.type === 'approval' || e.type === 'edit')) {
           this.stop('权限协议不一致，已停止完全访问。')
@@ -134,6 +170,12 @@ export class Conversation {
           return
         }
         if (!('text' in e) || typeof e.text !== 'string') throw Error()
+        if (e.type === 'command' && this.usingControls) {
+          const event = commandEvent(e)
+          if (!event || !isAbsolute(event.cwd) || !within(chat.path, event.cwd)) throw Error()
+          this.native?.(event)
+          return
+        }
         if (e.type === 'delta' || e.type === 'complete' || e.type === 'failure' || e.type === 'tool')
           this.native?.(e)
         if (e.type === 'delta' || e.type === 'complete') {
@@ -209,9 +251,10 @@ export class Conversation {
     while (a.length > 32 || (a.length > 1 && Buffer.byteLength(JSON.stringify(a)) > 130000)) a.shift()
     this.signal()
   }
-  start(workspace: string, model: string, fullAccess = false) {
+  start(workspace: string, model: string, fullAccess = false, nativeControls = false) {
     if (this.sid || this.stopped) throw Error('请先结束现有会话。')
     if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
+    this.usingControls = nativeControls && this.controls
     const sid = (this.sid = randomUUID())
     this.state.chat = { ...initialState().chat, status: 'starting', path: workspace, model, fullAccess }
     try {
@@ -227,7 +270,8 @@ export class Conversation {
           this.state.chat.fullAccess === fullAccess,
         trace: (text) => {
           if (this.sid === sid) {
-            this.native?.({ type: 'tool', text })
+            if (!this.usingControls || !text.startsWith('执行命令 · '))
+              this.native?.({ type: 'tool', text })
             this.state.chat.messages.push({ role: 'tool', text })
             this.changed()
           }
@@ -243,18 +287,30 @@ export class Conversation {
       this.timer = setTimeout(() => {
         if (this.sid === sid) this.stop('等待中心启动超时。')
       }, 50000)
-      this.transmit({ kind: 'start', workspace, model, fullAccess })
+      this.transmit({
+        kind: 'start',
+        workspace,
+        model,
+        fullAccess,
+        ...(this.usingControls ? { nativeControls: true } : {})
+      })
     } catch {
       this.stop('无法启动本机执行器或连接中心。')
     }
     this.changed()
   }
-  send(text: string) {
+  send(text: string, effort?: string, model?: string) {
     const c = this.state.chat
     if (c.status !== 'ready' || !this.sid || this.state.workspace?.path !== c.path)
       throw Error('会话未就绪或工作区已切换。')
     if (!text.trim() || text.length > 24000) throw Error('消息长度需为 1 到 24000 字符。')
-    this.transmit({ kind: 'prompt', text })
+    this.transmit({
+      kind: 'prompt',
+      text,
+      ...(this.usingControls && effort ? { effort } : {}),
+      ...(this.usingControls && model ? { model } : {})
+    })
+    if (this.usingControls && model) c.model = model
     c.status = 'busy'
     this.executor?.turn(true)
     c.messages.push({ role: 'user', text })
@@ -290,6 +346,7 @@ export class Conversation {
   }
   dispose() {
     this.stopped = true
+    this.probe?.finish()
     this.stop()
   }
 }

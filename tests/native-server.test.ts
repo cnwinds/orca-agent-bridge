@@ -2,6 +2,8 @@ import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { join } from 'node:path'
 import { setImmediate as tick } from 'node:timers/promises'
+import { cleanCatalog } from '../src/core/models.ts'
+import { commandEvent } from '../src/core/commands.ts'
 import { createNativeServer } from '../src/native/server.ts'
 import type { NativeTarget } from '../src/native/types.ts'
 
@@ -22,7 +24,19 @@ type Frame = {
   method?: string
   params?: {
     turn?: { status: string; id: string }
-    item?: { id: string; clientId: string; type: string; text: string; phase?: string }
+    item?: {
+      id: string
+      clientId: string
+      type: string
+      text: string
+      phase?: string
+      command?: string
+      cwd?: string
+      status?: string
+      exitCode?: number | null
+      durationMs?: number | null
+      aggregatedOutput?: string | null
+    }
     delta?: string
     itemId?: string
   }
@@ -118,6 +132,114 @@ test('自动选择模型时仍校验模型格式、工作区、权限，拒绝�
   assert.match(notices.at(-2)!, /Full Access/)
   assert.match(notices.at(-1)!, /目录/)
   assert.doesNotMatch(JSON.stringify(notices), /private-test/)
+})
+
+test('目录过滤隐藏项和多余字段，按模型保留档位，正确处理默认配置和分页', async () => {
+  const row = {
+    model: 'main',
+    displayName: '主模型',
+    defaultReasoningEffort: 'low',
+    supportedReasoningEfforts: ['low', 'high', 'persistent', 'bad value', 'low'].map(
+      (reasoningEffort) => ({ reasoningEffort, private: 'secret' })
+    )
+  }
+  const catalog = cleanCatalog({
+    model: 'main',
+    effort: 'high',
+    auth: 'secret',
+    data: [row, row, { ...row, model: 'other' }, { ...row, model: 'secret', hidden: true }]
+  })
+  assert.doesNotMatch(JSON.stringify(catalog), /secret|bad value/)
+  assert.deepEqual(
+    catalog.data.map((x) => x.model),
+    ['main', 'other']
+  )
+  assert.deepEqual(
+    catalog.data[0].supportedReasoningEfforts.map((x) => x.reasoningEffort),
+    ['low', 'high', 'persistent']
+  )
+  const { call } = fixture({ catalog })
+  await call('initialize')
+  assert.deepEqual((await call('config/read')).result, {
+    config: { model: 'main', model_reasoning_effort: 'high', model_provider: 'device-bridge' },
+    origins: {},
+    layers: []
+  })
+  const page = async (cursor: string | null) =>
+    JSON.parse(JSON.stringify((await call('model/list', { limit: 1, cursor })).result))
+  const first = await page(null)
+  assert.equal(first.data[0].model, 'main')
+  const second = await page(first.nextCursor)
+  assert.equal(second.data[0].model, 'other')
+  assert.equal(second.nextCursor, null)
+  assert.ok((await call('model/list', { cursor: 'a' })).error)
+})
+
+test('同一线程按目录切换模型，拒绝无效或冲突强度以及目录外模型，明确锁定时禁止切换', async () => {
+  const data = ['one', 'two'].map((model, i) => ({
+    model,
+    defaultReasoningEffort: i ? 'ultra' : 'low',
+    supportedReasoningEfforts: [{ reasoningEffort: i ? 'ultra' : 'low' }]
+  }))
+  const catalog = cleanCatalog({ data })
+  for (const locked of [true, false]) {
+    const seen: unknown[] = []
+    const { open, call, server } = fixture({
+      catalog,
+      model: locked ? 'one' : '',
+      open: async () => ({ model: 'one' }),
+      send: async (_, effort, model) => {
+        seen.push([effort, model])
+      }
+    })
+    const threadId = await open({ cwd, ...full, model: 'one' })
+    const send = (patch: object) => call('turn/start', { threadId, ...fullTurn, input, ...patch })
+    for (const patch of [
+      { model: 'third' },
+      { effort: 'ultra' },
+      { effort: [] },
+      { effort: 'low', collaborationMode: { mode: 'default', settings: { reasoning_effort: 'high' } } }
+    ])
+      assert.ok((await send(patch)).error)
+    assert.deepEqual(seen, [])
+    const result = await send({ model: 'two' })
+    if (locked) {
+      assert.ok(result.error)
+      assert.equal(seen.length, 0)
+    } else {
+      assert.ok(result.result)
+      server.event({ type: 'complete', text: '过渡' })
+      assert.ok(
+        (
+          await send({
+            collaborationMode: { mode: 'default', settings: { model: 'one', reasoning_effort: 'low' } }
+          })
+        ).result
+      )
+      assert.deepEqual(seen, [
+        ['ultra', 'two'],
+        ['low', 'one']
+      ])
+    }
+    server.close()
+  }
+})
+
+test('命令详情限长且只透传显示字段', () => {
+  const raw = {
+    id: 'cmd',
+    text: 'git status',
+    cwd,
+    status: 'completed',
+    output: 'begin' + 'x'.repeat(100000) + 'end',
+    token: 'secret',
+    env: { key: 'secret' }
+  }
+  const result = commandEvent(raw)
+  assert.match(result?.output || '', /^begin.*\n…（内容已截断）…\n.*end$/)
+  assert.doesNotMatch(JSON.stringify(result), /secret/)
+  assert.equal(commandEvent({ ...raw, status: 'unknown' }), undefined)
+  assert.equal(commandEvent({ ...raw, status: 'inProgress' })?.output, undefined)
 })
 
 test('原生探测只公开当前模型，不能读取登录、配置环境或启动会话', async () => {
@@ -253,6 +375,93 @@ test('原生线程接收多轮文本，先回显用户标识再流式输出，�
   server.event({ type: 'failure', text: '执行中断' })
   assert.equal(out.at(-1)?.params?.turn?.status, 'failed')
   assert.doesNotMatch(JSON.stringify(out), /private-test/)
+  server.close()
+})
+
+test('原生命令与消息分开，交错执行的命令按标识更新同一项，输出和退出码只进入工具详情', async () => {
+  const { server, out, call, open } = fixture()
+  const threadId = await open()
+  await call('turn/start', { threadId, input, ...fullTurn })
+  const first = { type: 'command', id: 'a', text: 'git diff --stat', cwd } as const
+  const second = { ...first, id: 'b', text: 'git status --short' }
+  server.event({ type: 'delta', text: '正在检查项目。' })
+  server.event({ ...first, status: 'inProgress' })
+  server.event({ ...second, status: 'inProgress' })
+  server.event({ ...second, text: '', status: 'failed', exitCode: 1, output: '执行错误' })
+  server.event({ ...first, status: 'completed', exitCode: 0, output: '检查结果', durationMs: 34 })
+  server.event({ ...first, id: 'c', status: 'declined' })
+  server.event({ type: 'complete', text: '检查完毕。' })
+  const commands = out.filter((p) => p.params?.item?.type === 'commandExecution')
+  const [a, b, failed, completed, declined] = commands.map((p) => p.params!.item!)
+  assert.deepEqual(
+    commands.map((p) => p.method),
+    ['item/started', 'item/started', 'item/completed', 'item/completed', 'item/completed']
+  )
+  assert.equal(a.status, 'inProgress')
+  assert.notEqual(a.id, b.id)
+  assert.equal(completed.id, a.id)
+  assert.equal(completed.command, first.text)
+  assert.equal(completed.cwd, cwd)
+  assert.equal(completed.status, 'completed')
+  assert.equal(completed.exitCode, 0)
+  assert.equal(completed.durationMs, 34)
+  assert.equal(completed.aggregatedOutput, '检查结果')
+  assert.equal(failed.id, b.id)
+  assert.equal(failed.command, second.text)
+  assert.equal(failed.status, 'failed')
+  assert.equal(failed.exitCode, 1)
+  assert.equal(failed.aggregatedOutput, '执行错误')
+  assert.equal(declined.status, 'declined')
+  const messages = out.filter(
+    (p) => p.params?.item?.type === 'agentMessage' && p.method === 'item/completed'
+  )
+  assert.deepEqual(
+    messages.map((p) => p.params?.item?.text),
+    ['正在检查项目。', '检查完毕。']
+  )
+  assert.equal(messages[0].params?.item?.phase, 'commentary')
+  assert.equal(messages[1].params?.item?.phase, 'final_answer')
+  server.close()
+})
+
+test('发送应答前的命令输出按 UTF-8 字节计入队列上限', async () => {
+  const f = fixture({
+    send: async () => {
+      const output = '中'.repeat(4096)
+      for (let i = 0; i < 86; i++) {
+        f.server.event({
+          type: 'command',
+          id: String(i),
+          text: 'git log',
+          cwd,
+          status: 'completed',
+          output
+        })
+      }
+    }
+  })
+  const threadId = await f.open()
+  const response = await f.call('turn/start', { threadId, input, ...fullTurn })
+  assert.match(response.error?.message ?? '', /过多事件/)
+  assert.equal(f.count.stopped, 1)
+  assert.ok(!f.out.some((p) => p.params?.item?.type === 'commandExecution'))
+})
+
+test('中断中的未完成命令由 Orca 随轮次标记中断，不伪造完成与退出码', async () => {
+  const { server, out, call, open } = fixture()
+  const threadId = await open()
+  const turnId = (await call('turn/start', { threadId, input, ...fullTurn })).result?.turn?.id
+  const command = { type: 'command', id: 'cancel-me', text: 'git log', cwd } as const
+  server.event({ ...command, status: 'inProgress' })
+  assert.ok((await call('turn/interrupt', { threadId, turnId })).result)
+  server.event({ ...command, status: 'failed', exitCode: 1 })
+  server.event({ type: 'failure', text: '已中断' })
+  server.event({ ...command, status: 'completed', exitCode: 0 })
+  const commands = out.filter((p) => p.params?.item?.type === 'commandExecution')
+  assert.equal(commands.length, 1)
+  assert.equal(commands[0].method, 'item/started')
+  assert.equal(commands[0].params?.item?.status, 'inProgress')
+  assert.equal(out.at(-1)?.params?.turn?.status, 'interrupted')
   server.close()
 })
 
