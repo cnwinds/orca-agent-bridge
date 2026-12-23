@@ -16,6 +16,7 @@ import {
   Markdown,
   plugin,
   Progress,
+  RadioGroup,
   read,
   RelativeTime,
   Row,
@@ -41,8 +42,10 @@ const address = atom('')
 const resumeHost = atom<boolean | null>(null)
 const port = atom<string | null>(null)
 const model = atom('')
+const fullAccess = atom(false)
 const consent = atom('')
 const confirm = atom('')
+const revoking = atom(false)
 
 // 配对、会话草稿和审批状态只存在当前面板内，均不存入插件或工作区偏好。
 const invitation = atom('')
@@ -50,6 +53,11 @@ const revealed = atom('')
 const draft = atom('')
 const historyPage = atom<number | null>(null)
 const inputLimit = 12000
+
+function resetAccess() {
+  set(fullAccess, false)
+  set(consent, '')
+}
 
 function receive(state: State, force = false) {
   const old = read(current)
@@ -69,12 +77,14 @@ function receive(state: State, force = false) {
   }
   if (
     state.chat.status !== 'idle' ||
+    old?.chat.status !== 'idle' ||
     state.client.status !== 'online' ||
+    old?.client.status !== 'online' ||
     old?.workspace?.id !== state.workspace?.id ||
     old?.workspace?.path !== state.workspace?.path ||
     old?.client.host !== state.client.host
   )
-    set(consent, '')
+    resetAccess()
   if (
     old &&
     (state.client.status !== old.client.status ||
@@ -103,8 +113,11 @@ export function setup(ctx: PanelContext) {
 }
 
 async function act(action: Action) {
-  if (read(waiting)) return
-  set(waiting, true)
+  // 撤销不需要等待发送或刷新请求返回，旧请求的状态仍由 rev 过滤。
+  const revoke = action.type === 'stopChat' && read(current)?.chat.fullAccess
+  if (read(revoking) || (!revoke && read(waiting))) return
+  const pending = revoke ? revoking : waiting
+  set(pending, true)
   set(failure, '')
   set(confirm, '')
   try {
@@ -122,7 +135,8 @@ async function act(action: Action) {
   } catch (error) {
     report(error)
   } finally {
-    set(waiting, false)
+    if (action.type === 'startChat' && action.fullAccess) resetAccess()
+    set(pending, false)
   }
 }
 
@@ -330,14 +344,18 @@ function newChat(s: State) {
         description="请在 Orca 打开本机项目，再刷新此面板。"
       />
     )
-  const agreed = read(consent) === w.id
+  const full = read(fullAccess)
+  const host = s.client.host
+  // 只有当前授权对象、目录和权限模式均与勾选时一致，才允许发起请求。
+  const scope = JSON.stringify([host, w.id, w.path, full])
+  const agreed = read(consent) === scope
   const chosen = read(model).trim()
   const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
+  const canStart = s.runtime.status === 'ready' && agreed && valid && (!full || !!host.trim())
   return (
     <Stack gap="sm">
-      <Heading level={3}>在本机工作</Heading>
       <Box background="muted" radius="sm" padding="sm" gap="xs">
-        <Text weight="medium">{w.name}</Text>
+        <Text weight="medium">{'本机项目 · ' + w.name}</Text>
         <Text size="sm">
           <Code>{w.path}</Code>
         </Text>
@@ -348,6 +366,7 @@ function newChat(s: State) {
         maxLength={96}
         invalid={!valid}
         value={read(model)}
+        disabled={read(waiting)}
         onChange={(v) => set(model, v)}
       />
       {!valid && (
@@ -355,21 +374,55 @@ function newChat(s: State) {
           请输入完整的模型 ID，或留空使用默认模型。
         </Text>
       )}
+      <RadioGroup
+        label="本次会话权限"
+        orientation="horizontal"
+        value={full ? 'full' : 'review'}
+        options={[
+          { value: 'review', label: '逐次审批' },
+          { value: 'full', label: '完全访问', disabled: !host.trim() }
+        ]}
+        disabled={read(waiting)}
+        onChange={(value) => {
+          set(consent, '')
+          set(fullAccess, value === 'full')
+        }}
+      />
+      {full && (
+        <Callout title={'授权给「' + host + '」'} tone="warning" icon="terminal">
+          <Text size="sm">
+            中心会收到会话内容，可用你当前的系统用户权限执行命令、读写或删除项目外的文件、联网传输数据，无需逐次审批。
+          </Text>
+        </Callout>
+      )}
       <Checkbox
-        label="允许此会话使用上方目录"
-        description="已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。"
+        key={full ? 'full' : 'review'}
+        label={full ? '我同意本次会话完全访问本机' : '允许此会话使用上方目录'}
+        description={
+          full
+            ? '仅本次有效。结束会话、切换项目或断线后自动失效。'
+            : '已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。'
+        }
         checked={agreed}
-        onChange={(v) => set(consent, v ? w.id : '')}
+        disabled={read(waiting)}
+        onChange={(v) => set(consent, v ? scope : '')}
       />
       <Button
-        tone="accent"
+        tone={full ? 'danger' : 'accent'}
         icon="add"
-        disabled={s.runtime.status !== 'ready' || read(waiting) || !agreed || !valid}
-        onPress={() =>
-          act({ type: 'startChat', workspaceId: w.id, workspacePath: w.path, model: chosen })
-        }
+        disabled={!canStart || read(waiting)}
+        onPress={() => {
+          if (!canStart || read(consent) !== scope) return
+          return act({
+            type: 'startChat',
+            workspaceId: w.id,
+            workspacePath: w.path,
+            model: chosen,
+            ...(full ? { fullAccess: true, host } : {})
+          })
+        }}
       >
-        新建会话
+        {full ? '以完全访问新建会话' : '新建会话'}
       </Button>
     </Stack>
   )
@@ -525,10 +578,36 @@ function approval(s: State) {
   )
 }
 
+// 在两页都保留撤销入口，忙碌中也可立即结束本次授权。
+function accessNotice(s: State) {
+  return (
+    <Box border="warning" padding="sm" gap="xs" radius="md">
+      <Row wrap justify="between">
+        <Badge tone="warning">完全访问已开启</Badge>
+        <Button
+          size="sm"
+          tone="danger"
+          icon="stop"
+          disabled={read(revoking)}
+          onPress={() => act({ type: 'stopChat' })}
+        >
+          {read(revoking) ? '正在撤销…' : '撤销完全访问'}
+        </Button>
+      </Row>
+      <Text size="xs">
+        {'「' +
+          s.client.host +
+          '」可直接执行命令、写入文件及联网。撤销会结束本次会话，已执行的操作不会回滚。'}
+      </Text>
+    </Box>
+  )
+}
+
 function chat(s: State) {
   const c = s.chat
   const switched = s.workspace?.path !== c.path
-  const canSend = c.status === 'ready' && !c.approval && !switched && s.client.status === 'online'
+  const canSend =
+    c.status === 'ready' && !c.approval && !switched && s.client.status === 'online' && !read(revoking)
   const send = (v: string) => {
     if (canSend && v.trim() && v.length <= inputLimit) return act({ type: 'send', text: v.trim() })
   }
@@ -538,66 +617,82 @@ function chat(s: State) {
         <Text size="sm" weight="semibold">
           {c.model || '中心默认模型'}
         </Text>
-        {confirmAction('close', '结束会话', '当前对话和未发送的草稿将从本面板移除。', {
-          type: 'stopChat'
-        })}
+        {c.fullAccess ? (
+          <Badge tone="warning">完全访问</Badge>
+        ) : (
+          confirmAction('close', '结束会话', '当前对话和未发送的草稿将从本面板移除。', {
+            type: 'stopChat'
+          })
+        )}
       </Row>
       <Text muted size="xs">
         本机执行 · <Code>{c.path}</Code>
       </Text>
       {switched && (
         <Callout tone="warning" title="当前工作区已切换">
-          <Text size="sm">请切回上方目录继续，或结束此会话后新建。</Text>
+          <Text size="sm">
+            {c.fullAccess
+              ? '切换项目后不能继续本次会话。请在新项目中重新授权。'
+              : '请切回上方目录继续，或结束此会话后新建。'}
+          </Text>
         </Callout>
       )}
       {approval(s)}
       {c.status === 'starting' ? <Spinner label="正在准备本机工具" /> : null}
       {transcript(c.messages)}
-      {c.status === 'busy' && (
-        <Row justify="between">
-          {c.approval ? (
-            <Text size="sm" tone="warning">
-              等待本机确认
-            </Text>
-          ) : (
-            <Spinner label="Codex 正在处理" />
-          )}
-          <Button
-            size="sm"
-            icon="stop"
-            variant="outline"
-            disabled={read(waiting)}
-            onPress={() => act({ type: 'cancel' })}
-          >
-            停止
-          </Button>
-        </Row>
-      )}
       <Textarea
         label="发送消息"
         labelHidden
         rows={3}
         maxLength={inputLimit}
-        placeholder="告诉 Codex 你要做什么…"
+        placeholder={c.status === 'busy' ? '可以先写下一条消息…' : '告诉 Codex 你要做什么…'}
         value={read(draft)}
-        disabled={c.status === 'starting' || switched}
+        disabled={c.status === 'starting' || switched || read(revoking)}
         onChange={(v) => set(draft, v)}
         onSubmit={send}
       />
-      <Row justify="between">
-        <Text muted size="xs">
-          {read(draft).length < 10000
-            ? 'Ctrl / ⌘ + Enter 发送'
-            : read(draft).length + ' / ' + inputLimit}
-        </Text>
-        <Button
-          tone="accent"
-          icon="upload"
-          disabled={read(waiting) || !canSend || !read(draft).trim()}
-          onPress={() => send(read(draft))}
-        >
-          发送
-        </Button>
+      <Row justify="between" wrap>
+        {c.status === 'busy' ? (
+          c.approval ? (
+            <Text size="sm" tone="warning">
+              等待本机确认
+            </Text>
+          ) : (
+            <Spinner label="Codex 正在处理" />
+          )
+        ) : (
+          read(draft).length < 10000 && (
+            <Text muted size="xs">
+              Ctrl / ⌘ + Enter 发送
+            </Text>
+          )
+        )}
+        {read(draft).length >= 10000 && (
+          <Text muted size="xs">
+            {read(draft).length + ' / ' + inputLimit}
+          </Text>
+        )}
+        <Row gap="sm" wrap>
+          {c.status === 'busy' && (
+            <Button
+              size="sm"
+              icon="stop"
+              variant="outline"
+              disabled={read(waiting) || read(revoking)}
+              onPress={() => act({ type: 'cancel' })}
+            >
+              停止本轮
+            </Button>
+          )}
+          <Button
+            tone="accent"
+            icon="upload"
+            disabled={read(waiting) || !canSend || !read(draft).trim()}
+            onPress={() => send(read(draft))}
+          >
+            发送
+          </Button>
+        </Row>
       </Row>
     </Stack>
   )
@@ -607,7 +702,7 @@ function work(s: State) {
   const unpaired = !s.client.saved && (s.client.status === 'idle' || s.client.status === 'offline')
   return (
     <Stack gap="md">
-      {unpaired ? pair(s) : connected(s)}
+      {s.chat.fullAccess && s.chat.status !== 'idle' ? null : unpaired ? pair(s) : connected(s)}
       {s.chat.status !== 'idle' ? chat(s) : s.client.status === 'online' && newChat(s)}
     </Stack>
   )
@@ -852,6 +947,7 @@ export default function Panel() {
           />
         </Row>
       </Row>
+      {s?.chat.fullAccess && s.chat.status !== 'idle' && accessNotice(s)}
       {s && s.runtime.status !== 'ready' && preparation(s)}
       {error && !(s?.runtime.status === 'error' && error === s.runtime.message) && (
         <Callout tone="danger" title="需要处理" icon="error">

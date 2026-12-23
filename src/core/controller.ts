@@ -167,6 +167,12 @@ export class Controller {
   snapshot(): State {
     return structuredClone(this.s)
   }
+  workspaceChanged(id: string | undefined) {
+    // 先处理事件中的工作区变化，不能等异步查询结束后才撤销。终端改名也会触发同一事件。
+    if (this.s.chat.fullAccess && (!id || id !== this.s.workspace?.id))
+      this.conversation?.stop('工作区变更，本次会话已停止。')
+    return this.focus()
+  }
   async focus(requireCurrent = false) {
     const seq = ++this.seq
     let w: LocalWorkspace = null
@@ -180,10 +186,12 @@ export class Controller {
       if (requireCurrent) throw Error('工作区正在变化，请核对目录后重试。')
       return
     }
+    const changed =
+      this.s.chat.path !== w?.path || (this.s.chat.fullAccess && this.s.workspace?.id !== w?.id)
     this.s.workspace = w
     if (
-      this.s.chat.path !== w?.path &&
-      (this.s.chat.status === 'busy' || this.s.chat.status === 'starting')
+      changed &&
+      (this.s.chat.fullAccess || this.s.chat.status === 'busy' || this.s.chat.status === 'starting')
     ) {
       this.conversation?.stop('工作区变更，本次会话已停止。')
     }
@@ -268,10 +276,22 @@ export class Controller {
     return this.conversation
   }
   async act(action: Action) {
+    // 撤销优先于正在等待宿主查询的动作，先关闭执行器。
+    if (action.type === 'stopChat' && this.s.chat.fullAccess) {
+      this.conversation?.stop()
+      return this.snapshot()
+    }
+    const bound = action.type === 'startChat' || action.type === 'send' ? this.conversation : undefined
+    const chat = this.s.chat
     const doOne = this.queue.then(async () => {
       if (this.closed) throw Error('插件正在停止。')
       this.s.error = ''
       try {
+        if (
+          (action.type === 'startChat' || action.type === 'send') &&
+          (bound !== this.conversation || chat !== this.s.chat)
+        )
+          throw Error('会话已变化，请重新确认。')
         await this.perform(action)
       } catch (e) {
         this.s.error = friendly(e)
@@ -356,7 +376,8 @@ export class Controller {
         this.s.client = initialState().client
         await this.save()
         break
-      case 'startChat':
+      case 'startChat': {
+        const session = this.active()
         await this.focus(true)
         if (
           !this.s.workspace ||
@@ -364,8 +385,14 @@ export class Controller {
           this.s.workspace.path !== a.workspacePath
         )
           throw Error('工作区或目录已变更，请重新确认当前本机目录。')
-        this.active().start(this.s.workspace.path, a.model)
+        if (
+          session !== this.conversation ||
+          (a.fullAccess === true && (!a.host || a.host !== this.s.client.host))
+        )
+          throw Error('设备连接已变化，请核对中心后重新授权。')
+        session.start(this.s.workspace.path, a.model, a.fullAccess === true)
         break
+      }
       case 'send':
         await this.focus(true)
         this.active().send(a.text)

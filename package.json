@@ -1,6 +1,6 @@
 {
   "name": "device-bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -24,6 +24,7 @@
     "@types/ws": "8.18.2",
     "esbuild": "0.28.2",
     "prettier": "3.10.3",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
   }
 }

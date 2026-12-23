@@ -27,21 +27,25 @@ export default async function activate(orca: OrcaWorkerApi) {
       orca.panels.post('bridge.changed', s)
       const text = s.chat.approval
         ? '等待审批'
-        : s.host.pending.length
-          ? '配对待确认'
-          : s.chat.status === 'busy'
-            ? 'Codex 工作中'
-            : s.client.status === 'online'
-              ? '设备桥已连接'
-              : s.host.running
-                ? '设备中心在线'
-                : s.runtime.status === 'error'
-                  ? '执行器准备失败'
-                  : s.runtime.status === 'downloading'
-                    ? '正在下载 Codex'
-                    : s.runtime.status === 'verifying'
-                      ? '正在校验 Codex'
-                      : '设备桥'
+        : s.chat.fullAccess
+          ? s.chat.status === 'busy'
+            ? '完全访问 · 工作中'
+            : '设备桥 · 完全访问'
+          : s.host.pending.length
+            ? '配对待确认'
+            : s.chat.status === 'busy'
+              ? 'Codex 工作中'
+              : s.client.status === 'online'
+                ? '设备桥已连接'
+                : s.host.running
+                  ? '设备中心在线'
+                  : s.runtime.status === 'error'
+                    ? '执行器准备失败'
+                    : s.runtime.status === 'downloading'
+                      ? '正在下载 Codex'
+                      : s.runtime.status === 'verifying'
+                        ? '正在校验 Codex'
+                        : '设备桥'
       if (text === previous) return
       previous = text
       void orca.host
@@ -49,7 +53,7 @@ export default async function activate(orca: OrcaWorkerApi) {
           id: 'bridge',
           text,
           tone:
-            s.chat.approval || s.host.pending.length || s.runtime.status === 'error'
+            s.chat.fullAccess || s.chat.approval || s.host.pending.length || s.runtime.status === 'error'
               ? 'warning'
               : s.client.status === 'online' || s.host.running
                 ? 'success'
@@ -60,7 +64,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
   const c = (current = new Controller({ binary: '' }, services))
   await c.init('')
-  orca.events.on('workspace.changed', () => c.focus())
+  orca.events.on('workspace.changed', ({ context }) => c.workspaceChanged(context?.workspaceId))
   orca.panels.handle('bridge.state', async () => {
     await c.focus()
     return c.snapshot()

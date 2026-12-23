@@ -56,10 +56,24 @@ test('不传递未授权的 RPC、外部路径、额外权限或非选中设备�
   await agent.start()
   await agent.send('policy')
   await next('complete')
+  assert.ok(events.some((e) => e.type === 'tool' && e.text.includes('逐次审批模式限制联网')))
   assert.equal(
     events.some((e) => e.type === 'approval'),
     false
   )
+})
+
+test('完全访问必须由 Codex 确认策略，不自动接受上游额外授权', async (t) => {
+  for (const mode of ['full-locked', 'full-ask']) {
+    await assert.rejects(fixture(t, mode, { fullAccess: true }).agent.start(), /未确认/)
+  }
+  const { agent, events, next } = fixture(t, 'full', { fullAccess: true })
+  await agent.start()
+  assert.equal((await next('ready')).fullAccess, true)
+  await agent.send('approval')
+  assert.equal((await next('complete')).text, 'decline')
+  assert.ok(!events.some((e) => e.type === 'approval'))
+  assert.match((await next('tool')).text, /额外权限/)
 })
 
 test('命令审批仅生效一次，过期和并行审批均拒绝', async (t) => {

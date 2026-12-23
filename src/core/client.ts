@@ -49,10 +49,18 @@ export class Conversation {
         return
       }
       if (e.type === 'ready' && chat.status === 'starting') {
+        if ((e.fullAccess === true) !== chat.fullAccess) {
+          this.stop('中心未确认所选访问权限，请将两端升级到同一版本。')
+          return
+        }
         clearTimeout(this.timer)
         chat.status = 'ready'
         chat.model = String(e.model).slice(0, 120)
       } else if (chat.status === 'busy') {
+        if (chat.fullAccess && (e.type === 'approval' || e.type === 'edit')) {
+          this.stop('权限协议不一致，已停止完全访问。')
+          return
+        }
         if (e.type === 'edit') {
           const reply = (accept: boolean) => this.transmit({ kind: 'approve', id: e.id, accept })
           try {
@@ -188,15 +196,28 @@ export class Conversation {
     while (a.length > 32 || (a.length > 1 && Buffer.byteLength(JSON.stringify(a)) > 130000)) a.shift()
     this.signal()
   }
-  start(workspace: string, model: string) {
+  start(workspace: string, model: string, fullAccess = false) {
     if (this.sid || this.stopped) throw Error('请先结束现有会话。')
     if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
     const sid = (this.sid = randomUUID())
-    this.state.chat = { ...initialState().chat, status: 'starting', path: workspace, model }
+    this.state.chat = { ...initialState().chat, status: 'starting', path: workspace, model, fullAccess }
     try {
       this.executor = new LocalExecutor({
         binary: this.binary,
         workspace,
+        fullAccess,
+        active: () =>
+          this.sid === sid &&
+          !this.cancelling &&
+          this.state.workspace?.path === workspace &&
+          this.state.chat.status === 'busy' &&
+          this.state.chat.fullAccess === fullAccess,
+        trace: (text) => {
+          if (this.sid === sid) {
+            this.state.chat.messages.push({ role: 'tool', text })
+            this.changed()
+          }
+        },
         publish: (data) => {
           if (this.sid === sid) this.transmit({ kind: 'result', data })
         },
@@ -208,7 +229,7 @@ export class Conversation {
       this.timer = setTimeout(() => {
         if (this.sid === sid) this.stop('等待中心启动超时。')
       }, 50000)
-      this.transmit({ kind: 'start', workspace, model })
+      this.transmit({ kind: 'start', workspace, model, fullAccess })
     } catch {
       this.stop('无法启动本机执行器或连接中心。')
     }

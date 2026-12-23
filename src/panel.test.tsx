@@ -214,6 +214,144 @@ test('切换工作区后重新同意，再用所选模型发起会话', async ()
   await clean(view)
 })
 
+const permissions = { label: '本次会话权限' }
+const fullConsent = { label: '我同意本次会话完全访问本机' }
+const fullStart = { text: '以完全访问新建会话' }
+
+test('逐次审批的同意不适用于完全访问，按中心和目录明确授权，随时一键撤销', async () => {
+  const s = online()
+  const { view, actions } = await render(s)
+  assert.equal(view.valueOf(permissions), 'review')
+  await view.toggle({ label: '允许此会话使用上方目录' })
+  await view.select(permissions, 'full')
+  assert.equal(view.find(fullStart)?.disabled, true)
+  assert.equal(view.find(fullConsent)?.props.checked, false)
+  assert.ok(view.find({ label: '授权给「个人中心」' }))
+  assert.ok(view.find({ text: /系统用户权限执行命令.*项目外.*联网.*无需逐次审批/ }))
+  assert.ok(String(view.find(fullConsent)?.props.description).includes('切换项目或断线后自动失效'))
+  assert.ok(view.find({ text: s.workspace!.path }))
+  await view.toggle(fullConsent)
+  assert.equal(view.find(fullStart)?.disabled, false)
+  s.chat = { ...s.chat, path: s.workspace!.path, status: 'busy', fullAccess: true }
+  await view.press(fullStart)
+  assert.deepEqual(actions, [
+    {
+      type: 'startChat',
+      workspaceId: 'w1',
+      workspacePath: s.workspace!.path,
+      model: '',
+      fullAccess: true,
+      host: '个人中心'
+    }
+  ])
+  assert.ok(view.find({ text: '完全访问已开启' }))
+  assert.ok(!view.find({ text: '结束会话' }))
+  s.chat.status = 'ready'
+  await view.press({ text: '停止本轮' })
+  assert.deepEqual(actions[1], { type: 'cancel' })
+  assert.ok(view.find({ text: '完全访问已开启' }))
+  await view.select({ label: '使用方式' }, 'host')
+  s.chat = initialState().chat
+  await view.press({ text: '撤销完全访问' })
+  assert.deepEqual(actions[2], { type: 'stopChat' })
+  assert.ok(!view.find({ text: '完全访问已开启' }))
+  await view.select({ label: '使用方式' }, 'work')
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+  await clean(view)
+})
+
+test('授权范围变化、连接断开和切回逐次审批后都不沿用完全访问许可', async () => {
+  const s = online()
+  const { view, actions, post } = await render(s)
+  const allow = async () => {
+    assert.equal(view.valueOf(permissions), 'review')
+    assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+    await view.select(permissions, 'full')
+    assert.equal(view.find(fullStart)?.disabled, true)
+    await view.toggle(fullConsent)
+    assert.equal(view.find(fullStart)?.disabled, false)
+  }
+  await allow()
+  s.workspace!.path = 'D:\\next'
+  await post()
+  await allow()
+  s.client.host = '另一台中心'
+  await post()
+  await allow()
+  s.client.status = 'offline'
+  await post()
+  s.client.status = 'online'
+  await post()
+  await allow()
+  await view.select(permissions, 'review')
+  await allow()
+  s.error = '项目已切换，请重新授权。'
+  await view.press(fullStart)
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+  assert.equal(actions.length, 1)
+  await clean(view)
+})
+
+test('重新打开面板时沿用实际会话状态，完全访问启动中也可撤销', async () => {
+  const s = online()
+  s.chat = { ...s.chat, path: s.workspace!.path, status: 'starting', fullAccess: true }
+  const { view, actions } = await render(s)
+  assert.equal(view.find({ label: '发送消息' })?.disabled, true)
+  assert.ok(view.find({ text: '完全访问已开启' }))
+  s.chat = initialState().chat
+  await view.press({ text: '撤销完全访问' })
+  assert.deepEqual(actions, [{ type: 'stopChat' }])
+  assert.equal(view.valueOf(permissions), 'review')
+  await clean(view)
+})
+
+test('消息请求尚未返回时可立即撤销，迟到的消息状态不能恢复完全访问', async () => {
+  const s = online()
+  s.chat = { ...s.chat, path: s.workspace!.path, status: 'ready', fullAccess: true }
+  const actions: Action[] = []
+  let release!: () => void
+  let sent!: () => void
+  const hold = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const started = new Promise<void>((resolve) => {
+    sent = resolve
+  })
+  const host = mockHost({
+    requests: {
+      'bridge.state': s,
+      'bridge.act': async (action) => {
+        actions.push(action)
+        if (action.type === 'send') {
+          sent()
+          await hold
+          return { ...s, rev: 1 }
+        }
+        return { ...s, rev: 2, chat: initialState().chat }
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  await view.type({ label: '发送消息' }, '运行测试')
+  const sending = view.press({ text: '发送' })
+  await started
+  let revocation
+  try {
+    assert.equal(view.find({ text: '撤销完全访问' })?.disabled, false)
+    revocation = view.press({ text: '撤销完全访问' })
+    await Promise.resolve()
+    assert.deepEqual(actions[1], { type: 'stopChat' })
+  } finally {
+    release()
+    await Promise.all([sending, revocation])
+  }
+  assert.equal(view.valueOf(permissions), 'review')
+  assert.ok(!view.find({ text: '完全访问已开启' }))
+  await clean(view)
+})
+
 test('流式回复、命令单次审批和旧状态丢弃', async () => {
   const s = online()
   s.chat.status = 'ready'

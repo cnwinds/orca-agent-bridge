@@ -45,7 +45,7 @@ export function serveConnection(link: Link, config: Runtime): void {
         })
         current = central
         central
-          .start(config, packet.workspace, packet.model)
+          .start(config, packet.workspace, packet.model, packet.fullAccess === true)
           .catch((e) =>
             central.fail(
               e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) && !('code' in e)
@@ -103,7 +103,7 @@ class Central {
   fail(reason: string) {
     this.emit({ type: 'closed', text: reason })
   }
-  async start(config: Runtime, workspace: string, model: string) {
+  async start(config: Runtime, workspace: string, model: string, fullAccess: boolean) {
     // 此临时端口只绑定回环，鉴权材料仅供中心的原生 Codex 进程使用。
     const token = randomBytes(32).toString('base64url')
     const server = new WebSocketServer({
@@ -152,6 +152,7 @@ class Central {
       environmentId: 'device-' + this.sid,
       cwd: this.dir,
       workspace,
+      fullAccess,
       model,
       env: config.lab?.env ?? cleanEnv(),
       testEndpoint: config.lab?.endpoint,

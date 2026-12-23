@@ -71,10 +71,20 @@ test(
       op = 'read',
       markerSeen = false,
       projectSeen = false
+    const netMarker = randomUUID()
+    let netSeen = false,
+      githubSeen = false,
+      networkHits = 0
     let nextTool = true
     let failed = ''
     const api = createServer(async (req, res) => {
       try {
+        if (req.url === '/network-check' && req.method === 'GET') {
+          networkHits++
+          res.writeHead(200, { 'content-type': 'text/plain' })
+          res.end(netMarker)
+          return
+        }
         if (req.url != '/v1/responses' || req.method !== 'POST') {
           res.writeHead(404)
           res.end()
@@ -91,19 +101,49 @@ test(
         assert.equal(data.model, 'orca-probe')
         i++
         if (body.includes(marker)) markerSeen = true
+        if (body.includes(netMarker)) netSeen = true
+        if (
+          op === 'github' &&
+          data.input.some(
+            (entry: { type: string; output?: unknown }) =>
+              entry.type === 'function_call_output' &&
+              typeof entry.output === 'string' &&
+              /"full_name"\s*:\s*"stablyai\/orca"/.test(entry.output)
+          )
+        )
+          githubSeen = true
         if (body.includes(projectRules)) projectSeen = true
         assert.ok(!body.includes(outsideRules), '读取了选定工作区外的说明')
         const tools = data.tools.map((x: { name: string }) => x.name)
+        if (op === 'patch')
+          assert.ok(
+            data.tools.some(
+              (tool: { name: string; type: string }) =>
+                tool.name === 'apply_patch' && tool.type === 'custom'
+            )
+          )
         const text = '模拟回复' + i
-        const read = op === 'read'
+        const full = ['net', 'write', 'github', 'patch'].includes(op)
+        const read = op === 'read' || full
+        if (full) assert.ok(!tools.includes('propose_file_edit'))
         const name = read
           ? ['exec_command', 'shell_command', 'shell'].find((x) => tools.includes(x))
           : 'propose_file_edit'
         assert.ok(tools.includes(name), '缺少工具 ' + name)
+        const curl = process.platform === 'win32' ? 'curl.exe' : 'curl'
         const cmd =
-          process.platform === 'win32'
-            ? 'Get-Content -LiteralPath .\\probe-local.txt'
-            : 'cat ./probe-local.txt'
+          op === 'net'
+            ? curl + ' -q -fsS --max-time 6 ' + endpoint.replace('/v1', '/network-check')
+            : op === 'github'
+              ? curl +
+                ' -q -fsS -A orca-device-bridge-test --max-time 15 https://api.github.com/repos/stablyai/orca'
+              : op === 'write'
+                ? process.platform === 'win32'
+                  ? "Set-Content -LiteralPath .\\trusted-write.txt -Value 'test-write' -Encoding ASCII"
+                  : "printf 'test-write' > trusted-write.txt"
+                : process.platform === 'win32'
+                  ? 'Get-Content -LiteralPath .\\probe-local.txt'
+                  : 'cat ./probe-local.txt'
         const args = read
           ? name === 'exec_command'
             ? { cmd }
@@ -120,22 +160,33 @@ test(
               before: op === 'switch' ? '新值' : '原文',
               after: op === 'switch' ? '错误写入' : '新值'
             }
-        const item = nextTool
-          ? {
-              type: 'function_call',
-              id: 'fc_' + i,
-              call_id: 'call_' + i,
-              name,
-              arguments: JSON.stringify(args),
-              status: 'completed'
-            }
-          : {
-              type: 'message',
-              role: 'assistant',
-              id: 'msg_' + i,
-              status: 'completed',
-              content: [{ type: 'output_text', text, annotations: [] }]
-            }
+        const patch = '*** Begin Patch\n*** Add File: patches/by-model.txt\n+native-patch\n*** End Patch'
+        const item =
+          nextTool && op === 'patch'
+            ? {
+                type: 'custom_tool_call',
+                id: 'ctc_' + i,
+                call_id: 'call_' + i,
+                name: 'apply_patch',
+                input: patch,
+                status: 'completed'
+              }
+            : nextTool
+              ? {
+                  type: 'function_call',
+                  id: 'fc_' + i,
+                  call_id: 'call_' + i,
+                  name,
+                  arguments: JSON.stringify(args),
+                  status: 'completed'
+                }
+              : {
+                  type: 'message',
+                  role: 'assistant',
+                  id: 'msg_' + i,
+                  status: 'completed',
+                  content: [{ type: 'output_text', text, annotations: [] }]
+                }
         nextTool = false
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
         let seq = 0
@@ -162,7 +213,11 @@ test(
           item: {
             ...item,
             status: 'in_progress',
-            ...(item.type === 'message' ? { content: [] } : { arguments: '' })
+            ...(item.type === 'message'
+              ? { content: [] }
+              : item.type === 'custom_tool_call'
+                ? { input: '' }
+                : { arguments: '' })
           }
         })
         if (item.type === 'message')
@@ -192,10 +247,47 @@ test(
     const probe = netServer()
     const port = await listen(probe)
     await new Promise<void>((r) => probe.close(() => r()))
+    // 离线模型也要声明原生补丁能力，否则 Codex 只会暴露命令工具。
+    const catalog = join(home, 'catalog.json')
+    writeFileSync(
+      catalog,
+      JSON.stringify({
+        models: [
+          {
+            slug: 'orca-probe',
+            display_name: 'Offline test',
+            description: 'mock',
+            default_reasoning_level: 'medium',
+            supported_reasoning_levels: [{ effort: 'medium', description: 'test' }],
+            shell_type: 'unified_exec',
+            visibility: 'list',
+            minimal_client_version: [0, 1, 0],
+            supported_in_api: true,
+            priority: 1,
+            upgrade: null,
+            model_messages: {
+              instructions_template: 'test',
+              approvals: null,
+              auto_review: null,
+              permissions: null
+            },
+            support_verbosity: false,
+            default_verbosity: null,
+            apply_patch_tool_type: 'freeform',
+            truncation_policy: { mode: 'bytes', limit: 10000 },
+            supports_image_detail_original: false,
+            context_window: 272000,
+            max_context_window: 272000,
+            experimental_supported_tools: []
+          }
+        ]
+      })
+    )
     writeFileSync(
       join(home, 'config.toml'),
       [
         'model = "orca-probe"',
+        'model_catalog_json = ' + JSON.stringify(catalog),
         'model_provider = "test-here"',
         '[model_providers.test-here]',
         'name = "Local test only"',
@@ -318,7 +410,75 @@ test(
         assert.equal(readFileSync(note, 'utf8'), op === 'reject' ? '一段原文。\n' : '一段新值。\n')
       }
       dir = wd
+      const elevated = {
+        type: 'startChat' as const,
+        workspaceId: 'project',
+        workspacePath: wd,
+        model: '',
+        fullAccess: true,
+        host: '测试中心'
+      }
+      assert.ok((await work.act({ ...elevated, host: '其他中心' })).error)
+      assert.ok((await work.act({ ...elevated, host: undefined })).error)
+      const start = async (model: string) => {
+        await action(work, { ...elevated, model })
+        return (await wait('完全访问建立', (s) => s.chat.status === 'ready' && s.chat.fullAccess)).chat
+      }
+      const send = async (text: string) => {
+        await action(work, { type: 'send', text })
+      }
+      const source = process.env.ORCA_TEST_SOURCE
+      let submit = send
+      if (source) {
+        const { openNativeLab } = await import('./orca-native-lab.ts')
+        submit = await openNativeLab(source, { cwd: wd, start, send })
+      } else await start('')
+      for (op of [
+        'net',
+        'write',
+        ...(process.env.ORCA_TEST_GITHUB === '1' ? ['github'] : []),
+        'patch'
+      ]) {
+        nextTool = true
+        await submit('测试 ' + op)
+        const done = await wait(op, (s) => s.chat.status === 'ready' || !!s.chat.approval)
+        assert.equal(done.chat.approval, null)
+        const info = JSON.stringify(done.chat.messages)
+        if (op === 'net') assert.ok(networkHits === 1 && netSeen, info)
+        if (op === 'write')
+          assert.equal(readFileSync(join(wd, 'trusted-write.txt'), 'utf8').trim(), 'test-write')
+        if (op === 'patch')
+          assert.ok(
+            done.chat.messages.some((m) => m.text.includes('fs/writeFile')),
+            info
+          )
+        if (op === 'patch')
+          assert.equal(readFileSync(join(wd, 'patches', 'by-model.txt'), 'utf8').trim(), 'native-patch')
+        if (op === 'github') assert.ok(githubSeen, info)
+        assert.ok(done.chat.messages.some((m) => m.role === 'user' && m.text === '测试 ' + op))
+        assert.ok(done.chat.messages.some((m) => m.role === 'assistant' && m.text === '模拟回复' + i))
+      }
+      if (source) t.diagnostic('Orca 原生建会话与发消息函数经内存适配器驱动测试。未启动桌面 UI。')
+      t.diagnostic(
+        '完全访问同一会话免逐次审批，已验证联网、命令写文件、内置补丁' +
+          (githubSeen ? '、GitHub 公开仓库 GET' : '')
+      )
+      const pendingSend = work.act({ type: 'send', text: '已撤销，不应发出' })
+      await action(work, { type: 'stopChat' })
+      assert.equal(work.snapshot().chat.fullAccess, false)
+      assert.ok((await pendingSend).error)
+      await action(work, elevated)
+      await wait('再次建立完全访问', (s) => s.chat.status === 'ready')
+      await work.workspaceChanged('project')
+      assert.equal(work.snapshot().chat.fullAccess, true)
+      const changed = work.workspaceChanged('different-id')
+      assert.equal(work.snapshot().chat.status, 'idle')
+      await changed
+      assert.equal(work.snapshot().chat.fullAccess, false)
+      dir = wd
+      op = 'switch'
       await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })
+      assert.equal(work.snapshot().chat.fullAccess, false)
       await wait('再次启动会话', (s) => s.chat.status === 'ready')
       nextTool = true
       await action(work, { type: 'send', text: '提出修改后撤销本机' })

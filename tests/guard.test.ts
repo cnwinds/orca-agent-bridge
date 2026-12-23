@@ -19,6 +19,9 @@ import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { prepareEdit } from '../src/core/edit.ts'
+import { Conversation } from '../src/core/client.ts'
+import { initialState } from '../src/protocol.ts'
+import type { Link } from '../src/core/transport.ts'
 import { allowedFile, commandText, LocalExecutor, type Ask } from '../src/core/executor.ts'
 
 const dirLink = process.platform === 'win32' ? 'junction' : 'dir'
@@ -234,7 +237,7 @@ type Response = {
   }
   error?: { message: string }
 }
-function harness(t: TestContext) {
+function harness(t: TestContext, active?: () => boolean) {
   const { root, other, teardown } = project(t)
   const replies = new Map<number, Response>()
   const asks: { request: Ask; answer: (ok: boolean) => void }[] = []
@@ -253,6 +256,8 @@ function harness(t: TestContext) {
   const agent = new LocalExecutor({
     binary: process.execPath,
     workspace: root,
+    fullAccess: !!active,
+    active,
     publish: (data) => {
       const r = data as Response
       replies.set(r.id, r)
@@ -291,6 +296,106 @@ function harness(t: TestContext) {
   send('initialize')
   return { agent, root, other, asks, replies, send, reply, run, argv, sandbox, permissions }
 }
+
+test('旧中心不确认权限、中心自行要求提权或会话断开时都清除授权', (t) => {
+  const { root, teardown } = project(t)
+  writeFileSync(join(root, 'exec-server'), 'process.stdin.resume()')
+  const state = initialState()
+  state.workspace = { id: 'one', name: '测试', path: root }
+  let incoming!: (packet: unknown) => void
+  let sid = ''
+  const link: Link = {
+    id: 'center',
+    name: '测试中心',
+    close() {},
+    onClose() {},
+    onMessage(f) {
+      incoming = f
+    },
+    send(packet) {
+      sid = (packet as { sid: string }).sid
+    }
+  }
+  const chat = new Conversation(link, state, process.execPath, () => {})
+  teardown.push(() => chat.dispose())
+  for (const full of [true, false]) {
+    chat.start(root, '', full)
+    const ready = full ? {} : { fullAccess: true }
+    incoming({ sid, kind: 'event', event: { type: 'ready', model: 'test', ...ready } })
+    assert.equal(state.chat.status, 'idle')
+    assert.equal(state.chat.fullAccess, false)
+    assert.match(state.error, /未确认/)
+  }
+  chat.start(root, '', true)
+  const previous = sid
+  incoming({ sid, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
+  assert.equal(state.chat.status, 'ready')
+  chat.send('运行')
+  incoming({ sid, kind: 'event', event: { type: 'approval', id: 'bad' } })
+  assert.equal(state.chat.fullAccess, false)
+  assert.equal(state.chat.approval, null)
+  chat.start(root, '', true)
+  incoming({ sid: previous, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
+  assert.equal(state.chat.status, 'starting')
+  chat.dispose()
+  assert.equal(state.chat.fullAccess, false)
+  assert.equal(state.chat.status, 'idle')
+})
+
+test('完全访问需要有效的本机授权和活动回合，远端不能自行提权', async (t) => {
+  let allowed = false
+  const { root, agent, asks, run, send, reply } = harness(t, () => allowed)
+  const patch = () => send('fs/writeFile', { path: uri(join(root, 'note.txt')), dataBase64: 'YQ==' })
+  const cmd = () => run({ sandbox: null })
+  agent.turn(true)
+  assert.ok((await reply(cmd())).error)
+  assert.ok((await reply(patch())).error)
+  allowed = true
+  for (let i = 0; i < 2; i++) {
+    const params = (await reply(cmd())).result?.params
+    assert.deepEqual(params?.env, {})
+    assert.equal(params?.sandbox, null)
+    assert.equal((await reply(patch())).result?.params?.dataBase64, 'YQ==')
+  }
+  agent.turn(false)
+  assert.ok((await reply(cmd())).error)
+  assert.ok((await reply(patch())).error)
+  assert.deepEqual(asks, [])
+  const regular = harness(t)
+  regular.agent.turn(true)
+  assert.ok((await regular.reply(regular.run({ sandbox: null, fullAccess: true }))).error)
+})
+
+test('完全访问仍拒绝替换网络策略、递归删除和越界文件工具', async (t) => {
+  const { root, other, agent, asks, run, send, reply } = harness(t, () => true)
+  agent.turn(true)
+  for (const patch of [
+    { managedNetwork: {} },
+    { enforceManagedNetwork: true },
+    { tty: true },
+    { arg0: 'foo' },
+    { sandbox: undefined }
+  ]) {
+    assert.ok((await reply(run({ sandbox: null, ...patch }))).error)
+  }
+  for (const path of [root, join(root, '.env'), join(other, 'note.txt')]) {
+    for (const method of ['fs/writeFile', 'fs/createDirectory', 'fs/remove']) {
+      assert.ok((await reply(send(method, { path: uri(path), dataBase64: 'YQ==' }))).error)
+    }
+  }
+  const path = uri(join(root, 'notes'))
+  for (const patch of [
+    { force: true },
+    { recursive: true },
+    { followSymlinks: true },
+    { sandbox: {} }
+  ]) {
+    assert.ok((await reply(send('fs/remove', { path, ...patch }))).error)
+  }
+  assert.ok((await reply(send('fs/createDirectory', { path, recursive: true }))).result)
+  assert.ok((await reply(send('fs/remove', { path }))).result)
+  assert.deepEqual(asks, [])
+})
 
 test('执行器只转发已核对的只读接口，剥离环境配置', async (t) => {
   const { root, other, send, reply } = harness(t)

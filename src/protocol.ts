@@ -33,6 +33,7 @@ export type State = {
     saved: boolean
   }
   chat: {
+    fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
     path: string
     model: string
@@ -58,7 +59,14 @@ export type Action =
   | { type: 'decide'; id: string; accept: boolean }
   | { type: 'revoke'; id: string }
   | { type: 'pair'; invitation: string; name: string }
-  | { type: 'startChat'; workspaceId: string; workspacePath: string; model: string }
+  | {
+      type: 'startChat'
+      workspaceId: string
+      workspacePath: string
+      model: string
+      fullAccess?: boolean
+      host?: string
+    }
   | { type: 'send'; text: string }
   | { type: 'approve'; id: string; accept: boolean }
 export function initialState(): State {
@@ -81,7 +89,7 @@ export function initialState(): State {
       devices: []
     },
     client: { status: 'idle', code: '', host: '', saved: false },
-    chat: { status: 'idle', path: '', model: '', messages: [], approval: null }
+    chat: { fullAccess: false, status: 'idle', path: '', model: '', messages: [], approval: null }
   }
 }
 declare module 'orca' {

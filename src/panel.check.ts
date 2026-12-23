@@ -50,11 +50,24 @@ const approval = {
     }
   }
 }
+const unrestricted = {
+  ...workstation,
+  chat: {
+    ...approval.chat,
+    fullAccess: true,
+    approval: null,
+    messages: [
+      { role: 'user' as const, text: '为当前项目运行测试。' },
+      { role: 'assistant' as const, text: '正在检查测试结果。' }
+    ]
+  }
+}
 export default defineCheck({
   downloading: { requests: { 'bridge.state': downloading } },
   failed: { theme: 'light', requests: { 'bridge.state': failed } },
   unpaired: { requests: { 'bridge.state': fresh } },
   workstation: { theme: 'light', requests: { 'bridge.state': workstation } },
   server: { requests: { 'bridge.state': server } },
+  unrestricted: { theme: 'light', requests: { 'bridge.state': unrestricted } },
   approval: { requests: { 'bridge.state': approval } }
 })

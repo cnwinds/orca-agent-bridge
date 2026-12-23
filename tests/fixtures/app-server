@@ -61,12 +61,22 @@ for await (const data of createInterface({ input: process.stdin })) {
       break
     case 'thread/start':
       assert.equal(params.ephemeral, true)
-      const [tool] = params.dynamicTools
-      assert.equal(params.dynamicTools.length, 1)
-      assert.equal(tool.name, 'propose_file_edit')
-      assert.deepEqual(tool.inputSchema.required, ['path', 'before', 'after'])
-      assert.equal(tool.inputSchema.additionalProperties, false)
-      assert.equal(params.sandbox, 'read-only')
+      const full = mode.startsWith('full')
+      if (full) {
+        assert.deepEqual(params.dynamicTools, [])
+        assert.equal(params.sandbox, 'danger-full-access')
+        assert.equal(params.approvalPolicy, 'never')
+        assert.equal(params.config.web_search, 'live')
+      } else {
+        const [tool] = params.dynamicTools
+        assert.equal(params.dynamicTools.length, 1)
+        assert.equal(tool.name, 'propose_file_edit')
+        assert.deepEqual(tool.inputSchema.required, ['path', 'before', 'after'])
+        assert.equal(tool.inputSchema.additionalProperties, false)
+        assert.equal(params.sandbox, 'read-only')
+        assert.equal(params.approvalPolicy, 'on-request')
+        assert.equal(params.config.web_search, 'disabled')
+      }
       assert.deepEqual(params.environments, [{ environmentId, cwd, runtimeWorkspaceRoots: [cwd] }])
       assert.deepEqual(params.config.mcp_servers.private, { enabled: false })
       reply(id, {
@@ -74,9 +84,11 @@ for await (const data of createInterface({ input: process.stdin })) {
         model: 'test-codex',
         modelProvider: params.modelProvider,
         runtimeWorkspaceRoots: [mode === 'redirect' ? 'D:\\wrong' : cwd],
-        sandbox: { type: mode === 'unsafe' ? 'workspaceWrite' : 'readOnly', networkAccess: false },
+        sandbox: full && mode !== 'full-locked'
+          ? { type: 'dangerFullAccess' }
+          : { type: mode === 'unsafe' ? 'workspaceWrite' : 'readOnly', networkAccess: false },
         approvalsReviewer: params.approvalsReviewer,
-        approvalPolicy: params.approvalPolicy
+        approvalPolicy: mode === 'full-ask' ? 'on-request' : params.approvalPolicy
       })
       break
     case 'turn/start': {

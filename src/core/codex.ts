@@ -34,6 +34,7 @@ const FEATURE_OFF = [
   'features.multi_agent_v2',
   'features.js_repl',
   'features.code_mode',
+  'features.code_mode_only',
   'features.computer_use',
   'features.memories',
   'orchestrator.mcp.enabled'
@@ -174,6 +175,8 @@ export class CodexSession implements AgentSession {
         'app-server',
         '--listen',
         'stdio://',
+        '-c',
+        'notify=[]',
         ...FEATURE_OFF.flatMap((key) => ['-c', key + '=false'])
       ]
       const proc = (this.child = spawn(opts.binary, args, {
@@ -194,7 +197,7 @@ export class CodexSession implements AgentSession {
       proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
 
       await this.rpc('initialize', {
-        clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.2.0' },
+        clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.3.0' },
         capabilities: { experimentalApi: true }
       })
       this.write({ method: 'initialized', params: {} })
@@ -204,17 +207,19 @@ export class CodexSession implements AgentSession {
         execServerUrl: opts.endpoint,
         authBearerToken: opts.token
       })
+      const full = opts.fullAccess === true
       const reply = await this.rpc('thread/start', {
         cwd: opts.cwd,
         ephemeral: true,
-        sandbox: 'read-only',
-        approvalPolicy: 'on-request',
-        approvalsReviewer: 'user',
+        ...(full
+          ? { sandbox: 'danger-full-access', approvalPolicy: 'never' }
+          : { sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' }),
         modelProvider: provider,
         ...(opts.model ? { model: opts.model } : {}),
-        dynamicTools: [EDIT_TOOL],
-        developerInstructions:
-          '只在已选工作机目录操作。编辑或新建文本只能调用 propose_file_edit，等待工作机确认结果。禁止通过命令、apply_patch 或其他手段写入。请求被拒绝后不换其他途径重试。不要读取密钥、令牌或登录配置。',
+        dynamicTools: full ? [] : [EDIT_TOOL],
+        developerInstructions: full
+          ? '本次会话已在工作机获授权。仅在所选工作机环境执行任务，可用项目命令、apply_patch 和联网查询。仅处理用户请求的内容，避免无关改动。不得读取登录令牌或私钥。'
+          : '只在已选工作机目录操作。编辑或新建文本只能调用 propose_file_edit，等待工作机确认结果。禁止通过命令、apply_patch 或其他手段写入。请求被拒绝后不换其他途径重试。不要读取密钥、令牌或登录配置。',
         environments: [
           {
             environmentId: opts.environmentId,
@@ -222,7 +227,7 @@ export class CodexSession implements AgentSession {
             runtimeWorkspaceRoots: [opts.workspace]
           }
         ],
-        config: { mcp_servers: mcpServers, web_search: 'disabled' }
+        config: { mcp_servers: mcpServers, web_search: full ? 'live' : 'disabled' }
       })
       const roots = reply.runtimeWorkspaceRoots
       if (
@@ -233,15 +238,21 @@ export class CodexSession implements AgentSession {
         roots.length !== 1 ||
         !inRoot(opts.workspace, text(roots[0]), true) ||
         !object(reply.sandbox) ||
-        reply.sandbox.type !== 'readOnly' ||
-        reply.sandbox.networkAccess !== false ||
-        reply.approvalsReviewer !== 'user' ||
-        reply.approvalPolicy !== 'on-request'
+        (full
+          ? reply.sandbox.type !== 'dangerFullAccess' || reply.approvalPolicy !== 'never'
+          : reply.sandbox.type !== 'readOnly' ||
+            reply.sandbox.networkAccess !== false ||
+            reply.approvalsReviewer !== 'user' ||
+            reply.approvalPolicy !== 'on-request')
       ) {
-        throw new Error('Codex 未确认目标工作区、模型来源或只读权限，已停止会话。')
+        throw new Error('Codex 未确认目标工作区、模型来源或所选权限，已停止会话。')
       }
       this.threadId = text(reply.thread.id)
-      this.emit({ type: 'ready', model: text(reply.model) || opts.model })
+      this.emit({
+        type: 'ready',
+        model: text(reply.model) || opts.model,
+        ...(full ? { fullAccess: true } : {})
+      })
     } catch (error) {
       this.close()
       if (error instanceof Error && !('code' in error)) throw error
@@ -428,6 +439,7 @@ export class CodexSession implements AgentSession {
       const args = p.arguments
       const turn = this.turn
       if (
+        !this.opts.fullAccess &&
         !this.approval &&
         turn?.id &&
         !turn.cancelling &&
@@ -453,7 +465,9 @@ export class CodexSession implements AgentSession {
       this.write({ id, result: { decision: 'decline' } })
       this.emit({
         type: 'tool',
-        text: '已拒绝无法核对执行设备的文件补丁。请使用 propose_file_edit 提交编辑。'
+        text: this.opts.fullAccess
+          ? '文件补丁仍要求额外授权，已拒绝。请检查主机策略。'
+          : '已拒绝无法核对执行设备的文件补丁。请使用 propose_file_edit 提交编辑。'
       })
       return
     }
@@ -465,6 +479,7 @@ export class CodexSession implements AgentSession {
     const command = text(p.command)
     const cwd = text(p.cwd)
     const valid =
+      !this.opts.fullAccess &&
       turn?.id &&
       !turn.cancelling &&
       this.threadId === p.threadId &&
@@ -485,7 +500,13 @@ export class CodexSession implements AgentSession {
       if (turn)
         this.emit({
           type: 'tool',
-          text: this.approval ? '另有待审批的命令，已拒绝并行请求。' : NOT_ALLOWED
+          text: this.opts.fullAccess
+            ? '本次操作要求额外权限，已按主机策略拒绝。'
+            : this.approval
+              ? '另有待审批的命令，已拒绝并行请求。'
+              : p.networkApprovalContext || p.additionalPermissions
+                ? '逐次审批模式限制联网及额外权限。若要使用 GitHub 等网络服务，可在新会话选择完全访问。'
+                : NOT_ALLOWED
         })
       return
     }

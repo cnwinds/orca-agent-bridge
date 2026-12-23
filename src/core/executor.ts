@@ -70,6 +70,9 @@ export function validRuntimeRequest(data: unknown): data is Payload {
 }
 
 type ExecutorOptions = {
+  fullAccess?: boolean
+  active?: () => boolean
+  trace?: (text: string) => void
   binary: string
   workspace: string
   publish: (data: unknown) => void
@@ -218,7 +221,29 @@ export class LocalExecutor {
       if (!allowedFile(root, p.path)) return reject(limitError.message, -32004)
       return this.write(message)
     }
-    if (method !== 'process/start' || !this.running) return reject('当前会话不允许此工具操作')
+    // 授权只来自本机已确认的会话，不能由执行请求里的字段触发。
+    const full = this.opts.fullAccess === true && this.running && this.opts.active?.() === true
+    if (full && ['fs/writeFile', 'fs/createDirectory', 'fs/remove'].includes(method)) {
+      if (!allowedFile(root, p.path) || !relative(root, localPath(p.path)))
+        return reject('补丁目标不在所选项目内。')
+      if (p.sandbox != null || p.followSymlinks === true) return reject('不支持该文件权限请求。')
+      const common = { path: p.path, followSymlinks: false, sandbox: p.sandbox }
+      let params: Payload
+      if (method === 'fs/writeFile') {
+        if (typeof p.dataBase64 !== 'string' || p.dataBase64.length > frameLimit)
+          return reject('文件写入过大。')
+        params = { ...common, dataBase64: p.dataBase64 }
+      } else if (method === 'fs/createDirectory') {
+        params = { ...common, recursive: p.recursive === true }
+      } else {
+        if (p.recursive || p.force) return reject('不允许直接递归或强制删除。')
+        params = { ...common, recursive: false, force: false }
+      }
+      this.opts.trace?.(method + ' · ' + relative(root, localPath(p.path)))
+      return this.write({ id, method, params })
+    }
+    if (method !== 'process/start' || !this.running || (this.opts.fullAccess && !full))
+      return reject('当前会话不允许此工具操作')
     const argv = p.argv
     if (
       !Array.isArray(argv) ||
@@ -229,37 +254,39 @@ export class LocalExecutor {
       return reject('命令或执行目录无效')
     const cwd = localPath(p.cwd)
     const command = commandText(argv)
-    if (command.length > 6000 || /[\u202a-\u202e\u2066-\u2069]/.test(command))
+    if (command.length > (full ? 128 * 1024 : 6000) || /[\u202a-\u202e\u2066-\u2069]/.test(command))
       return reject('命令过长或包含不可见方向控制字符')
-    // 仅接受 Codex 的受管沙箱请求，禁止任意可执行参数和环境策略替换。
+    // 受限模式必须验证沙箱。完全访问只接受 Codex 明确下发的无沙箱命令，不修改上游限制。
+    if (p.managedNetwork || p.enforceManagedNetwork || p.arg0 || p.pipeStdin || p.tty)
+      return reject('不支持该命令的额外网络策略或交互方式。')
+    if (full && p.sandbox !== null) return reject('Codex 本次命令没有确认完全访问。')
     const sandbox = p.sandbox as Payload | undefined
     const permissions = sandbox?.permissions as Payload | undefined
     const fs = permissions?.file_system as Payload | undefined
     if (
-      !sandbox ||
-      permissions?.type !== 'managed' ||
-      fs?.type !== 'restricted' ||
-      permissions.network !== 'restricted' ||
-      !Array.isArray(sandbox.workspaceRoots) ||
-      sandbox.workspaceRoots.length !== 1 ||
-      !sandbox.workspaceRoots.every((u) => allowedFile(root, u)) ||
-      !allowedFile(root, sandbox.cwd) ||
-      p.managedNetwork ||
-      p.arg0 ||
-      p.pipeStdin ||
-      p.tty
+      !full &&
+      (!sandbox ||
+        permissions?.type !== 'managed' ||
+        fs?.type !== 'restricted' ||
+        permissions.network !== 'restricted' ||
+        !Array.isArray(sandbox.workspaceRoots) ||
+        sandbox.workspaceRoots.length !== 1 ||
+        !sandbox.workspaceRoots.every((u) => allowedFile(root, u)) ||
+        !allowedFile(root, sandbox.cwd))
     )
       return reject('当前版本要求受限网络、受管沙箱和非交互命令')
     if (
-      !Array.isArray(fs.entries) ||
-      !fs.entries.length ||
-      fs.entries.some((e) => !e || !['read', 'none'].includes(e.access))
+      !full &&
+      (!Array.isArray(fs?.entries) ||
+        !fs.entries.length ||
+        fs.entries.some((e) => !e || !['read', 'none'].includes(e.access)))
     )
       return reject('不允许扩大沙箱写入范围')
     if (
+      !full &&
       process.platform === 'win32' &&
-      sandbox.windowsSandboxLevel !== 'restricted-token' &&
-      sandbox.windowsSandboxLevel !== 'elevated'
+      sandbox?.windowsSandboxLevel !== 'restricted-token' &&
+      sandbox?.windowsSandboxLevel !== 'elevated'
     )
       return reject('未启用 Windows 沙箱')
     const previous = this.approved
@@ -282,6 +309,10 @@ export class LocalExecutor {
         }
         this.write({ ...message, params: { ...p, env: {}, envPolicy } })
       }
+    }
+    if (full) {
+      this.opts.trace?.('执行命令 · ' + command.slice(0, 1600))
+      return execute()
     }
     // 只有实际命令、目录都与本机已核对的审批相符时，才能复用一次决定。
     if (previous && previous.command === command && resolve(previous.cwd) === cwd) return execute()
