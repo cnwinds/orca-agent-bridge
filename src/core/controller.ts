@@ -231,7 +231,7 @@ export class Controller {
       !this.configuring &&
       !!this.client &&
       this.s.chat.status === 'idle' &&
-      (!this.lease || (!!this.s.native.automatic && !this.lease.claimed)) &&
+      (!this.lease || (this.lease.automatic && !this.lease.claimed)) &&
       !this.s.host.pending.length &&
       !this.s.host.devices.some((d) => d.online) &&
       !this.s.host.invitation
@@ -302,7 +302,7 @@ export class Controller {
     if (!id || id !== this.s.workspace?.id) this.autoTicket++
     // 先处理事件中的工作区变化，不能等异步查询结束后才撤销。终端改名也会触发同一事件。
     if (this.lease && (!id || id !== this.s.workspace?.id))
-      this.lease.close(this.s.native.automatic ? '' : '工作区已切换，原生会话授权已撤销。')
+      this.lease.close(this.lease.automatic ? '' : '工作区已切换，原生会话授权已撤销。')
     if (this.s.chat.fullAccess && (!id || id !== this.s.workspace?.id))
       this.conversation?.stop('工作区变更，本次会话已停止。')
     return this.focus()
@@ -325,7 +325,7 @@ export class Controller {
     const moved = this.s.workspace?.id !== w?.id || this.s.workspace?.path !== w?.path
     if (moved) this.autoTicket++
     if (this.lease && moved)
-      this.lease.close(this.s.native.automatic ? '' : '工作区已变化，原生会话授权已撤销。')
+      this.lease.close(this.lease.automatic ? '' : '工作区已变化，原生会话授权已撤销。')
     this.s.workspace = w
     if (
       changed &&
@@ -663,23 +663,24 @@ export class Controller {
       }
     })
     this.lease = lease
-    this.s.native = {
-      command: this.installed.command,
-      status: 'armed',
-      ...(agent ? { agent } : {}),
-      ...(agy ? { agy: true } : {}),
-      ...(both ? { both: true } : {}),
-      automatic: continuous,
-      expires: 0,
-      fullAccess,
-      path,
-      model
-    }
     try {
       const expires = await lease.listen()
       if (this.lease !== lease || this.closed || (ticket !== undefined && ticket !== this.autoTicket)) {
         lease.close()
         return
+      }
+      // 本机端口和启动器路由均已就绪，此时才能提示用户新建原生窗口。
+      this.s.native = {
+        command: this.installed.command,
+        status: 'armed',
+        ...(agent ? { agent } : {}),
+        ...(agy ? { agy: true } : {}),
+        ...(both ? { both: true } : {}),
+        automatic: continuous,
+        expires: continuous ? 0 : expires,
+        fullAccess,
+        path,
+        model
       }
       this.s.error = ''
       if (continuous && ticket === undefined) {
@@ -695,7 +696,6 @@ export class Controller {
           })
         )
       }
-      if (!continuous && this.s.native.status === 'armed') this.s.native.expires = expires
     } catch (e) {
       lease.close()
       throw e
@@ -703,7 +703,7 @@ export class Controller {
   }
   async act(action: Action) {
     // 撤销优先于正在等待宿主查询的动作，先关闭执行器。
-    if (action.type === 'clearRemembered' || (action.type === 'stopChat' && this.s.native.automatic)) {
+    if (action.type === 'clearRemembered' || (action.type === 'stopChat' && this.lease?.automatic)) {
       this.autoTicket++
       this.s.error = ''
       const rule = matchRule(this.automation, this.s.workspace)
@@ -711,7 +711,7 @@ export class Controller {
         ...this.automation,
         rules: action.type === 'clearRemembered' ? [] : this.automation.rules.filter((r) => r !== rule)
       }
-      if (this.s.native.automatic) this.lease?.close()
+      if (this.lease?.automatic) this.lease.close()
       try {
         await this.save()
       } catch {

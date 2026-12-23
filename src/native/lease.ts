@@ -101,6 +101,9 @@ export class NativeLease {
     }
     return this.expires
   }
+  get automatic() {
+    return !!this.binding.continuous
+  }
   get claimed() {
     return !!this.owner
   }

@@ -46,7 +46,7 @@ const nativeWindow = atom(false)
 const agyWindow = atom(false)
 const dualWindow = atom(false)
 const extraWindow = atom<ExtraAgent | ''>('')
-const showCommand = atom<boolean | null>(null)
+const showCommand = atom(false)
 const remember = atom<Remember>('once')
 const showUpdates = atom(false)
 const fullAccess = atom(false)
@@ -76,8 +76,13 @@ function receive(state: State, force = false) {
     set(dualWindow, state.native.both === true)
     set(extraWindow, state.native.agent ?? '')
     set(showCommand, false)
-  } else if (old?.native.command !== state.native.command) {
-    set(showCommand, null)
+  } else if (
+    state.client.status !== old?.client.status ||
+    state.client.host !== old?.client.host ||
+    state.client.agents?.join() !== old?.client.agents?.join() ||
+    state.workspace?.id !== old?.workspace?.id
+  ) {
+    set(showCommand, false)
   }
   if (state.client.status !== 'online' || old?.client.host !== state.client.host) set(showUpdates, false)
   if (
@@ -445,91 +450,97 @@ function nativeCommandStatus(s: State) {
   )
 }
 
-function nativeSetup(s: State, agy: boolean, both: boolean) {
+// 手动配置和恢复操作只在用户展开高级设置后显示。断开连接也能恢复原值。
+function commandDetails(s: State, target?: 'codex' | 'antigravity' | 'both') {
+  if (!target && !s.nativeCommands?.codex && !s.nativeCommands?.antigravity) return null
+  const both = target === 'both'
+  const agy = both || target === 'antigravity'
   const provider = agy ? 'Antigravity' : 'Codex'
+  const open = read(showCommand)
+  return (
+    <Collapsible title="高级设置" open={open} onChange={(v) => set(showCommand, v)}>
+      {open && (
+        <Stack gap="xs">
+          {nativeCommandStatus(s)}
+          <Text size="xs" muted>
+            停用插件前请恢复原值。手动配置时请自行记下原命令。
+          </Text>
+          {target &&
+            (!s.native.command ? (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={
+                  read(waiting) || s.runtime.status !== 'ready' || s.updates.status === 'installing'
+                }
+                onPress={() => act({ type: 'prepareNative' })}
+              >
+                准备启动器
+              </Button>
+            ) : (
+              <Stack gap="xs">
+                <Text size="sm">
+                  {both
+                    ? '在「设置 → Agents」中分别填写两个服务的 Command。'
+                    : '将下方整行命令复制到「设置 → Agents → ' + provider + ' → Command」。'}
+                </Text>
+                {both && <Input label="Codex Command" value={s.native.command} />}
+                <Input
+                  label={provider + ' Command'}
+                  value={
+                    agy
+                      ? s.native.command.replace(/ --orca-workspace$/, ' --orca-antigravity')
+                      : s.native.command
+                  }
+                />
+                {(!agy || both) && (
+                  <Text size="xs" muted>
+                    从 0.4.0 升级需重新复制，保留末尾的 --orca-workspace 参数。
+                  </Text>
+                )}
+                {agy && (
+                  <Text size="xs" muted>
+                    保留末尾的 --orca-antigravity，登录方式选个人 Google 账号。使用本机 Antigravity
+                    前请恢复原值。
+                  </Text>
+                )}
+              </Stack>
+            ))}
+        </Stack>
+      )}
+    </Collapsible>
+  )
+}
+
+function nativeSetup(s: State, agy: boolean, both: boolean) {
   const target = both ? 'both' : agy ? 'antigravity' : 'codex'
-  const name = both ? '两个启动命令' : provider + ' Command'
   const configured =
     !!s.native.command &&
     !!(target === 'both'
       ? s.nativeCommands?.codex && s.nativeCommands.antigravity
       : s.nativeCommands?.[target])
-  const disabled = read(waiting) || s.runtime.status !== 'ready' || s.updates.status === 'installing'
-  const configure = (
-    <Stack gap="xs">
-      <Text size="xs" muted>
-        {'配置时先备份原值，再替换本机 Orca 的 ' +
-          (both ? 'Codex 和 Antigravity Command' : name) +
-          '，也会影响其他项目。' +
-          (agy ? 'Antigravity 仅能在已授权的原生 Chat 使用。' : '') +
-          '停用插件前请恢复原值。'}
-      </Text>
-      <Button
-        size="sm"
-        icon={configured ? 'refresh' : 'settings'}
-        tone={configured ? 'neutral' : 'accent'}
-        disabled={disabled}
-        onPress={() => act({ type: 'configureCommands', target })}
-      >
-        {configured ? '重新检查并配置' : '一键配置 ' + name}
-      </Button>
-    </Stack>
-  )
-  if (!s.native.command)
-    return (
-      <Callout title="首次使用原生 Chat" icon="settings">
-        {configure}
-        <Row wrap gap="xs">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={disabled}
-            onPress={() => act({ type: 'prepareNative' })}
-          >
-            准备启动器
-          </Button>
-          <Text size="xs" muted>
-            仅生成命令，手动粘贴
-          </Text>
-        </Row>
-      </Callout>
-    )
   return (
     <Stack gap="xs">
-      {configure}
-      <Collapsible
-        title={'手动配置 ' + name}
-        open={read(showCommand) ?? !configured}
-        onChange={(v) => set(showCommand, v)}
-      >
-        <Stack gap="xs">
-          <Text size="sm">
-            {both
-              ? '在「设置 → Agents」中分别记下两个服务的 Command 原值，再填入对应命令。'
-              : '在「设置 → Agents → ' + provider + ' → Command」记下原值，再复制下方整行命令。'}
-          </Text>
-          {both && <Input label="Codex Command" value={s.native.command} />}
-          <Input
-            label={provider + ' Command'}
-            value={
-              agy
-                ? s.native.command.replace(/ --orca-workspace$/, ' --orca-antigravity')
-                : s.native.command
-            }
-          />
-          {(!agy || both) && (
-            <Text size="xs" muted>
-              从 0.4.0 升级需重新复制，保留末尾的 --orca-workspace 参数。
-            </Text>
-          )}
-          {agy && (
-            <Text size="xs" muted>
-              保留末尾的 --orca-antigravity，登录方式选个人 Google 账号。使用本机 Antigravity
-              前请恢复原值。
-            </Text>
-          )}
-        </Stack>
-      </Collapsible>
+      <Row wrap gap="sm">
+        <Button
+          size="sm"
+          icon="settings"
+          tone={configured ? 'neutral' : 'accent'}
+          disabled={read(waiting) || s.runtime.status !== 'ready' || s.updates.status === 'installing'}
+          onPress={() => act({ type: 'configureCommands', target })}
+        >
+          一键配置
+        </Button>
+        {configured && <Badge tone="success">已配置</Badge>}
+      </Row>
+      {!configured && (
+        <Text size="xs" muted>
+          {agy
+            ? '将备份并更改本机启动设置，其他项目也会受影响。使用本机 Antigravity 前需恢复设置。'
+            : '将备份并更改本机启动设置，其他项目也会使用新的启动方式。'}
+        </Text>
+      )}
+      {commandDetails(s, target)}
     </Stack>
   )
 }
@@ -609,6 +620,7 @@ function newChat(s: State) {
         onChange={(value) => {
           resetAccess()
           set(nativeWindow, value === 'native')
+          set(showCommand, false)
         }}
       />
       {!offered && (
@@ -637,17 +649,16 @@ function newChat(s: State) {
             set(extraWindow, v === 'cursor' || v === 'pi' ? v : '')
             set(agyWindow, v === 'agy' || v === 'both')
             set(dualWindow, v === 'both')
-            set(showCommand, null)
+            set(showCommand, false)
           }}
         />
       )}
-      {native && nativeCommandStatus(s)}
-      {!!value && native && nativeSetup(s, agy, both)}
+      {native && (value ? nativeSetup(s, agy, both) : commandDetails(s))}
       {agent && (
         <Text size="xs" muted>
           {agentNames[agent] +
             ' 使用中心的模型，文件与命令在工作机执行。' +
-            (native ? '新建 Codex Chat 即可接入，沿用 Codex Command。' : '支持文本对话。')}
+            (native ? '' : '支持文本对话。')}
         </Text>
       )}
       {agy && (
@@ -664,8 +675,7 @@ function newChat(s: State) {
           )}
           {native && !both && (
             <Text size="xs" muted>
-              默认跟随新建原生 Chat
-              的选择，可在输入框下方切换获准模型和推理强度。在这里选定模型后会锁定该模型。仅支持新文本会话。
+              默认跟随新建原生 Chat 的模型和推理强度。在这里选定模型后会锁定该模型。
             </Text>
           )}
           {!both && (
@@ -1255,7 +1265,7 @@ function workSession(s: State) {
       {s.chat.status !== 'idle' ? chat(s) : s.client.status === 'online' && newChat(s)}
       {s.chat.status === 'idle' &&
         (s.client.status !== 'online' || !s.workspace || !read(nativeWindow)) &&
-        nativeCommandStatus(s)}
+        commandDetails(s)}
     </Stack>
   )
 }

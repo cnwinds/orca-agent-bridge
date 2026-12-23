@@ -195,7 +195,7 @@ export class AntigravitySession implements AgentSession {
     })
     const init = await this.rpc('initialize', {
       protocolVersion: 1,
-      clientInfo: { name: 'orca-device-bridge', version: '0.8.2' },
+      clientInfo: { name: 'orca-device-bridge', version: '0.8.3' },
       clientCapabilities: {}
     })
     if (

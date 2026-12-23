@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Controller, type Services } from '../src/core/controller.ts'
+import { NativeLease } from '../src/native/lease.ts'
 import { Hub, type SecretStore, type Link } from '../src/core/transport.ts'
 import { restoreAutomation } from '../src/core/automatic.ts'
 import type { State, Action } from '../src/protocol.ts'
@@ -182,8 +183,17 @@ test(
     assert.equal(route().both, true)
     await work.shutdown()
     work = make()
+    // 直接观察监听前的状态，让「过早显示已就绪」稳定复现，不依赖轮询正好撞上异步窗口。
+    const beforeListen: string[] = []
+    const listen = NativeLease.prototype.listen
+    const probe = t.mock.method(NativeLease.prototype, 'listen', function (this: NativeLease) {
+      beforeListen.push(work.snapshot().native.status)
+      return listen.call(this)
+    })
     await work.init('test')
     assert.equal((await armed()).native.both, true)
+    probe.mock.restore()
+    assert.deepEqual(beforeListen, ['idle'])
     assert.equal(route().agyVersion, '1.6.3')
     await act({ type: 'stopChat' })
     await act({ ...grant, agy: true })
