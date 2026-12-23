@@ -79,6 +79,47 @@ function fixture(overrides: Partial<NativeTarget> = {}) {
   return { server, count, out, prompts, call, open }
 }
 
+test('原生模型留空时采用 Orca 记住的模型，未指定或选择桥默认时由中心决定', async () => {
+  for (const chosen of ['gpt-6.3-astra', 'bridge-default', undefined, null]) {
+    const forwarded: string[] = []
+    const { open, call, prompts, server } = fixture({
+      open: async (model) => {
+        forwarded.push(model)
+        return { model: model || 'chosen-at-center' }
+      }
+    })
+    const threadId = await open({ cwd, ...full, model: chosen })
+    assert.deepEqual(forwarded, [chosen === 'gpt-6.3-astra' ? chosen : ''])
+    const turn = { threadId, input, ...fullTurn, effort: 'xhigh' }
+    assert.ok((await call('turn/start', { ...turn, model: 'other' })).error)
+    assert.ok((await call('turn/start', { ...turn, model: chosen })).result?.turn?.id)
+    server.event({ type: 'complete', text: '收到' })
+    assert.ok(
+      (await call('turn/start', { ...turn, model: forwarded[0] || 'chosen-at-center' })).result?.turn?.id
+    )
+    assert.deepEqual(prompts, ['你好', '你好'])
+    server.close()
+  }
+})
+
+test('自动选择模型时仍校验模型格式、工作区、权限，拒绝原因不回显请求内容', async () => {
+  const notices: string[] = []
+  const { call, count } = fixture({ rejected: (reason) => notices.push(reason) })
+  await call('initialize')
+  for (const model of ['--x', 'a'.repeat(97), 'bad private-test', 7, {}]) {
+    assert.ok((await call('thread/start', { cwd, ...full, model })).error)
+  }
+  assert.ok((await call('thread/start', { cwd, ...ask, model: 'gpt-6.3-astra' })).error)
+  assert.ok(
+    (await call('thread/start', { cwd: join(cwd, 'other'), ...full, model: 'gpt-6.3-astra' })).error
+  )
+  assert.equal(count.opened, 0)
+  assert.match(notices[0], /模型/)
+  assert.match(notices.at(-2)!, /Full Access/)
+  assert.match(notices.at(-1)!, /目录/)
+  assert.doesNotMatch(JSON.stringify(notices), /private-test/)
+})
+
 test('原生探测只公开当前模型，不能读取登录、配置环境或启动会话', async () => {
   const { server, count, out, call } = fixture()
   assert.ok((await call('model/list')).error)

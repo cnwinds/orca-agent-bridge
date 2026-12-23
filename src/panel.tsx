@@ -402,7 +402,7 @@ function nativeSetup(s: State) {
         </Text>
         <Input label="Codex Command" value={s.native.command} />
         <Text size="xs" muted>
-          旧版用户也要重新复制，保留末尾的 --orca-workspace 参数。此设置影响本机其他 Codex
+          从 0.4.0 升级需重新复制，保留末尾的 --orca-workspace 参数。此设置影响本机其他 Codex
           会话。停用插件前请恢复原值。
         </Text>
       </Stack>
@@ -463,12 +463,13 @@ function newChat(s: State) {
         <Stack gap="sm">
           {native && (
             <Text size="xs" muted>
-              模型在这里选择，仅支持新文本会话，无法恢复历史。未授权且未受保护的项目使用本地 Codex。
+              模型留空会跟随新建原生 Chat
+              的选择。两边都未指定时使用中心默认模型。填入模型名会锁定本次选择。仅支持新文本会话。
             </Text>
           )}
           <Input
             label="模型（可选）"
-            placeholder="使用中心的默认模型"
+            placeholder={native ? '跟随原生 Chat' : '使用中心的默认模型'}
             maxLength={96}
             invalid={!valid}
             value={read(model)}
@@ -761,7 +762,7 @@ function nativeChat(s: State) {
         本机执行 · <Code>{n.path}</Code>
       </Text>
       <Text size="sm" muted>
-        {c.model || n.model || '中心默认模型'}
+        {c.model || n.model || (n.status === 'armed' ? '跟随原生 Chat 的模型选择' : '中心默认模型')}
       </Text>
       {n.status === 'armed' ? (
         <Callout title="下一步" icon="agent">

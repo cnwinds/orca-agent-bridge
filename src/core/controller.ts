@@ -363,11 +363,18 @@ export class Controller {
       workspace: path,
       fullAccess,
       model,
-      start: () =>
+      rejected: (reason) => {
+        if (this.lease !== lease) return
+        this.s.error = reason
+        this.update()
+      },
+      start: (requestedModel) =>
         ensureCurrent(() => {
+          this.s.error = ''
           this.s.native.status = 'active'
           this.s.native.expires = 0
-          session.start(path, model, fullAccess)
+          this.s.native.model = requestedModel
+          session.start(path, requestedModel, fullAccess)
         }),
       send: (text) => ensureCurrent(() => session.send(text)),
       cancel: () => {

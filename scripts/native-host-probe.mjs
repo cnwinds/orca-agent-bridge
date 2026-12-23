@@ -44,6 +44,7 @@ export async function probeNativeHost({
   prompt,
   expected,
   mode = 'full-access',
+  nativeModel = '',
   beforeClose,
   followup
 }) {
@@ -89,6 +90,9 @@ export async function probeNativeHost({
       JSON.stringify({
         settings: {
           agentCmdOverrides: { codex: command },
+          ...(nativeModel
+            ? { agentLaunchChoices: { codex: { model: nativeModel, options: { effort: 'xhigh' } } } }
+            : {}),
           nativeChatProviders: { codex: true },
           agentPermissionDefault: 'ask',
           agentPermissionOverrides: { codex: mode },

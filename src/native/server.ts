@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative } from 'node:path'
+import { safeModel } from '../core/center.ts'
 import { CODEX_VERSION } from '../core/releases.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
@@ -88,7 +89,8 @@ type Turn = ReturnType<typeof beginTurn>
 // 每个连接至多认领一次会话。探测模型、配置和版本不会占用或关闭设备桥。
 export function createNativeServer(target: NativeTarget, write: (packet: Packet) => void): NativeServer {
   const { workspace, fullAccess } = target
-  const selected = target.model || 'bridge-default'
+  const fallback = 'bridge-default'
+  let selected = target.model || fallback
   let model = selected
   let initialized = false
   let owned = false
@@ -226,17 +228,18 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     }
   }
 
-  async function open(id: Id) {
+  async function open(id: Id, requested: string) {
     opening = id
     owned = true
     let result: { model: string }
     try {
-      result = await target.open()
+      result = await target.open(requested)
     } catch {
       return end('无法建立设备桥会话，请在工作机检查项目、授权和中心状态。')
     }
     if (ended || exited) return
     opening = undefined
+    selected = requested || fallback
     model = result.model || selected
     threadId = randomUUID()
     createdAt = now()
@@ -349,18 +352,31 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
         if (starting && (threadId || opening !== undefined)) return error(id, '此连接已有会话。')
         if (!starting && (!threadId || p.threadId !== threadId))
           return error(id, '未找到当前工作机会话。')
+        // 仅回传给当前授权面板的固定提示，不记录原生请求、路径或消息正文。
+        const reject = (reason: string) => {
+          target.rejected?.(reason)
+          error(id, reason)
+        }
         if ((starting || p.cwd != null) && !sameFolder(workspace, p.cwd))
-          return error(id, '原生 Chat 目录与设备桥授权的工作区不一致。')
+          return reject('原生 Chat 目录与设备桥授权的工作区不一致。请在已授权的项目新建 Chat。')
         if (!policyMatches(p, fullAccess, starting))
-          return error(
-            id,
+          return reject(
             fullAccess
               ? '请将原生 Chat 权限设为完全访问（Full Access），或在侧栏重新授权。'
               : '请将原生 Chat 权限设为逐次询问（Ask），或在侧栏重新授权。'
           )
+        // Orca 新窗口会带上上次选用的模型。只在新建且面板未锁定模型时采纳该选择。
+        if (p.model != null && !safeModel(p.model))
+          return reject('原生 Chat 传入的模型标识无效，请重新选择模型。')
+        if (starting && !target.model)
+          return void open(id, p.model && p.model !== fallback ? p.model : '')
         if (p.model != null && p.model !== model && p.model !== selected)
-          return error(id, '模型与个人设备桥的选择不一致。请在原生 Chat 中选择设备桥的模型。')
-        if (starting) return void open(id)
+          return reject(
+            starting
+              ? '侧栏已指定模型。请选择同一模型，或撤销授权、清空侧栏模型后重新授权。'
+              : '此会话已锁定模型。请切回原模型，或结束会话后重新授权。'
+          )
+        if (starting) return void open(id, target.model)
         if (turn) return error(id, '设备桥当前仅支持一轮任务。请等待本轮结束或停止本轮。')
         const text = promptText(p.input)
         if (!text)

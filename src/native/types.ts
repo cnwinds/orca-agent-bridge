@@ -4,7 +4,8 @@ export type NativeTarget = {
   workspace: string
   model: string
   fullAccess: boolean
-  open: () => Promise<{ model: string }>
+  open: (model: string) => Promise<{ model: string }>
+  rejected?: (reason: string) => void
   send: (text: string) => Promise<void>
   cancel: () => void
   stop: () => void

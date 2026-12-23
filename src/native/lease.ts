@@ -12,7 +12,8 @@ type Binding = {
   workspace: string
   model: string
   fullAccess: boolean
-  start: () => Promise<void>
+  start: (model: string) => Promise<void>
+  rejected: (reason: string) => void
   send: (text: string) => Promise<void>
   cancel: () => void
   release: (reason: string) => void
@@ -90,7 +91,10 @@ export class NativeLease {
         workspace: this.binding.workspace,
         model: this.binding.model,
         fullAccess: this.binding.fullAccess,
-        open: () => {
+        rejected: (reason) => {
+          if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
+        },
+        open: (model) => {
           if (this.owner || this.closed || Date.now() >= this.expires || socket.destroyed)
             return Promise.reject(Error('此次授权不可用。'))
           this.owner = api
@@ -98,7 +102,9 @@ export class NativeLease {
           socket.setTimeout(0)
           return new Promise((resolve, reject) => {
             this.waiting = { resolve, reject }
-            void this.binding.start().catch(() => this.close('无法核对当前项目或设备，请重新授权。'))
+            void this.binding
+              .start(model)
+              .catch(() => this.close('无法核对当前项目或设备，请重新授权。'))
           })
         },
         send: async (text) => {

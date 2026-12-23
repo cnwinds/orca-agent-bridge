@@ -81,6 +81,8 @@ test(
       networkHits = 0
     let nextTool = true
     let failed = ''
+    const savedModel = 'gpt-6.3-astra'
+    let expectedModel = 'orca-probe'
     const api = createServer(async (req, res) => {
       try {
         if (req.url === '/network-check' && req.method === 'GET') {
@@ -102,7 +104,7 @@ test(
           req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw
         ).toString('utf8')
         const data = JSON.parse(body)
-        assert.equal(data.model, 'orca-probe')
+        assert.equal(data.model, expectedModel)
         i++
         if (body.includes(marker)) markerSeen = true
         if (body.includes(netMarker)) netSeen = true
@@ -207,7 +209,7 @@ test(
           id: 'resp_mock' + i,
           object: 'response',
           created_at: Math.floor(Date.now() / 1000),
-          model: 'orca-probe',
+          model: data.model,
           status: 'in_progress',
           output: []
         }
@@ -256,35 +258,33 @@ test(
     writeFileSync(
       catalog,
       JSON.stringify({
-        models: [
-          {
-            slug: 'orca-probe',
-            display_name: 'Offline test',
-            description: 'mock',
-            default_reasoning_level: 'medium',
-            supported_reasoning_levels: [{ effort: 'medium', description: 'test' }],
-            shell_type: 'unified_exec',
-            visibility: 'list',
-            minimal_client_version: [0, 1, 0],
-            supported_in_api: true,
-            priority: 1,
-            upgrade: null,
-            model_messages: {
-              instructions_template: 'test',
-              approvals: null,
-              auto_review: null,
-              permissions: null
-            },
-            support_verbosity: false,
-            default_verbosity: null,
-            apply_patch_tool_type: 'freeform',
-            truncation_policy: { mode: 'bytes', limit: 10000 },
-            supports_image_detail_original: false,
-            context_window: 272000,
-            max_context_window: 272000,
-            experimental_supported_tools: []
-          }
-        ]
+        models: ['orca-probe', savedModel].map((slug) => ({
+          slug,
+          display_name: 'Offline test ' + slug,
+          description: 'mock',
+          default_reasoning_level: 'medium',
+          supported_reasoning_levels: [{ effort: 'medium', description: 'test' }],
+          shell_type: 'unified_exec',
+          visibility: 'list',
+          minimal_client_version: [0, 1, 0],
+          supported_in_api: true,
+          priority: 1,
+          upgrade: null,
+          model_messages: {
+            instructions_template: 'test',
+            approvals: null,
+            auto_review: null,
+            permissions: null
+          },
+          support_verbosity: false,
+          default_verbosity: null,
+          apply_patch_tool_type: 'freeform',
+          truncation_policy: { mode: 'bytes', limit: 10000 },
+          supports_image_detail_original: false,
+          context_window: 272000,
+          max_context_window: 272000,
+          experimental_supported_tools: []
+        }))
       })
     )
     writeFileSync(
@@ -317,11 +317,13 @@ test(
     }
     // 兼容性验收使用从同一仓库历史版本检出的中心源码。
     const centerVersion =
-      process.env.ORCA_TEST_CENTER_040 === '1'
-        ? '0.4.0'
-        : process.env.ORCA_TEST_CENTER_030 === '1'
-          ? '0.3.0'
-          : undefined
+      process.env.ORCA_TEST_CENTER_041 === '1'
+        ? '0.4.1'
+        : process.env.ORCA_TEST_CENTER_040 === '1'
+          ? '0.4.0'
+          : process.env.ORCA_TEST_CENTER_030 === '1'
+            ? '0.3.0'
+            : undefined
     const Center = centerVersion
       ? ((await import(`../.orca/center-${centerVersion.replaceAll('.', '')}/src/core/controller.ts`))
           .Controller as typeof Controller)
@@ -521,39 +523,46 @@ test(
       await checkInterruption(command, wd, env, work)
       t.diagnostic('真实启动器已验证本机分流、失效保护、权限不符、重复连接、逐次审批和原生中断')
       if (process.env.ORCA_TEST_NATIVE === '1') {
-        op = 'native'
-        markerSeen = false
-        nextTool = true
-        await action(work, arm)
-        const { probeNativeHost } = await import('./' + 'native-host-probe.mjs')
-        const index = i
-        const prompt = '在工作机读取随机标记'
-        const second = '再次报告同一会话的标记'
-        const { version: orcaVersion } = await probeNativeHost({
-          command,
-          cwd: wd,
-          prompt,
-          expected: '原生回传 ' + marker + ' 序号 ' + (index + 2),
-          followup: { prompt: second, expected: '原生回传 ' + marker + ' 序号 ' + (index + 3) },
-          beforeClose: async () => {
-            assert.ok(markerSeen)
-            const s = work.snapshot()
-            assert.equal(s.native.status, 'active')
-            assert.equal(s.chat.fullAccess, true)
-            assert.equal(s.chat.approval, null)
-            assert.deepEqual(
-              s.chat.messages.filter((m) => m.role === 'user').map((m) => m.text),
-              [prompt, second]
-            )
-            await action(work, { type: 'stopChat' })
-            assert.equal(work.snapshot().chat.status, 'idle')
-          }
-        })
-        t.diagnostic(
-          '真实 Orca ' +
-            orcaVersion +
-            ' 无窗口宿主在未登录的临时配置中查询设备桥模型并创建原生 Chat，随机标记回传、连续两轮与撤销均通过'
-        )
+        for (const nativeModel of [savedModel, '']) {
+          expectedModel = nativeModel || 'orca-probe'
+          op = 'native'
+          markerSeen = false
+          nextTool = true
+          await action(work, arm)
+          const { probeNativeHost } = await import('./' + 'native-host-probe.mjs')
+          const index = i
+          const prompt = '在工作机读取随机标记'
+          const second = '再次报告同一会话的标记'
+          const { version: orcaVersion } = await probeNativeHost({
+            command,
+            cwd: wd,
+            nativeModel,
+            prompt,
+            expected: '原生回传 ' + marker + ' 序号 ' + (index + 2),
+            followup: { prompt: second, expected: '原生回传 ' + marker + ' 序号 ' + (index + 3) },
+            beforeClose: async () => {
+              assert.ok(markerSeen)
+              const s = work.snapshot()
+              assert.equal(s.native.status, 'active')
+              assert.equal(s.chat.model, expectedModel)
+              assert.equal(s.chat.fullAccess, true)
+              assert.equal(s.chat.approval, null)
+              assert.deepEqual(
+                s.chat.messages.filter((m) => m.role === 'user').map((m) => m.text),
+                [prompt, second]
+              )
+              await action(work, { type: 'stopChat' })
+              assert.equal(work.snapshot().chat.status, 'idle')
+            }
+          })
+          t.diagnostic(
+            '真实 Orca ' +
+              orcaVersion +
+              ' 未登录时读取模型目录并用 ' +
+              expectedModel +
+              ' 启动原生 Chat，已核对实际模型、随机标记、连续两轮与撤销'
+          )
+        }
       }
       op = 'switch'
       await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })

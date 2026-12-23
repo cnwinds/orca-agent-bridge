@@ -243,7 +243,24 @@ test('重启后展示带工作区参数的新命令，便于旧版用户重新�
   const { view } = await render(s)
   await view.select(surface, 'native')
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
-  assert.ok(view.find({ text: /旧版用户.*--orca-workspace/ }))
+  assert.ok(view.find({ text: /从 0\.4\.0 升级.*--orca-workspace/ }))
+})
+
+test('原生模型留空时提示跟随 Chat，授权失败时直接显示原因并允许重试', async () => {
+  const s = nativeState('armed', true)
+  s.native.model = ''
+  s.error = '请将原生 Chat 权限设为完全访问（Full Access），或在侧栏重新授权。'
+  const { view, post } = await render(s)
+  assert.ok(view.find({ text: '跟随原生 Chat 的模型选择' }))
+  assert.ok(view.find({ text: s.error }))
+  assert.ok(view.find({ text: '撤销原生授权' }))
+  s.error = ''
+  s.native.status = 'active'
+  s.chat.status = 'ready'
+  s.chat.model = 'gpt-6.3-astra'
+  await post()
+  assert.ok(view.find({ text: 'gpt-6.3-astra' }))
+  assert.ok(!view.find({ text: '跟随原生 Chat 的模型选择' }))
 })
 
 test('首次使用原生 Chat 可复制完整命令，确认工作机权限后只授权下一次新会话', async () => {
@@ -259,6 +276,7 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   assert.deepEqual(actions, [{ type: 'prepareNative' }])
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
   assert.ok(view.find({ text: /停用插件前请恢复原值/ }))
+  assert.ok(view.find({ text: /模型留空会跟随新建原生 Chat/ }))
   assert.equal(view.find(arm)?.disabled, true)
   assert.ok(view.find({ text: /Ask.*审批/ }))
   await view.select(permissions, 'full')

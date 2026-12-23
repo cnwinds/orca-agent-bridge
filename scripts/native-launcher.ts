@@ -160,8 +160,10 @@ export async function checkInterruption(
       ).error
     )
     assert.equal(work.snapshot().native.status, 'armed')
+    assert.match(work.snapshot().error, /Ask/)
     const threadId = (await client.rpc('thread/start', opts)).result?.thread?.id
     assert.ok(threadId)
+    assert.equal(work.snapshot().error, '')
     const duplicate = launcher(exe, wd, env)
     try {
       await duplicate.init()
