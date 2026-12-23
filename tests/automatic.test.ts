@@ -83,8 +83,18 @@ test(
         })
       }
     )
+    let disabled = false
+    const original = { codex: 'my-codex --custom', antigravity: '' }
+    const commands = { ...original }
     const svc: Services = {
       secrets: memory(),
+      commandSettings: () => ({
+        read: async () => ({ ...commands }),
+        write: async (agent, value) => {
+          commands[agent] = value
+        }
+      }),
+      isDisabled: async () => disabled,
       nativeInstall: { directory, source, digest: createHash('sha256').update('fixture').digest('hex') },
       getPrefs: async () => structuredClone(stored || {}),
       save: async (v) => {
@@ -121,7 +131,10 @@ test(
     await until((s) => s.client.status === 'pending')
     await hub.decide(hub.pending()[0].id, true)
     await until((s) => s.client.status === 'online')
-    await act({ type: 'prepareNative' })
+    await until((s) => s.client.agents?.includes('antigravity') === true)
+    await act({ type: 'configureCommands', target: 'both' })
+    const configured = { ...commands }
+    assert.notDeepEqual(configured, original)
     assert.equal(work.snapshot().remembered.count, 0)
     assert.equal(work.snapshot().updates.mode, 'off')
     await act({ type: 'setUpdates', mode: 'auto', host: '中心' })
@@ -154,6 +167,7 @@ test(
     work = make()
     await work.init('test')
     const reloaded = await armed()
+    assert.deepEqual(commands, configured)
     assert.equal(reloaded.updates.mode, 'auto')
     assert.equal(reloaded.native.fullAccess, true)
     assert.deepEqual(reloaded.client.agents, ['codex', 'antigravity'])
@@ -198,6 +212,22 @@ test(
     await act({ type: 'stopChat' })
     await act({ ...grant, agy: true })
     assert.equal(route().both, false)
+    assert.deepEqual(commands, configured)
+    disabled = true
+    await work.shutdown()
+    assert.deepEqual(commands, original)
+    // 重新启用不能让旧授权占住尚未配置的入口，用户可以重新点击一键配置。
+    disabled = false
+    work = make()
+    await work.init('test')
+    await until((s) => s.client.agents?.includes('antigravity') === true)
+    await work.focus()
+    await act({ type: 'refresh' })
+    assert.equal(work.snapshot().native.status, 'idle')
+    assert.equal(work.snapshot().nativeCommands?.antigravity, undefined)
+    assert.deepEqual(commands, original)
+    await act({ type: 'configureCommands', target: 'both' })
+    assert.deepEqual(commands, configured)
     await work.shutdown()
     assert.ok(stored?.automation)
     stored.automation.pin = 'f'.repeat(64)

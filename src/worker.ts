@@ -1,6 +1,7 @@
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installUpdate } from './update/installer.ts'
+import { disabledByOrca } from './native/command-setup.ts'
 import { localCommands } from './native/orca-commands.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Controller, type Services } from './core/controller.ts'
@@ -11,10 +12,12 @@ let current: Controller | undefined
 
 export default async function activate(orca: OrcaWorkerApi) {
   let previous = ''
+  const pluginDir = dirname(fileURLToPath(import.meta.url))
   const services: Services = {
     prepare: prepareRuntime,
     installUpdate,
-    commandSettings: () => localCommands(process.env.ORCA_USER_DATA_PATH || ''),
+    commandSettings: (timeout) => localCommands(process.env.ORCA_USER_DATA_PATH || '', timeout),
+    isDisabled: () => disabledByOrca(() => orca.storage.get('preferences'), pluginDir),
     secrets: orca.secrets,
     getPrefs: async () => {
       const p = await orca.storage.get('preferences')
@@ -83,10 +86,7 @@ export default async function activate(orca: OrcaWorkerApi) {
         .catch(() => {})
     }
   }
-  const c = (current = new Controller(
-    { binary: '', pluginDir: dirname(fileURLToPath(import.meta.url)) },
-    services
-  ))
+  const c = (current = new Controller({ binary: '', pluginDir }, services))
   await c.init('')
   orca.events.on('workspace.changed', ({ context }) => c.workspaceChanged(context?.workspaceId))
   orca.panels.handle('bridge.state', async () => {

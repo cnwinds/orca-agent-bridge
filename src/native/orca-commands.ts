@@ -71,7 +71,7 @@ function instance(profile: string) {
 }
 
 // Orca 的启动设置协议是内部接口。只允许读取启动项和单项修改 Command，不提供通用 RPC。
-export function localCommands(profile: string): CommandSettings {
+export function localCommands(profile: string, timeoutMs = 5000): CommandSettings {
   let pinned: string | undefined
   async function call(mutation?: {
     type: 'command'
@@ -86,7 +86,7 @@ export function localCommands(profile: string): CommandSettings {
       const method = mutation ? 'settings.mutateAgentLaunch' : 'settings.getAgentLaunch'
       return await new Promise<Overrides>((resolve, reject) => {
         const socket = createConnection({ path: endpoint })
-        const timer = setTimeout(() => finish(), 5000)
+        const timer = setTimeout(() => finish(), timeoutMs)
         let done = false
         let pending = ''
         let bytes = 0

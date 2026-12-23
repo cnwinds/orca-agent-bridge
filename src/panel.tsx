@@ -431,9 +431,14 @@ function nativeCommandStatus(s: State) {
         return (
           <Row key={target} wrap justify="between" gap="xs">
             <Text size="xs" muted>
-              {label + (status === 'managed' ? ' · 已备份原值' : ' · 已配置，无原值备份')}
+              {label +
+                (status === 'managed'
+                  ? ' · 已备份原值'
+                  : status === 'changed'
+                    ? ' · 已手动更改，保留备份'
+                    : ' · 已配置，无原值备份')}
             </Text>
-            {status === 'managed' && (
+            {status !== 'existing' && (
               <Button
                 size="sm"
                 variant="outline"
@@ -463,7 +468,7 @@ function commandDetails(s: State, target?: 'codex' | 'antigravity' | 'both') {
         <Stack gap="xs">
           {nativeCommandStatus(s)}
           <Text size="xs" muted>
-            停用插件前请恢复原值。手动配置时请自行记下原命令。
+            停用插件或手动断开中心时自动恢复已备份的设置。手动改过的命令会保留。手动配置前请记下原值。
           </Text>
           {target &&
             (!s.native.command ? (
@@ -514,11 +519,11 @@ function commandDetails(s: State, target?: 'codex' | 'antigravity' | 'both') {
 
 function nativeSetup(s: State, agy: boolean, both: boolean) {
   const target = both ? 'both' : agy ? 'antigravity' : 'codex'
+  const matches = (agent: 'codex' | 'antigravity') =>
+    s.nativeCommands?.[agent] === 'managed' || s.nativeCommands?.[agent] === 'existing'
   const configured =
     !!s.native.command &&
-    !!(target === 'both'
-      ? s.nativeCommands?.codex && s.nativeCommands.antigravity
-      : s.nativeCommands?.[target])
+    (target === 'both' ? matches('codex') && matches('antigravity') : matches(target))
   return (
     <Stack gap="xs">
       <Row wrap gap="sm">
@@ -536,8 +541,8 @@ function nativeSetup(s: State, agy: boolean, both: boolean) {
       {!configured && (
         <Text size="xs" muted>
           {agy
-            ? '将备份并更改本机启动设置，其他项目也会受影响。使用本机 Antigravity 前需恢复设置。'
-            : '将备份并更改本机启动设置，其他项目也会使用新的启动方式。'}
+            ? '将更改本机启动设置，影响其他项目。停用插件或手动断开时自动恢复。'
+            : '将备份并更改本机启动设置，影响其他项目。停用插件或手动断开时自动恢复。'}
         </Text>
       )}
       {commandDetails(s, target)}

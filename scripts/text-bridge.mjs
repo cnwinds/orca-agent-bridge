@@ -161,16 +161,24 @@ export async function fixture(dir, code) {
           assert.equal(s.chat.model, model)
           assert.equal(seen.length, 2)
           assert.ok(seen.every((r) => r.model === 'text-one' && r.effort === 'high' && !r.tools?.length))
+          // 自动授权需要核对当前启动设置，必须在临时 Orca 仍运行时验证重连和断开。
+          await act(center, { type: 'setAccess', id, agent: 'pi', models: [] })
+          await until(
+            (s) =>
+              s.client.status === 'online' && s.client.agents?.length === 1 && s.error.includes('未授权')
+          )
+          assert.equal(work.snapshot().native.status, 'idle')
+          const settings = workServices.commandSettings()
+          assert.equal((await settings.read()).codex, s.native.command)
+          console.log('收紧权限后已重连，启动命令保留，原项目自动授权没有绕过新的限制。')
+          const disconnected = await act(work, { type: 'disconnect' })
+          assert.equal(disconnected.client.saved, true)
+          assert.deepEqual(await settings.read(), { codex: '', antigravity: '' })
+          assert.deepEqual(disconnected.nativeCommands, {})
+          console.log('工作机手动断开后真实 Orca 已恢复原值，配对保留。')
         }
       })
       console.log('真实原生 Chat + 真实 Pi 1.8 + 回环模拟模型 + 工作机工具已通过', result.version)
-      await act(center, { type: 'setAccess', id, agent: 'pi', models: [] })
-      await until(
-        (s) =>
-          s.client.status === 'online' && s.client.agents?.length === 1 && s.error.includes('未授权')
-      )
-      assert.equal(work.snapshot().native.status, 'idle')
-      console.log('收紧权限后已重连，原项目自动授权没有绕过新的限制。')
     }
   }
 }

@@ -23,7 +23,7 @@ export type UpdateState = {
   percent: number
 }
 export type NativeCommand = 'codex' | 'antigravity'
-export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing'>>
+export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing' | 'changed'>>
 export type State = {
   nativeCommands?: NativeCommands
   updates: UpdateState

@@ -2,7 +2,7 @@ import { emptyAutomation, matchRule, restoreAutomation, withRule, type Automatio
 import { verifiedAgy } from '../antigravity/catalog.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { hostname } from 'node:os'
-import type { Action, State } from '../protocol.ts'
+import type { Action, State, NativeCommands } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
@@ -17,7 +17,7 @@ import {
 } from '../native/install.ts'
 import { Conversation } from './client.ts'
 import type { CommandSettings } from '../native/orca-commands.ts'
-import { configureCommands, restoreCommand, savedCommands } from '../native/command-setup.ts'
+import { CommandBackups, configureCommands, restoreCommand } from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
 type LocalWorkspace = State['workspace']
@@ -36,7 +36,8 @@ export type Services = {
   prepare?: PrepareRuntime
   installUpdate?: Install
   nativeInstall?: NativeInstall
-  commandSettings?: () => CommandSettings
+  commandSettings?: (timeoutMs?: number) => CommandSettings
+  isDisabled?: () => Promise<boolean>
   secrets: SecretStore
   getPrefs: () => Promise<Partial<Prefs>>
   save: (prefs: Prefs) => Promise<void>
@@ -79,10 +80,12 @@ export class Controller {
   private saveQueue = Promise.resolve()
   private arming = false
   private configuring = false
+  private commands: CommandBackups
   // 仅供尚未迁移的旧设备首次启动中心时恢复实际权限。
   private legacyAgy = false
   constructor(cfg: Runtime, svc: Services) {
     this.svc = svc
+    this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
     this.hub = new Hub(
       svc.secrets,
@@ -106,8 +109,12 @@ export class Controller {
     this.s.client.host = old.host || ''
     try {
       this.s.client.saved = !!(await this.svc.secrets.get('pair'))
+    } catch (e) {
+      this.s.error = friendly(e)
+    }
+    try {
       if (this.svc.commandSettings) {
-        const commands = await savedCommands(this.svc.secrets)
+        const commands = await this.commands.load(this.svc.commandSettings)
         if (Object.keys(commands).length) this.s.nativeCommands = commands
       }
     } catch (e) {
@@ -275,6 +282,20 @@ export class Controller {
       )
         return
       try {
+        // 记住项目不等于启动命令仍归设备桥管理。恢复后等用户再次配置，
+        // 否则旧的自动授权会占住入口，导致一键配置无法使用。
+        if (this.svc.commandSettings) {
+          const live = await this.svc.commandSettings().read()
+          const command = this.s.native.command
+          if (
+            ticket !== this.autoTicket ||
+            this.closed ||
+            ((!rule.agy || rule.both) && live.codex !== command) ||
+            (rule.agy &&
+              live.antigravity !== command.replace(/ --orca-workspace$/, ' --orca-antigravity'))
+          )
+            return
+        }
         await this.armNative(
           {
             type: 'armNative',
@@ -455,6 +476,33 @@ export class Controller {
     this.conversation = undefined
     this.offline()
   }
+  private async disconnectManually(forget: boolean) {
+    this.restore.auto = false
+    this.disconnect()
+    try {
+      if (forget) {
+        await this.svc.secrets.delete('pair')
+        this.automation = emptyAutomation()
+        this.s.updates = { ...initialState().updates, current: this.s.updates.current }
+        this.s.client = initialState().client
+      }
+      await this.save()
+    } finally {
+      const open = this.svc.commandSettings
+      if (open && this.commands.pending && !this.closed) {
+        const restored = await this.commands.onDisconnect(open)
+        const before = this.s.nativeCommands
+        const status: NativeCommands = restored ? {} : await this.commands.load(open)
+        for (const agent of ['codex', 'antigravity'] as const) {
+          if (before?.[agent] === 'existing') status[agent] = 'existing'
+        }
+        this.s.nativeCommands = status
+        if (!restored)
+          this.s.error = '已断开，部分启动设置未恢复。请在高级设置中核对，手动修改的命令会保留。'
+      }
+    }
+  }
+
   private active() {
     if (!this.conversation || !this.client) throw Error('请先连接中心。')
     return this.conversation
@@ -475,13 +523,13 @@ export class Controller {
 
   private async changeCommand(a: Extract<Action, { type: 'configureCommands' | 'restoreCommand' }>) {
     if (this.lease || this.s.chat.status !== 'idle') throw Error('请先结束当前会话或撤销原生授权。')
-    const { commandSettings, secrets } = this.svc
+    const { commandSettings } = this.svc
     if (!commandSettings) throw Error('当前环境不支持一键配置，请手动填写命令。')
     this.configuring = true
     this.updater?.idleChanged()
     try {
       if (a.type === 'restoreCommand') {
-        await restoreCommand(commandSettings(), secrets, a.target)
+        await restoreCommand(commandSettings(), this.commands, a.target)
         if (this.s.nativeCommands) delete this.s.nativeCommands[a.target]
       } else {
         const offered = this.s.client.agents
@@ -501,7 +549,7 @@ export class Controller {
         if (this.closed) throw Error('插件正在停止。')
         const result = await configureCommands(
           commandSettings(),
-          secrets,
+          this.commands,
           this.s.native.command,
           a.target
         )
@@ -509,7 +557,7 @@ export class Controller {
       }
     } catch (e) {
       // 中途失败也要让用户能找到尚未恢复的单项备份。
-      this.s.nativeCommands = await savedCommands(secrets)
+      if (!this.closed) this.s.nativeCommands = await this.commands.load(commandSettings)
       throw e
     } finally {
       this.configuring = false
@@ -900,18 +948,8 @@ export class Controller {
         this.dial(null)
         break
       case 'disconnect':
-        this.restore.auto = false
-        this.disconnect()
-        await this.save()
-        break
       case 'forget':
-        this.restore.auto = false
-        this.disconnect()
-        await this.svc.secrets.delete('pair')
-        this.automation = emptyAutomation()
-        this.s.updates = { ...initialState().updates, current: this.s.updates.current }
-        this.s.client = initialState().client
-        await this.save()
+        await this.disconnectManually(a.type === 'forget')
         break
       case 'restoreNativeLocal':
         if (this.lease || !this.installed || !this.s.native.blocked) throw Error('请先结束原生会话。')
@@ -986,14 +1024,24 @@ export class Controller {
         throw Error('不支持此操作。')
     }
   }
+  private async restoreOnDisable() {
+    const { commandSettings, isDisabled } = this.svc
+    if (!commandSettings || !isDisabled || (!this.commands.pending && !this.configuring)) return
+    if (!(await isDisabled())) return
+    if (this.configuring) await this.queue
+    await this.commands.onDisable(() => commandSettings(200))
+  }
   async shutdown() {
     this.closed = true
     this.shutdownSignal.abort()
     clearTimeout(this.timer)
     this.disconnect()
+    // 停用只有两秒，不能排在模型准备、网络收尾或无关的面板操作之后。
+    const restore = this.restoreOnDisable()
     await this.queue
     await this.preparing
     await this.saveQueue
     await this.hub.stop()
+    await restore
   }
 }

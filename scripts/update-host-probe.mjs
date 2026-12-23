@@ -1,6 +1,7 @@
 // Windows 隔离命令设置和热更新联调，仅使用独立的本机临时宿主和临时发布密钥。
 // 执行 node scripts/update-host-probe.mjs。真实账号、主配置和签名私钥均不参与。
 import { generateKeyPairSync, sign } from 'node:crypto'
+import { localCommands } from '../src/native/orca-commands.ts'
 import { fileURLToPath } from 'node:url'
 import { build, transform } from 'esbuild'
 import { describeRelease, readRelease, releaseKey, newer } from '../src/update/release.ts'
@@ -35,8 +36,12 @@ async function stopHost(server) {
     join(process.env.SystemRoot, 'System32', 'taskkill.exe'),
     ['/F', '/T', '/PID', String(server.pid)],
     { windowsHide: true, timeout: 10000 }
-  ).catch((e) => {
-    if (server.exitCode === null && server.signalCode === null) throw e
+  ).catch(async (e) => {
+    // 部分子进程已退出时 taskkill 可能返回非零，等待本次宿主的退出事件。
+    if (server.exitCode === null && server.signalCode === null)
+      await once(server, 'exit', { signal: AbortSignal.timeout(3000) }).catch(() => {
+        throw e
+      })
   })
   if (server.exitCode === null && server.signalCode === null)
     await once(server, 'exit', { signal: AbortSignal.timeout(10000) })
@@ -104,6 +109,10 @@ async function trialWorker(source, key, profile) {
                 await commands.write('codex', '')
               await verify('', '')
             }
+            stage = '为升级前后两个工作线程预置两项备份'
+            await commands.write('codex', custom)
+            await configureCommands(commands, secrets, codex, 'both')
+            await verify(codex, agy)
             writeFileSync(marker('commands-ok'), '1', {flag: 'wx'})
           } catch {
             throw Error('隔离 Command 联调失败，阶段为' + stage)
@@ -116,17 +125,18 @@ async function trialWorker(source, key, profile) {
           if (process.env.ORCA_USER_DATA_PATH !== profile || realpathSync.native(profile) !== profile ||
               dirname(dir) !== join(profile, 'plugins', 'local.device-bridge'))
             throw Error('隔离宿主位置不符。')
-          await activate(api)
           const marker = path => join(profile, 'probe-' + path)
+          await checkCommands(profile, marker, api.secrets)
+          // 新旧两个版本的 Controller 都要在启动时载入真实密钥存储里的测试备份。
+          await activate(api)
           writeFileSync(marker('ready'), JSON.stringify({
             pid: process.pid, resources: !!process.env.ORCA_APP_RESOURCES_PATH,
             runtime: !!process.resourcesPath
           }), {flag: 'wx'})
           const timer = setInterval(async () => {
-            if (!existsSync(marker('begin'))) return
+            if (!existsSync(marker('upgrade'))) return
             clearInterval(timer)
             try {
-              await checkCommands(profile, marker, api.secrets)
               const release = readRelease(marker('download'))
               writeFileSync(marker('started'), '1', {flag: 'wx'})
               await installUpdate(release, dir, () => process.env.ORCA_USER_DATA_PATH === profile)
@@ -285,7 +295,11 @@ async function main() {
       // plugin 子命令由 printPluginResult 返回结果，不含 _meta。由同配置的 status 严格核对宿主身份。
       if (runtime && r.ok && (args[0] === 'status' || r._meta?.runtimeId))
         assert.equal(r._meta?.runtimeId, runtime, '运行时已更改')
-      if (r.error?.code === 'approval_required' && args[1] === 'install' && args.length === 3)
+      if (
+        r.error?.code === 'approval_required' &&
+        ['install', 'enable'].includes(args[1]) &&
+        args.length === 3
+      )
         return r.error.data
       assert.ok(
         r.ok,
@@ -350,6 +364,7 @@ async function main() {
     assert.equal(approval.version, oldVersion)
     assert.match(approval.approvalFingerprint, /^ap1-/)
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
+    await writeFile(marker('begin'), '1', { flag: 'wx' })
     await cli('plugin', 'install', source, '--approve', approval.approvalFingerprint)
     async function running(version) {
       let item
@@ -374,12 +389,7 @@ async function main() {
     assert.ok(ready.pid && ready.pid !== process.pid)
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     console.log('隔离 Worker 已就绪，宿主资源环境变量', ready.resources, '运行时资源路径', ready.runtime)
-    await writeFile(marker('begin'), '1', { flag: 'wx' })
-    for (let i = 0; i < 300 && !existsSync(marker('commands-ok')); i++) {
-      if (existsSync(marker('error'))) throw Error(readFileSync(marker('error'), 'utf8'))
-      assert.equal(server.exitCode, null, '联调过程中隔离宿主提前退出')
-      await wait(100)
-    }
+    await writeFile(marker('upgrade'), '1', { flag: 'wx' })
     assert.ok(existsSync(marker('commands-ok')), '隔离命令读写测试超时')
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     console.log('通过 隔离 Worker 已核对 Codex / Antigravity 命令写入、单项恢复、双项恢复和清理。')
@@ -395,6 +405,29 @@ async function main() {
       newVersion,
       '运行中，已检查安装来源与副本签名。'
     )
+    // 新包只换了临时验签公钥，直接走发布版 activate、Controller 和 deactivate。
+    const settings = localCommands(profile)
+    const launcher = '"' + join(profile, '工作机 夹具', 'orca-bridge.exe') + '"'
+    const applied = {
+      codex: launcher + ' --orca-workspace',
+      antigravity: launcher + ' --orca-antigravity'
+    }
+    const original = { codex: launcher + ' --custom-test', antigravity: '' }
+    assert.deepEqual(await settings.read(), applied)
+    assert.equal((await cli('status')).runtime.runtimeId, runtime)
+    await cli('plugin', 'disable', pluginKey)
+    assert.equal((await list()).status, 'disabled')
+    assert.deepEqual(await settings.read(), original)
+    const enable = await cli('plugin', 'enable', pluginKey)
+    if (enable.approvalFingerprint) {
+      assert.equal(enable.pluginKey, pluginKey)
+      assert.match(enable.approvalFingerprint, /^ap1-/)
+      assert.equal((await cli('status')).runtime.runtimeId, runtime)
+      await cli('plugin', 'enable', pluginKey, '--approve', enable.approvalFingerprint)
+    }
+    await running(newVersion)
+    assert.deepEqual(await settings.read(), original)
+    console.log('通过 新版 Worker 已在停用时恢复自定义和空命令，再次启用未覆盖。')
   } finally {
     await stopHost(server)
     const target = await realpath(root)

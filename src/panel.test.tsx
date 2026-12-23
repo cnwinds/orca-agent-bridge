@@ -414,6 +414,19 @@ test('首次一键配置 Codex 会准备启动器并备份，检查和恢复都�
   await clean(view)
 })
 
+test('用户已另改命令时不显示已配置，保留高级设置中的备份提示', async () => {
+  const s = online()
+  s.native.command = command
+  s.nativeCommands = { codex: 'changed' }
+  const { view } = await render(s)
+  await view.select(surface, 'native')
+  assert.ok(!view.find({ text: '已配置' }))
+  await view.toggle(advanced)
+  assert.ok(view.find({ text: 'Codex Command · 已手动更改，保留备份' }))
+  assert.ok(view.find({ text: '恢复 Codex Command' }))
+  assert.ok(view.find({ type: 'Text', text: /手动改过的命令会保留/ }))
+})
+
 test('原生服务限定一键配置目标，Cursor 和 Pi 使用 Codex，双服务一次配置', async () => {
   const s = online()
   s.native.command = command
@@ -559,7 +572,7 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   assert.deepEqual(actions, [{ type: 'prepareNative' }])
   assert.equal(view.valueOf(advanced), true)
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
-  assert.ok(view.find({ text: /停用插件前请恢复原值/ }))
+  assert.ok(view.find({ text: /停用插件或手动断开中心时自动恢复已备份的设置/ }))
   await view.toggle(advanced)
   compactSetup(view)
   assert.ok(view.find({ type: 'Text', text: /默认跟随(?:新建)?原生 Chat/ }))
