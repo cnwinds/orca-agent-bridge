@@ -155,7 +155,11 @@ export class Conversation {
       } else delete this.state.client.agents
       this.signal()
       this.featuresReady?.()
-      this.updates?.offer(packet.release)
+      this.updates?.offer(packet.release, packet.deviceUpdates === 1)
+      return
+    }
+    if (packet.kind === 'requestUpdate') {
+      if (safeId(packet.sid)) this.updates?.request(packet.current, packet.target)
       return
     }
     if (packet.kind === 'releasePart') return this.updates?.receive(packet)

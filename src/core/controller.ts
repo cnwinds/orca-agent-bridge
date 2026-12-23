@@ -1,6 +1,7 @@
 import { emptyAutomation, matchRule, restoreAutomation, withRule, type Automation } from './automatic.ts'
 import { verifiedAgy } from '../antigravity/catalog.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
+import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { Action, State, NativeCommands } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
@@ -77,6 +78,7 @@ export class Controller {
   private restore: Partial<Prefs> = {}
   private automation = emptyAutomation()
   private updater?: UpdateClient
+  private changingUpdates = false
   private autoTicket = 0
   private saveQueue = Promise.resolve()
   private arming = false
@@ -191,10 +193,9 @@ export class Controller {
     }
     this.update()
   }
-  private save() {
+  private save(updates?: Automation['updates']) {
     const { name, host, client } = this.s
     const prefs = {
-      automation: this.automation,
       ...(this.legacyAgy ? { antigravity: true } : {}),
       name,
       address: host.address,
@@ -204,7 +205,18 @@ export class Controller {
       autoStart: host.autoStart,
       ...(this.installed ? { nativeInstalled: true } : {})
     }
-    const write = this.saveQueue.then(() => this.svc.save(prefs))
+    // 更新方式只在落盘后生效，保存期间重连或清除项目授权不能把未生效的设置写回。
+    const pin = this.automation.pin
+    const write = this.saveQueue.then(async () => {
+      const current = this.automation
+      if (updates !== undefined && current.pin !== pin) throw Error('配对中心已变化。')
+      await this.svc.save({
+        ...prefs,
+        automation: updates === undefined ? current : { ...current, updates }
+      })
+      if (updates !== undefined && this.automation.pin === pin)
+        this.automation = { ...this.automation, updates }
+    })
     this.saveQueue = write.catch(() => {})
     return write
   }
@@ -237,6 +249,7 @@ export class Controller {
       !this.closed &&
       !this.arming &&
       !this.configuring &&
+      !this.changingUpdates &&
       !!this.client &&
       this.s.chat.status === 'idle' &&
       (!this.lease || (this.lease.automatic && !this.lease.claimed)) &&
@@ -420,6 +433,7 @@ export class Controller {
         if (this.automation.pin !== link.id) this.automation = emptyAutomation(link.id)
         this.s.updates = {
           ...initialState().updates,
+          connection: randomUUID(),
           current: this.s.updates.current,
           mode: this.automation.updates
         }
@@ -898,26 +912,41 @@ export class Controller {
         await this.hub.setAccess(a.id, a.agent, models)
         break
       }
+      case 'updateDevice':
+        this.hub.updateDevice(a.id, a.current, a.target)
+        break
       case 'setUpdates': {
         const updater = this.updater
         if (
           !updater ||
           !this.client ||
           this.client.id !== this.automation.pin ||
-          a.host !== this.s.client.host ||
-          !['off', 'auto', 'download'].includes(a.mode)
+          a.connection !== this.s.updates.connection ||
+          !['off', 'auto', 'download', 'center'].includes(a.mode)
         )
           throw Error('请先核对当前中心和更新方式。')
-        await this.remember({ ...this.automation, updates: a.mode })
-        this.s.updates.mode = a.mode
-        if (this.updater === updater) updater.configure(a.mode)
+        // 保存偏好也可能比空闲计时更久。先暂停安装，重连后也以保存结果为准。
+        this.changingUpdates = true
+        updater.idleChanged()
+        try {
+          await this.save(a.mode)
+        } finally {
+          this.changingUpdates = false
+          const mode = this.automation.updates
+          if (this.s.updates.mode !== mode) {
+            this.s.updates.mode = mode
+            this.updater?.configure(mode)
+          }
+          this.updater?.idleChanged()
+        }
         break
       }
       case 'installUpdate':
       case 'retryUpdate':
-        if (!this.updater || !this.client) throw Error('请先连接中心。')
+        if (!this.updater || !this.client || a.connection !== this.s.updates.connection)
+          throw Error('请先核对当前中心。')
         if (a.type === 'installUpdate') this.updater.apply()
-        else this.updater.configure(this.automation.updates)
+        else this.updater.retry()
         break
       case 'retryRuntime':
         if (this.s.runtime.status === 'error') this.prepare()

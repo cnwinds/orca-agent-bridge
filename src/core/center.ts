@@ -9,6 +9,7 @@ import { AntigravitySession } from '../antigravity/session.ts'
 import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
 import { CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
+import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
 import { cleanEnv } from './platform.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
@@ -86,12 +87,14 @@ export function serveConnection(link: Link, config: Runtime) {
   let current: Central | undefined
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
+  const report = deviceUpdates(link, publisher.version)
   const allowed = (id: Provider) => !!link.access?.[id]?.length
   link.announce = () =>
     link.send({
       kind: 'nativeFeatures',
       version: 1,
       release: publisher.version,
+      deviceUpdates: 1,
       ...(allowed('antigravity') ? { agy: true } : {}),
       agents: providers.filter(allowed)
     })
@@ -148,6 +151,7 @@ export function serveConnection(link: Link, config: Runtime) {
     try {
       if (!record(packet) || !safeId(packet.sid)) throw Error()
       const sid = packet.sid
+      if (packet.kind === 'deviceStatus') return report(packet)
       if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
         void list(sid, service(packet)).catch(() => link.close())

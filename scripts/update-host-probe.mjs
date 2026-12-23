@@ -2,14 +2,14 @@
 // 执行 node scripts/update-host-probe.mjs。真实账号、主配置和签名私钥均不参与。
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { localCommands } from '../src/native/orca-commands.ts'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build, transform } from 'esbuild'
 import { describeRelease, readRelease, releaseKey, newer } from '../src/update/release.ts'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -49,18 +49,16 @@ async function stopHost(server) {
 
 const pluginKey = 'local.device-bridge'
 // 仅旧测试副本带此入口。按真实安装后的 import.meta.url 定位 Worker，环境和 CLI 路径完全由宿主提供。
-async function trialWorker(source, key, profile) {
+async function trialWorker(source, profile) {
   const bundle = await build({
     stdin: {
       contents: `
         import activate, {deactivate} from 'test:worker'
         import {localCommands} from './src/native/orca-commands.ts'
         import {configureCommands,restoreCommand,savedCommands} from './src/native/command-setup.ts'
-        import {installUpdate} from './src/update/installer.ts'
-        import {readRelease} from './src/update/release.ts'
         import {dirname, join} from 'node:path'
         import {fileURLToPath} from 'node:url'
-        import {realpathSync, existsSync, writeFileSync} from 'node:fs'
+        import {realpathSync, existsSync, readFileSync, renameSync, writeFileSync, unlinkSync} from 'node:fs'
 
         export {deactivate}
         // 只读写测试宿主的两项 Command。断言和出错标记均不暴露命令、设置内容或通信参数。
@@ -128,22 +126,75 @@ async function trialWorker(source, key, profile) {
           const marker = path => join(profile, 'probe-' + path)
           await checkCommands(profile, marker, api.secrets)
           // 新旧两个版本的 Controller 都要在启动时载入真实密钥存储里的测试备份。
-          await activate(api)
-          writeFileSync(marker('ready'), JSON.stringify({
+          // 本次临时包装器透传所有宿主请求，只留住与侧栏相同的处理函数。新版本使用原 Worker。
+          const handlers = new Map()
+          await activate({
+            secrets: api.secrets, storage: api.storage, host: api.host, events: api.events,
+            panels: {
+              handle(name, fn) {
+                handlers.set(name, fn)
+                return api.panels.handle(name, fn)
+              },
+              post: (name, data) => api.panels.post(name, data)
+            }
+          })
+          const publish = (file, value = '1') => {
+            writeFileSync(marker(file + '.tmp'), value, {flag: 'wx'})
+            renameSync(marker(file + '.tmp'), marker(file))
+          }
+          publish('ready', JSON.stringify({
             pid: process.pid, resources: !!process.env.ORCA_APP_RESOURCES_PATH,
             runtime: !!process.resourcesPath
-          }), {flag: 'wx'})
-          const timer = setInterval(async () => {
-            if (!existsSync(marker('upgrade'))) return
-            clearInterval(timer)
-            try {
-              const release = readRelease(marker('download'))
-              writeFileSync(marker('started'), '1', {flag: 'wx'})
-              await installUpdate(release, dir, () => process.env.ORCA_USER_DATA_PATH === profile)
-            } catch (e) {
-              writeFileSync(marker('error'), String(e.message).slice(0, 240), {flag: 'wx'})
+          }))
+          const act = async action => {
+            const s = await handlers.get('bridge.act')(action)
+            if (s.error) throw Error()
+            return s
+          }
+          const until = async predicate => {
+            for (let i = 0; i < 600; i++) {
+              const s = await handlers.get('bridge.state')()
+              if (predicate(s)) return s
+              if (s.runtime.status === 'error' || s.updates.status === 'error') throw Error()
+              await new Promise(resolve => setTimeout(resolve, 100))
             }
-          }, 100)
+            throw Error()
+          }
+          let stage = '等待本机执行器'
+          async function verify() {
+            await until(s => s.runtime.status === 'ready')
+            stage = '等待回环中心邀请'
+            await until(() => existsSync(marker('link')))
+            const {invitation, port} = JSON.parse(readFileSync(marker('link'), 'utf8'))
+            unlinkSync(marker('link'))
+            stage = '工作机发起配对'
+            const name = '隔离工作机'
+            await act({type: 'pair', name, invitation})
+            const {client} = await until(s => s.client.status === 'pending')
+            publish('code', client.code)
+            stage = '中心确认配对'
+            const connected = await until(s => s.client.status === 'online')
+            if (connected.updates.mode !== 'off') throw Error()
+            stage = '核对工作机授权前的中心状态'
+            await until(() => existsSync(marker('allow')))
+            // 未消费的回环邀请会让控制器认定工作机忙碌，不必发起模型请求。
+            stage = '工作机等待演示配对'
+            await act({type: 'startHost', name, address: '127.0.0.1', port, autoStart: false})
+            const busy = await act({type: 'invite'})
+            if (!busy.host.invitation) throw Error()
+            stage = '允许中心发起更新'
+            await act({type: 'setUpdates', mode: 'center', connection: connected.updates.connection})
+            publish('busy')
+            stage = '等待签名包就绪'
+            await until(s => s.updates.status === 'ready')
+            publish('verified')
+            stage = '等待工作机恢复空闲'
+            await until(() => existsSync(marker('resume')))
+            const free = await act({type: 'stopHost'})
+            if (free.host.running || free.host.invitation) throw Error()
+            publish('idle')
+          }
+          void verify().catch(() => publish('error', stage))
         }
       `,
       resolveDir: join(import.meta.dirname, '..'),
@@ -160,14 +211,10 @@ async function trialWorker(source, key, profile) {
     },
     plugins: [
       {
-        name: 'temporary-keys',
+        name: 'temporary-worker',
         setup(b) {
           b.onResolve({ filter: /^test:worker$/ }, () => ({ path: 'worker', namespace: 'test' }))
           b.onLoad({ filter: /.*/, namespace: 'test' }, () => ({ contents: source, loader: 'js' }))
-          b.onLoad({ filter: /[\\/]update[\\/]release\.ts$/ }, ({ path }) => ({
-            contents: readFileSync(path, 'utf8').replace(releaseKey, key),
-            loader: 'ts'
-          }))
         }
       }
     ]
@@ -186,13 +233,14 @@ async function temporaryPackage(profile) {
     'storage:own',
     'workspace:read'
   ])
+  // 用新版协议模拟低版本工作机。这里不验证未实现版本上报的历史版本。
   const oldVersion = '0.5.99'
   assert.ok(newer(manifest.version, oldVersion))
   const keys = generateKeyPairSync('ed25519')
   const key = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
   const worker = original.get('worker.mjs').toString().replaceAll(releaseKey, key)
   assert.ok(worker.includes(key), '签名包缺少验签公钥')
-  const testWorker = await trialWorker(worker, key, profile)
+  const testWorker = await trialWorker(worker, profile)
   function signed(version) {
     const data = new Map(original)
     data.set('orca-plugin.json', Buffer.from(JSON.stringify({ ...manifest, version }, null, 2) + '\n'))
@@ -211,12 +259,140 @@ async function temporaryPackage(profile) {
   )
   const verifier = await import(releaseModule)
   return {
+    key,
     oldVersion,
     newVersion: manifest.version,
     oldData: signed(oldVersion),
     newData: signed(manifest.version),
     verifier
   }
+}
+
+// 测试中心只监听回环地址。设备凭据只进内存，使用本次临时签名对应的公钥。
+async function temporaryCenter(root, pluginDir, key) {
+  const output = join(root, 'test-center.mjs')
+  await build({
+    entryPoints: [join(import.meta.dirname, '../src/core/controller.ts')],
+    outfile: output,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    banner: {
+      js: "import {createRequire} from 'node:module';const require = createRequire(import.meta.url);"
+    },
+    plugins: [
+      {
+        name: 'temporary-key',
+        setup(b) {
+          b.onLoad({ filter: /[\\/]update[\\/]release\.ts$/ }, ({ path }) => ({
+            contents: readFileSync(path, 'utf8').replace(releaseKey, key),
+            loader: 'ts'
+          }))
+        }
+      }
+    ]
+  })
+  const { Controller } = await import(pathToFileURL(output).href)
+  const secrets = new Map()
+  const center = new Controller(
+    { binary: process.execPath, pluginDir },
+    {
+      secrets: {
+        get: async (k) => secrets.get(k) ?? null,
+        set: async (k, v) => {
+          secrets.set(k, v)
+        },
+        delete: async (k) => {
+          secrets.delete(k)
+        }
+      },
+      getPrefs: async () => ({}),
+      save: async () => {},
+      focus: async () => null,
+      notify: () => {}
+    }
+  )
+  await center.init('test')
+  return center
+}
+
+async function requestUpgrade(center, marker, oldVersion, newVersion) {
+  const act = async (action) => {
+    const s = await center.act(action)
+    assert.equal(s.error, '', '隔离中心操作失败 ' + action.type)
+    return s
+  }
+  const until = async (name, read) => {
+    for (let i = 0; i < 500; i++) {
+      if (existsSync(marker('error')))
+        throw Error('隔离工作机失败 ' + readFileSync(marker('error'), 'utf8'))
+      const value = read(center.snapshot().host)
+      if (value) return value
+      await wait(100)
+    }
+    throw Error('隔离中心等待超时 ' + name)
+  }
+  await act({
+    type: 'startHost',
+    name: '隔离中心',
+    address: '127.0.0.1',
+    port: await privatePort(),
+    autoStart: false
+  })
+  const { invitation } = (await act({ type: 'invite' })).host
+  await writeFile(marker('link.tmp'), JSON.stringify({ invitation, port: await privatePort() }), {
+    flag: 'wx',
+    mode: 0o600
+  })
+  await rename(marker('link.tmp'), marker('link'))
+  const pending = await until('工作机配对', (h) => existsSync(marker('code')) && h.pending[0])
+  assert.ok(pending.code === readFileSync(marker('code'), 'utf8'), '测试配对码不符')
+  const id = pending.id
+  await act({ type: 'decide', id, accept: true })
+  const device = (h) => h.devices.find((d) => d.id === id)
+  const request = { type: 'updateDevice', id, current: oldVersion, target: newVersion }
+  const disabled = await until('工作机上报版本和初始权限', (h) => {
+    const d = device(h)
+    if (d?.online && d.update?.phase === 'disabled') return d
+  })
+  assert.equal(disabled.update.version, oldVersion)
+  assert.equal(disabled.update.canUpdate, false)
+  assert.ok((await center.act(request)).error, '工作机允许前中心不得发起更新')
+  await writeFile(marker('allow'), '1', { flag: 'wx' })
+  const ready = await until('工作机上报旧版本', (h) => {
+    const d = device(h)
+    if (existsSync(marker('busy')) && d?.online && d.update?.phase === 'available') return d
+  })
+  assert.equal(ready.update.version, oldVersion)
+  assert.equal(ready.update.target, newVersion)
+  assert.equal(ready.update.canUpdate, true)
+  assert.deepEqual(ready.access, {})
+  console.log('通过 中心能看到工作机测试副本的版本，仅获工作机授权后允许发起更新。')
+  await act(request)
+  await until(
+    '工作机验签并等待空闲',
+    (h) => existsSync(marker('verified')) && device(h)?.update?.phase === 'waiting'
+  )
+  // 跨越安装器的空闲防抖期，验证中心请求不会打断仍有任务的工作机。
+  await wait(3500)
+  const busy = device(center.snapshot().host)
+  assert.ok(busy?.online)
+  assert.equal(busy.update.phase, 'waiting')
+  assert.equal(busy.update.version, oldVersion)
+  assert.equal(busy.update.canUpdate, false)
+  console.log('通过 中心发起设备更新，临时工作机完成 TLS 接收与验签，忙碌时未重载。')
+  await writeFile(marker('resume'), '1', { flag: 'wx' })
+  const updated = await until('同一设备安装后重新连接并上报新版', (h) => {
+    const d = device(h)
+    if (d?.update?.phase === 'error') throw Error('隔离工作机更新失败')
+    if (d?.online && d.update?.phase === 'current') return d
+  })
+  assert.ok(existsSync(marker('idle')))
+  assert.equal(updated.update.version, newVersion)
+  assert.equal(updated.update.canUpdate, false)
+  assert.deepEqual(updated.access, {})
+  console.log('通过 同一配对设备空闲后已安装并重连上报新版，权限未改变。')
 }
 
 async function main() {
@@ -231,7 +407,7 @@ async function main() {
   const profile = join(root, 'profile'),
     home = join(root, 'home'),
     codex = join(root, 'codex')
-  let server
+  let server, center
   try {
     await Promise.all([profile, home, codex].map((dir) => mkdir(dir)))
     // 使用新配置目录首次导入测试设置，不复制用户的数据库、凭据、插件、代理变量。
@@ -271,9 +447,10 @@ async function main() {
     )
     const source = join(root, '安装来源', 'device-bridge')
     const marker = (path) => join(profile, 'probe-' + path)
+    const release = join(root, 'center', 'device-bridge')
     for (const [directory, data] of [
       [source, bundle.oldData],
-      [marker('download'), bundle.newData]
+      [release, bundle.newData]
     ])
       for (const [path, value] of data) {
         await mkdir(dirname(join(directory, path)), { recursive: true })
@@ -281,6 +458,8 @@ async function main() {
       }
     const { verifier, oldVersion, newVersion } = bundle
     assert.equal(verifier.verifyRelease(verifier.readRelease(source)), oldVersion)
+    assert.equal(verifier.verifyRelease(verifier.readRelease(release)), newVersion)
+    center = await temporaryCenter(root, release, bundle.key)
     const opts = { cwd: home, env, windowsHide: true }
     let runtime
     async function cli(...args) {
@@ -389,13 +568,12 @@ async function main() {
     assert.ok(ready.pid && ready.pid !== process.pid)
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     console.log('隔离 Worker 已就绪，宿主资源环境变量', ready.resources, '运行时资源路径', ready.runtime)
-    await writeFile(marker('upgrade'), '1', { flag: 'wx' })
     assert.ok(existsSync(marker('commands-ok')), '隔离命令读写测试超时')
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     console.log('通过 隔离 Worker 已核对 Codex / Antigravity 命令写入、单项恢复、双项恢复和清理。')
+    await requestUpgrade(center, marker, oldVersion, newVersion)
     const updated = await running(newVersion)
     assert.notEqual(updated, current)
-    assert.equal(readFileSync(marker('started'), 'utf8'), '1')
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     assert.equal(verifier.verifyRelease(verifier.readRelease(source)), newVersion)
     console.log(
@@ -429,7 +607,11 @@ async function main() {
     assert.deepEqual(await settings.read(), original)
     console.log('通过 新版 Worker 已在停用时恢复自定义和空命令，再次启用未覆盖。')
   } finally {
-    await stopHost(server)
+    try {
+      await center?.shutdown()
+    } finally {
+      await stopHost(server)
+    }
     const target = await realpath(root)
     assert.ok(target === root && dirname(target) === parent && basename(target).startsWith('upgrade-'))
     await rm(target, { recursive: true, force: true, maxRetries: 8, retryDelay: 180 })

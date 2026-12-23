@@ -95,7 +95,7 @@ test('空授权仅能获得版本信息，不能探测模型、通过旧版报�
   const { out, packet, start, calls } = setup({})
   assert.deepEqual(
     { agy: false, ...out[0] },
-    { kind: 'nativeFeatures', version: 1, release: '', agents: [], agy: false }
+    { kind: 'nativeFeatures', version: 1, deviceUpdates: 1, release: '', agents: [], agy: false }
   )
   for (const flags of [{}, { agy: true }, { agent: 'pi' }, { agent: 'cursor' }]) {
     packet('nativeModels', flags)

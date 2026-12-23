@@ -690,8 +690,128 @@ test('中心离线也能清除已记住的项目授权，更新设置仅在连�
   await clean(view)
 })
 
+test('同名工作机按设备编号更新，进度、重试和安装重连只影响对应的卡片', async () => {
+  const s = sample()
+  s.host.running = true
+  const update = {
+    version: '0.9.1',
+    target: '0.9.2',
+    phase: 'available' as const,
+    percent: 0,
+    canUpdate: true
+  }
+  s.host.devices = [
+    {
+      id: 'first',
+      name: '工作机',
+      access: {},
+      online: true,
+      update: { ...update, version: '0.9.2', phase: 'current', canUpdate: false }
+    },
+    { id: 'second', name: '工作机', access: {}, online: true, update }
+  ]
+  const { view, actions, post } = await render(s)
+  const device = s.host.devices[1]
+  const request = { type: 'updateDevice', id: 'second', current: update.version, target: update.target }
+  assert.equal(view.findAll({ text: '更新' }).length, 1)
+  assert.ok(view.find({ text: '插件 0.9.1 → 0.9.2' }))
+  assert.ok(view.find({ text: '已是最新' }))
+  device.update = { ...update, phase: 'requesting', canUpdate: false }
+  await view.press({ text: '更新' })
+  assert.deepEqual(actions, [request])
+  assert.ok(view.find({ text: '已请求更新' }))
+  assert.ok(!view.find({ text: '更新' }))
+  for (const [phase, text] of [
+    ['downloading', '下载中 43%'],
+    ['waiting', '等待工作机空闲'],
+    ['installing', '正在安装']
+  ] as const) {
+    device.update = { ...update, phase, percent: 43, canUpdate: false }
+    await post()
+    assert.ok(view.find({ text }))
+    assert.ok(!view.find({ text: '更新' }))
+    if (phase === 'downloading')
+      assert.equal(view.find({ label: '工作机 插件下载进度' })?.props.value, 43)
+  }
+  device.online = false
+  await post()
+  assert.ok(view.find({ text: '等待重连' }))
+  device.online = true
+  device.update = { ...update, phase: 'error' }
+  await post()
+  assert.ok(view.find({ text: '更新失败' }))
+  await view.press({ text: '重试更新' })
+  assert.deepEqual(actions, [request, request])
+  device.update = { ...update, version: '0.9.2', phase: 'current', canUpdate: false }
+  await post()
+  assert.equal(view.findAll({ text: '已是最新' }).length, 2)
+  assert.ok(!view.find({ text: '重试更新' }))
+  await clean(view)
+})
+
+test('旧版未上报、离线、未授权、无发布包和工作机版本较高时均不提供更新按钮', async () => {
+  const s = sample()
+  s.host.running = true
+  s.host.devices = [{ id: 'device', name: '演示工作机', access: {}, online: true }]
+  const { view, actions, post } = await render(s)
+  const d = s.host.devices[0]
+  assert.ok(view.find({ text: /未上报插件版本.*0\.9\.1/ }))
+  assert.ok(!view.find({ text: '更新' }))
+  d.online = false
+  await post()
+  assert.ok(view.find({ text: '插件版本待连接后确认' }))
+  const base = { version: '0.9.1', target: '0.9.2', percent: 0, canUpdate: false }
+  d.update = { ...base, phase: 'available', canUpdate: true }
+  await post()
+  assert.ok(view.find({ text: '上次上报插件版本 0.9.1' }))
+  assert.ok(!view.find({ text: '更新' }))
+  d.online = true
+  for (const [phase, text] of [
+    ['disabled', '请在工作机允许中心更新'],
+    ['newer', '高于中心版本'],
+    ['unavailable', '中心暂无可用更新包'],
+    ['error', '更新失败']
+  ] as const) {
+    d.update = {
+      ...base,
+      phase,
+      target: phase === 'newer' ? '0.9.0' : phase === 'unavailable' ? '' : base.target
+    }
+    await post()
+    assert.ok(view.find({ text }))
+    assert.ok(!view.find({ text: '更新' }))
+    assert.ok(!view.find({ text: '重试更新' }))
+  }
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('工作机只在更新设置中显示中心更新选项，旧中心不会被误认为支持远程更新', async () => {
+  const s = online()
+  s.updates.current = '0.9.1'
+  s.updates.offered = '0.9.0'
+  s.updates.mode = 'center'
+  const { view, actions, post } = await render(s)
+  assert.ok(!view.find({ label: '更新方式' }))
+  await view.toggle({ label: '从中心更新' })
+  assert.ok(view.find({ text: /此中心尚不支持一键更新/ }))
+  s.updates.mode = 'auto'
+  await post()
+  assert.ok(view.find({ text: /此中心尚不支持一键更新.*仍可自动跟随/ }))
+  assert.ok(!view.find({ text: /中心可发起更新/ }))
+  s.updates.mode = 'center'
+  s.updates.remote = true
+  s.updates.offered = '0.9.2'
+  await post()
+  assert.ok(!view.find({ text: /此中心尚不支持一键更新/ }))
+  assert.ok(view.find({ text: /中心可发起更新/ }))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
 test('原生会话中能更改更新方式，空闲前禁止安装，更新失败可重试', async () => {
   const s = nativeState('active', false)
+  const connection = (s.updates.connection = 'paired-session')
   s.updates.current = '0.6.0'
   s.updates.offered = '0.6.1'
   const { view, actions, post } = await render(s)
@@ -702,10 +822,10 @@ test('原生会话中能更改更新方式，空闲前禁止安装，更新失�
   await view.toggle(details)
   assert.equal(view.valueOf(mode), 'off')
   assert.ok(view.find({ text: /新增权限.*Orca/ }))
-  for (const option of ['auto', 'off', 'download'] as const) {
+  for (const option of ['auto', 'off', 'center', 'download'] as const) {
     s.updates.mode = option
     await view.select(mode, option)
-    assert.deepEqual(actions.at(-1), { type: 'setUpdates', host: s.client.host, mode: option })
+    assert.deepEqual(actions.at(-1), { type: 'setUpdates', connection, mode: option })
   }
   s.updates.status = 'downloading'
   s.updates.percent = 42
@@ -725,14 +845,14 @@ test('原生会话中能更改更新方式，空闲前禁止安装，更新失�
   await post()
   s.updates.status = 'installing'
   await view.press(install)
-  assert.deepEqual(actions.at(-1), { type: 'installUpdate' })
+  assert.deepEqual(actions.at(-1), { type: 'installUpdate', connection })
   assert.equal(view.find(mode)?.disabled, true)
   s.updates.status = 'error'
   s.updates.message = '安装失败，请重试。'
   await post()
   assert.ok(view.find({ text: s.updates.message }))
   await view.press({ text: '重试更新' })
-  assert.deepEqual(actions.at(-1), { type: 'retryUpdate' })
+  assert.deepEqual(actions.at(-1), { type: 'retryUpdate', connection })
   await clean(view)
 })
 

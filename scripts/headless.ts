@@ -25,7 +25,7 @@ const HELP = [
   '数据目录仅保存设备密钥和授权记录。请保护该目录及终端中的一次性邀请。'
 ].join('\n')
 const COMMANDS =
-  'invite 生成邀请  ·  list 查看设备和核对码  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭'
+  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭'
 const LOCK = 'bridge-session.lock'
 const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed'])
 class UserError extends Error {}
@@ -140,8 +140,31 @@ function list(hub: Hub) {
   if (!hub.pending().length && !hub.devices().length) console.log('暂无设备。')
   for (const row of hub.pending())
     console.log('待确认', row.id.slice(0, 12), row.name, '核对码', row.code)
-  for (const row of hub.devices())
-    console.log(row.online ? '在线' : '离线', row.id.slice(0, 12), row.name, JSON.stringify(row.access))
+  for (const row of hub.devices()) {
+    const u = row.update
+    const status =
+      u &&
+      {
+        current: '已是最新',
+        available: '可更新至 ' + u.target,
+        disabled: '请在工作机允许中心更新',
+        requesting: '已请求更新',
+        waiting: '等待空闲',
+        downloading: '下载中 ' + u.percent + '%',
+        installing: row.online ? '正在安装' : '等待重连',
+        error: '更新失败，可重试',
+        unavailable: '中心暂无可用更新包',
+        newer: '高于中心版本',
+        offline: '上次上报'
+      }[u.phase]
+    console.log(
+      row.online ? '在线' : '离线',
+      row.id.slice(0, 12),
+      row.name,
+      u ? '插件 ' + u.version + ' · ' + status : '未上报插件版本',
+      JSON.stringify(row.access)
+    )
+  }
 }
 
 async function command(hub: Hub, line: string) {
@@ -153,6 +176,15 @@ async function command(hub: Hub, line: string) {
     console.log('一次性邀请，5 分钟内有效。仅发送给自己的工作机。')
     console.log(invite.invitation)
     return
+  }
+  if (verb === 'update' && /^[a-f0-9]{12}$/i.test(prefix ?? '') && !code) {
+    const rows = hub.devices().filter((d) => d.id.startsWith(prefix.toLowerCase()))
+    if (rows.length !== 1) return console.log('请用 list 核对设备编号。')
+    const row = rows[0]
+    const u = row.update
+    if (!row.online || !u?.canUpdate) return console.log('当前无法更新，请用 list 查看设备状态。')
+    hub.updateDevice(row.id, u.version, u.target)
+    return console.log('已请求工作机空闲时更新至 ' + u.target + '，请用 list 核对重连后的版本。')
   }
   if (verb === 'access' && /^[a-f0-9]{12}$/i.test(prefix ?? '') && extra && !surplus && provider(code)) {
     const rows = hub.devices().filter((d) => d.id.startsWith(prefix.toLowerCase()))

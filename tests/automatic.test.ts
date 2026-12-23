@@ -137,7 +137,7 @@ test(
     assert.notDeepEqual(configured, original)
     assert.equal(work.snapshot().remembered.count, 0)
     assert.equal(work.snapshot().updates.mode, 'off')
-    await act({ type: 'setUpdates', mode: 'auto', host: '中心' })
+    await act({ type: 'setUpdates', mode: 'auto', connection: work.snapshot().updates.connection })
     const grant = {
       type: 'armNative' as const,
       model: '',

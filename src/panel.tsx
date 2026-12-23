@@ -1297,6 +1297,7 @@ function workSession(s: State) {
 
 function updateSettings(s: State) {
   const u = s.updates
+  const connection = u.connection
   const pending = read(waiting) || read(revoking)
   const busy =
     s.chat.status !== 'idle' ||
@@ -1319,15 +1320,38 @@ function updateSettings(s: State) {
           value={u.mode}
           options={[
             { value: 'off', label: '关闭' },
+            { value: 'center', label: '允许中心更新' },
             { value: 'download', label: '自动下载，手动安装' },
             { value: 'auto', label: '自动下载，空闲时安装' }
           ]}
           disabled={pending || u.status === 'installing'}
           onChange={(mode) => {
-            if (mode !== u.mode && (mode === 'off' || mode === 'download' || mode === 'auto'))
-              return act({ type: 'setUpdates', host: s.client.host, mode })
+            if (
+              mode !== u.mode &&
+              (mode === 'off' || mode === 'center' || mode === 'download' || mode === 'auto')
+            )
+              return act({ type: 'setUpdates', connection, mode })
           }}
         />
+        {u.mode === 'center' || u.mode === 'auto' ? (
+          u.remote ? (
+            <Text size="xs" muted>
+              中心可发起更新，工作机空闲时安装。
+            </Text>
+          ) : (
+            s.client.agents && (
+              <Text size="xs" tone="warning">
+                {u.mode === 'center'
+                  ? '此中心尚不支持一键更新，请将中心升级到 0.9.1 或更高版本。'
+                  : '此中心尚不支持一键更新，工作机仍可自动跟随更新。'}
+              </Text>
+            )
+          )
+        ) : (
+          <Text size="xs" muted>
+            当前设置不允许中心发起更新。
+          </Text>
+        )}
         {u.status === 'downloading' && <Progress label="插件下载进度" value={u.percent} />}
         {u.message && (
           <Text size="sm" tone={u.status === 'error' ? 'danger' : undefined}>
@@ -1341,13 +1365,17 @@ function updateSettings(s: State) {
                 请等设备桥空闲后安装。关闭原生 Chat 可释放会话。
               </Text>
             )}
-            <Button size="sm" disabled={pending || busy} onPress={() => act({ type: 'installUpdate' })}>
+            <Button
+              size="sm"
+              disabled={pending || busy}
+              onPress={() => act({ type: 'installUpdate', connection })}
+            >
               安装更新
             </Button>
           </Stack>
         )}
         {u.status === 'error' && (
-          <Button size="sm" disabled={pending} onPress={() => act({ type: 'retryUpdate' })}>
+          <Button size="sm" disabled={pending} onPress={() => act({ type: 'retryUpdate', connection })}>
             重试更新
           </Button>
         )}
@@ -1728,6 +1756,76 @@ function deviceAccess(h: State['host'], d: Device) {
   )
 }
 
+// 仅依据当前设备上报和中心校验的状态发出请求，不自行推断旧版设备的版本。
+function deviceUpdate(d: Device, running: boolean) {
+  const u = d.update
+  if (!u?.version)
+    return (
+      <Text size="xs" muted>
+        {d.online ? '未上报插件版本。请先在工作机升级到 0.9.1 或更高版本。' : '插件版本待连接后确认'}
+      </Text>
+    )
+  const phase = d.online || u.phase === 'installing' ? u.phase : 'offline'
+  if (phase === 'offline')
+    return (
+      <Text size="xs" muted>
+        {'上次上报插件版本 ' + u.version}
+      </Text>
+    )
+  const target =
+    u.target &&
+    u.target !== u.version &&
+    phase !== 'newer' &&
+    phase !== 'unavailable' &&
+    phase !== 'current'
+  const allowed =
+    running && d.online && u.canUpdate && target && (phase === 'available' || phase === 'error')
+  const label = {
+    current: '已是最新',
+    available: '',
+    disabled: '请在工作机允许中心更新',
+    newer: '高于中心版本',
+    unavailable: '中心暂无可用更新包',
+    requesting: '已请求更新',
+    downloading: '下载中 ' + u.percent + '%',
+    waiting: '等待工作机空闲',
+    installing: d.online ? '正在安装' : '等待重连',
+    error: '更新失败'
+  }[phase]
+  return (
+    <Stack gap="xs">
+      <Row justify="between" wrap gap="xs">
+        <Text size="xs" muted>
+          {'插件 ' + u.version + (target ? ' → ' + u.target : '')}
+        </Text>
+        {label && (
+          <Text
+            size="xs"
+            tone={phase === 'error' ? 'danger' : phase === 'current' ? 'success' : 'neutral'}
+          >
+            {label}
+          </Text>
+        )}
+        {allowed && (
+          <Button
+            key={'update-' + d.id}
+            size="sm"
+            tone="accent"
+            tooltip={'工作机空闲时安装 ' + u.target + '，安装后将重载插件。'}
+            disabled={read(waiting) || read(revoking)}
+            onPress={() => act({ type: 'updateDevice', id: d.id, current: u.version, target: u.target })}
+          >
+            {phase === 'error' ? '重试更新' : '更新'}
+          </Button>
+        )}
+      </Row>
+      {phase === 'downloading' && (
+        <Progress label={d.name + ' 插件下载进度'} labelHidden value={u.percent} />
+      )}
+    </Stack>
+  )
+}
+
 function hostPanel(s: State) {
   const h = s.host
   return (
@@ -1787,6 +1885,7 @@ function hostPanel(s: State) {
               { type: 'revoke', id: d.id }
             )}
           </Row>
+          {deviceUpdate(d, h.running)}
           {deviceAccess(h, d)}
         </Box>
       ))}

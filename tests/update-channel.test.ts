@@ -75,6 +75,7 @@ function setup(t: TestContext, mode: UpdateMode = 'auto') {
     writeFileSync(path, bytes, { flag: 'wx' })
   }
   const state: UpdateState = {
+    connection: 'worker',
     mode,
     current: '0.9.9',
     offered: '',
@@ -310,4 +311,82 @@ test('中心拒绝越界、重放、版本错误和对已篡改目录的拉取�
   publisher.serve({ ...request, sid: 'second' })
   await flush()
   assert.deepEqual(replies.at(-1), { kind: 'releasePart', sid: 'second', error: true })
+})
+
+test('中心更新只接受当前配对连接协商的确切版本，重复请求与撤回授权都不能触发安装', async (t) => {
+  const { state, client, requests, installs } = setup(t, 'center')
+  client.offer(version)
+  client.request(state.current, version)
+  await flush()
+  assert.equal(requests.length, 0)
+  client.offer(version, true)
+  client.request('0.9.8', version)
+  client.request(state.current, '0.11.0')
+  client.request(state.current, undefined)
+  await flush()
+  assert.ok(requests.length)
+  for (const r of requests) {
+    assert.deepEqual(
+      { ...r, sid: '' },
+      {
+        kind: 'deviceStatus',
+        sid: '',
+        version: state.current,
+        enabled: true,
+        status: 'idle',
+        percent: 0
+      }
+    )
+  }
+  client.request(state.current, version)
+  client.request(state.current, version)
+  await flush()
+  assert.equal(state.status, 'ready')
+  assert.equal(requests.filter((r) => r.kind === 'releaseGet' && !r.index && !r.offset).length, 1)
+  t.mock.timers.tick(2999)
+  client.configure('off')
+  client.request(state.current, version)
+  t.mock.timers.tick(30000)
+  await flush()
+  assert.equal(requests.at(-1)?.enabled, false)
+  assert.equal(installs.length, 0)
+  assert.equal(state.status, 'idle')
+})
+
+test('手动安装不能被中心请求改为自动安装，已开启自动安装的设备不会重复下载', async (t) => {
+  const { state, client, requests, installs } = setup(t, 'download')
+  client.offer(version, true)
+  await flush()
+  assert.equal(state.status, 'ready')
+  client.request(state.current, version)
+  t.mock.timers.tick(6000)
+  await flush()
+  assert.equal(requests.at(-1)?.enabled, false)
+  assert.equal(installs.length, 0)
+  client.configure('auto')
+  client.request(state.current, version)
+  await flush()
+  assert.equal(requests.at(-1)?.enabled, true)
+  t.mock.timers.tick(3000)
+  assert.equal(installs.length, 1)
+  assert.equal(requests.filter((r) => r.kind === 'releaseGet' && !r.index && !r.offset).length, 1)
+})
+
+test('工作机可以重试中心发起的失败更新，错误详情留在本机', async (t) => {
+  const { state, client, options, requests, installs } = setup(t, 'center')
+  client.offer(version, true)
+  const receive = options.receive
+  options.receive = (frame) => client.receive({ ...frame, error: true })
+  client.request(state.current, version)
+  await flush()
+  assert.equal(state.status, 'error')
+  assert.equal(requests.at(-1)?.status, 'error')
+  assert.equal('message' in requests.at(-1)!, false)
+  options.receive = receive
+  t.mock.timers.tick(2100)
+  client.retry()
+  await flush()
+  assert.equal(state.status, 'ready')
+  t.mock.timers.tick(3000)
+  assert.equal(installs.length, 1)
 })

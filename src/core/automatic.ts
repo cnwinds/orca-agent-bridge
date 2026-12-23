@@ -30,7 +30,8 @@ export function restoreAutomation(input?: Automation): Automation {
   if (!input || typeof input.pin !== 'string' || !/^[a-f0-9]{64}$/.test(input.pin))
     return emptyAutomation()
   const value = emptyAutomation(input.pin)
-  if (input.updates === 'download' || input.updates === 'auto') value.updates = input.updates
+  if (input.updates === 'download' || input.updates === 'auto' || input.updates === 'center')
+    value.updates = input.updates
   if (Array.isArray(input.rules))
     for (const r of input.rules) {
       if (

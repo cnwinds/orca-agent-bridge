@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Link } from '../core/transport.ts'
 import type { UpdateMode, UpdateState } from '../protocol.ts'
+import { versionPattern as offerPattern } from './device.ts'
 import { files, verifyRelease, readRelease, newer } from './release.ts'
 
 const chunkSize = 512 * 1024
@@ -13,7 +14,6 @@ export type Install = (
   currentDir: string,
   idle: () => boolean
 ) => Promise<void>
-const offerPattern = /^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/
 export function installedVersion(dir?: string) {
   if (!dir) return ''
   try {
@@ -102,6 +102,8 @@ export class UpdateClient {
   private install: Install
   private state: UpdateState
   private changed: () => void
+  private requested = false
+  private supportsRemote = false
 
   constructor(
     link: Link,
@@ -116,7 +118,10 @@ export class UpdateClient {
     this.install = install
     this.state = state
     this.live = live
-    this.changed = changed
+    this.changed = () => {
+      this.report()
+      changed()
+    }
     link.onClose(() => this.close())
   }
   private reset() {
@@ -138,7 +143,29 @@ export class UpdateClient {
     Object.assign(this.state, { status: 'error', message, percent: 0 })
     this.changed()
   }
-  offer(value: unknown) {
+  // 仅向声明支持的配对中心上报固定字段。错误详情可能带有本机路径，始终留在工作机。
+  private report() {
+    const { current, status, mode, percent } = this.state
+    if (this.closed || !this.supportsRemote || !current) return
+    try {
+      this.link.send({
+        kind: 'deviceStatus',
+        sid: randomUUID(),
+        version: current,
+        enabled: mode === 'auto' || mode === 'center',
+        status,
+        percent
+      })
+    } catch {
+      this.link.close()
+    }
+  }
+  offer(value: unknown, remote = false) {
+    if (!this.closed && remote && !this.supportsRemote) {
+      this.supportsRemote = true
+      this.state.remote = true
+      this.report()
+    }
     if (
       this.closed ||
       this.state.offered ||
@@ -150,18 +177,48 @@ export class UpdateClient {
     this.state.offered = value
     this.configure(this.state.mode)
   }
+  request(current: unknown, target: unknown) {
+    const s = this.state
+    if (this.closed || !this.supportsRemote) return
+    if (
+      (s.mode !== 'center' && s.mode !== 'auto') ||
+      current !== s.current ||
+      target !== s.offered ||
+      !newer(s.offered, s.current) ||
+      (s.status !== 'idle' && s.status !== 'error')
+    ) {
+      this.report()
+      return
+    }
+    this.begin(s.mode, true)
+  }
+  retry() {
+    const s = this.state
+    if (s.status !== 'error') return
+    if (s.mode === 'center') this.request(s.current, s.offered)
+    else this.configure(s.mode)
+  }
   configure(mode: UpdateMode) {
+    this.begin(mode, false)
+  }
+  private begin(mode: UpdateMode, requested: boolean) {
     const s = this.state
     if (this.closed || s.status === 'installing') return
-    if (mode !== 'off' && (s.status === 'ready' || s.status === 'downloading')) {
+    this.requested = requested
+    if (mode !== 'off' && mode !== 'center' && (s.status === 'ready' || s.status === 'downloading')) {
       s.mode = mode
+      if (s.status === 'ready') s.message = '签名校验通过，更新已就绪。'
       this.changed()
       this.idleChanged()
       return
     }
     this.reset()
     Object.assign(s, { mode, status: 'idle', percent: 0, message: '' })
-    if (s.offered && newer(s.offered, s.current) && mode !== 'off') {
+    if (
+      s.offered &&
+      newer(s.offered, s.current) &&
+      (mode === 'download' || mode === 'auto' || requested)
+    ) {
       this.sid = randomUUID()
       s.status = 'downloading'
       this.pull()
@@ -228,16 +285,22 @@ export class UpdateClient {
       if (version !== this.state.offered || !newer(version, this.state.current)) throw Error()
       this.sid = ''
       this.state.status = 'ready'
-      this.state.message = '签名校验通过，更新已就绪。'
+      this.state.message =
+        this.state.mode === 'center'
+          ? '中心已请求更新，签名校验通过，将在空闲时安装。'
+          : '签名校验通过，更新已就绪。'
       this.changed()
       this.idleChanged()
     } catch {
       this.fail('更新包不完整、版本不符或签名校验失败。已保留原版。')
     }
   }
+  private allowInstall() {
+    return this.state.mode === 'auto' || (this.state.mode === 'center' && this.requested)
+  }
   idleChanged() {
     const s = this.state
-    if (this.closed || s.mode !== 'auto' || s.status !== 'ready' || !this.live()) {
+    if (this.closed || !this.allowInstall() || s.status !== 'ready' || !this.live()) {
       clearTimeout(this.deferred)
       this.deferred = undefined
       return
@@ -245,7 +308,7 @@ export class UpdateClient {
     if (!this.deferred) {
       this.deferred = setTimeout(() => {
         this.deferred = undefined
-        if (s.mode === 'auto' && s.status === 'ready' && this.live() && !this.closed) this.apply()
+        if (this.allowInstall() && s.status === 'ready' && this.live() && !this.closed) this.apply()
       }, 3000)
       this.deferred.unref()
     }

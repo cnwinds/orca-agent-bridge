@@ -43,6 +43,43 @@ const server = {
     pending: [{ name: '演示工作机', id: 'p', code: '12 34 56' }]
   }
 }
+const deviceUpdates: State = {
+  ...server,
+  updates: { ...fresh.updates, current: '0.9.2' },
+  host: {
+    ...server.host,
+    pending: [],
+    devices: [
+      {
+        id: '34190682',
+        name: '工作电脑',
+        access: { codex: '*' },
+        online: true,
+        update: { version: '0.9.1', target: '0.9.2', phase: 'available', canUpdate: true, percent: 0 }
+      },
+      {
+        id: '73820418',
+        name: '笔记本',
+        access: {},
+        online: true,
+        update: {
+          version: '0.9.1',
+          target: '0.9.2',
+          phase: 'downloading',
+          canUpdate: false,
+          percent: 51
+        }
+      },
+      {
+        id: '93741205',
+        name: '家用电脑',
+        access: {},
+        online: false,
+        update: { version: '0.9.2', target: '0.9.2', phase: 'offline', canUpdate: false, percent: 0 }
+      }
+    ]
+  }
+}
 const approval = {
   ...workstation,
   chat: {
@@ -107,6 +144,7 @@ export default defineCheck({
     requests: { 'bridge.state': { ...workstation, client: { ...workstation.client, agents: [] } } }
   },
   server: { requests: { 'bridge.state': server } },
+  deviceUpdates: { requests: { 'bridge.state': deviceUpdates } },
   unrestricted: { theme: 'light', requests: { 'bridge.state': unrestricted } },
   approval: { requests: { 'bridge.state': approval } }
 })

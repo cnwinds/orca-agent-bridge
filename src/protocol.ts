@@ -2,7 +2,25 @@ export type ExtraAgent = 'cursor' | 'pi'
 export type Provider = 'codex' | 'antigravity' | ExtraAgent
 export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
-export type Device = { id: string; name: string; online: boolean; access: Access }
+export type DeviceUpdate = {
+  version: string
+  target: string
+  phase:
+    | 'current'
+    | 'available'
+    | 'disabled'
+    | 'downloading'
+    | 'waiting'
+    | 'installing'
+    | 'error'
+    | 'unavailable'
+    | 'newer'
+    | 'requesting'
+    | 'offline'
+  percent: number
+  canUpdate: boolean
+}
+export type Device = { id: string; name: string; online: boolean; access: Access; update?: DeviceUpdate }
 export type Pending = { id: string; name: string; code: string }
 export type Message = { role: 'user' | 'assistant' | 'info' | 'tool'; text: string }
 export type RuntimeStatus = {
@@ -13,8 +31,10 @@ export type RuntimeStatus = {
   message: string
 }
 export type Remember = 'once' | 'project' | 'all'
-export type UpdateMode = 'off' | 'download' | 'auto'
+export type UpdateMode = 'off' | 'download' | 'auto' | 'center'
 export type UpdateState = {
+  connection: string
+  remote?: boolean
   mode: UpdateMode
   current: string
   offered: string
@@ -84,8 +104,10 @@ export type Action =
   | { type: 'retryRuntime' }
   | { type: 'hostModels' | 'workModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
-  | { type: 'setUpdates'; mode: UpdateMode; host: string }
-  | { type: 'installUpdate' | 'retryUpdate' | 'clearRemembered' }
+  | { type: 'setUpdates'; mode: UpdateMode; connection: string }
+  | { type: 'updateDevice'; id: string; current: string; target: string }
+  | { type: 'installUpdate' | 'retryUpdate'; connection: string }
+  | { type: 'clearRemembered' }
   | { type: 'prepareNative' }
   | { type: 'configureCommands'; target: NativeCommand | 'both' }
   | { type: 'restoreCommand'; target: NativeCommand }
@@ -132,7 +154,15 @@ export type Action =
   | { type: 'approve'; id: string; accept: boolean }
 export function initialState(): State {
   return {
-    updates: { mode: 'off', current: '', offered: '', status: 'idle', message: '', percent: 0 },
+    updates: {
+      connection: '',
+      mode: 'off',
+      current: '',
+      offered: '',
+      status: 'idle',
+      message: '',
+      percent: 0
+    },
     remembered: { count: 0, all: false, current: false },
     runtime: { status: 'checking', source: '', received: 0, total: 0, message: '' },
     rev: 0,

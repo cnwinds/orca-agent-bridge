@@ -2,7 +2,7 @@ import { randomBytes, randomInt, timingSafeEqual, X509Certificate } from 'node:c
 import { isIPv4, type Socket } from 'node:net'
 import * as tls from 'node:tls'
 import { generate } from 'selfsigned'
-import type { Access, Device, Pending, Provider, Grant } from '../protocol.ts'
+import type { Access, Device, DeviceUpdate, Pending, Provider, Grant } from '../protocol.ts'
 import { grant, provider, restoreAccess } from './access.ts'
 
 export type SecretStore = {
@@ -13,6 +13,8 @@ export type SecretStore = {
 export type Link = {
   access?: Access
   announce?: () => void
+  updateStatus?: (info: DeviceUpdate) => void
+  requestUpdate?: (current: string, target: string) => void
   id: string
   name: string
   send(data: unknown): void
@@ -140,6 +142,8 @@ function peer(socket: tls.TLSSocket): string {
 class Channel implements Link {
   access?: Access
   announce?: () => void
+  updateStatus?: (info: DeviceUpdate) => void
+  requestUpdate?: (current: string, target: string) => void
   readonly socket: tls.TLSSocket
   id = ''
   name = ''
@@ -288,6 +292,7 @@ export class Hub {
   private waiting = new Map<string, Approval>()
   private approved = new Map<string, RecordOfDevice>()
   private online = new Map<string, Channel>()
+  private versions = new Map<string, DeviceUpdate>()
   private revoked = new Set<string>()
   private request?: Invite
   private timer?: ReturnType<typeof setTimeout>
@@ -445,8 +450,17 @@ export class Hub {
       id,
       access: restoreAccess(access),
       name,
-      online: this.online.has(id)
+      online: this.online.has(id),
+      ...(this.versions.has(id) ? { update: { ...this.versions.get(id)! } } : {})
     }))
+  }
+
+  updateDevice(id: string, current: string, target: string) {
+    const link = this.online.get(id)
+    if (!this.endpoint || !link || link.ended || this.revoked.has(id) || !this.approved.has(id))
+      throw Error('工作机未连接，请在设备上线后重试。')
+    if (!link.requestUpdate) throw Error('该工作机还不支持中心更新。')
+    link.requestUpdate(current, target)
   }
 
   private hello(id: string, channel: Channel, packet: Packet) {
@@ -491,9 +505,29 @@ export class Hub {
     if (channel.ended || !this.endpoint || this.revoked.has(id)) return channel.close()
     this.online.get(id)?.close()
     this.online.set(id, channel)
+    this.versions.delete(id)
+    channel.updateStatus = (info) => {
+      if (this.online.get(id) !== channel || this.revoked.has(id)) return
+      this.versions.set(id, info)
+      this.changed()
+    }
     channel.onClose(() => {
       if (this.online.get(id) === channel) {
         this.online.delete(id)
+        const last = this.versions.get(id)
+        if (last) {
+          const offline: DeviceUpdate = { ...last, phase: 'offline', canUpdate: false }
+          // 安装会使插件重载。等待重新上报，绝不把断线当作成功。
+          if (last.phase === 'installing' && this.endpoint) {
+            const waiting = { ...last, canUpdate: false }
+            this.versions.set(id, waiting)
+            setTimeout(() => {
+              if (this.versions.get(id) !== waiting) return
+              this.versions.set(id, offline)
+              this.changed()
+            }, 90000).unref()
+          } else this.versions.set(id, offline)
+        }
         this.changed()
       }
     })
@@ -575,6 +609,7 @@ export class Hub {
       const remaining = Array.from(this.approved.values()).filter((device) => device.id !== id)
       await this.store.set(KEY_ALLOW, JSON.stringify(remaining))
       this.approved.delete(id)
+      this.versions.delete(id)
       this.changed()
     })
   }
