@@ -318,6 +318,14 @@ test('旧中心不确认权限、中心自行要求提权或会话断开时都�
   }
   const chat = new Conversation(link, state, process.execPath, () => {})
   teardown.push(() => chat.dispose())
+  assert.throws(() => chat.start(root, ''), /设备权限/)
+  incoming({ kind: 'nativeFeatures', version: 1, agy: true })
+  assert.throws(() => chat.start(root, ''), /设备权限/)
+  incoming({ kind: 'nativeFeatures', version: 1, agents: ['pi'], agy: true })
+  assert.throws(() => chat.start(root, ''), /未授权/)
+  assert.throws(() => chat.start(root, '', false, true, true), /未授权/)
+  assert.equal(sid, '')
+  incoming({ kind: 'nativeFeatures', version: 1, agents: ['codex'] })
   for (const full of [true, false]) {
     chat.start(root, '', full)
     const ready = full ? {} : { fullAccess: true }

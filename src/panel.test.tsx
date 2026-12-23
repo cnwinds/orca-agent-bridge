@@ -14,7 +14,13 @@ function sample() {
 
 function online() {
   const s = sample()
-  s.client = { status: 'online', code: '', host: '个人中心', saved: true }
+  s.client = {
+    status: 'online',
+    code: '',
+    host: '个人中心',
+    saved: true,
+    agents: ['codex', 'antigravity']
+  }
   return s
 }
 
@@ -146,6 +152,7 @@ test('工作机通过邀请配对，配对串不写入偏好', async () => {
   assert.ok(view.find({ text: '456 837' }))
   assert.ok(!JSON.stringify(view.tree()).includes('demo-invite'))
   s.client.status = 'online'
+  s.client.agents = ['codex']
   s.client.saved = true
   await post()
   assert.ok(view.find({ text: '新建会话' }))
@@ -203,10 +210,11 @@ test('切换工作区后重新同意，再用所选模型发起会话', async ()
   s.workspace = { id: 'w2', name: '新目录', path: 'D:\\next' }
   await post()
   assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+  s.client.catalog = { agent: 'codex', models: ['test-model'] }
+  await post()
+  assert.ok(!view.find({ label: '模型（可选）' }))
+  await view.select({ label: '获准模型' }, 'test-model')
   await view.toggle(ok)
-  await view.type({ label: '模型（可选）' }, '无效名称')
-  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
-  await view.type({ label: '模型（可选）' }, ' test-model ', { replace: true })
   await view.press({ text: '新建会话' })
   assert.deepEqual(actions, [
     { type: 'startChat', workspaceId: 'w2', workspacePath: s.workspace.path, model: 'test-model' }
@@ -317,13 +325,37 @@ test('双服务需明确选择并独立配置两个启动命令', async () => {
   })
   await clean(view)
 })
-test('中心单独启用 Antigravity', async () => {
-  const s = online()
+test('中心仅在设备卡片内授权 Antigravity，两台同名设备互不影响', async () => {
+  const s = sample()
   s.host.running = true
-  s.client.status = 'idle'
-  const { view, actions } = await render(s)
-  await view.toggle({ label: '提供 Antigravity' })
-  assert.deepEqual(actions, [{ type: 'offerAntigravity', enabled: true }])
+  s.host.devices = [
+    { id: 'first', name: '工作机', online: true, access: { codex: '*' } },
+    { id: 'second', name: '工作机', online: false, access: { pi: ['model-two'] } }
+  ]
+  const { view, actions, post } = await render(s)
+  assert.ok(!view.find({ label: '提供 Antigravity' }))
+  assert.equal(view.findAll({ text: 'Antigravity · 关闭' }).length, 2)
+  assert.ok(view.find({ text: 'Pi · 1 个模型' }))
+  await view.press(view.findAll({ text: '设备权限' })[0])
+  await view.select({ label: '智能体' }, 'antigravity')
+  await view.select({ label: '允许使用' }, 'all')
+  s.host.devices[0].access.antigravity = '*'
+  await view.press({ text: '保存 Antigravity 权限' })
+  assert.deepEqual(actions, [{ type: 'setAccess', agent: 'antigravity', id: 'first', models: '*' }])
+  assert.ok(view.find({ text: 'Antigravity · 全部模型' }))
+  assert.equal(view.findAll({ text: 'Antigravity · 关闭' }).length, 1)
+  await view.press({ text: '设备权限' })
+  await view.select({ label: '智能体' }, 'antigravity')
+  assert.equal(view.valueOf({ label: '允许使用' }), 'off')
+  await view.select({ label: '智能体' }, 'pi')
+  assert.ok(view.find({ label: 'model-two' })?.props.checked)
+  s.host.devices[1].access.pi = ['model-new']
+  await post()
+  assert.ok(!view.find({ label: 'model-two' }))
+  assert.ok(view.find({ label: 'model-new' })?.props.checked)
+  await view.select({ label: '允许使用' }, 'off')
+  await view.press({ text: '保存 Pi 权限' })
+  assert.deepEqual(actions[1], { type: 'setAccess', agent: 'pi', id: 'second', models: [] })
   await clean(view)
 })
 
@@ -341,14 +373,16 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   assert.deepEqual(actions, [{ type: 'prepareNative' }])
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
   assert.ok(view.find({ text: /停用插件前请恢复原值/ }))
-  assert.ok(view.find({ text: /模型留空会跟随新建原生 Chat/ }))
+  assert.ok(view.find({ text: /默认跟随新建原生 Chat/ }))
   assert.equal(view.find(arm)?.disabled, true)
   assert.ok(view.find({ text: /Ask.*审批/ }))
   await view.select(permissions, 'full')
   assert.ok(view.find({ text: /Full Access/ }))
   assert.ok(view.find({ text: /项目外.*联网/ }))
+  s.client.catalog = { agent: 'codex', models: ['test-model'] }
+  await post()
   await view.toggle(fullConsent)
-  await view.type({ label: '模型（可选）' }, ' test-model ')
+  await view.select({ label: '获准模型' }, 'test-model')
   assert.equal(view.find(arm)?.disabled, true)
   await view.toggle(fullConsent)
   s.native = nativeState('armed', true).native
@@ -975,9 +1009,75 @@ test('工作机侧栏从中心选择获准模型，切换智能体不会继续�
   s.client.catalog = { agent: 'cursor', models: ['demo/one', 'demo/two'] }
   await post()
   await view.select({ label: '获准模型' }, 'demo/two')
-  assert.equal(view.valueOf({ label: '模型（可选）' }), 'demo/two')
+  assert.equal(view.valueOf({ label: '获准模型' }), 'demo/two')
   await view.select({ label: '智能体' }, 'pi')
-  assert.equal(view.valueOf({ label: '模型（可选）' }), '')
+  assert.ok(!JSON.stringify(view.tree()).includes('demo/two'))
   assert.ok(!view.find({ label: '获准模型' }))
+  await clean(view)
+})
+
+test('工作机等待授权时不推测服务，撤回后不显示上一台中心或上一次的目录', async () => {
+  const s = online()
+  s.native.command = command
+  delete s.client.agents
+  s.client.catalog = { agent: 'codex', models: ['private-example'] }
+  const { view, post, actions } = await render(s)
+  assert.ok(!view.find({ label: '智能体' }))
+  assert.ok(!view.find({ text: '新建会话' }))
+  await view.select(surface, 'native')
+  assert.ok(!view.find({ label: '原生服务' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('private-example'))
+  s.client.agents = ['pi']
+  await post()
+  assert.deepEqual(view.find({ label: '原生服务' })?.props.options, [{ value: 'pi', label: 'Pi' }])
+  assert.ok(!view.find({ label: '获准模型' }))
+  s.client.catalog = { agent: 'pi', models: ['work/model'] }
+  await post()
+  await view.select({ label: '获准模型' }, 'work/model')
+  await view.toggle(reviewConsent)
+  assert.equal(view.find(arm)?.disabled, false)
+  s.client.agents = []
+  delete s.client.catalog
+  await post()
+  assert.ok(!view.find({ label: '原生服务' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('work/model'))
+  s.client.agents = ['pi']
+  s.client.catalog = { agent: 'pi', models: ['work/model'] }
+  await post()
+  assert.equal(view.valueOf({ label: '获准模型' }), 'bridge-default')
+  assert.equal(view.find(arm)?.disabled, true)
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('仅授权 Antigravity 时只显示该原生服务', async () => {
+  const s = online()
+  s.client.agents = ['antigravity']
+  s.native.command = command
+  const { view } = await render(s)
+  assert.ok(!view.find({ label: '智能体' }))
+  assert.ok(view.find({ text: /Antigravity 请使用原生 Chat/ }))
+  await view.select(surface, 'native')
+  assert.deepEqual(view.find({ label: '原生服务' })?.props.options, [
+    { value: 'agy', label: 'Antigravity' }
+  ])
+  assert.ok(!view.find({ label: 'Codex Command' }))
+  await clean(view)
+})
+
+test('工作机可从大型授权目录中选择最后一项，模型被移除后重新确认', async () => {
+  const s = online()
+  s.client.agents = ['cursor']
+  const models = Array.from({ length: 252 }, (_, i) => 'family/item-' + i)
+  s.client.catalog = { agent: 'cursor', models }
+  const { view, post } = await render(s)
+  await view.select({ label: '获准模型' }, 'family/item-251')
+  await view.toggle(reviewConsent)
+  assert.equal(view.find({ text: '新建会话' })?.disabled, false)
+  s.client.catalog = { agent: 'cursor', models: ['family/item-4'] }
+  await post()
+  assert.equal(view.find({ text: '新建会话' })?.disabled, true)
+  assert.ok(!JSON.stringify(view.tree()).includes('family/item-251'))
+  assert.equal(view.valueOf({ label: '获准模型' }), 'bridge-default')
   await clean(view)
 })

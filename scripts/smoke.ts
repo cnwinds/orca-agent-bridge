@@ -385,11 +385,23 @@ test(
       assert.equal(pending.code, code)
       await action(host, { type: 'decide', id: pending.id, accept: true })
       await wait('等待上线', (s) => s.client.status === 'online')
-      if (!centerVersion) {
-        assert.deepEqual(host.snapshot().host.devices[0].access, {})
-        await action(host, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
-        await wait('等待中心授权', (s) => !!s.client.agents?.includes('codex'))
+      if (centerVersion) {
+        const rejected = await work.act({
+          type: 'startChat',
+          workspaceId: 'project',
+          workspacePath: wd,
+          model: ''
+        })
+        assert.match(rejected.error, /设备权限/)
+        assert.equal(rejected.chat.status, 'idle')
+        assert.equal(rejected.client.catalog, undefined)
+        assert.equal(rejected.client.agents, undefined)
+        t.diagnostic('旧中心未声明设备权限，工作机仅连接，未发起会话')
+        return
       }
+      assert.deepEqual(host.snapshot().host.devices[0].access, {})
+      await action(host, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
+      await wait('等待中心授权', (s) => !!s.client.agents?.includes('codex'))
       assert.ok(
         (await work.act({ type: 'startChat', workspaceId: 'project', workspacePath: temp, model: '' }))
           .error
@@ -532,10 +544,10 @@ test(
       await action(work, { ...arm, fullAccess: false })
       await checkInterruption(command, wd, env, work)
       t.diagnostic('真实启动器已验证本机分流、失效保护、权限不符、重复连接、逐次审批和原生中断')
-      if (!centerVersion) {
+      {
         // 真实启动器和双 Codex 进程，在同一线程改变模型和推理强度。HTTP 模拟服务逐请求核对两项。
         const armed = await action(work, { ...arm, remember: 'project' })
-        assert.equal(armed.native.legacy, false)
+        assert.equal(armed.native.status, 'armed')
         assert.equal(armed.native.automatic, true)
         const cli = launcher(command.split('"')[1], wd, env)
         try {
@@ -630,7 +642,7 @@ test(
       if (process.env.ORCA_TEST_NATIVE === '1') {
         for (const nativeModel of [savedModel, '']) {
           expectedModel = nativeModel || 'orca-probe'
-          expectedEffort = nativeModel && !centerVersion ? 'xhigh' : 'medium'
+          expectedEffort = nativeModel ? 'xhigh' : 'medium'
           op = 'native'
           markerSeen = false
           nextTool = true
@@ -643,23 +655,20 @@ test(
             command,
             cwd: wd,
             nativeModel,
-            legacy: !!centerVersion,
             prompt,
             expected: '原生回传 ' + marker + ' 序号 ' + (index + 2),
             followup: { prompt: second, expected: '原生回传 ' + marker + ' 序号 ' + (index + 3) },
             beforeClose: async (history: {
               entries: { kind: string; name?: string; state?: string }[]
             }) => {
-              if (!centerVersion) {
-                assert.deepEqual(
-                  history.entries.filter((e) => e.kind === 'tool').map((e) => [e.name, e.state]),
-                  [['shell', 'completed']]
-                )
-                assert.doesNotMatch(
-                  JSON.stringify(history.entries),
-                  /设备桥 · (执行命令|命令已完成|命令执行失败)/
-                )
-              }
+              assert.deepEqual(
+                history.entries.filter((e) => e.kind === 'tool').map((e) => [e.name, e.state]),
+                [['shell', 'completed']]
+              )
+              assert.doesNotMatch(
+                JSON.stringify(history.entries),
+                /设备桥 · (执行命令|命令已完成|命令执行失败)/
+              )
               assert.ok(markerSeen)
               const s = work.snapshot()
               assert.equal(s.native.status, 'active')

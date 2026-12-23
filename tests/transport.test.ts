@@ -305,6 +305,9 @@ test('旧授权按当时的全局开关迁移一次，新设备配对不提供�
   await accept(hub.invite().invitation)
   const [entry] = hub.devices()
   assert.deepEqual(entry.access, {})
+  assert.deepEqual(JSON.parse((await center.get('bridge-allowed'))!), [
+    { id: entry.id, name: entry.name, access: {}, accessVersion: 1 }
+  ])
   await hub.stop()
   const legacy = JSON.stringify([{ id: entry.id, name: entry.name }])
   await center.set('bridge-allowed', legacy)
@@ -318,12 +321,117 @@ test('旧授权按当时的全局开关迁移一次，新设备配对不提供�
   await hub.start('127.0.0.1', 0, '测试中心', true)
   assert.deepEqual(hub.devices()[0].access, { codex: '*', antigravity: '*' })
   await hub.stop()
+  await hub.start('127.0.0.1', 0, '测试中心', false)
+  assert.deepEqual(hub.devices()[0].access, { codex: '*', antigravity: '*' })
+  await hub.stop()
   await center.set(
     'bridge-allowed',
     JSON.stringify([{ ...entry, access: { pi: ['ok', ''], cursor: null, other: '*' } }])
   )
   await hub.start('127.0.0.1', 0, '测试中心', true)
   assert.deepEqual(hub.devices()[0].access, {})
+})
+
+test('0.8 关闭总开关时只移除未生效的授权，之后按设备单独调整、重启和续连', async (t) => {
+  const { hub, center, client, accept, links, signal } = await setup(t)
+  const other = new Memory()
+  const invitation = hub.invite().invitation
+  const port = unpack(invitation).port
+  await accept(invitation)
+  await accept(hub.invite().invitation, other)
+  const [a, b] = hub.devices()
+  await hub.stop()
+  await center.set(
+    'bridge-allowed',
+    JSON.stringify([
+      { id: a.id, name: a.name, access: { codex: ['one'], antigravity: '*', pi: ['local/m'] } },
+      { id: b.id, name: b.name, access: { antigravity: ['hel'], cursor: '*' } }
+    ])
+  )
+  await hub.start('127.0.0.1', port, '测试中心', false)
+  const aAccess = { codex: ['one'], pi: ['local/m'] }
+  const bAccess = { cursor: '*' }
+  assert.deepEqual(
+    hub.devices().map((d) => d.access),
+    [aAccess, bAccess]
+  )
+  assert.deepEqual(JSON.parse((await center.get('bridge-allowed'))!), [
+    { id: a.id, name: a.name, access: aAccess, accessVersion: 1 },
+    { id: b.id, name: b.name, access: bAccess, accessVersion: 1 }
+  ])
+  await hub.stop()
+  await hub.start('127.0.0.1', port, '测试中心', true)
+  assert.deepEqual(
+    hub.devices().map((d) => d.access),
+    [aAccess, bAccess]
+  )
+  await hub.setAccess(a.id, 'antigravity', ['new'])
+  const saved = await center.get('bridge-allowed')
+  assert.deepEqual(JSON.parse(saved!), [
+    { id: a.id, name: a.name, access: { ...aAccess, antigravity: ['new'] }, accessVersion: 1 },
+    { id: b.id, name: b.name, access: bAccess, accessVersion: 1 }
+  ])
+  await hub.stop()
+  await hub.start('127.0.0.1', port, '测试中心', false)
+  const first = await connect(client, '电脑', null, refusePair, signal)
+  const second = await connect(other, '电脑', null, refusePair, signal)
+  assert.deepEqual(links[2].access, { ...aAccess, antigravity: ['new'] })
+  assert.deepEqual(links[3].access, bAccess)
+  assert.equal(await center.get('bridge-allowed'), saved)
+  const end = closed(first)
+  await hub.setAccess(a.id, 'antigravity', [])
+  await end
+  assert.equal(hub.devices()[1].online, true)
+  assert.deepEqual(links[3].access, bAccess)
+  second.close()
+})
+
+test('0.8 已开启总开关时保留设备原来的范围，新版缺少权限时不会回退到 0.7', async (t) => {
+  const { hub, center } = await setup(t)
+  await hub.stop()
+  const records = [
+    { id: 'a'.repeat(64), name: 'a', access: { antigravity: ['hel'] } },
+    { id: 'b'.repeat(64), name: 'b', access: {} },
+    { id: 'c'.repeat(64), name: 'c', access: { codex: '*' } },
+    { id: 'd'.repeat(64), name: 'd', accessVersion: 1 },
+    { id: 'e'.repeat(64), name: 'e', access: { antigravity: '*' } }
+  ]
+  await center.set('bridge-allowed', JSON.stringify(records))
+  const expected = [{ antigravity: ['hel'] }, {}, { codex: '*' }, {}, { antigravity: '*' }]
+  await hub.start('127.0.0.1', 0, '测试中心', true)
+  assert.deepEqual(
+    hub.devices().map((d) => d.access),
+    expected
+  )
+  await hub.stop()
+  await hub.start('127.0.0.1', 0, '测试中心', false)
+  assert.deepEqual(
+    hub.devices().map((d) => d.access),
+    expected
+  )
+})
+
+test('迁移写入失败或记录版本不兼容时不提供连接，也不覆盖原记录', async (t) => {
+  const { hub, center } = await setup(t)
+  await hub.stop()
+  const key = 'bridge-allowed'
+  const old = { id: 'a'.repeat(64), name: '设备', access: { antigravity: '*' } }
+  const raw = JSON.stringify([old])
+  await center.set(key, raw)
+  const write = center.set.bind(center)
+  center.set = async () => {
+    throw Error('未写入')
+  }
+  await assert.rejects(hub.start('127.0.0.1', 0, '测试中心', false), /未写入/)
+  assert.throws(() => hub.invite(), /启动/)
+  assert.equal(await center.get(key), raw)
+  center.set = write
+  for (const rows of [[{ ...old, accessVersion: 2 }], [old, old]]) {
+    const source = JSON.stringify(rows)
+    await center.set(key, source)
+    await assert.rejects(hub.start('127.0.0.1', 0, '测试中心', true), /重复或版本不兼容/)
+    assert.equal(await center.get(key), source)
+  }
 })
 
 test('同名设备分别保存，新增权限不停会话，收紧权限只断对应设备，重连延续限制', async (t) => {

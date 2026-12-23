@@ -133,6 +133,7 @@ export async function fixture(dir, code) {
         command: setup.native.command,
         mode: 'ask',
         nativeModel: model,
+        expectedModels: [model],
         effort: 'high',
         prompt: '读取 marker.txt，仅返回标记。',
         expected: code,

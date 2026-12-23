@@ -173,7 +173,7 @@ async function verify() {
     }
     if (text) return await text.verify({ center, work, act, until, id: pending.id, workspace })
     await act(center, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
-    await act(center, { type: 'setAccess', id: pending.id, agent: 'antigravity', models: '*' })
+    await until((s) => s.client.agents?.includes('codex'))
     const setup = await act(work, { type: 'prepareNative' })
     const arm = {
       type: 'armNative',
@@ -186,7 +186,7 @@ async function verify() {
       fullAccess: false
     }
     assert.match((await work.act(arm)).error, /未授权|中心.*启用 Antigravity/)
-    await act(center, { type: 'offerAntigravity', enabled: true })
+    await act(center, { type: 'setAccess', id: pending.id, agent: 'antigravity', models: '*' })
     await until((s) => s.client.agents?.includes('antigravity'))
     const both = process.argv.includes('--both')
     const ready = await act(work, { ...arm, both })
@@ -224,9 +224,14 @@ async function verify() {
       clearInterval(guard)
     }
     await act(work, { type: 'clearRemembered' })
-    await act(center, { type: 'offerAntigravity', enabled: false })
+    await act(center, { type: 'setAccess', id: pending.id, agent: 'antigravity', models: [] })
     assert.equal(work.snapshot().remembered.count, 0)
-    await until((s) => !s.client.agents?.includes('antigravity'))
+    await until(
+      (s) =>
+        s.client.status === 'online' &&
+        s.client.agents?.includes('codex') &&
+        !s.client.agents.includes('antigravity')
+    )
     assert.match((await work.act(arm)).error, /未授权|中心.*启用 Antigravity/)
   } finally {
     text?.close()

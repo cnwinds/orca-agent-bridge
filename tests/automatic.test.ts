@@ -59,7 +59,14 @@ test(
       (link) => {
         connection = link
         const features = setTimeout(
-          () => link.send({ kind: 'nativeFeatures', version: 1, release: '0.6.0', agy: true }),
+          () =>
+            link.send({
+              kind: 'nativeFeatures',
+              version: 1,
+              release: '0.8.1',
+              agy: true,
+              agents: ['codex', 'antigravity']
+            }),
           100
         )
         link.onClose(() => clearTimeout(features))
@@ -148,14 +155,14 @@ test(
     const reloaded = await armed()
     assert.equal(reloaded.updates.mode, 'auto')
     assert.equal(reloaded.native.fullAccess, true)
-    assert.equal(reloaded.native.legacy, false)
+    assert.deepEqual(reloaded.client.agents, ['codex', 'antigravity'])
     assert.equal(route().agyVersion, undefined)
     connection!.close()
     await until((s) => s.client.status === 'offline')
     assert.equal(route().expires, 0)
     assert.equal(work.snapshot().updates.offered, '')
     assert.equal(work.snapshot().updates.status, 'idle')
-    assert.equal((await armed()).native.legacy, false)
+    assert.deepEqual((await armed()).client.agents, ['codex', 'antigravity'])
     await act({ type: 'stopChat' })
     assert.equal(work.snapshot().remembered.count, 0)
     await work.focus()

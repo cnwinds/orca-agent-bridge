@@ -33,7 +33,6 @@ export type State = {
   error: string
   workspace: { id: string; name: string; path: string } | null
   host: {
-    antigravity?: boolean
     running: boolean
     autoStart: boolean
     address: string
@@ -58,7 +57,6 @@ export type State = {
     agy?: boolean
     both?: boolean
     blocked?: string
-    legacy?: boolean
     automatic?: boolean
     effort?: string
     command: string
@@ -82,7 +80,6 @@ export type Action =
   | { type: 'retryRuntime' }
   | { type: 'hostModels' | 'workModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
-  | { type: 'offerAntigravity'; enabled: boolean }
   | { type: 'setUpdates'; mode: UpdateMode; host: string }
   | { type: 'installUpdate' | 'retryUpdate' | 'clearRemembered' }
   | { type: 'prepareNative' }

@@ -24,7 +24,8 @@ export type Link = {
 type Identity = { key: string; cert: string }
 type Endpoint = { address: string; port: number; pin: string }
 type Invite = Endpoint & { token: string; expires: number }
-type RecordOfDevice = Pick<Device, 'name' | 'id' | 'access'>
+type RecordOfDevice = Pick<Device, 'name' | 'id' | 'access'> & { accessVersion: 1 }
+type SavedDevice = Pick<Device, 'name' | 'id'> & { accessVersion?: unknown; access?: unknown }
 type Packet = Record<string, unknown>
 const PROTOCOL = 'device-bridge/1'
 const PREFIX = 'DB1.'
@@ -300,31 +301,34 @@ export class Hub {
     this.connected = connected
   }
 
-  async migrateAccess(legacyAgy: boolean, stored?: boolean) {
-    const devices = parseSaved<RecordOfDevice[]>((await this.store.get(KEY_ALLOW)) ?? '[]')
+  private async migrateAccess(legacyAgy: boolean, stored: boolean) {
+    const devices = parseSaved<SavedDevice[]>((await this.store.get(KEY_ALLOW)) ?? '[]')
     if (
       !Array.isArray(devices) ||
-      (stored === false && devices.length) ||
-      devices.some((row) => !row || !/^[a-f0-9]{64}$/.test(row.id))
+      (!stored && devices.length) ||
+      devices.some((row) => !row || typeof row.id !== 'string' || !/^[a-f0-9]{64}$/.test(row.id))
     ) {
       throw new Error('中心身份与已授权设备存储不一致')
     }
-    // 只有旧版记录缺少授权字段。一次性冻结升级前的可用服务，之后的开关不再扩大权限。
-    const legacy: Access = legacyAgy ? { codex: '*', antigravity: '*' } : { codex: '*' }
-    const approved = new Map<string, RecordOfDevice>(
-      devices.map(({ id, name, access }) => [
-        id,
-        {
-          id,
-          name: deviceName(name),
-          access: access === undefined ? { ...legacy } : restoreAccess(access)
-        }
-      ])
-    )
-    if (devices.some((row) => row.access === undefined))
-      await this.store.set(KEY_ALLOW, JSON.stringify([...approved.values()]))
+    const approved = new Map<string, RecordOfDevice>()
+    let migrated = false
+    for (const row of devices) {
+      if (approved.has(row.id) || (row.accessVersion !== undefined && row.accessVersion !== 1))
+        throw Error('设备授权记录重复或版本不兼容，无法启动中心。')
+      const access = restoreAccess(row.access)
+      if (row.accessVersion === undefined) {
+        migrated = true
+        // 0.7 仅按总开关授权。0.8 的设备权限与总开关取交集，不能激活此前被关闭的授权。
+        if (row.access === undefined) {
+          access.codex = '*'
+          if (legacyAgy) access.antigravity = '*'
+        } else if (!legacyAgy) delete access.antigravity
+      }
+      approved.set(row.id, { id: row.id, name: deviceName(row.name), access, accessVersion: 1 })
+    }
+    if (migrated) await this.store.set(KEY_ALLOW, JSON.stringify([...approved.values()]))
 
-    if (stored !== undefined) this.approved = approved
+    this.approved = approved
   }
 
   async start(address: string, port: number, name: string, legacyAgy = false) {
@@ -522,7 +526,7 @@ export class Hub {
     try {
       await this.update(async () => {
         if (channel.ended || this.revision !== revision) throw new Error('申请设备已离线')
-        const device = { id, name: pending.name, access: {} }
+        const device: RecordOfDevice = { id, name: pending.name, access: {}, accessVersion: 1 }
         await this.store.set(KEY_ALLOW, JSON.stringify([...this.approved.values(), device]))
         this.approved.set(id, device)
         if (this.revision === revision) this.admit(device, channel)

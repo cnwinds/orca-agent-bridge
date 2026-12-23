@@ -81,14 +81,29 @@ function receive(state: State, force = false) {
   }
   if (state.client.status !== 'online' || old?.client.host !== state.client.host) set(showUpdates, false)
   if (
+    state.client.status !== 'online' ||
+    old?.client.host !== state.client.host ||
+    old?.client.agents?.join() !== state.client.agents?.join() ||
+    old?.client.catalog?.agent !== state.client.catalog?.agent ||
+    (read(model) && !state.client.catalog?.models.includes(read(model)))
+  ) {
+    set(model, '')
+    set(consent, '')
+  }
+  if (
     old?.updates.status !== state.updates.status &&
     (state.updates.status === 'ready' || state.updates.status === 'error')
   )
     set(showUpdates, true)
   if (old?.host.running && !state.host.running) set(resumeHost, null)
   const edit = read(editing)
-  if (edit && (!state.host.running || !state.host.devices.some((d) => d.id === edit.id)))
-    set(editing, null)
+  if (edit) {
+    const device = state.host.devices.find((d) => d.id === edit.id)
+    const previous = old?.host.devices.find((d) => d.id === edit.id)
+    if (!state.host.running || !device) set(editing, null)
+    else if (JSON.stringify(previous?.access[edit.agent]) !== JSON.stringify(device.access[edit.agent]))
+      editDevice(device, edit.agent)
+  }
   if (
     !old &&
     (state.host.running || (state.host.autoStart && !state.client.saved)) &&
@@ -456,8 +471,7 @@ function newChat(s: State) {
   const host = s.client.host
   const native = read(nativeWindow)
   const offered = s.client.agents
-  const available = (id: Provider) =>
-    offered ? offered.includes(id) : id === 'codex' || id === 'antigravity'
+  const available = (id: Provider) => !!offered?.includes(id)
   const options = [
     ...(available('codex') ? [{ value: 'codex', label: 'Codex' }] : []),
     ...(native && available('antigravity') ? [{ value: 'agy', label: 'Antigravity' }] : []),
@@ -479,7 +493,7 @@ function newChat(s: State) {
   const choice = native ? read(remember) : 'once'
   const keeps = choice !== 'once'
   const blockedElsewhere = native && !!s.native.blocked && s.native.blocked !== w.path
-  const chosen = both ? '' : read(model).trim()
+  const chosen = !both && list?.includes(read(model)) ? read(model) : ''
   // 原生会话由稍后启动的进程接入。切换窗口、模型或启动命令时需要重新确认。
   const scope = JSON.stringify([
     host,
@@ -487,15 +501,14 @@ function newChat(s: State) {
     w.path,
     full,
     value,
-    native ? [s.native.command, chosen, choice, agy, both] : null
+    chosen,
+    native ? [s.native.command, choice, agy, both] : null
   ])
   const agreed = read(consent) === scope
-  const valid = !chosen || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(chosen)
   const canStart =
     !!value &&
     s.runtime.status === 'ready' &&
     agreed &&
-    valid &&
     (!(full || native) || !!host.trim()) &&
     !blockedElsewhere &&
     (!native || !!s.native.command)
@@ -521,7 +534,12 @@ function newChat(s: State) {
           set(nativeWindow, value === 'native')
         }}
       />
-      {!value && (
+      {!offered && (
+        <Text size="sm" muted>
+          正在等中心返回设备权限。若持续等待，请先将中心升级到 0.8.1。
+        </Text>
+      )}
+      {offered && !value && (
         <Callout title="暂无可用智能体">
           <Text size="sm">
             {offered?.includes('antigravity')
@@ -530,7 +548,7 @@ function newChat(s: State) {
           </Text>
         </Callout>
       )}
-      {!!value && (native || !!offered) && (
+      {!!value && (
         <Select
           label={native ? '原生服务' : '智能体'}
           value={value}
@@ -556,7 +574,7 @@ function newChat(s: State) {
       )}
       {agy && (
         <Text size="xs" muted>
-          需由中心开启 Antigravity。使用中心的 Google 登录，文件和命令在工作机执行。只支持新建文本会话。
+          使用中心的 Google 登录，文件和命令在工作机执行。只支持新建文本会话。
         </Text>
       )}
       {!!value && (!native || !!s.native.command) && (
@@ -568,25 +586,11 @@ function newChat(s: State) {
           )}
           {native && !both && (
             <Text size="xs" muted>
-              模型留空会跟随新建原生 Chat
-              的选择。授权后可在输入框下方切换中心模型和推理强度。填入模型名会锁定模型。仅支持新文本会话。
+              默认跟随新建原生 Chat
+              的选择，可在输入框下方切换获准模型和推理强度。在这里选定模型后会锁定该模型。仅支持新文本会话。
             </Text>
           )}
           {!both && (
-            <Input
-              label="模型（可选）"
-              placeholder={native ? '跟随原生 Chat' : '使用中心的默认模型'}
-              maxLength={96}
-              invalid={!valid}
-              value={read(model)}
-              disabled={read(waiting)}
-              onChange={(v) => {
-                if (native) set(consent, '')
-                set(model, v)
-              }}
-            />
-          )}
-          {!both && !!offered && (
             <Stack gap="xs">
               <Button
                 size="sm"
@@ -598,9 +602,9 @@ function newChat(s: State) {
               {list && (
                 <Select
                   label="获准模型"
-                  value={chosen && list.includes(chosen) ? chosen : 'bridge-default'}
+                  value={chosen || 'bridge-default'}
                   options={[
-                    { value: 'bridge-default', label: native ? '跟随原生 Chat' : '中心默认模型' },
+                    { value: 'bridge-default', label: native ? '跟随原生 Chat' : '使用获准的默认模型' },
                     ...list.map((id) => ({ value: id, label: id }))
                   ]}
                   disabled={read(waiting)}
@@ -611,11 +615,6 @@ function newChat(s: State) {
                 />
               )}
             </Stack>
-          )}
-          {!valid && (
-            <Text tone="danger" size="xs">
-              请输入完整的模型 ID，或留空使用默认模型。
-            </Text>
           )}
           {native && (
             <Select
@@ -957,15 +956,10 @@ function nativeChat(s: State) {
       <Text size="sm" muted>
         {c.model || n.model || (n.status === 'armed' ? '跟随原生 Chat 的模型选择' : '中心默认模型')}
       </Text>
-      {n.status === 'armed' && !n.legacy && !n.model && (
+      {n.status === 'armed' && !n.model && (
         <Text size="xs" muted>
           在原生 Chat 输入框下方点模型名，可切换模型和推理强度。
         </Text>
-      )}
-      {n.legacy && (
-        <Callout title="中心版本较旧" tone="warning">
-          <Text size="sm">请将中心升级到 0.7.0。旧中心使用默认推理强度，命令仍显示为文字。</Text>
-        </Callout>
       )}
       {n.effort && (
         <Text size="xs" muted>
@@ -1457,15 +1451,23 @@ function editDevice(device: Device, agent: Provider) {
 }
 function deviceAccess(h: State['host'], d: Device) {
   const edit = read(editing)
-  const summary = providerIds
-    .filter((id) => d.access[id])
-    .map((id) => agentNames[id] + ' · ' + (d.access[id] === '*' ? '全部' : d.access[id]?.length + ' 个'))
+  const summary = (
+    <Row wrap>
+      {providerIds.map((id) => {
+        const rule = d.access[id]
+        const label = rule === '*' ? '全部模型' : rule?.length ? rule.length + ' 个模型' : '关闭'
+        return (
+          <Badge key={id} tone={rule?.length ? 'success' : 'neutral'}>
+            {agentNames[id] + ' · ' + label}
+          </Badge>
+        )
+      })}
+    </Row>
+  )
   if (!edit || edit.id !== d.id)
     return (
       <Stack gap="xs">
-        <Text muted size="xs">
-          {summary.join('，') || '尚未授权任何智能体'}
-        </Text>
+        {summary}
         <Button size="sm" disabled={!h.running || read(waiting)} onPress={() => editDevice(d, 'codex')}>
           设备权限
         </Button>
@@ -1492,9 +1494,7 @@ function deviceAccess(h: State['host'], d: Device) {
   return (
     <Stack gap="sm">
       <Text weight="medium">{'设备权限 · ' + d.name}</Text>
-      <Text muted size="xs">
-        {summary.join('，') || '尚未授权任何智能体'}
-      </Text>
+      {summary}
       <Select
         label="智能体"
         value={agent}
@@ -1505,9 +1505,9 @@ function deviceAccess(h: State['host'], d: Device) {
           if (choice) editDevice(d, choice)
         }}
       />
-      {agent === 'antigravity' && !h.antigravity && (
+      {agent === 'antigravity' && (
         <Text size="xs" muted>
-          需同时打开上方「提供 Antigravity」。
+          使用中心登录的 Antigravity CLI 1.6.3。可先读取模型，确认登录可用。
         </Text>
       )}
       {agent === 'cursor' && (
@@ -1637,13 +1637,6 @@ function hostPanel(s: State) {
       ) : (
         startHost(s)
       )}
-      <Checkbox
-        label="提供 Antigravity"
-        checked={h.antigravity === true}
-        disabled={read(waiting)}
-        description="总开关。仅对已获该项授权的设备开放，关闭将结束 Antigravity 会话。"
-        onChange={(enabled) => act({ type: 'offerAntigravity', enabled })}
-      />
       <Separator />
       <Row justify="between">
         <Heading level={3}>已授权设备</Heading>
@@ -1652,7 +1645,7 @@ function hostPanel(s: State) {
         </Text>
       </Row>
       <Text size="xs" muted>
-        新设备配对后默认没有模型权限。在对应设备下按智能体分别保存。
+        每台设备单独授权。新设备默认全部关闭，工作机只显示获准的智能体和模型。
       </Text>
       {h.devices.length === 0 && (
         <Text muted size="sm">

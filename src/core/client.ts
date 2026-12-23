@@ -49,6 +49,7 @@ export class Conversation {
     updates?: UpdateClient
   ) {
     delete state.client.agents
+    delete state.client.catalog
     this.updates = updates
     this.native = native
     this.link = link
@@ -57,8 +58,15 @@ export class Conversation {
     this.signal = signal
     link.onMessage((packet) => this.receive(packet))
   }
-  async nativeModels(agy = false, agent?: ExtraAgent): Promise<ModelCatalog | undefined> {
-    // 重连后自动接入可能先于中心的能力公告。旧中心不发公告，短暂等待后仍可使用基础对话。
+  private checkAccess(agy: boolean, agent?: ExtraAgent) {
+    const offered = this.state.client.agents
+    if (!offered) throw Error('中心尚未返回设备权限，请检查连接并将中心升级到 0.8.1。')
+    if (agent !== undefined && (!extraAgent(agent) || agy)) throw Error(denied)
+    if (!offered.includes(agent ?? (agy ? 'antigravity' : 'codex')) || (agy && !this.hasAgy))
+      throw Error(denied)
+  }
+  async nativeModels(agy = false, agent?: ExtraAgent): Promise<ModelCatalog> {
+    // 重连后自动接入可能先于权限公告。超时也不能以旧协议绕过授权。
     if (!this.controls && !this.stopped) {
       if (this.featuresReady) throw Error('正在等中心返回模型支持信息。')
       await new Promise<void>((resolve) => {
@@ -71,12 +79,7 @@ export class Conversation {
         this.featuresReady = finish
       })
     }
-    const offered = this.state.client.agents
-    if (agent !== undefined && (!extraAgent(agent) || agy || !offered))
-      throw Error('请升级中心到 0.8.0 并为该设备授权。')
-    if (offered && !offered.includes(agent ?? (agy ? 'antigravity' : 'codex'))) throw Error(denied)
-    if (agy && !this.hasAgy) throw Error('请先把中心升级到支持 Antigravity 的版本。')
-    if (!this.controls) return
+    this.checkAccess(agy, agent)
     if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
     return new Promise((resolve, reject) => {
       const id = randomUUID()
@@ -109,6 +112,7 @@ export class Conversation {
           return
         }
         try {
+          this.checkAccess(agy, agent)
           resolve(cleanCatalog(data))
         } catch {
           reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
@@ -136,12 +140,14 @@ export class Conversation {
     if (!record(packet) || this.stopped) return
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
       this.controls = true
+      delete this.state.client.catalog
       this.hasAgy = packet.agy === true
       if (Array.isArray(packet.agents)) {
-        delete this.state.client.catalog
-        this.state.client.agents = [...new Set(packet.agents.filter(provider))]
-        this.signal()
-      }
+        this.state.client.agents = [...new Set(packet.agents.filter(provider))].filter(
+          (id) => id !== 'antigravity' || this.hasAgy
+        )
+      } else delete this.state.client.agents
+      this.signal()
       this.featuresReady?.()
       this.updates?.offer(packet.release)
       return
@@ -366,9 +372,7 @@ export class Conversation {
   ) {
     if (this.sid || this.stopped) throw Error('请先结束现有会话。')
     if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
-    const offered = this.state.client.agents
-    if (agent !== undefined && (!extraAgent(agent) || !offered || agy)) throw Error(denied)
-    if (offered && !offered.includes(agent ?? (agy ? 'antigravity' : 'codex'))) throw Error(denied)
+    this.checkAccess(agy, agent)
     this.usingControls = nativeControls && this.controls
     const sid = (this.sid = randomUUID())
     this.state.chat = {

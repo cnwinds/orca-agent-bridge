@@ -47,7 +47,7 @@ export async function probeNativeHost({
   mode = 'full-access',
   nativeModel = '',
   effort = 'xhigh',
-  legacy = false,
+  expectedModels,
   catalogOnly = false,
   timeout,
   beforeClose,
@@ -172,9 +172,15 @@ export async function probeNativeHost({
     const { repo } = await cli('repo', 'add', '--kind', 'folder', '--path', workspace)
     assert.equal(realpathSync.native(repo.path), workspace)
     const catalog = await cli('agent', 'models', '--agent', agent, '--worktree', 'path:' + workspace)
+    if (expectedModels)
+      assert.deepEqual(
+        catalog.models.map((m) => m.id).sort(),
+        [...expectedModels].sort(),
+        '原生 Chat 模型目录必须与本设备的授权一致'
+      )
     if (catalogOnly) return catalog.models
     assert.ok(
-      catalog.models.some((m) => m.id === (legacy ? 'bridge-default' : nativeModel || 'orca-probe')),
+      catalog.models.some((m) => m.id === (nativeModel || 'orca-probe')),
       '工作机未返回个人设备桥的默认模型'
     )
     const { outcome } = await cli(

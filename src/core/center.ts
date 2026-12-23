@@ -16,7 +16,6 @@ import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 export type Runtime = {
   adapters?: Partial<Record<ExtraAgent, TextAgent>>
   pluginDir?: string
-  antigravity?: boolean
   binary: string
   lab?: { env: NodeJS.ProcessEnv; endpoint: string }
 }
@@ -87,30 +86,30 @@ export function serveConnection(link: Link, config: Runtime) {
   let current: Central | undefined
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
-  const allowed = (id: Provider) =>
-    link.access?.[id]?.length && (id !== 'antigravity' || config.antigravity === true)
+  const allowed = (id: Provider) => !!link.access?.[id]?.length
   link.announce = () =>
     link.send({
       kind: 'nativeFeatures',
       version: 1,
       release: publisher.version,
-      agy: true,
+      ...(allowed('antigravity') ? { agy: true } : {}),
       agents: providers.filter(allowed)
     })
   link.announce()
   async function list(sid: string, id: Provider) {
     const reply = (fields: Record<string, unknown>) => {
-      if (!closed)
-        link.send({
-          kind: 'nativeModels',
-          sid,
-          ...(id === 'antigravity'
-            ? { agy: true, version: verifiedAgy }
-            : extraAgent(id)
-              ? { agent: id }
-              : {}),
-          ...fields
-        })
+      if (closed) return
+      if (!allowed(id)) return link.send({ kind: 'nativeModels', sid, error: denied })
+      link.send({
+        kind: 'nativeModels',
+        sid,
+        ...(id === 'antigravity'
+          ? { agy: true, version: verifiedAgy }
+          : extraAgent(id)
+            ? { agent: id }
+            : {}),
+        ...fields
+      })
     }
     if (!allowed(id)) return reply({ error: denied })
     if (current || lookup) return reply({ error: '中心正在处理其他请求。' })
@@ -206,19 +205,6 @@ export function serveConnection(link: Link, config: Runtime) {
       link.close()
     }
   })
-  return () => {
-    if (!config.antigravity) {
-      if (lookup?.id === 'antigravity') lookup.controller.abort()
-      cache.delete('antigravity')
-      if (current?.provider === 'antigravity') current.fail('中心已关闭 Antigravity。')
-    }
-    if (!closed)
-      try {
-        link.announce?.()
-      } catch {
-        link.close()
-      }
-  }
 }
 
 class Central {
@@ -284,8 +270,7 @@ class Central {
         emit: (e: CodexEvent) => this.emit(e),
         fatal: (reason: string) => this.fail(reason),
         tool: (data: Record<string, unknown>) => {
-          if (this.ended || this.state !== 'busy' || (id === 'antigravity' && !config.antigravity))
-            throw Error()
+          if (this.ended || this.state !== 'busy') throw Error()
           this.link.send({ kind: 'agyTool', sid: this.sid, ...data })
         }
       }
