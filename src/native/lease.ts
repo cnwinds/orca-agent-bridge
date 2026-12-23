@@ -81,6 +81,7 @@ export class NativeLease {
     if (this.closed || this.sockets.size >= 8) return socket.destroy()
     this.sockets.add(socket)
     let authenticated = false
+    let catalogOnly = false
     let buffer = ''
     let api: NativeServer
     const applies = () => !this.closed && this.owner === api && !socket.destroyed
@@ -137,13 +138,37 @@ export class NativeLease {
           buffer = buffer.slice(end + 1)
           if (this.closed || Buffer.byteLength(line) > limit) return socket.destroy()
           if (!authenticated) {
-            const bytes = Buffer.from(line)
+            catalogOnly = line.startsWith('catalog ')
+            const bytes = Buffer.from(catalogOnly ? line.slice('catalog '.length) : line)
             if (bytes.length !== this.token.length || !timingSafeEqual(bytes, Buffer.from(this.token)))
               return socket.destroy()
             authenticated = true
             socket.setTimeout(45000)
             socket.write('OK\n')
-          } else if (line.trim()) api.receive(JSON.parse(line))
+          } else if (line.trim()) {
+            const packet = JSON.parse(line)
+            if (
+              catalogOnly &&
+              ![
+                'initialize',
+                'initialized',
+                'model/list',
+                'account/read',
+                'config/read',
+                'configRequirements/read'
+              ].includes(packet?.method)
+            ) {
+              if (typeof packet?.id === 'number' || typeof packet?.id === 'string')
+                socket.write(
+                  JSON.stringify({
+                    id: packet.id,
+                    error: { code: -32601, message: '模型查询连接只支持读取目录。' }
+                  }) + '\n'
+                )
+              continue
+            }
+            api.receive(packet)
+          }
         }
         if (buffer.length > (authenticated ? limit : 64)) socket.destroy()
       } catch {

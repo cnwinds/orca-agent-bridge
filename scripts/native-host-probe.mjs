@@ -100,7 +100,13 @@ export async function probeNativeHost({
     const opts = { cwd: home, env, windowsHide: true }
     let runtime
     async function cli(...args) {
-      const { stdout } = await run(orca, [...args, '--json'], { ...opts, timeout: 20000 })
+      const { stdout } = await run(orca, [...args, '--json'], { ...opts, timeout: 20000 }).catch(
+        (error) => {
+          if (args[1] !== 'models') throw error
+          const detail = JSON.parse(error.stdout).error
+          throw new Error('模型目录查询失败 ' + detail.code + ' ' + String(detail.message).slice(0, 170))
+        }
+      )
       const r = JSON.parse(stdout)
       assert.equal(r.ok, true)
       if (runtime) assert.equal(r._meta?.runtimeId, runtime, 'Orca 配置已切换，停止测试')
@@ -151,6 +157,11 @@ export async function probeNativeHost({
     assert.equal(status.runtime?.runtimeId, runtime)
     const { repo } = await cli('repo', 'add', '--kind', 'folder', '--path', workspace)
     assert.equal(realpathSync.native(repo.path), workspace)
+    const catalog = await cli('agent', 'models', '--agent', 'codex', '--worktree', 'path:' + workspace)
+    assert.ok(
+      catalog.models.some((m) => m.id === 'bridge-default'),
+      '工作机未返回个人设备桥的默认模型'
+    )
     const { outcome } = await cli(
       'agent',
       'launch',

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { z } from 'zod'
 import { test } from 'node:test'
 import { randomUUID, createHash } from 'node:crypto'
 import { platformLauncher } from '../src/native/install.ts'
@@ -41,6 +42,7 @@ function services(focus: Services['focus']): Services {
 }
 async function action(c: Controller, a: Action) {
   const result = await c.act(a)
+  assert.ok(z.json().safeParse(result).success, a.type + ' · bridge.act answered with a non-JSON value')
   assert.equal(result.error, '', a.type + ' ' + result.error)
   return result
 }
@@ -314,12 +316,17 @@ test(
       NO_PROXY: '127.0.0.1,localhost'
     }
     // 兼容性验收使用从同一仓库历史版本检出的中心源码。
-    const Center =
-      process.env.ORCA_TEST_CENTER_030 === '1'
-        ? ((await import('../.orca/' + 'center-030/src/core/controller.ts'))
-            .Controller as typeof Controller)
-        : Controller
-    if (Center !== Controller) t.diagnostic('兼容性测试使用 0.3.0 中心控制器')
+    const centerVersion =
+      process.env.ORCA_TEST_CENTER_040 === '1'
+        ? '0.4.0'
+        : process.env.ORCA_TEST_CENTER_030 === '1'
+          ? '0.3.0'
+          : undefined
+    const Center = centerVersion
+      ? ((await import(`../.orca/center-${centerVersion.replaceAll('.', '')}/src/core/controller.ts`))
+          .Controller as typeof Controller)
+      : Controller
+    if (centerVersion) t.diagnostic(`兼容性测试使用 ${centerVersion} 中心控制器`)
     const host = new Center(
       { binary, lab: { env, endpoint } },
       services(async () => null)
@@ -545,7 +552,7 @@ test(
         t.diagnostic(
           '真实 Orca ' +
             orcaVersion +
-            ' 无窗口宿主创建原生 Chat，启动器、随机标记回传、连续两轮与本机撤销均通过'
+            ' 无窗口宿主在未登录的临时配置中查询设备桥模型并创建原生 Chat，随机标记回传、连续两轮与撤销均通过'
         )
       }
       op = 'switch'

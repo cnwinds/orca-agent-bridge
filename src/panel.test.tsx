@@ -221,7 +221,7 @@ const fullStart = { text: '以完全访问新建会话' }
 const surface = { label: '会话窗口' }
 const arm = { text: '授权下一次原生会话' }
 const reviewConsent = { label: '允许此会话使用上方目录' }
-const command = '"C:\\Program Files\\Bridge\\launcher.exe"'
+const command = '"C:\\Program Files\\Bridge\\launcher.exe" --orca-workspace'
 
 function nativeState(status: 'armed' | 'active', fullAccess: boolean) {
   const s = online()
@@ -236,6 +236,15 @@ function nativeState(status: 'armed' | 'active', fullAccess: boolean) {
   if (status === 'active') s.chat = { ...s.chat, path: s.workspace!.path, status: 'ready', fullAccess }
   return s
 }
+
+test('重启后展示带工作区参数的新命令，便于旧版用户重新复制', async () => {
+  const s = online()
+  s.native.command = command
+  const { view } = await render(s)
+  await view.select(surface, 'native')
+  assert.equal(view.valueOf({ label: 'Codex Command' }), command)
+  assert.ok(view.find({ text: /旧版用户.*--orca-workspace/ }))
+})
 
 test('首次使用原生 Chat 可复制完整命令，确认工作机权限后只授权下一次新会话', async () => {
   const s = online()

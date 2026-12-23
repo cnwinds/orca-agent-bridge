@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -39,7 +40,13 @@ func read(path string, target any) error {
 	return nil
 }
 
-func remote(r route) error {
+// 只有 Orca 的短时目录探测使用此参数组合，不能用该连接开始会话。
+func catalogProbe(args []string) bool {
+	tail := []string{"-c", "project_root_markers=[]", "-c", "approval_policy=on-request", "-c", "features.plugins=false", "app-server"}
+	return len(args) >= len(tail) && slices.Equal(args[len(args)-len(tail):], tail)
+}
+
+func remote(r route, catalog bool) error {
 	if r.Port < 1024 || r.Port > 65535 || len(r.Token) != 43 || time.Now().UnixMilli() >= r.Expires {
 		return errors.New("原生会话授权已失效，请在设备桥中重新授权")
 	}
@@ -56,7 +63,11 @@ func remote(r route) error {
 	}
 	defer connection.Close()
 	connection.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err = io.WriteString(connection, r.Token+"\n"); err != nil {
+	header := r.Token
+	if catalog {
+		header = "catalog " + header
+	}
+	if _, err = io.WriteString(connection, header+"\n"); err != nil {
 		return errors.New("工作机认证失败")
 	}
 	var ack [3]byte
@@ -80,6 +91,10 @@ func run() error {
 	}
 	dir := filepath.Dir(exe)
 	args := os.Args[1:]
+	// 此前缀表明命令依赖项目目录。它属于启动器，不能传给本机 Codex。
+	if len(args) > 0 && args[0] == "--orca-workspace" {
+		args = args[1:]
+	}
 	// Orca 的真实调用末尾是 app-server。CLI、版本检查和未授权项目沿用本地执行器。
 	if len(args) > 0 && args[len(args)-1] == "app-server" {
 		var r route
@@ -91,7 +106,7 @@ func run() error {
 				return errors.New("无法核对授权项目，请重新授权")
 			}
 			if os.SameFile(project, cwd) {
-				return remote(r)
+				return remote(r, catalogProbe(args))
 			}
 		} else if !os.IsNotExist(err) {
 			return errors.New("无法读取工作机授权，请重新准备启动器")

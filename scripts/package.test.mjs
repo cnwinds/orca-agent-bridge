@@ -1,4 +1,5 @@
 import { test } from 'node:test'
+import { z } from 'zod'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
@@ -9,6 +10,13 @@ import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 
 // 在不含开发依赖的临时目录模拟两台 Orca。数据保存在内存，不接入真实密钥或订阅。
+const json = z.json()
+function panelData(name, output) {
+  // 与 Orca plugin-panel-bridge 一致，在序列化前检查。JSON.stringify 会吞掉 undefined。
+  const result = json.safeParse(output ?? null)
+  if (!result.success) throw Error(name + ' answered with a non-JSON value')
+  return result.data
+}
 function machine(url, role) {
   const secrets = new Map(),
     store = new Map(),
@@ -37,6 +45,7 @@ function machine(url, role) {
           handle: (key, fn) => handlers.set(key, fn),
           post: (name, data) => {
             assert.equal(name, 'bridge.changed')
+            panelData(name, data)
             assert.ok(!JSON.stringify(data).includes('PRIVATE KEY'))
           }
         }
@@ -53,12 +62,12 @@ function machine(url, role) {
       await worker?.deactivate()
     },
     async act(type, more = {}) {
-      const s = await handlers.get('bridge.act')({ type, ...more })
+      const s = panelData('bridge.act', await handlers.get('bridge.act')({ type, ...more }))
       assert.equal(s.error, '', s.error)
       return s
     },
     async state() {
-      return handlers.get('bridge.state')()
+      return panelData('bridge.state', await handlers.get('bridge.state')())
     },
     async until(status) {
       for (let i = 0; i < 160; i++) {
@@ -91,7 +100,8 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
       process.env.ORCA_USER_DATA_PATH = path
       process.env.LOCALAPPDATA = path
       const installed = await work.act('prepareNative')
-      const target = installed.native.command.slice(1, -1)
+      assert.match(installed.native.command, /^"[^"]+" --orca-workspace$/)
+      const target = installed.native.command.split('"')[1]
       assert.ok(target.startsWith(join(path, 'OrcaDeviceBridge', 'native') + '\\'))
       assert.ok(target.endsWith('orca-bridge.exe'))
       t.diagnostic('确认打包后的 Worker 可在独立目录准备并校验启动器')

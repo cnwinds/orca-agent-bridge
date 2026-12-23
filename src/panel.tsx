@@ -67,7 +67,7 @@ function receive(state: State, force = false) {
   if (state.native.status !== 'idle') {
     set(nativeWindow, true)
     set(showCommand, false)
-  } else if (old && old.native.command !== state.native.command) {
+  } else if (old?.native.command !== state.native.command) {
     set(showCommand, !!state.native.command)
   }
   if (old?.host.running && !state.host.running) set(resumeHost, null)
@@ -402,7 +402,8 @@ function nativeSetup(s: State) {
         </Text>
         <Input label="Codex Command" value={s.native.command} />
         <Text size="xs" muted>
-          此设置影响本机其他 Codex 会话。停用插件前请恢复原值。
+          旧版用户也要重新复制，保留末尾的 --orca-workspace 参数。此设置影响本机其他 Codex
+          会话。停用插件前请恢复原值。
         </Text>
       </Stack>
     </Collapsible>
@@ -770,8 +771,8 @@ function nativeChat(s: State) {
               '。'}
           </Text>
           <Text size="xs">
-            先发送「你好」，确认这里显示「原生 Chat 已接入」再提交任务。授权超时后，此项目会暂停使用本地
-            Codex。
+            不要继续使用旧对话。先发送「你好」，确认这里显示「原生 Chat
+            已接入」再提交任务。授权超时后，此项目会暂停使用本地 Codex。
           </Text>
         </Callout>
       ) : (

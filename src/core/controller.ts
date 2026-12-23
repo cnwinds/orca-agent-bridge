@@ -312,10 +312,18 @@ export class Controller {
     if (!this.conversation || !this.client) throw Error('请先连接中心。')
     return this.conversation
   }
+  private syncNativeProtection(restore = false) {
+    if (!this.installed) throw Error('请先准备原生启动器。')
+    const blocked = protectedWorkspace(this.installed.directory, restore)
+    // Orca 按 JSON 值校验整个面板响应。无保护时须省略字段，不能显式写入 undefined。
+    if (blocked === undefined) delete this.s.native.blocked
+    else this.s.native.blocked = blocked
+  }
+
   private prepareNative() {
     this.installed = installNative(this.cfg.binary, this.svc.nativeInstall)
     this.s.native.command = this.installed.command
-    this.s.native.blocked = protectedWorkspace(this.installed.directory)
+    this.syncNativeProtection()
   }
 
   private async armNative(a: Extract<Action, { type: 'armNative' }>, session: Conversation) {
@@ -370,7 +378,7 @@ export class Controller {
         this.lease = undefined
         this.s.native = { ...initialState().native, command: this.installed?.command || '' }
         try {
-          if (this.installed) this.s.native.blocked = protectedWorkspace(this.installed.directory)
+          this.syncNativeProtection()
         } catch {
           this.s.native.blocked = path
         }
@@ -504,7 +512,7 @@ export class Controller {
         break
       case 'restoreNativeLocal':
         if (this.lease || !this.installed || !this.s.native.blocked) throw Error('请先结束原生会话。')
-        this.s.native.blocked = protectedWorkspace(this.installed.directory, true)
+        this.syncNativeProtection(true)
         break
       case 'prepareNative':
         if (this.lease) throw Error('请先结束原生会话。')

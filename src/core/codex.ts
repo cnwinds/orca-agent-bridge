@@ -197,7 +197,7 @@ export class CodexSession implements AgentSession {
       proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
 
       await this.rpc('initialize', {
-        clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.4.0' },
+        clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: '0.4.1' },
         capabilities: { experimentalApi: true }
       })
       this.write({ method: 'initialized', params: {} })

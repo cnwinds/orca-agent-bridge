@@ -91,5 +91,6 @@ export function installNative(binary: string, config: NativeInstall = distributi
     throw Error('启动器位置存在链接。')
   if (!existing || hash(readFileSync(launch)) !== digest) atomicWrite(launch, data, 0o700)
   atomicWrite(join(directory, 'local.json'), JSON.stringify({ binary }))
-  return { command: '"' + launch + '"', directory }
+  // 配置带前缀参数的命令，Orca 才会在所选工作区中列举模型。
+  return { command: '"' + launch + '" --orca-workspace', directory }
 }

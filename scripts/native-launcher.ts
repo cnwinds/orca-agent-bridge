@@ -5,6 +5,16 @@ import { createInterface } from 'node:readline'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Controller } from '../src/core/controller.ts'
+import { dirname } from 'node:path'
+const catalogArgs = [
+  '-c',
+  'project_root_markers=[]',
+  '-c',
+  'approval_policy=on-request',
+  '-c',
+  'features.plugins=false',
+  'app-server'
+]
 
 type Frame = {
   id?: number
@@ -13,8 +23,13 @@ type Frame = {
   result?: { userAgent?: string; thread?: { id: string }; turn?: { id: string } }
   params?: { turn?: { status: string }; delta?: string }
 }
-export function launcher(exe: string, cwd: string, env: NodeJS.ProcessEnv) {
-  const child = spawn(exe, ['-c', 'features.hooks=false', 'app-server'], {
+export function launcher(
+  exe: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  args = ['-c', 'features.hooks=false', 'app-server']
+) {
+  const child = spawn(exe, ['--orca-workspace', ...args], {
     cwd,
     env,
     stdio: 'pipe',
@@ -72,9 +87,9 @@ export async function checkLauncher(
   env: NodeJS.ProcessEnv,
   work: Controller
 ) {
-  assert.match(command, /^".+"$/)
-  const exe = command.slice(1, -1)
-  const blocked = spawnSync(exe, ['app-server'], {
+  assert.match(command, /^"[^"]+" --orca-workspace$/)
+  const exe = command.split('"')[1]
+  const blocked = spawnSync(exe, ['--orca-workspace', 'app-server'], {
     cwd: wd,
     env,
     input: '',
@@ -84,7 +99,7 @@ export async function checkLauncher(
   })
   assert.equal(blocked.status, 1)
   assert.match(blocked.stderr, /授权已失效/)
-  const version = spawnSync(exe, ['--version'], {
+  const version = spawnSync(exe, ['--orca-workspace', '--version'], {
     cwd: wd,
     env,
     timeout: 5000,
@@ -106,9 +121,32 @@ export async function checkInterruption(
   env: NodeJS.ProcessEnv,
   work: Controller
 ) {
-  const client = launcher(command.slice(1, -1), wd, env)
+  const exe = command.split('"')[1]
+  const client = launcher(exe, wd, env)
   const opts = { cwd: wd, sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' }
   try {
+    // 带前缀参数时，Orca 在所选项目中探测。只读连接不能发消息或认领授权。
+    const catalog = launcher(exe, wd, env, catalogArgs)
+    try {
+      assert.match(await catalog.init(), /orca-device-bridge/)
+      assert.deepEqual((await catalog.rpc('account/read')).result, {
+        account: null,
+        userId: null,
+        requiresOpenaiAuth: false
+      })
+      assert.ok((await catalog.rpc('model/list')).result)
+      assert.ok((await catalog.rpc('thread/start', opts)).error)
+      assert.ok((await catalog.rpc('turn/start', {})).error)
+      assert.equal(work.snapshot().native.status, 'armed')
+    } finally {
+      await catalog.close()
+    }
+    const ordinary = launcher(exe, dirname(wd), env, catalogArgs)
+    try {
+      assert.doesNotMatch(await ordinary.init(), /orca-device-bridge/)
+    } finally {
+      await ordinary.close()
+    }
     assert.match(await client.init(), /orca-device-bridge/)
     assert.ok((await client.rpc('model/list')).result)
     assert.equal(work.snapshot().native.status, 'armed')
@@ -124,7 +162,7 @@ export async function checkInterruption(
     assert.equal(work.snapshot().native.status, 'armed')
     const threadId = (await client.rpc('thread/start', opts)).result?.thread?.id
     assert.ok(threadId)
-    const duplicate = launcher(command.slice(1, -1), wd, env)
+    const duplicate = launcher(exe, wd, env)
     try {
       await duplicate.init()
       assert.ok((await duplicate.rpc('thread/start', opts)).error)
