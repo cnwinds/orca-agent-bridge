@@ -11,6 +11,7 @@ import {
   type ModelCatalog
 } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
+import { textUsage } from '../core/meter.ts'
 import type { TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
@@ -191,6 +192,7 @@ async function invoke(
     let result: ModelCatalog | string | undefined
     let error = ''
     let requested = false
+    let counted = false
     let accepted = false
     let text = ''
     let partial = ''
@@ -272,6 +274,14 @@ async function invoke(
           (input.effort && answer.thinkingLevel !== input.effort)
         )
           return stop(mismatch)
+        // 本次 run 只允许单条助手回复，不能再把更新帧或结算帧重复计入。
+        if (requested && !counted && input.usage) {
+          const usage = textUsage(answer.usage, 'pi')
+          if (usage) {
+            counted = true
+            input.usage(usage)
+          }
+        }
         if (text || answer.stopReason !== 'stop' || !Array.isArray(answer.content)) return stop(failed)
         for (const block of answer.content) {
           if (!record(block)) return stop(failed)

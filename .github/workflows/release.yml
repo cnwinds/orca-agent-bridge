@@ -38,7 +38,7 @@ jobs:
       - name: 安装锁定依赖并运行不需要桌面宿主的回归测试
         run: |
           npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
-          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{release,update-channel,installer,device-update,access,combined,transport,orca-accounts,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
+          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{release,update-channel,installer,device-update,access,combined,transport,orca-accounts,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
       - name: 构建桌面插件、六个平台的启动器和无界面中心
         env:
           ORCA_RELEASE_VERSION: ${{ steps.plan.outputs.version }}

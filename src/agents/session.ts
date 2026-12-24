@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isWorkTool } from '../antigravity/mcp.ts'
 import type { AgentSession, CodexEvent } from '../core/api.ts'
+import type { Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import type { TextAgent } from './types.ts'
@@ -13,6 +14,7 @@ type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
 type Reply = { output: string; error: boolean }
 type Options = {
+  meter?: Meter
   adapter: TextAgent
   catalog: ModelCatalog
   fullAccess: boolean
@@ -28,6 +30,7 @@ const timeout = Symbol('timeout')
 const invalid = Symbol('invalid')
 const tooLarge = Symbol('tooLarge')
 const exhausted = Symbol('exhausted')
+const limited = Symbol('limited')
 
 function record(v: unknown): v is Obj {
   return !!v && typeof v === 'object' && !Array.isArray(v)
@@ -167,6 +170,12 @@ export class TextSession implements AgentSession {
   private async run(input: Omit<Parameters<TextAgent['run']>[0], 'cwd'>) {
     const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), 'device-text-'))
     try {
+      input.signal.throwIfAborted()
+      try {
+        this.opts.meter?.beforeStep()
+      } catch {
+        throw limited
+      }
       const text = await waitFor(this.opts.adapter.run({ ...input, cwd }), input.signal)
       if (typeof text !== 'string' || !text.trim()) throw invalid
       if (Buffer.byteLength(text) > 256 * 1024) throw tooLarge
@@ -217,12 +226,22 @@ export class TextSession implements AgentSession {
     const timer = setTimeout(() => controller.abort(timeout), 10 * 60 * 1000)
     const steps: string[] = []
     try {
+      // 迟到的回报只能交给发出时绑定的轮次。没有绑定能力的旧计量器忽略过期回包。
+      const meter = this.opts.meter
+      const usage =
+        meter?.bindUsage?.() ??
+        (meter
+          ? (counts: Parameters<Meter['usage']>[0]) => {
+              if (this.current === controller && !signal.aborted) meter.usage(counts)
+            }
+          : undefined)
       for (let count = 0; ; count++) {
         const nonce = randomBytes(16).toString('hex')
         const reply = await this.run({
           ...selection,
           prompt: prompt(nonce, this.opts.windows, this.history, text, steps, count),
-          signal
+          signal,
+          usage
         })
         signal.throwIfAborted()
         const call = request(reply, nonce)
@@ -261,13 +280,15 @@ export class TextSession implements AgentSession {
         this.opts.emit({
           type: 'failure',
           text:
-            reason === invalid
-              ? '模型返回了无效的工具请求或空回复，请重试。'
-              : reason === exhausted
-                ? `本轮已达到 ${toolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`
-                : reason === tooLarge
-                  ? '消息或响应过长，请缩小范围。'
-                  : '中心模型请求失败，请检查登录、可用模型和网络。'
+            reason === limited
+              ? '已达到中心用量限制，已停止本轮。'
+              : reason === invalid
+                ? '模型返回了无效的工具请求或空回复，请重试。'
+                : reason === exhausted
+                  ? `本轮已达到 ${toolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`
+                  : reason === tooLarge
+                    ? '消息或响应过长，请缩小范围。'
+                    : '中心模型请求失败，请检查登录、可用模型和网络。'
         })
       }
     } finally {

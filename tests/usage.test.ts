@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { defaultLimit, defaultUsage, type Device, type UsageSettings } from '../src/protocol.ts'
+import { Usage, refill, type Admission } from '../src/core/usage.ts'
+import { hour, midnight, Ledger } from '../src/core/usage-store.ts'
+import { codexEmailOwner, type QuotaSnapshot } from '../src/core/meter.ts'
+
+const friday = new Date(2026, 11, 25).getTime()
+function fixture(t: TestContext, mode: UsageSettings['mode'] = 'fixed', disk = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'bridge-usage-'))
+  const path = disk ? join(dir, 'data', 'usage.sqlite') : ':memory:'
+  let now = friday
+  const create = () =>
+    new Usage(
+      path,
+      () => {},
+      () => now,
+      async (ms, signal) => {
+        signal.throwIfAborted()
+        now += ms
+      }
+    )
+  let gate = create()
+  const settings = { ...defaultUsage(), mode }
+  if (mode !== 'off') gate.configure(settings)
+  t.after(() => {
+    gate.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const request = (device = 'a', options: Partial<Admission> = {}): Admission => ({
+    device,
+    agent: 'pi',
+    model: 'test-a',
+    effort: 'high',
+    allowed: () => true,
+    signal: new AbortController().signal,
+    ...options
+  })
+  const send = async (device = 'a', options: Partial<Admission> = {}) => {
+    const result = await gate.admit(request(device, options))
+    if (result.id) gate.finish(result.id, device, 'complete')
+    return result
+  }
+  const view = (id = 'a') => {
+    const device: Device = { id, name: '工作机', online: true, access: {} }
+    const data = gate.view([device])
+    assert.equal(data.error, undefined)
+    return device.usage!
+  }
+  const snapshot = (remaining = 38, short = 85, owner = 'account-A'): QuotaSnapshot => ({
+    owner,
+    at: now,
+    short: { remaining: short, reset: now + 5 * hour },
+    week: { remaining, reset: midnight(friday, 3) }
+  })
+  return {
+    path,
+    request,
+    send,
+    view,
+    settings,
+    snapshot,
+    get gate() {
+      return gate
+    },
+    get now() {
+      return now
+    },
+    advance(ms: number) {
+      now += ms
+    },
+    restart() {
+      gate.close()
+      gate = create()
+    }
+  }
+}
+
+test('未启用不建库，开启后不落聊天文本、设备名和额外字段，读写错误不静默取消限制', async (t) => {
+  const f = fixture(t, 'off', true)
+  assert.equal((await f.send()).id, undefined)
+  assert.ok(!existsSync(f.path))
+  assert.throws(() => f.gate.configure({ ...f.settings, mode: 'fixed', hourly: 0 }))
+  f.gate.configure({ ...f.settings, mode: 'observe' })
+  await f.gate.admit({ ...f.request(), ...{ prompt: 'dont-write-this-text' } })
+  f.gate.close()
+  assert.equal(readFileSync(f.path).includes('dont-write-this-text'), false)
+  assert.equal(readFileSync(f.path).includes('工作机'), false)
+  writeFileSync(f.path, 'invalid')
+  const broken = new Usage(f.path)
+  assert.match((await broken.admit(f.request())).error!, /记录读写失败/)
+  assert.ok(broken.view([]).error)
+  broken.close()
+})
+
+test('不同服务和登录共用设备日限，Token 迟到仍归原轮，重载不重置', async (t) => {
+  const f = fixture(t, 'smart', true)
+  f.gate.setLimit('a', { daily: 2, weight: 2, paused: false })
+  const first = await f.send('a', { agent: 'codex', quota: async () => f.snapshot() })
+  assert.ok(first.id)
+  f.gate.note(first.id, 'a', { total: 123, cached: 11 })
+  f.gate.note(first.id, 'a', { total: 4, output: 4 })
+  assert.ok((await f.send('a', { agent: 'cursor', model: 'b' })).id)
+  assert.match(
+    (await f.send('a', { agent: 'codex', quota: async () => f.snapshot(70, 90, 'account-B') })).error!,
+    /今天/
+  )
+  f.restart()
+  assert.ok(f.gate.enabled)
+  assert.match((await f.send('a', { agent: 'antigravity' })).error!, /今天/)
+  assert.ok((await f.send('b')).id)
+  const { today, month, seven } = f.view()
+  assert.equal(today.tokens, 127)
+  assert.equal(today.turns, 2)
+  assert.equal(today.reported, 1)
+  assert.equal(today.blocked, 2)
+  assert.equal(today.models.length, 2)
+  assert.deepEqual(today, month)
+  assert.deepEqual(today, seven)
+  f.advance(24 * hour)
+  assert.deepEqual([f.view().today.turns, f.view().seven.turns], [0, 2])
+  assert.ok((await f.send()).id)
+})
+
+test('同时请求最后一轮只占一次，崩溃恢复后保持已发，滚动窗口独立于日限', async (t) => {
+  const f = fixture(t, 'fixed', true)
+  f.gate.configure({ ...f.settings, hourly: 1 })
+  const results = await Promise.all(['a', 'b'].map((id) => f.gate.admit(f.request(id))))
+  assert.equal(results.filter((r) => r.id).length, 1)
+  assert.equal(results.filter((r) => r.error?.includes('限速')).length, 1)
+  f.restart()
+  assert.match((await f.send('b')).error!, /60 分钟/)
+  f.advance(hour)
+  assert.ok((await f.send('a')).id)
+  assert.equal(f.view().today.turns, 2)
+})
+
+test('令牌桶最多突发2轮，空桶等待，变速不提前充满，重启保留余额', async (t) => {
+  const f = fixture(t, 'fixed', true)
+  assert.ok((await f.send()).id)
+  assert.ok((await f.send()).id)
+  f.restart()
+  assert.match((await f.send()).error!, /1 分钟/)
+  f.advance(55_000)
+  const times: number[] = []
+  assert.ok((await f.send('a', { waiting: (n) => times.push(n) })).id)
+  assert.deepEqual(times, [5, 4, 3, 2, 1, 0])
+  assert.equal(f.view().today.turns, 3)
+  assert.equal(refill({ at: 0, balance: 0, rate: 30 }, 60, 60000).balance, 0.5)
+  assert.equal(refill({ at: 0, balance: 2, rate: 60 }, 0, 1).balance, 0)
+  assert.equal(refill({ at: 0, balance: 0, rate: 0 }, 60, 1).balance, 1)
+})
+
+test('短等待中取消不扣费，等待中暂停或撤权时不发送', async (t) => {
+  const f = fixture(t)
+  await f.send()
+  await f.send()
+  f.advance(51000)
+  const cancel = new AbortController()
+  await assert.rejects(f.send('a', { signal: cancel.signal, waiting: () => cancel.abort() }))
+  assert.equal(f.view().today.turns, 2)
+  let allowed = true
+  assert.match(
+    (
+      await f.send('a', {
+        waiting: () => {
+          allowed = false
+        },
+        allowed: () => allowed
+      })
+    ).error!,
+    /授权/
+  )
+  assert.equal(f.view().today.turns, 2)
+  f.gate.setLimit('a', { ...defaultLimit(), paused: true })
+  assert.match((await f.send()).error!, /暂停/)
+  assert.equal(f.view().today.turns, 2)
+})
+
+test('观察模式缺失额度不阻断，智能模式缺失或过期会拦截，固定模式不请求余额', async (t) => {
+  const f = fixture(t, 'observe')
+  const r: Partial<Admission> = { agent: 'codex', quota: async () => undefined }
+  assert.ok((await f.send('a', r)).id)
+  f.gate.configure({ ...f.settings, mode: 'smart' })
+  assert.match((await f.send('a', r)).error!, /无法确认/)
+  const old = f.snapshot()
+  f.advance(301000)
+  assert.match((await f.send('b', { ...r, quota: async () => old })).error!, /无法确认/)
+  f.gate.configure({ ...f.settings, mode: 'fixed' })
+  let read = false
+  assert.ok(
+    (
+      await f.send('a', {
+        ...r,
+        quota: async () => {
+          read = true
+          return f.snapshot()
+        }
+      })
+    ).id
+  )
+  assert.equal(read, false)
+})
+test('周五目标12，中午只余3，短窗同时50%不重复减速，共享账号一并保护', async (t) => {
+  const f = fixture(t, 'smart')
+  const alias = codexEmailOwner('A@example.invalid')
+  f.gate.quota(f.snapshot(), alias)
+  assert.equal(f.gate.view([]).groups[0].target, 12)
+  f.advance(12 * hour)
+  const q = f.snapshot(29, 35)
+  f.gate.quota(q, alias)
+  const summary = f.gate.view([]).groups[0]
+  assert.deepEqual([summary.left, summary.rate], [3, 30])
+  f.advance(1000)
+  f.gate.quota(f.snapshot(19), alias)
+  assert.equal(f.gate.eligible('A@example.invalid'), false)
+  assert.equal(f.gate.eligible('other@example.invalid'), true)
+  assert.match(
+    (await f.send('b', { agent: 'codex', model: 'different', quota: async () => q })).error!,
+    /保留线/
+  )
+})
+test('同设备活动轮与可控模型步骤同时受限，未知用量不冒充回报', async (t) => {
+  const f = fixture(t)
+  f.gate.configure({ ...f.settings, steps: 2 })
+  const x = await f.gate.admit(f.request())
+  assert.ok(x.id)
+  assert.match((await f.send()).error!, /已有/)
+  f.gate.beforeStep(x.id, 'a', 1)
+  f.gate.beforeStep(x.id, 'a', 2)
+  assert.throws(() => f.gate.beforeStep(x.id, 'a', 3))
+  f.gate.finish(x.id, 'a', 'interrupted')
+  assert.equal(f.view().today.reported, 0)
+})
+test('跨月与跨周只累计对应时间范围，保留九十个自然日', async (t) => {
+  const f = fixture(t, 'observe', true)
+  await f.send()
+  f.advance(7 * 24 * hour)
+  await f.send()
+  assert.equal(f.view().month.turns, 1)
+  assert.equal(f.view().seven.turns, 1)
+  f.advance(90 * 24 * hour)
+  await f.send()
+  f.gate.close()
+  const ledger = new Ledger(f.path)
+  assert.equal(ledger.summary('a', friday, defaultLimit(), '').today.turns, 1)
+  ledger.close()
+})
+
+test('竞争期间按权重留份额，其他设备空闲后可借用', async (t) => {
+  const f = fixture(t)
+  f.gate.configure({ ...f.settings, hourly: 4 })
+  f.gate.setLimit('a', { ...defaultLimit(), weight: 1 })
+  f.gate.setLimit('b', { ...defaultLimit(), weight: 3 })
+  assert.ok((await f.send('a')).id)
+  f.advance(15 * 60000)
+  assert.ok((await f.send('b')).id)
+  assert.match((await f.send('a')).error!, /限速/)
+  assert.ok((await f.send('b')).id)
+  f.advance(15 * 60000)
+  assert.ok((await f.send('a')).id)
+})
+test('仅统计保留暂停配置但不阻断，重新启用限制立即生效', async (t) => {
+  const f = fixture(t, 'observe')
+  f.gate.setLimit('a', { daily: 1, weight: 2, paused: true })
+  for (let i = 0; i < 3; i++) assert.ok((await f.send('a')).id)
+  f.gate.configure({ ...f.settings, mode: 'smart' })
+  assert.match((await f.send()).error!, /暂停/)
+  assert.deepEqual([f.view().today.turns, f.view().today.blocked], [3, 1])
+})
+test('配置变化重算限速，新快照覆盖缓存，不对旧余额重复扣在途轮次', async (t) => {
+  const f = fixture(t, 'smart')
+  const cached = f.snapshot(38, 35)
+  f.gate.quota(cached)
+  f.gate.configure({ ...f.settings, hourly: 50 })
+  assert.equal(f.gate.view([]).groups[0].rate, 25)
+  f.gate.quota({ ...cached, denied: true })
+  assert.match((await f.send('a', { agent: 'codex', quota: async () => cached })).error!, /限制/)
+})

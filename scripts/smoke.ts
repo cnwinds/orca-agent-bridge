@@ -371,6 +371,10 @@ test(
     }
     try {
       await Promise.all([host.init(version), work.init(version)])
+      if (!centerVersion) {
+        const settings = host.snapshot().host.usage.settings
+        await action(host, { type: 'setUsage', settings: { ...settings, mode: 'observe' } })
+      }
       await action(host, {
         type: 'startHost',
         address: '127.0.0.1',
@@ -504,6 +508,14 @@ test(
         assert.ok(approvals > 0)
         await ask.finish()
         assert.ok(markerSeen)
+        if (!centerVersion) {
+          const row = host.snapshot().host.devices[0].usage!
+          assert.equal(row.today.turns, 2)
+          assert.equal(row.today.blocked, 0)
+          assert.equal(row.today.models[0].agent, 'codex')
+          assert.ok(!JSON.stringify(row).includes(marker))
+          t.diagnostic('仅统计时两条消息各计一轮，拒绝和批准命令不重复计量，不记录工作机标记。')
+        }
         t.diagnostic('随机标记已从工作机回传，命令审批次数 ' + approvals)
         for (op of ['reject', 'accept', 'switch']) {
           nextTool = true

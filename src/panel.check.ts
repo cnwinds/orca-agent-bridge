@@ -159,7 +159,66 @@ const connected: State = {
     ]
   }
 }
+const usageDay = {
+  turns: 53,
+  reported: 53,
+  tokens: 360000,
+  blocked: 2,
+  models: [
+    {
+      agent: 'codex' as const,
+      model: '模型 A',
+      effort: 'high',
+      turns: 37,
+      tokens: 240000,
+      reported: 37
+    },
+    { agent: 'cursor' as const, model: '模型 B', effort: '', turns: 9, tokens: 72000, reported: 9 },
+    { agent: 'pi' as const, model: '模型 C', effort: '', turns: 7, tokens: 48000, reported: 7 }
+  ]
+}
+const smartUsage: State = {
+  ...connected,
+  host: {
+    ...connected.host,
+    usage: {
+      settings: { ...fresh.host.usage.settings, mode: 'smart' },
+      groups: [
+        {
+          label: 'Codex 账号 A',
+          week: 29,
+          short: 35,
+          target: 12,
+          left: 3,
+          weekend: 25,
+          at: Date.now(),
+          rate: 30,
+          reason: '今天的额度消耗较快'
+        }
+      ]
+    },
+    devices: [
+      {
+        ...connected.host.devices[0],
+        usage: {
+          limit: { daily: 80, paused: false, weight: 2 },
+          today: usageDay,
+          seven: usageDay,
+          month: usageDay,
+          status: ''
+        }
+      }
+    ]
+  }
+}
 export default defineCheck({
+  smartUsage: {
+    requests: {
+      'bridge.state': smartUsage,
+      'bridge.discoverPools': smartUsage,
+      'bridge.act': smartUsage
+    }
+  },
   nativeBlocked: { requests: { 'bridge.state': blocked } },
   nativeArmed: { requests: { 'bridge.state': armed } },
   automatic: {

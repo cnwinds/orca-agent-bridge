@@ -106,6 +106,9 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await once(probe, 'listening')
     const port = probe.address().port
     await new Promise((r) => probe.close(r))
+    process.env.ORCA_USER_DATA_PATH = path
+    if (process.platform === 'win32') process.env.LOCALAPPDATA = path
+    else process.env.HOME = path
     await Promise.all([center.start(), work.start()])
     assert.equal((await center.state()).host.running, false)
     if (process.platform === 'win32') {
@@ -161,6 +164,13 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     }
     assert.deepEqual((await center.state()).host.devices[0].access, {})
     await center.act('setAccess', { id: pending.id, agent: 'pi', models: '*' })
+    const original = (await center.state()).host.usage
+    assert.equal(original.settings.mode, 'off')
+    const report = await center.act('setUsage', { settings: { ...original.settings, mode: 'observe' } })
+    assert.equal(report.host.usage.settings.mode, 'observe')
+    assert.equal(report.host.devices[0].usage.today.turns, 0)
+    assert.equal((await work.state()).host.usage.settings.mode, 'off')
+    t.diagnostic('仅统计保存在模拟中心，工作机保留独立设置。')
     await work.stop()
     await center.stop()
     await work.start()
@@ -168,6 +178,9 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await center.start()
     const saved = (await center.state()).host
     assert.equal(saved.autoUpdate, !signed)
+    assert.equal(saved.usage.settings.mode, 'observe')
+    assert.equal(saved.usage.error, undefined)
+    assert.equal(saved.devices[0].usage.today.reported, 0)
     assert.equal(saved.port, port)
     assert.equal(saved.running, true)
     assert.equal(saved.devices.length, 1)

@@ -1,0 +1,238 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { createHash } from 'node:crypto'
+import { basename, dirname, join, relative, isAbsolute } from 'node:path'
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import { runtimeDirectory } from './runtime.ts'
+import type { DeviceUsage, DeviceLimit, ModelSummary, Provider, UsageSummary } from '../protocol.ts'
+import type { Counts } from './meter.ts'
+
+export const hour = 3_600_000
+export const storageError = '用量记录读写失败，请检查本机存储并重载插件。'
+
+export function usageFile(pluginDir: string) {
+  // Orca 的安装目录末级是每版内容哈希，父级插件键随更新保持稳定。
+  const profile = process.env.ORCA_USER_DATA_PATH || 'default'
+  const source = /^[0-9a-f]{64}$/.test(basename(pluginDir)) ? dirname(pluginDir) : pluginDir
+  const key = createHash('sha256')
+    .update(profile + '\0' + source)
+    .digest('hex')
+    .slice(0, 24)
+  return join(dirname(runtimeDirectory()), 'usage', key, 'usage.sqlite')
+}
+export type RequestInfo = {
+  device: string
+  agent: Provider
+  model: string
+  effort: string
+}
+export function midnight(now: number, offset = 0) {
+  const d = new Date(now)
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() + offset)
+  return d.getTime()
+}
+
+function folder(file: string) {
+  const parent = dirname(file)
+  if (!isAbsolute(file) || /^[\\/]{2}/.test(file) || parent === dirname(parent))
+    throw Error(storageError)
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const dir = lstatSync(parent)
+  if (
+    !dir.isDirectory() ||
+    relative(realpathSync.native(parent), parent) !== '' ||
+    (process.platform !== 'win32' && (dir.uid !== process.getuid?.() || (dir.mode & 0o077) !== 0))
+  )
+    throw Error(storageError)
+  for (const suffix of ['', '-journal', '-wal', '-shm']) {
+    const entry = lstatSync(file + suffix, { throwIfNoEntry: false })
+    if (entry && (!entry.isFile() || entry.nlink !== 1)) throw Error(storageError)
+  }
+}
+
+function summary(): UsageSummary {
+  return { turns: 0, tokens: 0, reported: 0, blocked: 0, models: [] }
+}
+
+// 只有开启用量记录后才创建数据库。每条记录只包含计量字段，禁止传入整条消息。
+export class Ledger {
+  private db: DatabaseSync
+  private cleaned = 0
+  static exists(path: string) {
+    return path !== ':memory:' && !!lstatSync(path, { throwIfNoEntry: false })
+  }
+  constructor(path: string) {
+    if (path !== ':memory:') folder(path)
+    const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
+    if (!sqlite) throw Error('当前 Orca 不支持本地用量数据库。')
+    const db = (this.db = new sqlite.DatabaseSync(path, { allowExtension: false }))
+    try {
+      db.exec(`
+        PRAGMA busy_timeout = 500;
+        PRAGMA trusted_schema = OFF;
+        PRAGMA locking_mode = EXCLUSIVE;
+        PRAGMA synchronous = FULL;
+        CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS turns(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, device TEXT NOT NULL,
+          agent TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
+          status TEXT NOT NULL, steps INTEGER NOT NULL DEFAULT 0,
+          total INTEGER, input INTEGER, output INTEGER, cached INTEGER, reasoning INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS usage_ts ON turns(ts);
+        CREATE INDEX IF NOT EXISTS usage_device ON turns(device,ts);
+        CREATE INDEX IF NOT EXISTS usage_owner ON turns(owner,ts);
+        CREATE INDEX IF NOT EXISTS usage_status ON turns(status);
+        UPDATE turns SET status='interrupted' WHERE status='running';
+      `)
+    } catch (e) {
+      db.close()
+      throw e
+    }
+  }
+  close() {
+    this.db.close()
+  }
+  atomic<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = fn()
+      this.db.exec('COMMIT')
+      return value
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+  }
+  read<T>(key: string): T | undefined {
+    const row = this.db.prepare('SELECT value FROM config WHERE key=?').get(key)
+    return row ? JSON.parse(String(row.value)) : undefined
+  }
+  entries(prefix: string) {
+    return this.db
+      .prepare('SELECT key,value FROM config WHERE key GLOB ? ORDER BY rowid')
+      .all(prefix + '*')
+      .map((r) => [String(r.key).slice(prefix.length), JSON.parse(String(r.value))] as const)
+  }
+  put(key: string, value: unknown) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)')
+      .run(key, JSON.stringify(value))
+  }
+  cleanup(now: number) {
+    if (this.cleaned === midnight(now)) return
+    this.db.prepare('DELETE FROM turns WHERE ts<?').run(midnight(now, -89))
+    this.cleaned = midnight(now)
+  }
+  start(r: RequestInfo, owner: string, now: number, blocked = false) {
+    this.cleanup(now)
+    return Number(
+      this.db
+        .prepare('INSERT INTO turns (ts,device,agent,owner,model,effort,status) VALUES(?,?,?,?,?,?,?)')
+        .run(now, r.device, r.agent, owner, r.model, r.effort, blocked ? 'blocked' : 'running')
+        .lastInsertRowid
+    )
+  }
+  removeUnsent(id: number, device: string) {
+    return (
+      this.db
+        .prepare(
+          "DELETE FROM turns WHERE id=? AND device=? AND status='running' AND total IS NULL AND steps=0"
+        )
+        .run(id, device).changes === 1
+    )
+  }
+  note(id: number, c: Counts) {
+    const valid = (n?: number) => (n != null && Number.isSafeInteger(n) && n >= 0 ? n : null)
+    if (valid(c.total) === null) return
+    this.db
+      .prepare(
+        `UPDATE turns SET total=coalesce(total,0)+?,
+     input=coalesce(input,0)+coalesce(?,0),output=coalesce(output,0)+coalesce(?,0),
+     cached=coalesce(cached,0)+coalesce(?,0),reasoning=coalesce(reasoning,0)+coalesce(?,0)
+     WHERE id=? AND status!='blocked'`
+      )
+      .run(c.total, valid(c.input), valid(c.output), valid(c.cached), valid(c.reasoning), id)
+  }
+  step(id: number) {
+    this.db.prepare('UPDATE turns SET steps=steps+1 WHERE id=?').run(id)
+  }
+  finish(id: number, status: 'complete' | 'failure' | 'interrupted') {
+    this.db.prepare("UPDATE turns SET status=? WHERE id=? AND status='running'").run(status, id)
+  }
+  device(id: string, now: number) {
+    const row = this.db
+      .prepare("SELECT count(*) AS n FROM turns WHERE device=? AND ts>=? AND status!='blocked'")
+      .get(id, midnight(now))!
+    const running = !!this.db
+      .prepare("SELECT 1 FROM turns WHERE status='running' AND device=? LIMIT 1")
+      .get(id)
+    return { count: Number(row.n), running }
+  }
+  recent(owner: string, agent: Provider, now: number) {
+    // 固定限额与智能控制互切时，之前没有确定归属的轮次仍受每小时上限约束。
+    return this.db
+      .prepare(
+        `SELECT device,ts FROM turns WHERE ts>? AND agent=? AND
+      (owner=? OR owner=? OR ?=?) AND status!='blocked' ORDER BY ts`
+      )
+      .all(now - hour, agent, owner, agent, agent, owner) as { device: string; ts: number }[]
+  }
+  pending(owner: string, at: number) {
+    return this.db
+      .prepare(
+        `SELECT model,effort FROM turns WHERE owner=? AND
+       (status='running' OR ts>=?) AND status!='blocked'`
+      )
+      .all(owner, at) as { model: string; effort: string }[]
+  }
+  // 单次、同窗口的余额变化仅用于在途额度预留的保守估计，不分摊到工作机用量。
+  sample(owner: string, from: number, to: number) {
+    const rows = this.db
+      .prepare(
+        `SELECT model,effort,status FROM turns WHERE owner=? AND
+      ts>=? AND ts<? AND status!='blocked' LIMIT 2`
+      )
+      .all(owner, from, to)
+    return rows.length === 1 && rows[0].status === 'complete' ? rows[0] : undefined
+  }
+  summary(device: string, now: number, limit: DeviceLimit, status: string): DeviceUsage {
+    const today = midnight(now),
+      seven = midnight(now, -6),
+      month = midnight(now, 1 - new Date(now).getDate())
+    const result = { limit, today: summary(), seven: summary(), month: summary(), status }
+    const data = this.db
+      .prepare(
+        `SELECT agent,model,effort,ts>=? AS today,ts>=? AS seven,ts>=? AS month,
+      sum(status!='blocked') AS turns,sum(status='blocked') AS blocked,
+      coalesce(sum(total),0) AS tokens,count(total) AS reported
+      FROM turns WHERE device=? AND ts>=? GROUP BY agent,model,effort,today,seven,month ORDER BY turns DESC`
+      )
+      .all(today, seven, month, device, Math.min(month, seven))
+    for (const span of ['today', 'seven', 'month'] as const) {
+      const dest = result[span]
+      const models = new Map<string, ModelSummary>()
+      for (const row of data) {
+        if (!row[span]) continue
+        dest.blocked += Number(row.blocked)
+        if (!row.turns) continue
+        const key = JSON.stringify([row.agent, row.model, row.effort])
+        const target = models.get(key) ?? {
+          agent: row.agent as Provider,
+          model: String(row.model),
+          effort: String(row.effort),
+          turns: 0,
+          tokens: 0,
+          reported: 0
+        }
+        for (const idx of ['turns', 'tokens', 'reported'] as const) {
+          dest[idx] += Number(row[idx])
+          target[idx] += Number(row[idx])
+        }
+        models.set(key, target)
+      }
+      dest.models = [...models.values()].sort((a, b) => b.turns - a.turns).slice(0, 30)
+    }
+    return result
+  }
+}

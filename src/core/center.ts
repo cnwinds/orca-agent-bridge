@@ -4,6 +4,8 @@ import { rm } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
 import { join, win32, posix } from 'node:path'
 import { tmpdir } from 'node:os'
+import { fresh, type Usage } from './usage.ts'
+import { codexEmailOwner, type QuotaSnapshot, type Meter } from './meter.ts'
 import type { Link } from './transport.ts'
 import { AntigravitySession } from '../antigravity/session.ts'
 import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
@@ -18,6 +20,7 @@ import type { AccountLease, CodexPool } from './codex-pool.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 
 export type Runtime = {
+  usage?: Usage
   codexPool?: CodexPool
   profilePools?: Partial<Record<ExtraAgent, ProfilePool>>
   adapters?: Partial<Record<ExtraAgent, TextAgent>>
@@ -271,6 +274,102 @@ class Central {
   private account?: AccountLease | ProfileLease
   private abort = new AbortController()
   private state: 'starting' | 'ready' | 'busy' = 'starting'
+  private usage?: Usage
+  private checking?: AbortController
+  private quotaSnapshot?: QuotaSnapshot
+  private ticket?: number
+  private steps = 0
+  private defaultEffort = ''
+  private meter(): Meter {
+    return {
+      beforeStep: () => this.usage?.beforeStep(this.ticket, this.link.id, ++this.steps),
+      usage: (counts) => this.usage?.note(this.ticket, this.link.id, counts),
+      bindUsage: () => {
+        const id = this.ticket
+        return (counts) => this.usage?.note(id, this.link.id, counts)
+      },
+      invalidateQuota: () => {
+        this.quotaSnapshot = undefined
+      },
+      quota: (snapshot) => this.gotQuota(snapshot)
+    }
+  }
+  private gotQuota(snapshot: QuotaSnapshot) {
+    if (this.ended || !this.usage?.needsQuota) return
+    this.quotaSnapshot = snapshot
+    const email = this.account && 'email' in this.account ? this.account.email : ''
+    this.usage.quota(snapshot, codexEmailOwner(email))
+  }
+  private async quota() {
+    if (!(this.agent instanceof CodexSession)) return
+    const data = this.quotaSnapshot
+    if (data && !data.denied && fresh(data, Date.now(), 60000)) return data
+    const latest = await this.agent.readQuota()
+    if (latest) this.gotQuota(latest)
+    return latest
+  }
+  private settle(outcome: 'complete' | 'failure' | 'interrupted') {
+    if (!this.ticket) return
+    this.usage?.finish(this.ticket, this.link.id, outcome)
+    this.ticket = undefined
+  }
+  private async dispatch(
+    agent: AgentSession,
+    text: string,
+    effort: string | undefined,
+    model: string | undefined,
+    turn?: string
+  ) {
+    const checking = (this.checking = new AbortController())
+    const usage = this.usage
+    const current = this.selected
+    const allowed = () => !this.ended && allows(this.link.access?.[this.provider], current)
+    try {
+      this.steps = 0
+      if (usage?.enabled) {
+        const result = await usage.admit({
+          device: this.link.id,
+          agent: this.provider,
+          model: current,
+          effort: effort || this.defaultEffort,
+          signal: checking.signal,
+          allowed,
+          quota: async () => {
+            if (!usage.observing) return this.quota()
+            // 仅统计时读额度与发消息并行。余额接口超时也不推迟本轮。
+            void this.quota().catch(() => {})
+            return this.quotaSnapshot
+          },
+          waiting: (seconds) => {
+            if (!checking.signal.aborted)
+              this.link.send({
+                kind: 'event',
+                sid: this.sid,
+                event: { type: 'usageWait', seconds, text: '' }
+              })
+          }
+        })
+        if (checking.signal.aborted || this.ended || !allowed()) {
+          result.releaseUnsent?.()
+          if (!checking.signal.aborted && !this.ended) this.fail(denied)
+          return
+        }
+        if (result.error) return this.emit({ type: 'failure', text: result.error })
+        this.ticket = result.id
+      }
+      if (!allowed()) return this.fail(denied)
+      this.checking = undefined
+      if (this.work) await this.work.send(text, effort, model, turn)
+      else await agent.send(text, effort, model)
+    } catch {
+      if (!checking.signal.aborted && !this.ended)
+        this.fail(
+          this.work ? '智能体会话或模型不可用，请检查中心配置。' : '对话启动失败，请检查中心环境。'
+        )
+    } finally {
+      if (this.checking === checking) this.checking = undefined
+    }
+  }
   private approval = ''
   private timer?: NodeJS.Timeout
   constructor(link: Link, sid: string, provider: Provider, discard: () => void) {
@@ -288,7 +387,9 @@ class Central {
       )
         return this.fail(denied)
       this.selected = event.model
+      this.defaultEffort = event.effort ?? ''
     }
+    if (event.type === 'complete' || event.type === 'failure') this.settle(event.type)
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure') {
       clearTimeout(this.timer)
       this.state = 'ready'
@@ -313,6 +414,7 @@ class Central {
     nativeControls: boolean,
     catalog?: ModelCatalog
   ) {
+    this.usage = config.usage
     this.selected = model
     const id = this.provider
     if (id !== 'codex') {
@@ -345,7 +447,12 @@ class Central {
       this.agent = this.work =
         id === 'antigravity'
           ? new AntigravitySession(options)
-          : new TextSession({ ...options, catalog, adapter: selected ?? adapter(config, id) })
+          : new TextSession({
+              ...options,
+              meter: this.meter(),
+              catalog,
+              adapter: selected ?? adapter(config, id)
+            })
       await this.agent.start()
       return
     }
@@ -353,7 +460,11 @@ class Central {
     const pool = config.codexPool
     const revision = pool?.revision
     if (pool?.enabled) {
-      const account = await pool.acquire(model, this.abort.signal)
+      const account = await pool.acquire(
+        model,
+        this.abort.signal,
+        (row) => this.usage?.eligible(row.email) ?? true
+      )
       if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model)) {
         account.release()
         throw Error(denied)
@@ -413,7 +524,12 @@ class Central {
       fullAccess,
       model,
       ...login(config, this.account && 'email' in this.account ? this.account : undefined),
-      onLimited: this.account?.limited,
+      meter: this.meter(),
+      onLimited: () => {
+        this.account?.limited()
+        if (this.quotaSnapshot) this.gotQuota({ ...this.quotaSnapshot, at: Date.now(), denied: true })
+        this.quotaSnapshot = undefined
+      },
       emit: (e) => this.emit(e)
     })
     await this.agent.start()
@@ -465,15 +581,14 @@ class Central {
       this.selected = selected
       this.state = 'busy'
       const model = this.work || rule !== '*' ? selected : packet.model
-      if (this.work) {
-        if (!safeId(packet.turn)) throw Error()
-        this.work
-          .send(packet.text, packet.effort, model, packet.turn)
-          .catch(() => this.fail('智能体会话或模型不可用，请检查中心配置。'))
-      } else
-        a.send(packet.text, packet.effort, model).catch(() =>
-          this.fail('对话启动失败，请检查中心环境。')
-        )
+      if (this.work && !safeId(packet.turn)) throw Error()
+      void this.dispatch(
+        a,
+        packet.text,
+        packet.effort,
+        model,
+        this.work ? (packet.turn as string) : undefined
+      )
     } else if (
       packet.kind === 'approve' &&
       this.state === 'busy' &&
@@ -486,6 +601,12 @@ class Central {
     } else if (packet.kind === 'cancel' && this.state === 'busy') {
       this.approval = ''
       clearTimeout(this.timer)
+      if (this.checking) {
+        this.checking.abort()
+        this.checking = undefined
+        this.emit({ type: 'complete', text: '' })
+        return
+      }
       this.timer = setTimeout(() => this.fail('取消超时，已关闭会话。'), 12000)
       a.cancel()
     } else if (packet.kind !== 'cancel' && packet.kind !== 'approve') throw Error()
@@ -493,6 +614,8 @@ class Central {
   stop() {
     if (this.ended) return
     this.ended = true
+    this.checking?.abort()
+    this.settle('interrupted')
     this.abort.abort()
     this.account?.release()
     clearTimeout(this.timer)

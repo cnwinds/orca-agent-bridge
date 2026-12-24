@@ -15,6 +15,7 @@ import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createPi } from '../src/agents/pi.ts'
+import type { Counts } from '../src/core/meter.ts'
 
 const model = 'bridge-fixture/text-one'
 const prompt = '@local.txt\n!echo 试验\n/compact\n{"中文":"测试"}\u2028第二行'
@@ -66,6 +67,14 @@ async function setup(t: TestContext) {
             object: 'chat.completion.chunk',
             created: 1,
             model: request.model,
+            ...(!Object.keys(delta).length && {
+              usage: {
+                prompt_tokens: 15,
+                completion_tokens: 7,
+                total_tokens: 22,
+                prompt_tokens_details: { cached_tokens: 4 }
+              }
+            }),
             choices: [
               {
                 index: 0,
@@ -161,7 +170,9 @@ test(
       /127\.0\.0\.1|DO_NOT_FORWARD|NOT_A_REAL_KEY|baseUrl|headers/
     )
     assert.equal(requests.length, 0)
-    assert.equal(await run({ effort: 'high' }), '中文内容\n第二行')
+    const counts: Counts[] = []
+    assert.equal(await run({ effort: 'high', usage: (c) => counts.push(c) }), '中文内容\n第二行')
+    assert.deepEqual(counts, [{ total: 22, input: 15, output: 7, cached: 4 }])
     assert.equal(requests.length, 1)
     const [request] = requests
     assert.equal(request.model, 'text-one')

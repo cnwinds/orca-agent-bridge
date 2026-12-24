@@ -9,6 +9,7 @@ import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
 import { provider, extraAgent, grant, denied } from './access.ts'
 import { serveConnection, safeModel, hostCatalog, codexCatalog, type Runtime } from './center.ts'
+import { Usage } from './usage.ts'
 import { CodexPool, type AccountReader } from './codex-pool.ts'
 import type { PoolChoice } from './account-pool.ts'
 import { ProfilePool, type ProfileReader } from './profile-pool.ts'
@@ -42,6 +43,7 @@ type Prefs = {
   antigravity?: boolean
 }
 export type Services = {
+  usageFile?: string
   readAccounts?: AccountReader
   profiles?: Partial<Record<ExtraAgent, ProfileReader>>
   prepare?: PrepareRuntime
@@ -69,6 +71,7 @@ export class Controller {
   private s = initialState()
   private svc: Services
   private cfg: Runtime
+  private usage: Usage
   private hub: Hub
   private client?: Link
   private attempt?: AbortController
@@ -100,6 +103,7 @@ export class Controller {
     this.svc = svc
     this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
+    this.usage = cfg.usage ??= new Usage(svc.usageFile, () => this.update())
     if (svc.readAccounts) {
       cfg.codexPool = new CodexPool(
         svc.readAccounts,
@@ -270,6 +274,7 @@ export class Controller {
     h.expires = iv?.expires || 0
     h.pending = this.hub.pending()
     h.devices = this.hub.devices()
+    h.usage = this.usage.view(h.devices)
     if (this.cfg.codexPool) h.codexPool = this.cfg.codexPool.snapshot()
     for (const id of profileAgents) {
       const pool = this.cfg.profilePools?.[id]
@@ -998,6 +1003,8 @@ export class Controller {
         'armNative',
         'configureCommands',
         'restoreCommand',
+        'setUsage',
+        'setDeviceLimit',
         'setAutoUpdate',
         'setCodexPool',
         'setProfilePool'
@@ -1057,6 +1064,13 @@ export class Controller {
         else await this.save(undefined, { agent, choice: await pool.validate(a.enabled, a.ids) })
         break
       }
+      case 'setUsage':
+        this.usage.configure(a.settings)
+        break
+      case 'setDeviceLimit':
+        if (!h.devices.some((d) => d.id === a.id)) throw Error('工作机未获授权。')
+        this.usage.setLimit(a.id, a.limit)
+        break
       case 'setAutoUpdate':
         if (typeof a.enabled !== 'boolean') throw Error('请选择是否自动更新工作机。')
         if (h.autoUpdate !== a.enabled) await this.save(a.enabled)
@@ -1185,6 +1199,7 @@ export class Controller {
     await this.preparing
     await this.saveQueue
     await this.hub.stop()
+    this.usage.close()
     await restore
   }
 }

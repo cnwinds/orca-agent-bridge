@@ -23,6 +23,7 @@ import {
   Separator,
   set,
   Spinner,
+  Slider,
   Stack,
   Switch,
   Tab,
@@ -30,7 +31,17 @@ import {
   Text,
   type PanelContext
 } from 'orca'
-import type { Action, Remember, State, Device, Provider } from './protocol'
+import type {
+  Action,
+  Remember,
+  State,
+  Device,
+  Provider,
+  UsageSettings,
+  UsageGroup,
+  DeviceLimit,
+  UsageSummary
+} from './protocol'
 
 const current = atom<State | null>(null)
 const waiting = atom(false)
@@ -141,6 +152,7 @@ function receive(state: State, force = false) {
       state.chat.path !== old.chat.path)
   )
     set(confirm, '')
+  syncUsage(old, state)
   set(current, state)
 }
 
@@ -959,11 +971,13 @@ function nativeChat(s: State) {
               ) : (
                 <Spinner
                   label={
-                    n.agy
-                      ? 'Antigravity 正在处理'
-                      : n.agent
-                        ? agentNames[n.agent] + ' 正在处理'
-                        : 'Codex 正在处理'
+                    c.waitSeconds
+                      ? '排队中 · ' + c.waitSeconds + ' 秒'
+                      : n.agy
+                        ? 'Antigravity 正在处理'
+                        : n.agent
+                          ? agentNames[n.agent] + ' 正在处理'
+                          : 'Codex 正在处理'
                   }
                 />
               )}
@@ -974,7 +988,7 @@ function nativeChat(s: State) {
                 disabled={read(waiting) || read(revoking)}
                 onPress={() => act({ type: 'cancel' })}
               >
-                停止本轮
+                {c.waitSeconds && !c.approval ? '取消排队' : '停止本轮'}
               </Button>
             </Row>
           ) : !n.fullAccess ? (
@@ -1677,6 +1691,408 @@ function accountSettings(s: State) {
   )
 }
 
+// 以工作机 ID 绑定编辑中的设置。用量持续刷新时保留草稿，切换设备时重新读取。
+type Period = 'today' | 'seven' | 'month'
+const usageForm = atom<{ settings: UsageSettings; hourly: string } | null>(null)
+const usageAdvanced = atom(false)
+const quotaOpen = atom(false)
+const deviceForm = atom<{
+  id: string
+  period: Period
+  limit: DeviceLimit
+  daily: string
+  expanded: boolean
+} | null>(null)
+const modeNames = { off: '关闭', observe: '仅统计', smart: '智能限速', fixed: '固定限速' }
+const periods = [
+  { value: 'today', label: '今日' },
+  { value: 'seven', label: '近 7 天' },
+  { value: 'month', label: '本月' }
+] as const
+
+function limited(mode: UsageSettings['mode']) {
+  return mode === 'smart' || mode === 'fixed'
+}
+function resetUsage(edit?: UsageSettings) {
+  set(usageForm, edit ? { settings: edit, hourly: String(edit.hourly) } : null)
+  set(usageAdvanced, false)
+  set(quotaOpen, false)
+}
+function syncUsage(old: State | null, next: State) {
+  const previous = old?.host.usage.settings
+  const settings = next.host.usage.settings
+  if (read(usageForm) && JSON.stringify(previous) !== JSON.stringify(settings)) resetUsage(settings)
+  const edit = read(deviceForm)
+  if (!edit) return
+  const limit = next.host.devices.find((d) => d.id === edit.id)?.usage?.limit
+  const before = old?.host.devices.find((d) => d.id === edit.id)?.usage?.limit
+  if (!limit || previous?.mode !== settings.mode) set(deviceForm, null)
+  else if (JSON.stringify(limit) !== JSON.stringify(before))
+    set(deviceForm, { ...edit, limit, daily: String(limit.daily) })
+}
+
+function quotas(groups: UsageGroup[], settings: UsageSettings) {
+  const smart = settings.mode === 'smart'
+  if (!groups.length)
+    return (
+      smart && (
+        <Text muted size="xs">
+          使用 Codex 后显示额度和限速原因。
+        </Text>
+      )
+    )
+  const open = read(quotaOpen)
+  const slowed = smart && groups.some((g) => g.rate < settings.hourly)
+  return (
+    <Collapsible
+      title={'Codex 额度' + (slowed ? ' · 查看限速原因' : '')}
+      open={open}
+      onChange={(v) => set(quotaOpen, v)}
+    >
+      {open && (
+        <Box maxHeight={260} scroll="y" gap="sm">
+          {groups.map((g, i) => {
+            const pct = (n: number) => Math.round(n * 100) / 100 + '%'
+            const info = [
+              g.short !== undefined && '5 小时剩 ' + pct(g.short),
+              g.week !== undefined && '周剩 ' + pct(g.week),
+              g.weekend !== undefined && '周末需求 ' + pct(g.weekend)
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            return (
+              <Stack key={i} gap="xs">
+                <Row justify="between" gap="xs" wrap>
+                  <Text size="sm" weight="semibold">
+                    {g.label}
+                  </Text>
+                  {smart && (
+                    <Badge tone={g.rate ? 'neutral' : 'warning'}>
+                      {g.rate ? g.rate + ' 轮/小时' : '已暂停'}
+                    </Badge>
+                  )}
+                </Row>
+                {info && (
+                  <Text size="xs" muted>
+                    {info}
+                  </Text>
+                )}
+                {g.target !== undefined && g.left !== undefined && (
+                  <Text size="xs" muted>
+                    {'今日分配 ' + pct(g.target) + ' · 还可用 ' + pct(g.left) + ' 周额度'}
+                  </Text>
+                )}
+                {smart && g.rate < settings.hourly && g.reason && (
+                  <Text size="xs" tone="warning">
+                    {g.reason}
+                  </Text>
+                )}
+                {g.at > 0 && (
+                  <Text size="xs" muted>
+                    更新于 <RelativeTime at={g.at} />
+                  </Text>
+                )}
+              </Stack>
+            )
+          })}
+        </Box>
+      )}
+    </Collapsible>
+  )
+}
+
+function usageControls(s: State) {
+  const { settings, groups, error } = s.host.usage
+  const form = read(usageForm)
+  const value = form?.settings ?? settings
+  const smart = value.mode === 'smart'
+  const active = limited(value.mode)
+  const busy = read(waiting) || read(revoking) || s.updates.status === 'installing'
+  const advanced = read(usageAdvanced)
+  const hourly = form?.hourly ?? String(settings.hourly)
+  const invalid = active && (!/^[1-9]\d{0,2}$/.test(hourly) || Number(hourly) > 600)
+  // 切换到固定模式时保留已保存的周末和保留比例，避免提交已被收起的编辑值。
+  const next = {
+    ...(smart ? value : settings),
+    mode: value.mode,
+    steps: value.steps,
+    hourly: active ? Number(hourly) : settings.hourly
+  }
+  const dirty = JSON.stringify(settings) !== JSON.stringify(next)
+  const patch = (values: Partial<UsageSettings>) =>
+    set(usageForm, { settings: { ...value, ...values }, hourly })
+  return (
+    <Collapsible
+      title={'用量管理 · ' + (error ? '需要处理' : modeNames[settings.mode])}
+      open={!!form}
+      onChange={(v) => resetUsage(v ? settings : undefined)}
+    >
+      {form && (
+        <Stack gap="sm">
+          {error && (
+            <Text size="sm" tone="danger">
+              {error}
+            </Text>
+          )}
+          <Select
+            label="用量模式"
+            value={value.mode}
+            disabled={busy}
+            options={Object.entries(modeNames).map(([value, label]) => ({ value, label }))}
+            onChange={(mode) => {
+              if (mode === 'off' || mode === 'observe' || mode === 'smart' || mode === 'fixed') {
+                set(usageAdvanced, false)
+                set(quotaOpen, false)
+                if (!limited(mode)) resetUsage({ ...settings, mode })
+                else patch({ mode })
+              }
+            }}
+          />
+          <Text size="xs" muted>
+            {smart
+              ? 'Codex 随余额调速，其他智能体用固定上限。'
+              : value.mode === 'fixed'
+                ? '按固定速度分配，各工作机可另设日限。'
+                : value.mode === 'observe'
+                  ? '只统计用量，暂停和限额均不生效。'
+                  : settings.mode === 'off'
+                    ? '开启后只在中心记录用量，不保存对话。'
+                    : '关闭后停止统计并解除限速和暂停。'}
+          </Text>
+          {smart && (
+            <Slider
+              label="本人保留（%）"
+              min={0}
+              max={40}
+              value={value.reserve}
+              showValue
+              disabled={busy}
+              onChange={(reserve) => patch({ reserve })}
+            />
+          )}
+          {active && (
+            <Collapsible title="限速设置" open={advanced} onChange={(v) => set(usageAdvanced, v)}>
+              {advanced && (
+                <Stack gap="sm">
+                  {smart && (
+                    <Switch
+                      label="自动学习周末用量"
+                      checked={value.auto}
+                      disabled={busy}
+                      onChange={(auto) => patch({ auto })}
+                    />
+                  )}
+                  {smart && (
+                    <Slider
+                      label={value.auto ? '学习前的周末比例（%）' : '周末用量占工作日（%）'}
+                      min={10}
+                      max={100}
+                      value={value.weekend}
+                      showValue
+                      disabled={busy}
+                      onChange={(weekend) => patch({ weekend })}
+                    />
+                  )}
+                  <Input
+                    label="每小时上限（轮）"
+                    maxLength={3}
+                    value={hourly}
+                    invalid={invalid}
+                    disabled={busy}
+                    onChange={(v) => set(usageForm, { ...form, hourly: v })}
+                  />
+                  <Slider
+                    label="Pi 和 Cursor 每轮调用上限"
+                    min={1}
+                    max={13}
+                    value={value.steps}
+                    showValue
+                    disabled={busy}
+                    onChange={(steps) => patch({ steps })}
+                  />
+                </Stack>
+              )}
+            </Collapsible>
+          )}
+          {invalid && (
+            <Text size="xs" tone="warning">
+              每小时上限需填 1 至 600 的整数。
+            </Text>
+          )}
+          {dirty && (
+            <Row gap="xs">
+              <Button
+                size="sm"
+                tone="accent"
+                disabled={busy || invalid}
+                onPress={() => act({ type: 'setUsage', settings: next })}
+              >
+                保存用量设置
+              </Button>
+              <Button size="sm" variant="ghost" disabled={busy} onPress={() => resetUsage(settings)}>
+                取消
+              </Button>
+            </Row>
+          )}
+          {!dirty && (smart || value.mode === 'observe') && quotas(groups, settings)}
+        </Stack>
+      )}
+    </Collapsible>
+  )
+}
+
+function tokenCount(stat: Pick<UsageSummary, 'reported' | 'turns' | 'tokens'>, rounded = false) {
+  if (!stat.reported) return 'Token 未知'
+  const n = stat.tokens
+  const amount = rounded && n >= 10000 ? Math.round(n / 1000) / 10 + ' 万' : String(n)
+  return (stat.reported < stat.turns ? '已知 ' : '') + amount + ' Token'
+}
+function deviceUsage(h: State['host'], d: Device) {
+  const mode = h.usage.settings.mode
+  if (!d.usage || mode === 'off') return null
+  const usage = d.usage
+  const { limit, today } = usage
+  const active = limited(mode)
+  const count = String(today.turns) + (active && limit.daily ? '/' + limit.daily : '') + ' 轮'
+  const note =
+    active && limit.paused
+      ? '已暂停'
+      : active && limit.daily && today.turns >= limit.daily
+        ? '已达日限'
+        : today.turns
+          ? tokenCount(today, true)
+          : ''
+  const selected = read(deviceForm)
+  const form = selected?.id === d.id ? selected : null
+  const stats = usage[form?.period ?? 'today']
+  const busy = read(waiting) || read(revoking)
+  const invalid = !!form && (!/^(0|[1-9]\d{0,4})$/.test(form.daily) || Number(form.daily) > 10000)
+  const next = form ? { ...form.limit, daily: Number(form.daily) } : limit
+  const dirty = JSON.stringify(next) !== JSON.stringify(limit)
+  return (
+    <Collapsible
+      title={'用量 · 今日 ' + count + (note ? ' · ' + note : '')}
+      open={!!form}
+      onChange={(v) =>
+        set(
+          deviceForm,
+          v ? { id: d.id, period: 'today', limit, daily: String(limit.daily), expanded: false } : null
+        )
+      }
+    >
+      {form && (
+        <Stack gap="sm">
+          {active && usage.status && (
+            <Text size="xs" tone="warning">
+              {'最近状态 · ' + usage.status}
+            </Text>
+          )}
+          <RadioGroup
+            label="统计周期"
+            labelHidden
+            orientation="horizontal"
+            options={periods}
+            value={form.period}
+            onChange={(period) => {
+              if (period === 'today' || period === 'seven' || period === 'month')
+                set(deviceForm, { ...form, period })
+            }}
+          />
+          <Text size="sm" weight="semibold">
+            {(stats.turns ? stats.turns + ' 轮 · ' + tokenCount(stats) : '暂无用量') +
+              (stats.blocked ? ' · 拦截 ' + stats.blocked + ' 次' : '')}
+          </Text>
+          {stats.reported < stats.turns && (
+            <Text size="xs" muted>
+              {stats.turns - stats.reported + ' 轮未返回 Token'}
+            </Text>
+          )}
+          {!!stats.models.length && (
+            <Box maxHeight={200} scroll="y" gap="sm">
+              {stats.models.reduce((n, m) => n + m.turns, 0) < stats.turns && (
+                <Text size="xs" muted>
+                  {'仅显示使用最多的 ' + stats.models.length + ' 项'}
+                </Text>
+              )}
+              {stats.models.map((m, i) => (
+                <Stack key={i} gap="xs">
+                  <Text size="sm">
+                    {agentNames[m.agent] +
+                      ' · ' +
+                      (m.model || '默认模型') +
+                      (m.effort ? ' · ' + m.effort : '')}
+                  </Text>
+                  <Text size="xs" muted>
+                    {m.turns + ' 轮 · ' + tokenCount(m)}
+                  </Text>
+                </Stack>
+              ))}
+            </Box>
+          )}
+          {active && (
+            <Collapsible
+              title="设备限额"
+              open={form.expanded}
+              onChange={(expanded) => set(deviceForm, { ...form, expanded })}
+            >
+              {form.expanded && (
+                <Stack gap="sm">
+                  <RadioGroup
+                    label="优先级"
+                    orientation="horizontal"
+                    disabled={busy}
+                    options={[
+                      { label: '低', value: '1' },
+                      { label: '普通', value: '2' },
+                      { label: '高', value: '3' }
+                    ]}
+                    value={String(form.limit.weight)}
+                    onChange={(v) =>
+                      set(deviceForm, {
+                        ...form,
+                        limit: { ...form.limit, weight: v === '3' ? 3 : v === '1' ? 1 : 2 }
+                      })
+                    }
+                  />
+                  <Input
+                    label="每日上限（轮，0 不限）"
+                    value={form.daily}
+                    invalid={invalid}
+                    maxLength={5}
+                    disabled={busy}
+                    onChange={(daily) => set(deviceForm, { ...form, daily })}
+                  />
+                  {invalid && (
+                    <Text size="xs" tone="warning">
+                      每日上限需填 0 至 10000 的整数。
+                    </Text>
+                  )}
+                  <Switch
+                    label="暂停新请求"
+                    checked={form.limit.paused}
+                    disabled={busy}
+                    onChange={(paused) => set(deviceForm, { ...form, limit: { ...form.limit, paused } })}
+                  />
+                  {dirty && (
+                    <Button
+                      size="sm"
+                      tone="accent"
+                      disabled={busy || invalid}
+                      onPress={() => act({ type: 'setDeviceLimit', id: d.id, limit: next })}
+                    >
+                      保存设备限额
+                    </Button>
+                  )}
+                </Stack>
+              )}
+            </Collapsible>
+          )}
+        </Stack>
+      )}
+    </Collapsible>
+  )
+}
+
 function hostPanel(s: State) {
   const h = s.host
   const count = h.devices.length
@@ -1707,6 +2123,7 @@ function hostPanel(s: State) {
         onChange={(enabled) => act({ type: 'setAutoUpdate', enabled })}
       />
       {accountSettings(s)}
+      {usageControls(s)}
       <Separator />
       <Row justify="between" wrap gap="xs">
         <Text size="sm" weight="semibold">
@@ -1734,6 +2151,7 @@ function hostPanel(s: State) {
               </Text>
             )}
           {deviceUpdate(d, h.running)}
+          {deviceUsage(h, d)}
           {deviceAccess(h, d)}
         </Box>
       ))}
@@ -1791,6 +2209,8 @@ export default function Panel() {
           value={active}
           onChange={(v) => {
             set(page, v)
+            resetUsage()
+            set(deviceForm, null)
             set(confirm, '')
             set(revealed, '')
             set(poolOpen, false)

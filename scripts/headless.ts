@@ -13,6 +13,8 @@ import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.t
 import { addresses, probeCodex } from '../src/core/platform.ts'
 import { provider } from '../src/core/access.ts'
 import { serveConnection } from '../src/core/center.ts'
+import { Usage } from '../src/core/usage.ts'
+import { USAGE_HELP, usageCommand } from './headless-usage.ts'
 
 const HELP = [
   '个人设备桥 · 无界面中心（仅限本人使用）',
@@ -23,10 +25,14 @@ const HELP = [
   '默认私有目录 ~/.orca-device-bridge，建议以普通用户运行，先在同一系统用户下完成 codex login。',
   '首次在有终端的私网会话中配对。非交互模式不接受新设备。不要把端口暴露到公网。',
   '工作机默认自动更新。交互模式可通过 auto-update on|off 持久保存中心设置。',
-  '数据目录保存设备密钥、授权记录和更新设置。请保护该目录及终端中的一次性邀请。'
+  '数据目录保存设备密钥、授权记录和更新设置。启用用量后另存 usage/usage.sqlite。请保护数据目录和邀请。',
+  USAGE_HELP
 ].join('\n')
 const COMMANDS =
-  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭'
+  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭\n' +
+  USAGE_HELP
+const USAGE_DIR = 'usage'
+const USAGE_DB = 'usage.sqlite'
 const LOCK = 'bridge-session.lock'
 const UPDATE_POLICY = 'bridge-auto-update'
 const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed', UPDATE_POLICY])
@@ -35,13 +41,13 @@ function missing(error: unknown) {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
 }
 
-function requirePrivate(info: Stats, directory = false) {
+function requirePrivate(info: Stats, directory = false, maxSize = 65536) {
   if (
     info.uid !== process.getuid!() ||
     info.isSymbolicLink() ||
     (directory
       ? !info.isDirectory() || (info.mode & 0o7777) !== 0o700
-      : !info.isFile() || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600 || info.size > 65536)
+      : !info.isFile() || info.nlink !== 1 || (info.mode & 0o7777) !== 0o600 || info.size > maxSize)
   ) {
     throw new UserError('设备存储权限不安全。请检查所有者、链接、目录 0700 和文件 0600。')
   }
@@ -71,7 +77,19 @@ async function prepareDirectory(path: string, create: boolean) {
   for (const name of await readdir(path)) {
     if (name === LOCK)
       throw new UserError('该目录已有运行锁。请确认旧实例已退出后再处理 bridge-session.lock。')
-    if (!SECRET_NAMES.has(name)) throw new UserError('请使用空目录，或仅含本程序密钥和授权记录的目录。')
+    if (name === USAGE_DIR) {
+      const folder = join(path, name)
+      requirePrivate(await lstat(folder), true)
+      const files = await readdir(folder)
+      if (files.length && !files.includes(USAGE_DB)) throw new UserError('缺少用量主数据库。')
+      for (const file of files) {
+        if (!['', '-journal', '-wal', '-shm'].some((ext) => file === USAGE_DB + ext))
+          throw new UserError('用量目录中包含未知文件。')
+        requirePrivate(await lstat(join(folder, file)), false, Infinity)
+      }
+      continue
+    }
+    if (!SECRET_NAMES.has(name)) throw new UserError('请使用空目录，或仅含本程序数据的目录。')
     requirePrivate(await lstat(join(path, name)))
   }
 }
@@ -172,8 +190,10 @@ function list(hub: Hub) {
   }
 }
 
-async function command(hub: Hub, store: SecretStore, line: string) {
-  const [verb, prefix, code, extra, surplus] = line.trim().split(/\s+/u)
+async function command(hub: Hub, store: SecretStore, usage: Usage, line: string) {
+  const words = line.trim().split(/\s+/u)
+  const [verb, prefix, code, extra, surplus] = words
+  if (verb === 'usage' || verb === 'limit') return console.log(usageCommand(usage, hub.devices(), words))
   if (!verb || verb === 'help') return console.log(COMMANDS)
   if (verb === 'list') return list(hub)
   if (verb === 'invite' && !prefix) {
@@ -259,6 +279,7 @@ async function main() {
   }
   const lock = join(dir, LOCK)
   const guard = await open(lock, 'wx', 0o600)
+  const usage = new Usage(join(dir, USAGE_DIR, USAGE_DB))
   let seen = new Set<string>()
   const hub = new Hub(
     store,
@@ -281,6 +302,7 @@ async function main() {
     (link) =>
       serveConnection(link, {
         ...runtime,
+        usage,
         pluginDir: join(dirname(fileURLToPath(import.meta.url)), 'device-bridge')
       })
   )
@@ -291,6 +313,7 @@ async function main() {
   process.once('SIGHUP', stop)
   try {
     await guard.writeFile(String(process.pid))
+    if (usage.view([]).error) throw new UserError('无法打开用量记录，请检查数据目录和 Node.js 版本。')
     const policy = await store.get(UPDATE_POLICY)
     if (policy !== null && policy !== 'on' && policy !== 'off')
       throw new UserError('自动更新设置损坏，请检查私有目录。')
@@ -315,13 +338,17 @@ async function main() {
     input.prompt()
     for await (const line of input) {
       if (line.trim() === 'stop' || line.trim() === 'exit') break
-      await command(hub, store, line).catch(() =>
+      await command(hub, store, usage, line).catch(() =>
         console.error('未完成操作，请检查设备状态和存储权限。')
       )
       input.prompt()
     }
   } finally {
-    await hub.stop()
+    try {
+      await hub.stop()
+    } finally {
+      usage.close()
+    }
     await guard.close()
     await unlink(lock)
     process.removeListener('SIGINT', stop)

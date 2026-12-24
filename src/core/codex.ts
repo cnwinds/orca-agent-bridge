@@ -5,6 +5,7 @@ import { posix, win32 } from 'node:path'
 import type { AgentSession, CodexEvent, StartOptions } from './api.ts'
 import { cleanCatalog, safeEffort, safeModel, type ModelCatalog } from './models.ts'
 import { commandEvent } from './commands.ts'
+import { CodexQuota, CodexUsage, type Meter, type QuotaSnapshot } from './meter.ts'
 type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint' | 'expectedEmail'> & {
   catalogOnly: true
   emit?: never
@@ -20,6 +21,7 @@ type Pending = {
   timer: NodeJS.Timeout
 }
 type Turn = {
+  report?: Meter['usage']
   id?: string
   cancelling: boolean
   usageLimited?: boolean
@@ -161,6 +163,11 @@ export class CodexSession implements AgentSession {
   private approval?: Approval
   private idle?: NodeJS.Timeout
   private buffer = ''
+  private readonly usage = new CodexUsage()
+  private readonly quota = new CodexQuota()
+  private identityValid = false
+  private quotaRead?: Promise<QuotaSnapshot | undefined>
+  private accountRevision = 0
 
   constructor(options: StartOptions | CatalogOptions) {
     this.opts = options
@@ -319,6 +326,7 @@ export class CodexSession implements AgentSession {
         )
           throw new Error('无法确认中心选定的 Codex 账号，请在中心检查登录。')
       }
+      this.identityValid = this.quota.verify(current)
     }
     // 配置表只在中心进程内取名，禁用逐项合并的 MCP。仅显式隔离测试才校验模拟地址。
     const { config } = await this.rpc('config/read', { includeLayers: false })
@@ -346,13 +354,41 @@ export class CodexSession implements AgentSession {
     this.child.stdin.write(JSON.stringify(value) + '\n')
   }
 
-  private rpc(method: string, params: JsonObject): Promise<JsonObject> {
+  // 只由中心策略在真正需要时调用。余额接口失败不使现有聊天线程失效。
+  async readQuota(): Promise<QuotaSnapshot | undefined> {
+    if (this.closed || !this.threadId || 'catalogOnly' in this.opts) return
+    if (this.quotaRead) return this.quotaRead
+    const revision = this.accountRevision
+    this.quotaRead = (async () => {
+      if (!this.identityValid) {
+        const current = await this.rpc('account/read', { refreshToken: false }, 1500)
+        if (this.closed || revision !== this.accountRevision || !this.quota.verify(current)) return
+        this.identityValid = true
+      }
+      const result = await this.rpc(
+        'account/rateLimits/read',
+        {
+          threadId: this.threadId,
+          excludeResetCreditDetails: true
+        },
+        4000
+      )
+      if (!this.closed && revision === this.accountRevision) return this.quota.snapshot(result)
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        this.quotaRead = undefined
+      })
+    return this.quotaRead
+  }
+
+  private rpc(method: string, params: JsonObject, softTimeout?: number): Promise<JsonObject> {
     return new Promise((resolve, reject) => {
       const id = ++this.requestNo
-      const timer = setTimeout(
-        () => this.fatal('Codex 等待超时（' + method + '），请重新建立会话。'),
-        RPC_TIMEOUT_MS
-      )
+      const timer = setTimeout(() => {
+        if (!softTimeout) return this.fatal('Codex 等待超时（' + method + '），请重新建立会话。')
+        if (this.pending.delete(id)) reject(new Error('中心额度读取超时。'))
+      }, softTimeout ?? RPC_TIMEOUT_MS)
       this.pending.set(id, { method, resolve, reject, timer })
       try {
         this.write({ id, method, params })
@@ -391,7 +427,7 @@ export class CodexSession implements AgentSession {
           else {
             // 通知可能与应答同批到达，不能等到 await 恢复后才登记本轮。
             if (req.method === 'turn/start' && this.turn && !this.turn.id && object(msg.result.turn)) {
-              this.turn.id = text(msg.result.turn.id)
+              this.bindTurn(this.turn, text(msg.result.turn.id))
             }
             req.resolve(msg.result)
           }
@@ -403,6 +439,11 @@ export class CodexSession implements AgentSession {
     }
   }
 
+  private bindTurn(turn: Turn, id: string) {
+    turn.id = id
+    if (!('catalogOnly' in this.opts) && this.opts.meter) this.usage.bind(id, turn.report)
+  }
+
   async send(prompt: string, effort?: string, model?: string): Promise<void> {
     if (model !== undefined && (!safeModel(model) || !model)) throw Error('模型名称无效。')
     if (effort !== undefined && !safeEffort(effort)) throw Error('无效的推理强度。')
@@ -410,7 +451,11 @@ export class CodexSession implements AgentSession {
     if (this.turn) throw new Error('本轮仍在进行。')
     if (!prompt.trim() || Buffer.byteLength(prompt) > 128 * 1024)
       throw new Error('消息为空或超过大小限制。')
-    const current: Turn = { text: '', cancelling: false }
+    const current: Turn = {
+      text: '',
+      cancelling: false,
+      report: 'catalogOnly' in this.opts ? undefined : this.opts.meter?.bindUsage?.()
+    }
     this.turn = current
     this.watch()
     try {
@@ -426,7 +471,7 @@ export class CodexSession implements AgentSession {
         this.fatal('中心端回合标识不一致。')
         return
       }
-      current.id = id
+      if (!current.id) this.bindTurn(current, id)
       if (current.cancelling) this.interrupt(current)
     } catch (error) {
       if (this.turn === current) this.finish()
@@ -453,14 +498,33 @@ export class CodexSession implements AgentSession {
   }
 
   private notify(method: string, p: JsonObject): void {
+    const meter = 'catalogOnly' in this.opts ? undefined : this.opts.meter
+    if (method === 'account/updated') {
+      this.identityValid = false
+      this.accountRevision++
+      this.quota.invalidate()
+      meter?.invalidateQuota?.()
+      return
+    }
+    if (method === 'account/rateLimits/updated' && meter && this.identityValid) {
+      const snapshot = this.quota.snapshot(p, true)
+      if (snapshot) meter.quota(snapshot)
+      return
+    }
     if (method === 'environment/disconnected' && p.environmentId === this.opts.environmentId)
       return this.fatal('工作机已断开。')
     if (!this.threadId || p.threadId !== this.threadId) return
     if (method === 'thread/closed') return this.fatal('中心会话已断开。')
     const turn = this.turn
+    if (method === 'thread/tokenUsage/updated' && meter) {
+      const id = text(p.turnId)
+      if (turn?.id && turn.id === id) this.watch()
+      this.usage.update(id, p.tokenUsage, turn?.id === id ? meter.usage : undefined)
+      return
+    }
     if (!turn) return
     const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
-    if (method === 'turn/started' && !turn.id) turn.id = incoming
+    if (method === 'turn/started' && !turn.id) this.bindTurn(turn, incoming)
     if (!turn.id || turn.id !== incoming) return
     this.watch()
     if (method === 'error' && p.willRetry === false && p.turnId === turn.id)

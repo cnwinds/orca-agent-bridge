@@ -17,6 +17,7 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, isAbsolute, relative } from 'node:path'
 import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
+import { textUsage, type Counts } from '../core/meter.ts'
 import type { TextAgent } from './types.ts'
 
 const version = '2026.12.04-3564be9'
@@ -170,7 +171,7 @@ function paths(env: NodeJS.ProcessEnv, selected: Command) {
     throw Error(changed)
   }
 }
-type Query = { prompt: string; row: Choice }
+type Query = { prompt: string; row: Choice; usage?: (counts: Counts) => void }
 function invoke(
   env: NodeJS.ProcessEnv,
   selected: Command,
@@ -242,6 +243,8 @@ function invoke(
       : '--list-models'
   const command = '""' + launcher + '" --disable-auto-update ' + flags + '"'
   return new Promise((resolve, reject) => {
+    const calls = new Map<string, Counts>()
+    let summary: Counts | undefined
     const child = spawn(join(sys, 'cmd.exe'), ['/d', '/s', '/v:off', '/c', command], {
       cwd,
       env: childEnv,
@@ -282,6 +285,13 @@ function invoke(
         if (!init || result) return stop(mismatch)
         // 不采集、存储或转发推理过程。
         if (user && p.type === 'thinking') return
+        if (user && p.type === 'usage' && p.subtype === 'model_call') {
+          const key = p.model_call_id
+          if (typeof key !== 'string' || !key || key.length > 256) return stop(mismatch)
+          const counts = textUsage(p.usage ?? p, 'cursor')
+          if (counts) calls.set(key, counts)
+          return
+        }
         if (
           p.type === 'user' &&
           !user &&
@@ -309,6 +319,7 @@ function invoke(
           p.result.trim()
         ) {
           result = p.result
+          summary = textUsage(p.usage, 'cursor')
           return
         }
         if (p.type === 'tool_call') return stop('Cursor 请求了中心工具，已停止。')
@@ -338,6 +349,15 @@ function invoke(
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
       if (query && !error) line(partial)
+      // 同一命令可能同时回报每次调用和总计。仅在缺总计时使用已去重的明细。
+      if (query?.usage) {
+        try {
+          if (summary) query.usage(summary)
+          else for (const counts of calls.values()) query.usage(counts)
+        } catch {
+          return reject(Error(failed))
+        }
+      }
       if (error || code !== 0 || signal?.aborted || (query && !result))
         return reject(Error(error || failed))
       resolve(query ? result : partial)
@@ -370,7 +390,13 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     async run(input) {
       const row = current?.directory.variants.get(key(input.model, input.effort))
       if (!current || !row || !safeID(input.model) || !input.prompt.trim()) throw Error(mismatch)
-      return await invoke(env, current.selected, input.cwd, { row, prompt: input.prompt }, input.signal)
+      return await invoke(
+        env,
+        current.selected,
+        input.cwd,
+        { row, prompt: input.prompt, usage: input.usage },
+        input.signal
+      )
     }
   }
 }

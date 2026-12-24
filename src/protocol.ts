@@ -21,7 +21,63 @@ export type DeviceUpdate = {
   percent: number
   canUpdate: boolean
 }
-export type Device = { id: string; name: string; online: boolean; access: Access; update?: DeviceUpdate }
+export type UsageSettings = {
+  mode: 'off' | 'observe' | 'smart' | 'fixed'
+  reserve: number
+  weekend: number
+  auto: boolean
+  hourly: number
+  steps: number
+}
+export type DeviceLimit = { weight: 1 | 2 | 3; daily: number; paused: boolean }
+export type UsageGroup = {
+  label: string
+  rate: number
+  reason: string
+  short?: number
+  week?: number
+  target?: number
+  left?: number
+  weekend?: number
+  at: number
+}
+export type ModelSummary = {
+  agent: Provider
+  model: string
+  effort: string
+  turns: number
+  tokens: number
+  reported: number
+}
+export type UsageSummary = {
+  turns: number
+  tokens: number
+  reported: number
+  blocked: number
+  models: ModelSummary[]
+}
+export type DeviceUsage = {
+  limit: DeviceLimit
+  today: UsageSummary
+  seven: UsageSummary
+  month: UsageSummary
+  status: string
+}
+export type UsageView = { settings: UsageSettings; error?: string; groups: UsageGroup[] }
+export function defaultUsage(): UsageSettings {
+  return { mode: 'off', reserve: 20, weekend: 25, auto: true, hourly: 60, steps: 13 }
+}
+export function defaultLimit(): DeviceLimit {
+  return { weight: 2, daily: 0, paused: false }
+}
+export type Device = {
+  usage?: DeviceUsage
+  id: string
+  name: string
+  online: boolean
+  access: Access
+  update?: DeviceUpdate
+}
 export type Pending = { id: string; name: string; code: string }
 export type RuntimeStatus = {
   status: 'checking' | 'downloading' | 'verifying' | 'ready' | 'error'
@@ -69,6 +125,7 @@ export type State = {
   error: string
   workspace: { id: string; name: string; path: string } | null
   host: {
+    usage: UsageView
     running: boolean
     autoUpdate: boolean
     codexPool: PoolState
@@ -107,6 +164,7 @@ export type State = {
     path: string
   }
   chat: {
+    waitSeconds?: number
     agent?: ExtraAgent
     fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
@@ -116,6 +174,8 @@ export type State = {
   }
 }
 export type Action =
+  | { type: 'setUsage'; settings: UsageSettings }
+  | { type: 'setDeviceLimit'; id: string; limit: DeviceLimit }
   | { type: 'retryRuntime' }
   | { type: 'hostModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
@@ -179,6 +239,7 @@ export function initialState(): State {
     error: '',
     workspace: null,
     host: {
+      usage: { settings: defaultUsage(), groups: [] },
       running: false,
       autoUpdate: true,
       codexPool: { enabled: false, ids: [] },

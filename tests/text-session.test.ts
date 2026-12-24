@@ -6,6 +6,7 @@ import type { TextAgent } from '../src/agents/types.ts'
 import { TextSession } from '../src/agents/session.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
+import type { Meter, Counts } from '../src/core/meter.ts'
 
 const catalog: ModelCatalog = {
   data: [
@@ -29,13 +30,15 @@ type Tool = Parameters<ConstructorParameters<typeof TextSession>[0]['tool']>[0]
 function fixture(
   run: (input: Input, i: number) => string | Promise<string>,
   tool?: (data: Tool) => void,
-  model = ''
+  model = '',
+  meter?: Meter
 ) {
   const inputs: Input[] = []
   const events: CodexEvent[] = []
   const fatal: string[] = []
   const calls: Tool[] = []
   const session = new TextSession({
+    meter,
     adapter: {
       id: 'test',
       name: 'Test',
@@ -58,6 +61,38 @@ function fixture(
   })
   return { session, inputs, events, fatal, calls }
 }
+
+test('首次和工具后的请求都检查限额，超额不重发、不关闭会话、不带出内部异常', async () => {
+  const stats: Counts[] = []
+  let checks = 0
+  const { session, inputs, events, fatal } = fixture(
+    (input, i) => {
+      input.usage?.({ total: 17 + i })
+      return i === 0 ? action(input) : '成功'
+    },
+    (tool) => session.result({ ...tool, output: 'ok' }),
+    '',
+    {
+      quota: () => assert.fail(),
+      usage: (c) => stats.push(c),
+      beforeStep: () => {
+        if (++checks === 2) throw Error('DO_NOT_FORWARD')
+      }
+    }
+  )
+  await session.start()
+  await session.send('a', undefined, undefined, 'first')
+  assert.equal(inputs.length, 1)
+  assert.equal(events.at(-1)?.type, 'failure')
+  assert.match(JSON.stringify(events), /用量限制/)
+  assert.doesNotMatch(JSON.stringify(events), /DO_NOT_FORWARD/)
+  await session.send('b', undefined, undefined, 'second')
+  assert.deepEqual(stats, [{ total: 17 }, { total: 18 }])
+  assert.equal(events.at(-1)?.type, 'complete')
+  assert.equal(checks, 3)
+  assert.equal(fatal.length, 0)
+  session.close()
+})
 function nonce({ prompt }: Input) {
   return /"bridge":"([a-f0-9]{32})"/.exec(prompt)![1]
 }

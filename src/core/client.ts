@@ -209,8 +209,16 @@ export class Conversation {
         return
       }
       if (packet.kind !== 'event' || !record(packet.event)) throw Error()
-      const e = packet.event as CodexEvent
+      const e = packet.event as CodexEvent | { type: 'usageWait'; seconds: number; text: string }
       const chat = this.state.chat
+      if (e.type === 'usageWait') {
+        if (chat.status === 'busy' && Number.isInteger(e.seconds) && e.seconds >= 0 && e.seconds <= 10) {
+          if (e.seconds) chat.waitSeconds = e.seconds
+          else delete chat.waitSeconds
+          this.signal()
+        }
+        return
+      }
       if (e.type === 'closed') {
         this.stop(String(e.text).slice(0, 500))
         return
@@ -352,6 +360,7 @@ export class Conversation {
     this.executor?.turn(false)
     clearTimeout(this.approvalTimer)
     this.decision = undefined
+    delete this.state.chat.waitSeconds
     this.state.chat.status = 'ready'
     this.state.chat.approval = null
   }

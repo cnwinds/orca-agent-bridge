@@ -841,6 +841,180 @@ test('中心统一决定所有工作机是否自动更新，工作机无本地�
   await clean(view)
 })
 
+const usageMenu = { type: 'Collapsible', label: /^用量管理/ }
+const deviceMenu = { type: 'Collapsible', label: /^用量 · 今日/ }
+const usageMode = { label: '用量模式' }
+const usageAdvanced = { type: 'Collapsible', label: '限速设置' }
+const limitMenu = { type: 'Collapsible', label: '设备限额' }
+const saveUsage = { text: '保存用量设置' }
+const hourly = { label: '每小时上限（轮）' }
+
+function usageSample() {
+  const s = sample()
+  s.host.running = true
+  const day = {
+    turns: 6,
+    tokens: 31000,
+    reported: 5,
+    blocked: 2,
+    models: [
+      { agent: 'codex' as const, model: 'sample', effort: 'high', turns: 5, tokens: 31000, reported: 5 },
+      { agent: 'antigravity' as const, model: 'demo', effort: '', turns: 1, tokens: 0, reported: 0 }
+    ]
+  }
+  const total = (turns: number, tokens: number) => ({
+    turns,
+    tokens,
+    reported: turns - 1,
+    blocked: 2,
+    models: [{ ...day.models[0], turns: turns - 1, tokens, reported: turns - 1 }, day.models[1]]
+  })
+  s.host.devices = ['alpha', 'beta'].map((id, i) => ({
+    id,
+    name: '同名工作机',
+    online: !i,
+    access: { codex: '*', antigravity: '*' },
+    usage: {
+      limit: { weight: 2, daily: i ? 0 : 20, paused: false },
+      today: day,
+      seven: total(72, 87000),
+      month: total(98, 130000),
+      status: ''
+    }
+  }))
+  return s
+}
+test('中心显式保存智能限速，相关配置按模式折叠，用量刷新保留草稿', async () => {
+  const s = usageSample()
+  const { view, actions, post } = await render(s)
+  assert.equal(view.valueOf(usageMenu), false)
+  assert.ok(!view.find(deviceMenu))
+  await view.toggle(usageMenu)
+  assert.equal(view.valueOf(usageMode), 'off')
+  await view.select(usageMode, 'observe')
+  assert.ok(!view.find(usageAdvanced))
+  await view.select(usageMode, 'fixed')
+  const reserve = { label: '本人保留（%）' }
+  assert.ok(!view.find(reserve))
+  await view.select(usageMode, 'smart')
+  assert.equal(view.valueOf(reserve), 20)
+  await view.slide(reserve, 30)
+  assert.ok(!view.find(hourly))
+  await view.toggle(usageAdvanced)
+  await view.toggle({ label: '自动学习周末用量' })
+  await view.slide({ label: '周末用量占工作日（%）' }, 35)
+  await view.type(hourly, '601', { replace: true })
+  assert.equal(view.find(saveUsage)?.disabled, true)
+  await view.type(hourly, '36', { replace: true })
+  await view.slide({ label: 'Pi 和 Cursor 每轮调用上限' }, 8)
+  await post()
+  assert.equal(view.valueOf(hourly), '36')
+  assert.equal(view.valueOf(reserve), 30)
+  assert.deepEqual(actions, [])
+  const settings = {
+    mode: 'smart' as const,
+    auto: false,
+    weekend: 35,
+    hourly: 36,
+    reserve: 30,
+    steps: 8
+  }
+  s.host.usage.settings = settings
+  await view.press(saveUsage)
+  assert.deepEqual(actions, [{ type: 'setUsage', settings }])
+  assert.ok(!view.find(saveUsage))
+  assert.ok(view.find({ text: '使用 Codex 后显示额度和限速原因。' }))
+  s.host.usage.groups = [
+    {
+      label: '账号 A',
+      rate: 18,
+      at: Date.now(),
+      reason: '周额度消耗较快',
+      week: 38,
+      short: 75,
+      weekend: 35,
+      target: 12,
+      left: 3
+    }
+  ]
+  await post()
+  assert.ok(!view.find({ text: '账号 A' }))
+  await view.toggle({ type: 'Collapsible', label: /^Codex 额度/ })
+  assert.ok(view.find({ text: '周额度消耗较快' }))
+  assert.ok(view.find({ text: '18 轮/小时' }))
+  assert.ok(view.find({ text: '今日分配 12% · 还可用 3% 周额度' }))
+  Object.assign(s.host.usage.groups[0], { rate: 36, reason: '正常' })
+  await post()
+  assert.ok(!view.find({ text: '正常' }))
+  assert.ok(view.find({ type: 'Collapsible', label: 'Codex 额度' }))
+  await view.select({ label: '使用方式' }, 'work')
+  assert.ok(!view.find(usageMenu))
+  assert.ok(!view.find(deviceMenu))
+  assert.ok(!view.find({ text: '账号 A' }))
+  await view.select({ label: '使用方式' }, 'host')
+  assert.equal(view.valueOf(usageMenu), false)
+  await clean(view)
+})
+test('用量按周期展开，缺少统计的模型不显示零消耗，观察时隐藏所有设备限额', async () => {
+  const s = usageSample()
+  s.host.usage.settings.mode = 'observe'
+  const { view, actions, post } = await render(s)
+  const stats = { label: '统计周期' }
+  assert.ok(!view.find(stats))
+  const rows = view.findAll(deviceMenu)
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].label, '用量 · 今日 6 轮 · 已知 3.1 万 Token')
+  await view.toggle(rows[0])
+  assert.ok(!view.find(limitMenu))
+  assert.ok(view.find({ text: '6 轮 · 已知 31000 Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '1 轮未返回 Token' }))
+  assert.ok(view.find({ text: 'Codex · sample · high' }))
+  assert.ok(view.find({ text: '1 轮 · Token 未知' }))
+  await view.select(stats, 'seven')
+  assert.ok(view.find({ text: '72 轮 · 已知 87000 Token · 拦截 2 次' }))
+  await view.select(stats, 'month')
+  assert.ok(view.find({ text: '98 轮 · 已知 130000 Token · 拦截 2 次' }))
+  s.host.usage.settings.mode = 'off'
+  await post()
+  assert.ok(!view.find(deviceMenu))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+test('同名工作机独立设置优先级、日限和暂停，跨设备切换不沿用上一台草稿', async () => {
+  const s = usageSample()
+  s.host.usage.settings.mode = 'fixed'
+  const { view, actions, post } = await render(s)
+  const daily = { label: '每日上限（轮，0 不限）' }
+  const save = { text: '保存设备限额' }
+  const pause = { label: '暂停新请求' }
+  await view.toggle(view.findAll(deviceMenu)[0])
+  assert.ok(!view.find(daily))
+  await view.toggle(limitMenu)
+  assert.equal(view.valueOf(daily), '20')
+  await view.type(daily, '30', { replace: true })
+  await view.toggle(view.findAll(deviceMenu)[1])
+  await view.toggle(limitMenu)
+  assert.equal(view.valueOf(daily), '0')
+  await view.type(daily, '10001', { replace: true })
+  assert.equal(view.find(save)?.disabled, true)
+  await view.type(daily, '25', { replace: true })
+  await view.select({ label: '优先级' }, '3')
+  await view.toggle(pause)
+  await post()
+  assert.equal(view.valueOf(pause), true)
+  assert.deepEqual(actions, [])
+  const limit = { weight: 3 as const, daily: 25, paused: true }
+  s.host.devices[1].usage!.limit = limit
+  await view.press(save)
+  assert.deepEqual(actions, [{ type: 'setDeviceLimit', id: 'beta', limit }])
+  assert.equal(view.findAll(deviceMenu)[1].label, '用量 · 今日 6/25 轮 · 已暂停')
+  assert.ok(!view.find(save))
+  s.host.devices.pop()
+  await post()
+  assert.ok(!view.find(pause))
+  await clean(view)
+})
+
 const accountSettings = { type: 'Collapsible', label: /^账号分配/ }
 const mainAccount = {
   id: 'a',
@@ -1188,6 +1362,25 @@ test('合并授权只提示本次可用入口，保留跨页撤销', async () =>
   s.native.automatic = false
   await post()
   assert.ok(view.find({ text: '撤销原生授权' }))
+  await clean(view)
+})
+
+test('原生 Chat 限速时显示倒计时，可在发送前取消且保留会话', async () => {
+  const s = nativeState('active', false)
+  s.chat.status = 'busy'
+  s.chat.waitSeconds = 8
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ label: '排队中 · 8 秒' }))
+  s.chat.waitSeconds = 5
+  await post()
+  assert.ok(view.find({ label: '排队中 · 5 秒' }))
+  assert.ok(!view.find({ text: '停止本轮' }))
+  delete s.chat.waitSeconds
+  s.chat.status = 'ready'
+  await view.press({ text: '取消排队' })
+  assert.deepEqual(actions, [{ type: 'cancel' }])
+  assert.ok(!view.find({ text: '取消排队' }))
+  assert.ok(view.find({ text: '原生 Chat 已接入' }))
   await clean(view)
 })
 

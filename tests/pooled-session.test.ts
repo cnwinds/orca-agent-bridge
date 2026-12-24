@@ -10,6 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { codexCatalog, serveConnection, type Runtime } from '../src/core/center.ts'
 import { CodexPool } from '../src/core/codex-pool.ts'
 import type { Link } from '../src/core/transport.ts'
+import { Usage } from '../src/core/usage.ts'
+import { defaultUsage, type Device } from '../src/protocol.ts'
 import type { Grant } from '../src/protocol.ts'
 
 // 中心为每个进程新建工作目录。用 Node 的 --import 在进入主程序前处理模拟 RPC，
@@ -29,6 +31,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   const reply = result => send({ id: rpc, result })
   const threadId = 'thread'
   if (method === 'account/read') reply({ account: { type: 'chatgpt', email: id + '@private.test' } })
+  else if (method === 'account/rateLimits/read') reply({
+    accountId:id,
+    rateLimits:{limitId:'codex',primary:{usedPercent:existsSync(join(home,'low'))?90:10,
+      windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3000}}})
   else if (method === 'config/read') reply({ config: {
     model_provider: 'fake', model_providers: { fake: { base_url: 'http://127.0.0.1:12345/v1' } }
   } })
@@ -44,6 +50,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const turnId = String(++n)
     appendFileSync(join(home, 'calls'), 'turn ' + turnId + ' ' + params.input[0].text + '\n')
     reply({ turn: { id: turnId } })
+    for(let i=0;i<2;i++)send({method:'thread/tokenUsage/updated',params:{
+      threadId,turnId,tokenUsage:{total:{totalTokens:n*120,inputTokens:n*80,outputTokens:n*40}}
+    }})
     const limited = params.input[0].text === 'exhausted'
     const error = limited ? { codexErrorInfo: 'usageLimitExceeded', message: id + '@private.test' } : null
     const turn = { id: turnId, status: limited ? 'failed' : 'completed', error }
@@ -137,6 +146,7 @@ async function setup(t: TestContext) {
       return reply.event ?? reply
     }
     return {
+      id: link.id,
       models: async () =>
         (await ask('nativeModels')).catalog.data.map((r: { model: string }) => r.model),
       start: (model: string) => ask('start', { model, workspace: '/project' }),
@@ -145,7 +155,7 @@ async function setup(t: TestContext) {
       close: link.close
     }
   }
-  return { rows, device, busy, calls }
+  return { runtime, rows, device, busy, calls }
 }
 
 test('两台工作机共享调度，跨轮固定原进程和登录，停止与断线释放各自占用', async (t) => {
@@ -207,4 +217,29 @@ test('额度耗尽不重放本轮，其他工作机刷新目录和新建会话�
   assert.deepEqual(calls(1), ['start shared'])
   second.stop()
   assert.deepEqual(busy(), [0, 0])
+})
+
+test('低余额只拒绝本轮，其他登录可用，模型切换不重置设备日限，重复用量事件仅算一次', async (t) => {
+  const { runtime, rows, device, calls } = await setup(t)
+  const usage = (runtime.usage = new Usage())
+  t.after(() => usage.close())
+  usage.configure({ ...defaultUsage(), mode: 'smart' })
+  writeFileSync(join(rows[0].home, 'low'), '')
+  const w = device()
+  usage.setLimit(w.id, { weight: 2, daily: 1, paused: false })
+  assert.equal((await w.start('shared')).type, 'ready')
+  assert.equal((await w.prompt('skip')).type, 'failure')
+  assert.equal((await w.prompt('again')).type, 'failure')
+  assert.deepEqual(calls(0), ['start shared'])
+  w.stop()
+  assert.equal((await w.start('shared')).type, 'ready')
+  assert.equal((await w.prompt('yes')).type, 'complete')
+  assert.match((await w.prompt('limit', 'special-b')).text, /今天/)
+  assert.deepEqual(calls(1), ['start shared', 'turn 1 yes'])
+  const d: Device = { id: w.id, online: true, name: '设备', access: {} }
+  assert.equal(usage.view([d]).groups.length, 2)
+  assert.equal(d.usage!.today.tokens, 120)
+  assert.equal(d.usage!.today.turns, 1)
+  assert.equal(d.usage!.today.blocked, 3)
+  w.stop()
 })

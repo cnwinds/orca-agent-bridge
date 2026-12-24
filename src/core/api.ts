@@ -1,3 +1,5 @@
+import type { Meter } from './meter.ts'
+
 // 中心仅允许工作机请求本人在此电脑上的会话，不暴露通用 RPC。
 export type CommandEvent = {
   type: 'command'
@@ -21,6 +23,7 @@ export type CodexEvent =
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
+  meter?: Meter
   expectedEmail?: string
   onLimited?: () => void
   nativeControls?: boolean

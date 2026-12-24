@@ -225,14 +225,16 @@ export class AccountPool<R, B extends Bound> {
     }
     return cleanCatalog({ data: [...models.values()], model, effort })
   }
-  async acquire(model: string, signal: AbortSignal): Promise<Lease<B>> {
+  async acquire(model: string, signal: AbortSignal, eligible?: (row: R) => boolean): Promise<Lease<B>> {
     const rev = this.revision
     const list = await this.candidates(signal, true)
     signal.throwIfAborted()
     if (rev !== this.revision) throw Error(changed)
     // 排序与占位之间没有 await，确保同时发起的会话能看到彼此的占用。
     const selected = this.rank(list).find(
-      ({ bound }) => !model || bound.catalog.data.some((r) => r.model === model)
+      ({ bound, row }) =>
+        (!model || bound.catalog.data.some((r) => r.model === model)) &&
+        (!eligible || eligible(row.value))
     )
     if (!selected)
       throw Error('当前没有可用的 ' + this.source.name + ' 支持该模型，请换模型或检查中心配置。')

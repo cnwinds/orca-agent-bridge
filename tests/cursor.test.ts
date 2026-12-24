@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createCursor } from '../src/agents/cursor.ts'
+import type { Counts } from '../src/core/meter.ts'
 
 const windows = { skip: process.platform !== 'win32', timeout: 30000 }
 const version = '2026.12.04-3564be9'
@@ -47,9 +48,12 @@ if(args.includes('--version')){
   if(mode!=='missing-user')
     emit({type:'user',message:{role:'user',content:[{type:'text',text:mode==='wrong-text'?'changed':text}]}})
   if(mode==='high')emit({type:'thinking',subtype:'delta'})
+  if(mode==='calls'||mode==='summary'){
+    for(const id of ['a','a','b']) emit({type:'usage',subtype:'model_call',model_call_id:id,usage:{inputTokens:4,outputTokens:3,cacheReadTokens:2,cacheWriteTokens:1,reasoningTokens:1}})
+  }
   if(mode==='tool_call'||mode==='retry')emit({type:mode,subtype:'started'})
   if(mode!=='abort'&&mode!=='missing-result')
-    emit({type:'result',subtype:mode==='failed'?'error':'success',is_error:mode==='failed',result:'测试成功'})
+    emit({type:'result',subtype:mode==='failed'?'error':'success',is_error:mode==='failed',result:'测试成功',...(mode==='summary'&&{usage:{inputTokens:12,outputTokens:20,cacheReadTokens:8}})})
   // 出现工具或重试后，即便后续伪造了成功帧也必须终止，不能等正常退出。
   if(['abort','tool_call','retry'].includes(mode))setTimeout(()=>process.exit(0),12000)
 }
@@ -183,6 +187,25 @@ test('Cursor 只把目录列出的推理强度映射到对应命令行模型', w
     f.runs().map((r) => r.model),
     ['test-family-high']
   )
+})
+
+test('Cursor 命令优先使用总计，缺少总计时按调用标识去重，缺报不计零', windows, async (t) => {
+  const f = fixture(t)
+  await f.agent.models()
+  for (const name of ['ok', 'calls', 'summary']) {
+    f.mode(name)
+    const stats: Counts[] = []
+    assert.equal(await f.agent.run({ ...f.input(), usage: (c) => stats.push(c) }), '测试成功')
+    const one = { total: 10, input: 7, output: 3, cached: 2, reasoning: 1 }
+    assert.deepEqual(
+      stats,
+      name === 'ok'
+        ? []
+        : name === 'calls'
+          ? [one, one]
+          : [{ total: 40, input: 20, output: 20, cached: 8 }]
+    )
+  }
 })
 
 test('Cursor 拒绝模型和推理参数注入，拒绝从真实项目目录启动', windows, async (t) => {

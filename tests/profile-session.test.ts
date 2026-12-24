@@ -7,6 +7,8 @@ import { serveConnection, type Runtime } from '../src/core/center.ts'
 import { cleanCatalog, type ModelCatalog } from '../src/core/models.ts'
 import { ProfilePool } from '../src/core/profile-pool.ts'
 import type { Link } from '../src/core/transport.ts'
+import { Usage } from '../src/core/usage.ts'
+import { defaultUsage, type Device } from '../src/protocol.ts'
 import type { ExtraAgent, Grant } from '../src/protocol.ts'
 
 type Frame = {
@@ -125,6 +127,11 @@ async function fixture(t: TestContext, agent: ExtraAgent) {
       }
     }
     return {
+      id: link.id,
+      cancelNow: () => {
+        write('prompt', { text: 'cancelled', turn: randomUUID() })
+        write('cancel')
+      },
       list: () => ask('nativeModels'),
       async models() {
         const { catalog, error } = await ask('nativeModels')
@@ -140,7 +147,7 @@ async function fixture(t: TestContext, agent: ExtraAgent) {
       close: link.close
     }
   }
-  return { device, busy, select, calls, ids, profiles, broken }
+  return { runtime, device, busy, select, calls, ids, profiles, broken }
 }
 
 for (const agent of ['cursor', 'pi'] as const) {
@@ -302,3 +309,23 @@ for (const agent of ['cursor', 'pi'] as const) {
     assert.equal(calls[0].index, 1)
   })
 }
+
+test('同批次取消未发出的 Pi 请求，无幽灵轮次，之后仍能在原会话继续', async (t) => {
+  const { runtime, device, calls } = await fixture(t, 'pi')
+  const usage = (runtime.usage = new Usage())
+  t.after(() => usage.close())
+  usage.configure({ ...defaultUsage(), mode: 'fixed', hourly: 1 })
+  const d = device()
+  await d.models()
+  assert.equal((await d.start('shared')).type, 'ready')
+  d.cancelNow()
+  await delay(5)
+  assert.equal(calls.length, 0)
+  assert.equal((await d.prompt('real')).type, 'complete')
+  assert.equal((await d.prompt('limited')).type, 'failure')
+  const row: Device = { id: d.id, online: true, name: '设备', access: {} }
+  usage.view([row])
+  assert.equal(row.usage!.today.turns, 1)
+  assert.equal(calls.length, 1)
+  d.stop()
+})
