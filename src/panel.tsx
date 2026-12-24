@@ -13,7 +13,6 @@ import {
   Heading,
   IconButton,
   Input,
-  Markdown,
   plugin,
   Progress,
   RadioGroup,
@@ -29,10 +28,9 @@ import {
   Tab,
   Tabs,
   Text,
-  Textarea,
   type PanelContext
 } from 'orca'
-import type { Action, Message, Remember, State, Device, Provider, ExtraAgent } from './protocol'
+import type { Action, Remember, State, Device, Provider } from './protocol'
 
 const current = atom<State | null>(null)
 const waiting = atom(false)
@@ -41,11 +39,10 @@ const page = atom('work')
 const deviceName = atom<string | null>(null)
 const address = atom('')
 const resumeHost = atom<boolean | null>(null)
+const poolOpen = atom(false)
+const poolDraft = atom<string[] | null>(null)
 const port = atom<string | null>(null)
-const model = atom('')
-const nativeWindow = atom(true)
 const manualSetup = atom(false)
-const extraWindow = atom<ExtraAgent | ''>('')
 const showCommand = atom(false)
 const remember = atom<Remember>('once')
 const fullAccess = atom(false)
@@ -53,12 +50,9 @@ const consent = atom('')
 const confirm = atom('')
 const revoking = atom(false)
 
-// 配对、会话草稿和审批状态只存在当前面板内，均不存入插件或工作区偏好。
+// 配对和审批状态只存在当前面板内，均不存入插件或工作区偏好。
 const invitation = atom('')
 const revealed = atom('')
-const draft = atom('')
-const historyPage = atom<number | null>(null)
-const inputLimit = 12000
 
 function resetAccess() {
   set(remember, 'once')
@@ -69,11 +63,8 @@ function resetAccess() {
 function receive(state: State, force = false) {
   const old = read(current)
   if (!force && old && state.rev < old.rev) return
-  if (state.native.status !== 'idle') {
-    set(nativeWindow, true)
-    set(extraWindow, '')
-    set(showCommand, false)
-  } else if (
+  if (
+    state.native.status !== 'idle' ||
     state.client.status !== old?.client.status ||
     state.client.host !== old?.client.host ||
     state.client.agents?.join() !== old?.client.agents?.join() ||
@@ -92,17 +83,13 @@ function receive(state: State, force = false) {
     set(manualSetup, false)
     resetAccess()
   }
-  if (
-    state.client.status !== 'online' ||
-    old?.client.host !== state.client.host ||
-    old?.client.agents?.join() !== state.client.agents?.join() ||
-    old?.client.catalog?.agent !== state.client.catalog?.agent ||
-    (read(model) && !state.client.catalog?.models.includes(read(model)))
-  ) {
-    set(model, '')
-    set(consent, '')
-  }
   if (old?.host.running && !state.host.running) set(resumeHost, null)
+  const pool = state.host.codexPool
+  if (
+    old?.host.codexPool.enabled !== pool.enabled ||
+    JSON.stringify(old.host.codexPool.ids) !== JSON.stringify(pool.ids)
+  )
+    set(poolDraft, null)
   const edit = read(editing)
   if (edit) {
     const device = state.host.devices.find((d) => d.id === edit.id)
@@ -117,27 +104,15 @@ function receive(state: State, force = false) {
     state.client.status !== 'online'
   )
     set(page, 'host')
-  if (state.chat.status !== 'idle' && state.native.status === 'idle') set(nativeWindow, false)
   if (state.client.status !== 'idle' || state.client.saved) set(invitation, '')
   if (state.host.invitation !== read(revealed) || state.host.pending.length) set(revealed, '')
-  if (state.chat.status === 'idle' || state.chat.path !== old?.chat.path) {
-    set(draft, '')
-    set(historyPage, null)
-  }
   if (
     state.native.status !== 'idle' ||
     old?.native.status !== 'idle' ||
-    old?.native.command !== state.native.command ||
     old?.native.blocked !== state.native.blocked ||
-    old?.nativeCommands?.codex !== state.nativeCommands?.codex ||
-    old?.nativeCommands?.antigravity !== state.nativeCommands?.antigravity ||
-    state.chat.status !== 'idle' ||
-    old?.chat.status !== 'idle' ||
-    state.client.status !== 'online' ||
     old?.client.status !== 'online' ||
     old?.workspace?.id !== state.workspace?.id ||
-    old?.workspace?.path !== state.workspace?.path ||
-    old?.client.host !== state.client.host
+    old?.workspace?.path !== state.workspace?.path
   )
     resetAccess()
   if (
@@ -168,13 +143,8 @@ export function setup(ctx: PanelContext) {
 }
 
 async function act(action: Action) {
-  // 撤销不需要等待发送或刷新请求返回，旧请求的状态仍由 rev 过滤。
-  const currentState = read(current)
-  const revoke =
-    (action.type === 'setFullAccess' && !action.fullAccess) ||
-    (action.type === 'stopChat' &&
-      currentState &&
-      (currentState.chat.fullAccess || currentState.native.status !== 'idle'))
+  // 撤销不需要等待其他请求返回，旧请求的状态仍由 rev 过滤。
+  const revoke = action.type === 'stopChat' || (action.type === 'setFullAccess' && !action.fullAccess)
   if (read(revoking) || (!revoke && read(waiting))) return
   if (action.type === 'configureCommands' || action.type === 'restoreCommand') resetAccess()
   const pending = revoke ? revoking : waiting
@@ -188,17 +158,12 @@ async function act(action: Action) {
     receive(state, action.type === 'refresh' && before === read(current))
     if (action.type === 'configureCommands') set(showCommand, !!state.error)
     if (action.type === 'restoreCommand' || action.type === 'prepareNative') set(showCommand, true)
-    if (!state.error) {
-      if (action.type === 'send') {
-        set(historyPage, null)
-        if (read(draft).trim() === action.text) set(draft, '')
-      }
-      if (action.type === 'invite' && state.host.invitation) set(revealed, state.host.invitation)
-    }
+    if (!state.error && action.type === 'invite' && state.host.invitation)
+      set(revealed, state.host.invitation)
   } catch (error) {
     report(error)
   } finally {
-    if (action.type === 'armNative' || (action.type === 'startChat' && action.fullAccess)) resetAccess()
+    if (action.type === 'armNative') resetAccess()
     set(pending, false)
   }
 }
@@ -357,27 +322,26 @@ function connected(s: State) {
         <Badge tone={online ? 'success' : pending ? 'warning' : 'neutral'}>
           {online ? '已连接' : pending ? '待确认' : connecting ? '连接中' : '已断开'}
         </Badge>
-        {!(online && s.chat.status !== 'idle') &&
-          (online || pending || connecting ? (
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={read(waiting)}
-              onPress={() => act({ type: 'disconnect' })}
-            >
-              {online ? '断开连接' : '取消连接'}
-            </Button>
-          ) : (
-            <Button
-              icon="link"
-              size="sm"
-              tone="accent"
-              disabled={s.runtime.status !== 'ready' || read(waiting)}
-              onPress={() => act({ type: 'reconnect' })}
-            >
-              重新连接
-            </Button>
-          ))}
+        {online || pending || connecting ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={read(waiting)}
+            onPress={() => act({ type: 'disconnect' })}
+          >
+            {online ? '断开连接' : '取消连接'}
+          </Button>
+        ) : (
+          <Button
+            icon="link"
+            size="sm"
+            tone="accent"
+            disabled={s.runtime.status !== 'ready' || read(waiting)}
+            onPress={() => act({ type: 'reconnect' })}
+          >
+            重新连接
+          </Button>
+        )}
       </Row>
       {pending && (
         <Callout title="核对两台设备上的号码" tone="accent" icon="link">
@@ -487,12 +451,7 @@ function setupButton(s: State, target: Target, primary: boolean) {
 // 命令与设备绑定。离线、中心撤权和移除配对后仍可手动恢复。
 function commandDetails(s: State) {
   const removable = s.client.saved && (s.client.status === 'online' || s.client.status === 'offline')
-  const target =
-    (read(nativeWindow) || s.client.agents?.every((a) => a === 'antigravity')) &&
-    s.workspace &&
-    s.client.status === 'online'
-      ? targetFor(s.client.agents)
-      : undefined
+  const target = s.workspace && s.client.status === 'online' ? targetFor(s.client.agents) : undefined
   const both = target === 'both'
   const agy = both || target === 'antigravity'
   const provider = agy ? 'Antigravity' : 'Codex'
@@ -585,25 +544,7 @@ function routeHint(agents: Provider[]) {
   return '在 Codex Chat 中选 ' + labels + (agy ? '，或在 Antigravity Chat 中选模型。' : ' 的模型。')
 }
 
-function switchWindow(native: boolean) {
-  return (
-    <Button
-      variant="ghost"
-      size="sm"
-      disabled={read(waiting)}
-      onPress={() => {
-        resetAccess()
-        set(model, '')
-        set(nativeWindow, !native)
-        set(showCommand, false)
-      }}
-    >
-      {native ? '使用侧栏对话' : '返回原生 Chat'}
-    </Button>
-  )
-}
-
-function newChat(s: State) {
+function nativeAuthorization(s: State) {
   const w = s.workspace
   if (!w)
     return (
@@ -618,39 +559,14 @@ function newChat(s: State) {
   const offered = s.client.agents
   const providers = [...(offered ?? [])]
   const target = targetFor(offered)
-  const options = providers
-    .filter((a) => a !== 'antigravity')
-    .map((value) => ({ value, label: agentNames[value] }))
-  const native = read(nativeWindow) || !options.length
-  const selected = read(extraWindow) || 'codex'
-  const value = options.find((o) => o.value === selected)?.value ?? options[0]?.value
-  const agent = value === 'cursor' || value === 'pi' ? value : undefined
-  const source = agent ?? 'codex'
-  const list = !native && s.client.catalog?.agent === source ? s.client.catalog.models : undefined
-  const ready = native ? !!target && configured(s, target) : !!value
-  const choice = native ? read(remember) : 'once'
+  const ready = !!target && configured(s, target)
+  const choice = read(remember)
   const keeps = choice !== 'once'
-  const blockedElsewhere = native && !!s.native.blocked && s.native.blocked !== w.path
-  const chosen = list?.includes(read(model)) ? read(model) : ''
-  // 原生会话由稍后启动的进程接入。切换窗口、模型或启动命令时需要重新确认。
-  const scope = JSON.stringify([
-    host,
-    w.id,
-    w.path,
-    full,
-    value,
-    chosen,
-    native ? [s.native.command, choice, providers] : null
-  ])
-  const confirmation = !native || full || keeps
+  const blockedElsewhere = !!s.native.blocked && s.native.blocked !== w.path
+  const scope = JSON.stringify([host, w.id, w.path, full, s.native.command, choice, providers])
+  const confirmation = full || keeps
   const agreed = !confirmation || read(consent) === scope
-  const canStart =
-    ready &&
-    s.runtime.status === 'ready' &&
-    agreed &&
-    (!(full || native) || !!host.trim()) &&
-    !blockedElsewhere &&
-    (!native || !!s.native.command)
+  const canStart = ready && s.runtime.status === 'ready' && agreed && !!host.trim() && !blockedElsewhere
   return (
     <Stack gap="sm">
       <Box background="muted" radius="sm" padding="sm" gap="xs">
@@ -671,7 +587,7 @@ function newChat(s: State) {
           <Text size="sm">请在中心的「设备权限」里为这台工作机授权。</Text>
         </Callout>
       )}
-      {native && target && !ready && (
+      {target && !ready && (
         <Stack gap="xs">
           {setupButton(s, target, true)}
           <Text size="xs" muted>
@@ -682,64 +598,24 @@ function newChat(s: State) {
       )}
       {ready && (
         <Stack gap="sm">
-          {native ? (
-            <Text size="xs" muted>
-              {routeHint(providers)}
-            </Text>
-          ) : (
-            <Stack gap="xs">
-              <Select
-                label="智能体"
-                value={value}
-                options={options}
-                disabled={read(waiting)}
-                onChange={(v) => {
-                  resetAccess()
-                  set(model, '')
-                  set(extraWindow, v === 'cursor' || v === 'pi' ? v : '')
-                }}
-              />
-              <Button
-                size="sm"
-                disabled={read(waiting)}
-                onPress={() => act({ type: 'workModels', agent: source })}
-              >
-                {list ? '刷新可用模型' : '从中心选择模型'}
-              </Button>
-              {list && (
-                <Select
-                  label="获准模型"
-                  value={chosen || 'bridge-default'}
-                  options={[
-                    { value: 'bridge-default', label: '使用获准的默认模型' },
-                    ...list.map((id) => ({ value: id, label: id }))
-                  ]}
-                  disabled={read(waiting)}
-                  onChange={(v) => {
-                    set(consent, '')
-                    set(model, v === 'bridge-default' ? '' : v)
-                  }}
-                />
-              )}
-            </Stack>
-          )}
-          {native && (
-            <Select
-              label="授权范围"
-              value={choice}
-              options={[
-                { value: 'once', label: '仅下一次会话' },
-                { value: 'project', label: '记住此项目' },
-                { value: 'all', label: '所有本机项目' }
-              ]}
-              disabled={read(waiting)}
-              onChange={(value) => {
-                if (value !== 'once' && value !== 'project' && value !== 'all') return
-                set(consent, '')
-                set(remember, value)
-              }}
-            />
-          )}
+          <Text size="xs" muted>
+            {routeHint(providers)}
+          </Text>
+          <Select
+            label="授权范围"
+            value={choice}
+            options={[
+              { value: 'once', label: '仅下一次会话' },
+              { value: 'project', label: '记住此项目' },
+              { value: 'all', label: '所有本机项目' }
+            ]}
+            disabled={read(waiting)}
+            onChange={(value) => {
+              if (value !== 'once' && value !== 'project' && value !== 'all') return
+              set(consent, '')
+              set(remember, value)
+            }}
+          />
           <RadioGroup
             label="执行权限"
             orientation="horizontal"
@@ -754,7 +630,7 @@ function newChat(s: State) {
               set(fullAccess, value === 'full')
             }}
           />
-          {native && !full && (
+          {!full && (
             <Text size="xs" muted>
               中心会收到对话和必要的文件片段。
             </Text>
@@ -772,16 +648,12 @@ function newChat(s: State) {
                   ? full
                     ? '我同意自动授予完全访问'
                     : '我同意自动接入并逐次审批'
-                  : full
-                    ? '我同意本次会话完全访问本机'
-                    : '允许此会话使用上方目录'
+                  : '我同意本次会话完全访问本机'
               }
               description={
                 keeps
                   ? (choice === 'all' ? '包括以后新建的项目。' : '') + '重启后仍有效，可随时关闭。'
-                  : full
-                    ? '切换项目、结束会话或断开后失效。'
-                    : '对话和必要的文件片段将发送给中心。'
+                  : '切换项目、结束会话或断开后失效。'
               }
               checked={agreed}
               disabled={read(waiting) || blockedElsewhere}
@@ -793,38 +665,22 @@ function newChat(s: State) {
             disabled={!canStart || read(waiting)}
             onPress={() => {
               if (!canStart || (confirmation && read(consent) !== scope)) return
-              if (native)
-                return act({
-                  type: 'armNative',
-                  providers,
-                  workspaceId: w.id,
-                  workspacePath: w.path,
-                  model: '',
-                  fullAccess: full,
-                  ...(keeps ? { remember: choice } : {}),
-                  host
-                })
               return act({
-                type: 'startChat',
-                ...(agent ? { agent } : {}),
+                type: 'armNative',
+                providers,
                 workspaceId: w.id,
                 workspacePath: w.path,
-                model: chosen,
-                ...(full ? { fullAccess: true, host } : {})
+                model: '',
+                fullAccess: full,
+                ...(keeps ? { remember: choice } : {}),
+                host
               })
             }}
           >
-            {keeps
-              ? '开启自动授权'
-              : native
-                ? '授权下一次原生会话'
-                : full
-                  ? '以完全访问新建会话'
-                  : '新建会话'}
+            {keeps ? '开启自动授权' : '授权下一次原生会话'}
           </Button>
         </Stack>
       )}
-      {!!options.length && switchWindow(native)}
     </Stack>
   )
 }
@@ -840,85 +696,6 @@ function parts(text: string): string[] {
   }
   lines.push(text)
   return lines
-}
-
-function message(m: Message, index: number) {
-  if (m.role === 'tool')
-    return (
-      <Collapsible key={index} title="工具记录">
-        <CodeView code={m.text} wrap maxHeight="sm" />
-      </Collapsible>
-    )
-  if (m.role === 'info')
-    return (
-      <Text key={index} muted size="xs">
-        {m.text}
-      </Text>
-    )
-  const user = m.role === 'user'
-  return (
-    <Box
-      key={index}
-      radius="md"
-      padding={user ? 'sm' : 'xs'}
-      gap="xs"
-      background={user ? 'muted' : 'none'}
-    >
-      <Text weight="semibold" tone={user ? 'neutral' : 'accent'} size="xs">
-        {user ? '你' : 'Codex'}
-      </Text>
-      {user ? <Text size="sm">{m.text}</Text> : <Markdown content={m.text} />}
-    </Box>
-  )
-}
-
-// 翻页查看长会话。默认跟随最后一页，手动翻到旧消息后保持阅读位置。
-function transcript(messages: Message[]) {
-  if (!messages.length) return null
-  const pages: Message[][] = [[]]
-  let size = 0
-  for (const m of messages) {
-    for (const text of parts(m.text)) {
-      if (size + text.length > 8000 || pages[pages.length - 1].length >= 12) {
-        pages.push([])
-        size = 0
-      }
-      pages[pages.length - 1].push({ role: m.role, text })
-      size += text.length
-    }
-  }
-  const last = pages.length - 1
-  const n = Math.min(last, read(historyPage) ?? last)
-  return (
-    <Stack gap="xs">
-      {last > 0 && (
-        <Row justify="between" wrap>
-          <Button size="sm" variant="ghost" disabled={n === 0} onPress={() => set(historyPage, n - 1)}>
-            上一页
-          </Button>
-          <Text size="xs" muted>
-            {n + 1} / {last + 1}
-          </Text>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={n === last}
-            onPress={() => set(historyPage, n + 1 === last ? null : n + 1)}
-          >
-            下一页
-          </Button>
-          {n < last - 1 && (
-            <Button size="sm" variant="outline" onPress={() => set(historyPage, null)}>
-              回到最新
-            </Button>
-          )}
-        </Row>
-      )}
-      <Box key={n} gap="sm" maxHeight={380} scroll="y">
-        {pages[n].map(message)}
-      </Box>
-    </Stack>
-  )
 }
 
 function approval(s: State) {
@@ -980,13 +757,12 @@ function approval(s: State) {
 }
 
 // 等待接入与使用中都保留跨页撤销入口，避免把尚未使用的一次授权误认为已开始执行。
-function grantControls(s: State, native: boolean) {
-  const g = native ? s.native : s.chat
+function grantControls(s: State) {
+  const g = s.native
   const { grantId, fullAccess: full } = g
   if (!grantId) return null
-  const waitingForChat = native && s.native.status === 'armed'
-  const scope =
-    native && s.native.automatic ? (s.remembered.all ? '所有本机项目' : '此项目') : '本次会话'
+  const waitingForChat = g.status === 'armed'
+  const scope = g.automatic ? (s.remembered.all ? '所有本机项目' : '此项目') : '本次会话'
   const id = 'grant/' + grantId + '/' + (waitingForChat ? 'armed' : 'active') + '/' + scope
   const confirming = read(confirm) === id
   const blocked =
@@ -1016,11 +792,7 @@ function grantControls(s: State, native: boolean) {
       {confirming && (
         <Callout title={full ? '切换为逐次审批？' : '切换为完全访问？'} tone="warning">
           {!full && <Text size="sm">{scope + '将允许中心直接执行命令、读写项目外文件和联网。'}</Text>}
-          {!waitingForChat && (
-            <Text size="sm">
-              {native ? '将停止当前任务并结束对话。请新建 Chat。' : '将停止当前任务并重建侧栏会话。'}
-            </Text>
-          )}
+          {!waitingForChat && <Text size="sm">将停止当前任务并结束对话。请新建 Chat。</Text>}
           <Row gap="xs" wrap>
             <Button size="sm" tone={full ? 'accent' : 'danger'} disabled={blocked} onPress={change}>
               确认切换
@@ -1101,7 +873,7 @@ function nativeChat(s: State) {
           <Text size="xs">{(c.model || n.model) + (n.effort ? ' · ' + n.effort : '')}</Text>
         )}
       </Box>
-      {grantControls(s, true)}
+      {grantControls(s)}
       {n.status === 'armed' && missing && missing.length > 0 && (
         <Text size="xs" tone="warning">
           {missing.map((a) => agentNames[a]).join('、') + ' 暂不可用。'}
@@ -1185,139 +957,14 @@ function nativeChat(s: State) {
   )
 }
 
-// 在两页都保留撤销入口，忙碌中也可立即结束本次授权。
-function accessNotice(s: State) {
-  return (
-    <Box border="warning" padding="sm" gap="xs" radius="md">
-      <Row wrap justify="between">
-        <Badge tone="warning">完全访问已开启</Badge>
-        <Button
-          size="sm"
-          tone="danger"
-          icon="stop"
-          disabled={read(revoking)}
-          onPress={() => act({ type: 'stopChat' })}
-        >
-          {read(revoking) ? '正在撤销…' : '撤销完全访问'}
-        </Button>
-      </Row>
-      <Text size="xs">
-        {'「' +
-          s.client.host +
-          '」可直接执行命令、写入文件及联网。撤销会结束本次会话，已执行的操作不会回滚。'}
-      </Text>
-    </Box>
-  )
-}
-
-function chat(s: State) {
-  const c = s.chat
-  const switched = s.workspace?.path !== c.path
-  const canSend =
-    c.status === 'ready' && !c.approval && !switched && s.client.status === 'online' && !read(revoking)
-  const send = (v: string) => {
-    if (canSend && v.trim() && v.length <= inputLimit) return act({ type: 'send', text: v.trim() })
-  }
-  return (
-    <Stack gap="sm">
-      <Row wrap justify="between">
-        <Text size="sm" weight="semibold">
-          {(c.agent ? agentNames[c.agent] + ' · ' : '') + (c.model || '中心默认模型')}
-        </Text>
-        {c.fullAccess ? (
-          <Badge tone="warning">完全访问</Badge>
-        ) : (
-          confirmAction('close', '结束会话', '当前对话和未发送的草稿将从本面板移除。', {
-            type: 'stopChat'
-          })
-        )}
-      </Row>
-      <Text muted size="xs">
-        本机执行 · <Code>{c.path}</Code>
-      </Text>
-      {grantControls(s, false)}
-      {switched && (
-        <Callout tone="warning" title="当前工作区已切换">
-          <Text size="sm">
-            {c.fullAccess
-              ? '切换项目后不能继续本次会话。请在新项目中重新授权。'
-              : '请切回上方目录继续，或结束此会话后新建。'}
-          </Text>
-        </Callout>
-      )}
-      {approval(s)}
-      {c.status === 'starting' ? <Spinner label="正在准备本机工具" /> : null}
-      {transcript(c.messages)}
-      <Textarea
-        label="发送消息"
-        labelHidden
-        rows={3}
-        maxLength={inputLimit}
-        placeholder={
-          c.status === 'busy'
-            ? '可以先写下一条消息…'
-            : '告诉 ' + (c.agent ? agentNames[c.agent] : 'Codex') + ' 你要做什么…'
-        }
-        value={read(draft)}
-        disabled={c.status === 'starting' || switched || read(revoking)}
-        onChange={(v) => set(draft, v)}
-        onSubmit={send}
-      />
-      <Row justify="between" wrap>
-        {c.status === 'busy' ? (
-          c.approval ? (
-            <Text size="sm" tone="warning">
-              等待本机确认
-            </Text>
-          ) : (
-            <Spinner label={c.agent ? agentNames[c.agent] + ' 正在处理' : 'Codex 正在处理'} />
-          )
-        ) : (
-          read(draft).length < 10000 && (
-            <Text muted size="xs">
-              Ctrl / ⌘ + Enter 发送
-            </Text>
-          )
-        )}
-        {read(draft).length >= 10000 && (
-          <Text muted size="xs">
-            {read(draft).length + ' / ' + inputLimit}
-          </Text>
-        )}
-        <Row gap="sm" wrap>
-          {c.status === 'busy' && (
-            <Button
-              size="sm"
-              icon="stop"
-              variant="outline"
-              disabled={read(waiting) || read(revoking)}
-              onPress={() => act({ type: 'cancel' })}
-            >
-              停止本轮
-            </Button>
-          )}
-          <Button
-            tone="accent"
-            icon="upload"
-            disabled={read(waiting) || !canSend || !read(draft).trim()}
-            onPress={() => send(read(draft))}
-          >
-            发送
-          </Button>
-        </Row>
-      </Row>
-    </Stack>
-  )
-}
-
 function workSession(s: State) {
   if (s.native.status !== 'idle') return nativeChat(s)
   const unpaired = !s.client.saved && (s.client.status === 'idle' || s.client.status === 'offline')
   return (
     <Stack gap="md">
-      {s.chat.fullAccess && s.chat.status !== 'idle' ? null : unpaired ? pair(s) : connected(s)}
-      {s.chat.status !== 'idle' ? chat(s) : s.client.status === 'online' && newChat(s)}
-      {s.chat.status === 'idle' && commandDetails(s)}
+      {unpaired ? pair(s) : connected(s)}
+      {s.client.status === 'online' && nativeAuthorization(s)}
+      {commandDetails(s)}
     </Stack>
   )
 }
@@ -1794,6 +1441,114 @@ function deviceUpdate(d: Device, running: boolean) {
   )
 }
 
+function codexPool(s: State) {
+  const { enabled, ids, accounts, error } = s.host.codexPool
+  const open = read(poolOpen)
+  const pending = read(waiting) || read(revoking) || s.updates.status === 'installing'
+  const listed = (accounts ?? []).map((a) => a.id)
+  const selected = read(poolDraft) ?? (enabled ? ids : listed)
+  const chosen = listed.filter((id) => selected.includes(id))
+  const missing = ids.filter((id) => !listed.includes(id)).length
+  const tooMany = chosen.length > 32
+  const changed = !enabled || chosen.length !== ids.length || chosen.some((id) => !ids.includes(id))
+  return (
+    <Collapsible
+      title={'Codex 账号 · ' + (enabled ? '智能分配 ' + ids.length + ' 个' : '系统默认')}
+      open={open}
+      disabled={!open && pending}
+      onChange={(v) => {
+        set(poolOpen, v)
+        set(poolDraft, null)
+        if (v) return act({ type: 'loadCodexAccounts' })
+      }}
+    >
+      {open && (
+        <Stack gap="sm">
+          <Row justify="between" wrap gap="xs">
+            <Text size="xs" muted>
+              仅对新会话生效
+            </Text>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon="refresh"
+              disabled={pending}
+              onPress={() => act({ type: 'loadCodexAccounts' })}
+            >
+              刷新账号
+            </Button>
+          </Row>
+          {error && error !== s.error && (
+            <Text size="xs" tone="warning">
+              {error}
+            </Text>
+          )}
+          {!accounts?.length &&
+            !error &&
+            (pending ? (
+              <Spinner label="正在读取账号" />
+            ) : (
+              <Text size="sm" muted>
+                未找到可用的 Codex 账号
+              </Text>
+            ))}
+          {accounts?.map(({ id, label, plan, session, weekly, busy, limited }) => {
+            const limits = [
+              session !== undefined && '5 小时剩余 ' + session + '%',
+              weekly !== undefined && '周剩余 ' + weekly + '%'
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            const quota = limited ? '额度受限' : limits || '额度未知'
+            const unavailable = limited || !limits || session === 0 || weekly === 0
+            const usage = busy ? ' · ' + busy + ' 个会话' : unavailable ? '' : ' · 空闲'
+            return (
+              <Checkbox
+                key={id}
+                label={label + (plan ? ' · ' + plan : '')}
+                description={quota + (unavailable ? ' · 暂不可用' : '') + usage}
+                checked={chosen.includes(id)}
+                disabled={pending}
+                onChange={(v) => set(poolDraft, v ? [...chosen, id] : chosen.filter((x) => x !== id))}
+              />
+            )
+          })}
+          {enabled && !!accounts?.length && missing > 0 && (
+            <Text size="xs" tone="warning">
+              {missing + ' 个已选账号不可用，保存后将移除。'}
+            </Text>
+          )}
+          {tooMany && (
+            <Text size="xs" tone="warning">
+              最多选择 32 个账号
+            </Text>
+          )}
+          <Row wrap gap="xs">
+            <Button
+              size="sm"
+              tone="accent"
+              disabled={pending || !chosen.length || tooMany || !changed}
+              onPress={() => act({ type: 'setCodexPool', enabled: true, ids: chosen })}
+            >
+              {enabled ? '保存调整' : '启用智能分配'}
+            </Button>
+            {enabled && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pending}
+                onPress={() => act({ type: 'setCodexPool', enabled: false, ids: [] })}
+              >
+                恢复系统默认
+              </Button>
+            )}
+          </Row>
+        </Stack>
+      )}
+    </Collapsible>
+  )
+}
+
 function hostPanel(s: State) {
   const h = s.host
   const count = h.devices.length
@@ -1823,6 +1578,7 @@ function hostPanel(s: State) {
         disabled={read(waiting) || s.updates.status === 'installing'}
         onChange={(enabled) => act({ type: 'setAutoUpdate', enabled })}
       />
+      {codexPool(s)}
       <Separator />
       <Row justify="between" wrap gap="xs">
         <Text size="sm" weight="semibold">
@@ -1879,10 +1635,7 @@ export default function Panel() {
           />
         </Row>
       </Row>
-      {s &&
-        (s.native.status !== 'idle'
-          ? active === 'host' && nativeNotice(s)
-          : s.chat.fullAccess && s.chat.status !== 'idle' && accessNotice(s))}
+      {s && s.native.status !== 'idle' && active === 'host' && nativeNotice(s)}
       {s && s.runtime.status !== 'ready' && preparation(s)}
       {error && !(s?.runtime.status === 'error' && error === s.runtime.message) && (
         <Callout tone="danger" title="需要处理" icon="error">
@@ -1909,6 +1662,8 @@ export default function Panel() {
             set(page, v)
             set(confirm, '')
             set(revealed, '')
+            set(poolOpen, false)
+            set(poolDraft, null)
           }}
         >
           <Tab value="work" label={s.chat.approval ? '本机工作 · 待批' : '本机工作'} icon="terminal">

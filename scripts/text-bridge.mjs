@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { createPi } from '../src/agents/pi.ts'
 import { localCommands } from '../src/native/orca-commands.ts'
+import { launcher } from './native-launcher.ts'
 import { probeNativeHost } from './native-host-probe.mjs'
 
 export async function fixture(dir, code) {
@@ -71,7 +72,7 @@ export async function fixture(dir, code) {
     join(path, 'settings.json'),
     JSON.stringify({ defaultProvider: 'local-probe', defaultModel: 'text-two' })
   )
-  const pi = createPi({
+  const env = {
     HOME: home,
     USERPROFILE: home,
     APPDATA: home,
@@ -82,7 +83,8 @@ export async function fixture(dir, code) {
     SystemRoot: process.env.SystemRoot,
     windir: process.env.windir,
     PATH: ''
-  })
+  }
+  const pi = createPi(env)
   const cursor = {
     id: 'cursor',
     name: 'Cursor',
@@ -114,16 +116,6 @@ export async function fixture(dir, code) {
         await until((s) => s.client.agents?.includes(agent))
       }
       await grant('cursor', 'cursor-local')
-      const menu = await act(work, { type: 'workModels', agent: 'cursor' })
-      assert.deepEqual(menu.client.catalog, { agent: 'cursor', models: ['cursor-local'] })
-      await act(work, { ...shared, type: 'startChat', agent: 'cursor' })
-      await until((s) => s.chat.status === 'ready')
-      assert.equal(work.snapshot().chat.model, 'cursor-local')
-      await act(work, { type: 'send', text: '读取 marker.txt' })
-      await until((s) => s.chat.status === 'ready')
-      assert.equal(work.snapshot().chat.messages.at(-1).text, code)
-      await act(work, { type: 'stopChat' })
-      console.log('已验证侧栏、Cursor 模拟适配器、限选模型和工作机工具。')
       await grant('pi', model)
       const arm = { ...shared, type: 'armNative', providers: ['cursor', 'pi'], remember: 'project' }
       const result = await probeNativeHost({
@@ -147,6 +139,47 @@ export async function fixture(dir, code) {
           assert.deepEqual(armed.native.providers, ['cursor', 'pi'])
           assert.ok((await work.act({ type: 'restoreCommand', target: 'codex' })).error)
           console.log('临时工作机已测试一键生成、配置、恢复和重新配置 Codex Command，已授权时拒绝还原。')
+          // 先验证 Cursor 实际收发，再让 Orca 用同一项目的授权新建 Pi 会话。
+          const cwd = workspace.path
+          const cli = launcher(armed.native.command.split('"')[1], cwd, env)
+          try {
+            assert.match(await cli.init(), /orca-device-bridge/)
+            const menu = (await cli.rpc('model/list')).result
+            assert.deepEqual(menu.data.map((r) => r.model).sort(), [
+              'bridge-cursor/cursor-local',
+              'bridge-pi/' + model
+            ])
+            const opts = { cwd, approvalPolicy: 'on-request', sandbox: 'read-only' }
+            assert.ok((await cli.rpc('thread/start', { ...opts, model: 'bridge-cursor/other' })).error)
+            assert.equal(work.snapshot().native.status, 'armed')
+            const start = await cli.rpc('thread/start', { ...opts, model: 'bridge-cursor/cursor-local' })
+            const threadId = start.result?.thread?.id
+            assert.ok(threadId, JSON.stringify(start.error))
+            assert.equal(work.snapshot().native.agent, 'cursor')
+            assert.equal(work.snapshot().chat.model, 'cursor-local')
+            const turn = await cli.rpc('turn/start', {
+              threadId,
+              input: [{ type: 'text', text: '读取 marker.txt' }],
+              approvalPolicy: 'on-request',
+              sandboxPolicy: { type: 'readOnly' }
+            })
+            assert.ok(turn.result?.turn?.id, JSON.stringify(turn.error))
+            const done = await cli.wait((e) => e.method === 'turn/completed')
+            assert.equal(done.params.turn.status, 'completed')
+            const answer = await cli.wait(
+              (e) =>
+                e.method === 'item/completed' &&
+                e.params.item.type === 'agentMessage' &&
+                e.params.item.phase === 'final_answer'
+            )
+            assert.equal(answer.params.item.text, code)
+            assert.equal('messages' in work.snapshot().chat, false)
+            assert.ok((await cli.rpc('thread/unsubscribe', { threadId })).result)
+            await until((s) => s.native.status === 'armed')
+          } finally {
+            await cli.close()
+          }
+          console.log('原生会话已验证 Cursor 模拟适配器、限选模型和工作机工具。')
         },
         mode: 'ask',
         nativeModel: 'bridge-pi/' + model,

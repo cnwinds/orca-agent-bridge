@@ -54,9 +54,13 @@ test('插件不向面板泄露配对密钥，移除中心后清理本机记录',
     assert.equal(s.client.host, '我的中心')
     assert.equal(s.client.saved, true)
     assert.ok(!JSON.stringify(s).includes(key))
-    const rejected = await worker.request('bridge.act', { type: 'send', text: '离线草稿' })
+    const rejected = await worker.request('bridge.act', {
+      type: 'approve',
+      id: 'offline',
+      accept: false
+    })
     assert.ok(rejected.error)
-    assert.equal(rejected.chat.messages.length, 0)
+    assert.ok(!('messages' in rejected.chat))
     const cleared = await worker.request('bridge.act', { type: 'forget' })
     assert.equal(cleared.error, '')
     assert.equal(cleared.client.saved, false)

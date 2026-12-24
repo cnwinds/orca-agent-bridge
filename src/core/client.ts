@@ -8,7 +8,7 @@ import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
 import type { Link } from './transport.ts'
 import { provider, denied, extraAgent } from './access.ts'
-import type { State, Message, ExtraAgent } from '../protocol.ts'
+import type { State, ExtraAgent } from '../protocol.ts'
 import type { CodexEvent } from './api.ts'
 import type { NativeEvent } from '../native/types.ts'
 import { initialState } from '../protocol.ts'
@@ -26,7 +26,6 @@ export class Conversation {
   private timer?: NodeJS.Timeout
   private decision?: (ok: boolean) => void
   private approvalTimer?: NodeJS.Timeout
-  private activeText?: Message
   private link: Link
   private state: State
   private signal: () => void
@@ -49,7 +48,6 @@ export class Conversation {
     updates?: UpdateClient
   ) {
     delete state.client.agents
-    delete state.client.catalog
     this.updates = updates
     this.native = native
     this.link = link
@@ -147,7 +145,6 @@ export class Conversation {
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
       if (!this.controls || packet.policyOnly !== true) {
         this.controls = true
-        delete this.state.client.catalog
         this.hasAgy = packet.agy === true
         if (Array.isArray(packet.agents)) {
           this.state.client.agents = [...new Set(packet.agents.filter(provider))].filter(
@@ -248,9 +245,9 @@ export class Conversation {
                 if (ok) {
                   try {
                     edit.apply()
-                    chat.messages.push({ role: 'info', text: '已写入 ' + e.path })
+                    this.native?.({ type: 'tool', text: '已写入 ' + e.path })
                   } catch {
-                    chat.messages.push({ role: 'info', text: '目标已更改或无法写入，修改未应用。' })
+                    this.native?.({ type: 'tool', text: '目标已更改或无法写入，修改未应用。' })
                     ok = false
                   }
                 }
@@ -258,15 +255,15 @@ export class Conversation {
               }
             )
           } catch (err) {
-            chat.messages.push({
-              role: 'info',
+            this.native?.({
+              type: 'tool',
               text:
                 err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
                   ? err.message
                   : '文件不符合修改要求。'
             })
             reply(false)
-            this.changed()
+            this.signal()
           }
           return
         }
@@ -303,26 +300,13 @@ export class Conversation {
         }
         if (e.type === 'delta' || e.type === 'complete' || e.type === 'failure' || e.type === 'tool')
           this.native?.(e)
-        if (e.type === 'delta' || e.type === 'complete') {
-          if (!this.activeText && e.text) {
-            this.activeText = { role: 'assistant', text: '' }
-            chat.messages.push(this.activeText)
-          }
-          if (this.activeText && e.text)
-            this.activeText.text = (
-              e.type === 'complete' ? e.text : this.activeText.text + e.text
-            ).slice(-20000)
-        }
-        if (e.type === 'tool') chat.messages.push({ role: 'tool', text: e.text.slice(0, 2600) })
-        if (e.type === 'complete' || e.type === 'failure') {
-          if (e.type === 'failure') chat.messages.push({ role: 'info', text: e.text.slice(0, 1000) })
-          this.finishTurn()
-        }
+        if (e.type === 'complete' || e.type === 'failure') this.finishTurn()
+        else return
       } else if (e.type === 'failure') {
         this.stop(e.text)
         return
       }
-      this.changed()
+      this.signal()
     } catch {
       this.stop('收到无法核对的会话信息，已安全断开。')
     }
@@ -348,7 +332,7 @@ export class Conversation {
         this.stop('审批过期。')
       }
     }, 90000)
-    this.changed()
+    this.signal()
   }
   approve(id: string, accept: boolean) {
     const c = this.state.chat
@@ -359,7 +343,7 @@ export class Conversation {
     this.decision = undefined
     c.approval = null
     answer(accept === true)
-    this.changed()
+    this.signal()
   }
   private finishTurn() {
     this.turn = ''
@@ -368,15 +352,8 @@ export class Conversation {
     this.executor?.turn(false)
     clearTimeout(this.approvalTimer)
     this.decision = undefined
-    this.activeText = undefined
     this.state.chat.status = 'ready'
     this.state.chat.approval = null
-  }
-  private changed() {
-    const a = this.state.chat.messages
-    // 对话只保留在内存，限制面板消息大小，给审批及配对状态留出余量。
-    while (a.length > 32 || (a.length > 1 && Buffer.byteLength(JSON.stringify(a)) > 130000)) a.shift()
-    this.signal()
   }
   start(
     workspace: string,
@@ -416,11 +393,7 @@ export class Conversation {
           request: (a, answer) => (active() ? this.ask(a, answer) : answer(false)),
           event: (e) => {
             if (!active()) return
-            if (this.state.native.status === 'active') this.native?.(e)
-            else {
-              this.state.chat.messages.push({ role: 'tool', text: e.text.slice(0, 2600) })
-              this.changed()
-            }
+            this.native?.(e)
           }
         })
       } else
@@ -433,8 +406,6 @@ export class Conversation {
             if (this.sid === sid) {
               if (!this.usingControls || !text.startsWith('执行命令 · '))
                 this.native?.({ type: 'tool', text })
-              this.state.chat.messages.push({ role: 'tool', text })
-              this.changed()
             }
           },
           publish: (data) => {
@@ -460,7 +431,7 @@ export class Conversation {
     } catch {
       this.stop('无法启动本机执行器或连接中心。')
     }
-    this.changed()
+    this.signal()
   }
   send(text: string, effort?: string, model?: string) {
     const c = this.state.chat
@@ -477,8 +448,7 @@ export class Conversation {
     if (this.usingControls && model) c.model = model
     c.status = 'busy'
     this.executor?.turn(true)
-    c.messages.push({ role: 'user', text })
-    this.changed()
+    this.signal()
   }
   cancel() {
     if (this.state.chat.status !== 'busy' || this.cancelling) return
@@ -494,7 +464,6 @@ export class Conversation {
     clearTimeout(this.timer)
     clearTimeout(this.approvalTimer)
     this.decision = undefined
-    this.activeText = undefined
     if (this.sid && !this.stopped) {
       try {
         this.transmit({ kind: 'stop' })
@@ -510,7 +479,7 @@ export class Conversation {
     this.state.chat = initialState().chat
     if (reason) this.state.error = reason
     if (previous) this.native?.({ type: 'closed', text: reason })
-    this.changed()
+    this.signal()
   }
   dispose() {
     this.stopped = true

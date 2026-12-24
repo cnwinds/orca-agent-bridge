@@ -5,7 +5,7 @@ import { posix, win32 } from 'node:path'
 import type { AgentSession, CodexEvent, StartOptions } from './api.ts'
 import { cleanCatalog, safeEffort, safeModel, type ModelCatalog } from './models.ts'
 import { commandEvent } from './commands.ts'
-type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint'> & {
+type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint' | 'expectedEmail'> & {
   catalogOnly: true
   emit?: never
   environmentId?: never
@@ -22,6 +22,7 @@ type Pending = {
 type Turn = {
   id?: string
   cancelling: boolean
+  usageLimited?: boolean
   interruptSent?: boolean
   text: string
   lastItem?: string
@@ -304,11 +305,19 @@ export class CodexSession implements AgentSession {
   }
 
   private async sessionPolicy() {
-    const { testEndpoint } = this.opts
-    if (!testEndpoint) {
+    const { testEndpoint, expectedEmail } = this.opts
+    if (!testEndpoint || expectedEmail !== undefined) {
       const current = await this.rpc('account/read', { refreshToken: false })
       if (!object(current.account) || current.account.type !== 'chatgpt') {
         throw new Error('请先在中心端用 ChatGPT 登录 Codex。本插件不使用 API Key。')
+      }
+      if (expectedEmail !== undefined) {
+        const expected = text(expectedEmail).toLowerCase()
+        if (
+          !/^[^\s@]+@[^\s@]+$/.test(expected) ||
+          text(current.account.email).toLowerCase() !== expected
+        )
+          throw new Error('无法确认中心选定的 Codex 账号，请在中心检查登录。')
       }
     }
     // 配置表只在中心进程内取名，禁用逐项合并的 MCP。仅显式隔离测试才校验模拟地址。
@@ -430,6 +439,19 @@ export class CodexSession implements AgentSession {
     this.idle = setTimeout(() => this.fatal('会话长时间无响应，请重新连接。'), IDLE_TIMEOUT_MS)
   }
 
+  // app-server 的 error 和 turn/completed 可能携带同一个 TurnError。
+  // 只认明确的用量上限。速率限制、网关错误正文和模型输出均不能触发切换。
+  private recordLimit(turn: Turn, error: unknown): void {
+    if (turn.cancelling || turn.usageLimited || 'catalogOnly' in this.opts) return
+    if (!object(error) || error.codexErrorInfo !== 'usageLimitExceeded') return
+    turn.usageLimited = true
+    try {
+      this.opts.onLimited?.()
+    } catch {
+      // 中心记录失败不影响本轮正常收尾。
+    }
+  }
+
   private notify(method: string, p: JsonObject): void {
     if (method === 'environment/disconnected' && p.environmentId === this.opts.environmentId)
       return this.fatal('工作机已断开。')
@@ -441,14 +463,22 @@ export class CodexSession implements AgentSession {
     if (method === 'turn/started' && !turn.id) turn.id = incoming
     if (!turn.id || turn.id !== incoming) return
     this.watch()
+    if (method === 'error' && p.willRetry === false && p.turnId === turn.id)
+      return this.recordLimit(turn, p.error)
     if (method === 'turn/completed' && object(p.turn)) {
+      if (p.turn.status === 'failed') this.recordLimit(turn, p.turn.error)
       this.finish()
       if (turn.cancelling || p.turn.status === 'interrupted') {
         this.emit({ type: 'failure', text: '本轮已取消。' })
       } else if (p.turn.status === 'completed') {
         this.emit({ type: 'complete', text: turn.lastMessage || turn.text })
       } else {
-        this.emit({ type: 'failure', text: errorMessage('turn', p.turn.error) })
+        this.emit({
+          type: 'failure',
+          text: turn.usageLimited
+            ? '中心当前账号的 Codex 用量已达上限。'
+            : errorMessage('turn', p.turn.error)
+        })
       }
       return
     }

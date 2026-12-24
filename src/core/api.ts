@@ -21,6 +21,8 @@ export type CodexEvent =
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
+  expectedEmail?: string
+  onLimited?: () => void
   nativeControls?: boolean
   fullAccess?: boolean
   testEndpoint?: string

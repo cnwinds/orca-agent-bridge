@@ -80,35 +80,40 @@ const deviceUpdates: State = {
     ]
   }
 }
-const approval = {
-  ...workstation,
+const codexPool: State = {
+  ...deviceUpdates,
+  host: {
+    ...deviceUpdates.host,
+    codexPool: {
+      enabled: true,
+      ids: ['primary', 'weekly'],
+      accounts: [
+        {
+          id: 'primary',
+          label: '系统 · a***@mail.test',
+          plan: 'Plus',
+          session: 68,
+          weekly: 41,
+          busy: 2
+        },
+        { id: 'weekly', label: 'b***@mail.test', weekly: 0, busy: 0 },
+        { id: 'other', label: 'c***@mail.test', busy: 0 },
+        { id: 'limited', label: 'd***@mail.test', busy: 0, limited: true }
+      ]
+    }
+  }
+}
+const nativeApproval = {
   chat: {
     ...fresh.chat,
     path: workstation.workspace.path,
-    grantId: 'sidebar',
     status: 'busy' as const,
-    messages: [
-      { role: 'user' as const, text: '查看项目' },
-      { role: 'assistant' as const, text: '先确认一次本地读取。' }
-    ],
     approval: {
       id: 'a',
       cwd: workstation.workspace.path,
       command: 'Get-Content README.md',
       reason: '只读操作'
     }
-  }
-}
-const unrestricted = {
-  ...workstation,
-  chat: {
-    ...approval.chat,
-    fullAccess: true,
-    approval: null,
-    messages: [
-      { role: 'user' as const, text: '为当前项目运行测试。' },
-      { role: 'assistant' as const, text: '正在检查测试结果。' }
-    ]
   }
 }
 const armed: State = {
@@ -125,7 +130,8 @@ const armed: State = {
   }
 }
 const active = {
-  ...approval,
+  ...armed,
+  ...nativeApproval,
   native: { ...armed.native, fullAccess: false, expires: 0, status: 'active' as const }
 }
 const blocked = {
@@ -157,6 +163,7 @@ export default defineCheck({
   },
   server: { requests: { 'bridge.state': server } },
   deviceUpdates: { requests: { 'bridge.state': deviceUpdates } },
+  codexPool: { requests: { 'bridge.state': codexPool, 'bridge.act': codexPool } },
   connected: {
     requests: {
       'bridge.state': {
@@ -181,6 +188,13 @@ export default defineCheck({
       }
     }
   },
-  unrestricted: { theme: 'light', requests: { 'bridge.state': unrestricted } },
-  approval: { requests: { 'bridge.state': approval } }
+  nativeFullAccess: {
+    requests: {
+      'bridge.state': {
+        ...active,
+        native: { ...active.native, fullAccess: true },
+        chat: { ...active.chat, fullAccess: true, approval: null }
+      }
+    }
+  }
 })

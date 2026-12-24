@@ -6,6 +6,7 @@ import { localCommands } from './native/orca-commands.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Controller, type Services } from './core/controller.ts'
 import { prepareRuntime } from './core/runtime.ts'
+import { readOrcaAccounts } from './native/orca-accounts.ts'
 import type { State } from './protocol.ts'
 
 let current: Controller | undefined
@@ -15,6 +16,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const pluginDir = dirname(fileURLToPath(import.meta.url))
   const services: Services = {
     prepare: prepareRuntime,
+    readAccounts: readOrcaAccounts,
     installUpdate,
     commandSettings: (timeout) => localCommands(process.env.ORCA_USER_DATA_PATH || '', timeout),
     isDisabled: () => disabledByOrca(() => orca.storage.get('preferences'), pluginDir),

@@ -12,9 +12,12 @@ import type { CodexEvent, AgentSession } from './api.ts'
 import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
 import { cleanEnv } from './platform.ts'
+import type { AccountRow } from '../native/orca-accounts.ts'
+import type { AccountLease, CodexPool } from './codex-pool.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 
 export type Runtime = {
+  codexPool?: CodexPool
   adapters?: Partial<Record<ExtraAgent, TextAgent>>
   pluginDir?: string
   binary: string
@@ -53,13 +56,26 @@ export async function hostCatalog(
   signal.throwIfAborted()
   if (extraAgent(id)) return adapter(config, id).models(signal)
   if (id === 'antigravity') return agyCatalog(signal)
+  if (config.codexPool?.enabled) return config.codexPool.catalog(signal)
+  return codexCatalog(config, signal)
+}
+
+function login(config: Runtime, row?: Pick<AccountRow, 'home' | 'email'>) {
+  const base = config.lab?.env ?? cleanEnv()
+  return {
+    env: row?.home ? { ...base, CODEX_HOME: row.home } : base,
+    ...(row && { expectedEmail: row.email }),
+    testEndpoint: config.lab?.endpoint
+  }
+}
+export async function codexCatalog(config: Runtime, signal: AbortSignal, row?: AccountRow) {
+  signal.throwIfAborted()
   const dir = mkdtempSync(join(tmpdir(), 'device-models-'))
   const probe = new CodexSession({
     catalogOnly: true,
     binary: config.binary,
     cwd: dir,
-    env: config.lab?.env ?? cleanEnv(),
-    testEndpoint: config.lab?.endpoint
+    ...login(config, row)
   })
   const abort = () => probe.close()
   const timer = setTimeout(abort, 8000)
@@ -83,7 +99,11 @@ function service(packet: Record<string, unknown>): Provider {
 }
 export function serveConnection(link: Link, config: Runtime) {
   let lookup: { id: Provider; controller: AbortController } | undefined
-  const cache = new Map<Provider, { at: number; value: ModelCatalog }>()
+  const cache = new Map<Provider, { at: number; value: ModelCatalog; revision?: number }>()
+  function cached(id: Provider) {
+    const entry = cache.get(id)
+    return id === 'codex' && entry?.revision !== config.codexPool?.revision ? undefined : entry
+  }
   let current: Central | undefined
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
@@ -131,11 +151,13 @@ export function serveConnection(link: Link, config: Runtime) {
     const controller = new AbortController()
     lookup = { id, controller }
     try {
-      let entry = cache.get(id)
-      if (!entry || Date.now() - entry.at > 60000) {
+      let entry = cached(id)
+      if (!entry || Date.now() - entry.at > 60000 || (id === 'codex' && config.codexPool?.enabled)) {
+        const revision = config.codexPool?.revision
         const value = await hostCatalog(config, id, controller.signal)
         if (controller.signal.aborted || !allowed(id) || closed) throw Error(denied)
-        cache.set(id, (entry = { value, at: Date.now() }))
+        if (id === 'codex' && revision !== config.codexPool?.revision) throw Error(denied)
+        cache.set(id, (entry = { value, at: Date.now(), revision }))
       }
       reply({ catalog: restrict(entry.value, link.access?.[id]) })
     } catch (e) {
@@ -143,7 +165,9 @@ export function serveConnection(link: Link, config: Runtime) {
         error:
           e instanceof Error && e.message === denied
             ? denied
-            : '读取中心模型失败，请在中心检查该服务的安装、登录和授权。'
+            : id === 'codex' && config.codexPool?.enabled
+              ? '中心没有可用的 Codex 模型，请检查账号、登录和剩余额度。'
+              : '读取中心模型失败，请在中心检查该服务的安装、登录和授权。'
       })
     } finally {
       lookup = undefined
@@ -175,7 +199,7 @@ export function serveConnection(link: Link, config: Runtime) {
         const rule = link.access?.[id]
         const refuse = () => link.send({ kind: 'event', sid, event: { type: 'closed', text: denied } })
         if (!rule || !allowed(id)) return refuse()
-        const entry = cache.get(id)
+        const entry = cached(id)
         if (id !== 'codex' && (!entry || packet.nativeControls !== true)) return refuse()
         let catalog: ModelCatalog | undefined
         if (entry) {
@@ -235,6 +259,8 @@ class Central {
   private selected = ''
   private dir?: string
   private ended = false
+  private account?: AccountLease
+  private abort = new AbortController()
   private state: 'starting' | 'ready' | 'busy' = 'starting'
   private approval = ''
   private timer?: NodeJS.Timeout
@@ -247,7 +273,11 @@ class Central {
   private emit(event: CodexEvent) {
     if (this.ended) return
     if (event.type === 'ready') {
-      if (!allows(this.link.access?.[this.provider], event.model)) return this.fail(denied)
+      if (
+        !allows(this.link.access?.[this.provider], event.model) ||
+        (this.account && !this.account.catalog.data.some((r) => r.model === event.model))
+      )
+        return this.fail(denied)
       this.selected = event.model
     }
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure') {
@@ -297,6 +327,18 @@ class Central {
       await this.agent.start()
       return
     }
+    this.timer = setTimeout(() => this.fail('中心准备超时，请检查 Codex 的版本和登录。'), 45000)
+    const pool = config.codexPool
+    const revision = pool?.revision
+    if (pool?.enabled) {
+      const account = await pool.acquire(model, this.abort.signal)
+      if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model)) {
+        account.release()
+        throw Error(denied)
+      }
+      this.account = account
+      model ||= account.catalog.model
+    }
     // 此临时端口只绑定回环，鉴权材料仅供中心的原生 Codex 进程使用。
     const token = randomBytes(32).toString('base64url')
     const server = new WebSocketServer({
@@ -328,13 +370,13 @@ class Central {
       })
     })
     server.on('error', () => this.fail('无法建立本地执行通道。'))
-    this.timer = setTimeout(() => this.fail('中心准备超时，请检查 Codex 的版本和登录。'), 45000)
     await new Promise<void>((resolve, reject) => {
       server.once('listening', resolve)
       server.once('error', reject)
       server.once('close', resolve)
     })
     if (this.ended) return
+    if (pool?.revision !== revision || !allows(this.link.access?.codex, model)) throw Error(denied)
     const address = server.address()
     if (!address || typeof address === 'string') throw Error()
     this.dir = mkdtempSync(join(tmpdir(), 'device-session-'))
@@ -348,8 +390,8 @@ class Central {
       nativeControls,
       fullAccess,
       model,
-      env: config.lab?.env ?? cleanEnv(),
-      testEndpoint: config.lab?.endpoint,
+      ...login(config, this.account),
+      onLimited: this.account?.limited,
       emit: (e) => this.emit(e)
     })
     await this.agent.start()
@@ -396,6 +438,8 @@ class Central {
       const selected = packet.model ?? this.selected
       const rule = this.link.access?.[this.provider]
       if (!allows(rule, selected)) return this.fail(denied)
+      if (this.account && !this.account.catalog.data.some((r) => r.model === selected))
+        return this.fail('本次会话的账号不支持该模型，请新建会话。')
       this.selected = selected
       this.state = 'busy'
       const model = this.work || rule !== '*' ? selected : packet.model
@@ -427,6 +471,8 @@ class Central {
   stop() {
     if (this.ended) return
     this.ended = true
+    this.abort.abort()
+    this.account?.release()
     clearTimeout(this.timer)
     this.peer?.terminate()
     this.server?.close()

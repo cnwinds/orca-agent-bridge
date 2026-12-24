@@ -362,7 +362,7 @@ test(
               s.chat.status,
               s.error,
               host.snapshot().error,
-              JSON.stringify(s.chat.messages).replaceAll(marker, '随机标记'),
+              s.native.status,
               '请求数 ' + i
             ].join(' ')
           )
@@ -385,16 +385,20 @@ test(
       assert.equal(pending.code, code)
       await action(host, { type: 'decide', id: pending.id, accept: true })
       await wait('等待上线', (s) => s.client.status === 'online')
+      const command = (await action(work, { type: 'prepareNative' })).native.command
+      const arm = {
+        type: 'armNative' as const,
+        workspaceId: 'project',
+        workspacePath: wd,
+        model: '',
+        fullAccess: true,
+        host: '测试中心'
+      }
       if (centerVersion) {
-        const rejected = await work.act({
-          type: 'startChat',
-          workspaceId: 'project',
-          workspacePath: wd,
-          model: ''
-        })
-        assert.match(rejected.error, /设备权限/)
+        const rejected = await work.act({ ...arm, fullAccess: false })
+        assert.match(rejected.error, /设备权限|设备授权/)
         assert.equal(rejected.chat.status, 'idle')
-        assert.equal(rejected.client.catalog, undefined)
+        assert.equal(rejected.native.status, 'idle')
         assert.equal(rejected.client.agents, undefined)
         t.diagnostic('旧中心未声明设备权限，工作机仅连接，未发起会话')
         return
@@ -402,130 +406,194 @@ test(
       assert.deepEqual(host.snapshot().host.devices[0].access, {})
       await action(host, { type: 'setAccess', id: pending.id, agent: 'codex', models: '*' })
       await wait('等待中心授权', (s) => !!s.client.agents?.includes('codex'))
-      assert.ok(
-        (await work.act({ type: 'startChat', workspaceId: 'project', workspacePath: temp, model: '' }))
-          .error
-      )
-      await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })
-      await wait('等待就绪', (s) => s.chat.status === 'ready')
-      await action(work, { type: 'send', text: '先拒绝一次读取' })
-      const denied = (await wait('等待命令审批', (s) => !!s.chat.approval || s.chat.status === 'ready'))
-        .chat.approval
-      assert.ok(denied)
-      await action(work, { type: 'approve', id: denied.id, accept: false })
-      await wait('拒绝读取', (s) => s.chat.status === 'ready')
-      assert.equal(markerSeen, false)
-      assert.ok(projectSeen, '没有收到工作区的 AGENTS.md')
-      nextTool = true
-      await action(work, { type: 'send', text: '在本机读取验证文件' })
-      let approvals = 0
-      for (;;) {
-        const status = await wait('命令审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
-        const approval = status.chat.approval
-        if (!approval) break
-        assert.equal(approval.cwd, wd)
-        assert.match(approval.command, /probe-local\.txt/)
-        assert.ok(++approvals <= 2)
-        await action(work, { type: 'approve', id: approval.id, accept: true })
-      }
-      assert.ok(approvals > 0)
-      assert.ok(markerSeen, JSON.stringify(work.snapshot().chat.messages))
-      assert.ok(
-        work.snapshot().chat.messages.some((m) => m.role === 'assistant' && m.text.includes('模拟回复'))
-      )
-      t.diagnostic('随机标记已从工作机回传，命令审批次数 ' + approvals)
-      for (op of ['reject', 'accept', 'switch']) {
-        nextTool = true
-        await action(work, { type: 'send', text: '修改文本 ' + op })
-        const s = await wait('等待文件审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
-        const edit = s.chat.approval
-        assert.equal(edit?.kind, 'edit', JSON.stringify(s.chat.messages))
-        assert.ok(edit)
-        assert.match(edit.command, /note\.txt/)
-        if (op === 'switch') {
-          dir = temp
-          const stale = await work.act({ type: 'approve', id: edit.id, accept: true })
-          assert.ok(stale.error)
-          assert.equal(stale.chat.status, 'idle')
-        } else {
-          assert.equal(readFileSync(note, 'utf8'), '一段原文。\n')
-          await action(work, { type: 'approve', id: edit.id, accept: op === 'accept' })
-          await wait('等待编辑结果', (s) => s.chat.status === 'ready')
+      assert.ok((await work.act({ ...arm, workspacePath: temp, fullAccess: false })).error)
+
+      // 用真实启动器收发原生请求。会话文字、回显和工具输出只从原生协议检查。
+      const openWindow = async (fullAccess: boolean) => {
+        await action(work, { ...arm, fullAccess })
+        const cli = launcher(command.split('"')[1], wd, env)
+        const approvalPolicy = fullAccess ? 'never' : 'on-request'
+        let threadId: string
+        let last = ''
+        const start = async (model = expectedModel) => {
+          assert.match(await cli.init(), /orca-device-bridge/)
+          const reply = await cli.rpc('thread/start', {
+            cwd: wd,
+            model,
+            approvalPolicy,
+            sandbox: fullAccess ? 'danger-full-access' : 'read-only'
+          })
+          const id = reply.result?.thread?.id
+          assert.ok(id, JSON.stringify(reply.error))
+          threadId = id
+          const s = await wait('原生会话就绪', (s) => s.chat.status === 'ready')
+          assert.equal(s.chat.fullAccess, fullAccess)
+          assert.equal(s.chat.model, model)
+          return s.chat
         }
-        assert.equal(readFileSync(note, 'utf8'), op === 'reject' ? '一段原文。\n' : '一段新值。\n')
-      }
-      dir = wd
-      const elevated = {
-        type: 'startChat' as const,
-        workspaceId: 'project',
-        workspacePath: wd,
-        model: '',
-        fullAccess: true,
-        host: '测试中心'
-      }
-      assert.ok((await work.act({ ...elevated, host: '其他中心' })).error)
-      assert.ok((await work.act({ ...elevated, host: undefined })).error)
-      const start = async (model: string) => {
-        await action(work, { ...elevated, model })
-        return (await wait('完全访问建立', (s) => s.chat.status === 'ready' && s.chat.fullAccess)).chat
-      }
-      const send = async (text: string) => {
-        await action(work, { type: 'send', text })
-      }
-      const source = process.env.ORCA_TEST_SOURCE
-      let submit = send
-      if (source) {
-        const { openNativeLab } = await import('./orca-native-lab.ts')
-        submit = await openNativeLab(source, { cwd: wd, start, send })
-      } else await start('')
-      for (op of [
-        'net',
-        'write',
-        ...(process.env.ORCA_TEST_GITHUB === '1' ? ['github'] : []),
-        'patch'
-      ]) {
-        nextTool = true
-        await submit('测试 ' + op)
-        const done = await wait(op, (s) => s.chat.status === 'ready' || !!s.chat.approval)
-        assert.equal(done.chat.approval, null)
-        const info = JSON.stringify(done.chat.messages)
-        if (op === 'net') assert.ok(networkHits === 1 && netSeen, info)
-        if (op === 'write')
-          assert.equal(readFileSync(join(wd, 'trusted-write.txt'), 'utf8').trim(), 'test-write')
-        if (op === 'patch')
-          assert.ok(
-            done.chat.messages.some((m) => m.text.includes('fs/writeFile')),
-            info
+        const request = (text: string) =>
+          cli.rpc('turn/start', {
+            threadId,
+            input: [{ type: 'text', text }],
+            approvalPolicy,
+            sandboxPolicy: { type: fullAccess ? 'dangerFullAccess' : 'readOnly' }
+          })
+        const submit = async (text: string) => {
+          last = text
+          const reply = await request(text)
+          assert.ok(reply.result?.turn?.id, JSON.stringify(reply.error))
+        }
+        const finish = async () => {
+          const state = await wait(
+            '等待原生会话结果',
+            (s) => s.chat.status === 'ready' || !!s.chat.approval
           )
-        if (op === 'patch')
-          assert.equal(readFileSync(join(wd, 'patches', 'by-model.txt'), 'utf8').trim(), 'native-patch')
-        if (op === 'github') assert.ok(githubSeen, info)
-        assert.ok(done.chat.messages.some((m) => m.role === 'user' && m.text === '测试 ' + op))
-        assert.ok(done.chat.messages.some((m) => m.role === 'assistant' && m.text === '模拟回复' + i))
+          assert.equal(state.chat.approval, null)
+          assert.equal('messages' in state.chat, false)
+          const messages: unknown[] = []
+          const replies: string[] = []
+          const traces: string[] = []
+          for (;;) {
+            const frame = await cli.wait(
+              (e) => e.method === 'item/completed' || e.method === 'turn/completed'
+            )
+            if (frame.method === 'turn/completed') {
+              assert.equal(frame.params?.turn?.status, 'completed')
+              break
+            }
+            const item = frame.params?.item
+            assert.ok(item)
+            if (item.type === 'userMessage') messages.push('content' in item && item.content)
+            if (item.type === 'agentMessage') {
+              assert.ok('text' in item && typeof item.text === 'string')
+              if ('phase' in item && item.phase === 'final_answer') replies.push(item.text)
+              else traces.push(item.text)
+            }
+          }
+          assert.deepEqual(messages, [[{ type: 'text', text: last }]])
+          assert.deepEqual(replies, ['模拟回复' + i])
+          return traces
+        }
+        return { start, submit, finish, request, close: cli.close }
       }
-      if (source) t.diagnostic('Orca 原生建会话与发消息函数经内存适配器驱动测试。未启动桌面 UI。')
-      t.diagnostic(
-        '完全访问同一会话免逐次审批，已验证联网、命令写文件、内置补丁' +
-          (githubSeen ? '、GitHub 公开仓库 GET' : '')
-      )
-      const pendingSend = work.act({ type: 'send', text: '已撤销，不应发出' })
-      await action(work, { type: 'stopChat' })
-      assert.equal(work.snapshot().chat.fullAccess, false)
-      assert.ok((await pendingSend).error)
-      await action(work, elevated)
-      await wait('再次建立完全访问', (s) => s.chat.status === 'ready')
-      await work.workspaceChanged('project')
-      assert.equal(work.snapshot().chat.fullAccess, true)
-      const changed = work.workspaceChanged('different-id')
-      assert.equal(work.snapshot().chat.status, 'idle')
-      await changed
-      assert.equal(work.snapshot().chat.fullAccess, false)
+
+      const ask = await openWindow(false)
+      try {
+        await ask.start()
+        await ask.submit('先拒绝一次读取')
+        const denied = (
+          await wait('等待命令审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+        ).chat.approval
+        assert.ok(denied)
+        await action(work, { type: 'approve', id: denied.id, accept: false })
+        await ask.finish()
+        assert.equal(markerSeen, false)
+        assert.ok(projectSeen, '没有收到工作区的 AGENTS.md')
+        nextTool = true
+        await ask.submit('在本机读取验证文件')
+        let approvals = 0
+        for (;;) {
+          const status = await wait('命令审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+          const approval = status.chat.approval
+          if (!approval) break
+          assert.equal(approval.cwd, wd)
+          assert.match(approval.command, /probe-local\.txt/)
+          assert.ok(++approvals <= 2)
+          await action(work, { type: 'approve', id: approval.id, accept: true })
+        }
+        assert.ok(approvals > 0)
+        await ask.finish()
+        assert.ok(markerSeen)
+        t.diagnostic('随机标记已从工作机回传，命令审批次数 ' + approvals)
+        for (op of ['reject', 'accept', 'switch']) {
+          nextTool = true
+          await ask.submit('修改文本 ' + op)
+          const s = await wait('等待文件审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+          const edit = s.chat.approval
+          assert.equal(edit?.kind, 'edit')
+          assert.ok(edit)
+          assert.match(edit.command, /note\.txt/)
+          if (op === 'switch') {
+            dir = temp
+            const stale = await work.act({ type: 'approve', id: edit.id, accept: true })
+            assert.ok(stale.error)
+            assert.equal(stale.chat.status, 'idle')
+            assert.equal(stale.native.status, 'idle')
+          } else {
+            assert.equal(readFileSync(note, 'utf8'), '一段原文。\n')
+            await action(work, { type: 'approve', id: edit.id, accept: op === 'accept' })
+            await ask.finish()
+          }
+          assert.equal(readFileSync(note, 'utf8'), op === 'reject' ? '一段原文。\n' : '一段新值。\n')
+        }
+      } finally {
+        await ask.close()
+      }
       dir = wd
-      const command = (await action(work, { type: 'prepareNative' })).native.command
-      const arm = { ...elevated, type: 'armNative' as const }
+      assert.ok((await work.act({ ...arm, host: '其他中心' })).error)
+      assert.ok((await work.act({ ...arm, host: '' })).error)
+      const full = await openWindow(true)
+      try {
+        const source = process.env.ORCA_TEST_SOURCE
+        let submit = full.submit
+        if (source) {
+          const { openNativeLab } = await import('./orca-native-lab.ts')
+          submit = await openNativeLab(source, { cwd: wd, start: full.start, send: full.submit })
+        } else await full.start()
+        for (op of [
+          'net',
+          'write',
+          ...(process.env.ORCA_TEST_GITHUB === '1' ? ['github'] : []),
+          'patch'
+        ]) {
+          nextTool = true
+          await submit('测试 ' + op)
+          const traces = await full.finish()
+          if (op === 'net') assert.ok(networkHits === 1 && netSeen)
+          if (op === 'write')
+            assert.equal(readFileSync(join(wd, 'trusted-write.txt'), 'utf8').trim(), 'test-write')
+          if (op === 'patch') {
+            assert.ok(
+              traces.some((text) => text.includes('fs/writeFile')),
+              JSON.stringify(traces)
+            )
+            assert.equal(
+              readFileSync(join(wd, 'patches', 'by-model.txt'), 'utf8').trim(),
+              'native-patch'
+            )
+          }
+          if (op === 'github') assert.ok(githubSeen)
+        }
+        if (source) t.diagnostic('Orca 原生建会话与发消息函数经启动器驱动测试。未启动桌面 UI。')
+        t.diagnostic(
+          '完全访问同一会话免逐次审批，已验证联网、命令写文件、内置补丁' +
+            (githubSeen ? '、GitHub 公开仓库 GET' : '')
+        )
+        const before = i
+        const pendingSend = full.request('已撤销，不应发出').catch(() => null)
+        await action(work, { type: 'stopChat' })
+        assert.equal(work.snapshot().chat.fullAccess, false)
+        const stopped = await pendingSend
+        assert.ok(!stopped || stopped.error)
+        assert.equal(i, before)
+      } finally {
+        await full.close()
+      }
+      const changedWindow = await openWindow(true)
+      try {
+        await changedWindow.start()
+        await work.workspaceChanged('project')
+        assert.equal(work.snapshot().chat.fullAccess, true)
+        const changed = work.workspaceChanged('different-id')
+        assert.equal(work.snapshot().chat.status, 'idle')
+        await changed
+        assert.equal(work.snapshot().chat.fullAccess, false)
+      } finally {
+        await changedWindow.close()
+      }
       assert.ok((await work.act({ ...arm, host: '错误中心' })).error)
       assert.equal((await action(work, arm)).native.status, 'armed')
-      assert.ok((await work.act(elevated)).error)
+      assert.ok((await work.act(arm)).error)
       await action(work, { type: 'stopChat' })
       assert.equal(work.snapshot().native.status, 'idle')
       await action(work, arm)
@@ -659,7 +727,7 @@ test(
             expected: '原生回传 ' + marker + ' 序号 ' + (index + 2),
             followup: { prompt: second, expected: '原生回传 ' + marker + ' 序号 ' + (index + 3) },
             beforeClose: async (history: {
-              entries: { kind: string; name?: string; state?: string }[]
+              entries: { kind: string; name?: string; state?: string; role?: string; text?: string }[]
             }) => {
               assert.deepEqual(
                 history.entries.filter((e) => e.kind === 'tool').map((e) => [e.name, e.state]),
@@ -676,9 +744,10 @@ test(
               assert.equal(s.chat.fullAccess, true)
               assert.equal(s.chat.approval, null)
               assert.deepEqual(
-                s.chat.messages.filter((m) => m.role === 'user').map((m) => m.text),
+                history.entries.filter((m) => m.role === 'user').map((m) => m.text),
                 [prompt, second]
               )
+              assert.equal('messages' in s.chat, false)
               await action(work, { type: 'stopChat' })
               assert.equal(work.snapshot().chat.status, 'idle')
             }
@@ -693,22 +762,27 @@ test(
         }
       }
       op = 'switch'
-      await action(work, { type: 'startChat', workspaceId: 'project', workspacePath: wd, model: '' })
-      assert.equal(work.snapshot().chat.fullAccess, false)
-      await wait('再次启动会话', (s) => s.chat.status === 'ready')
-      nextTool = true
-      await action(work, { type: 'send', text: '提出修改后撤销本机' })
-      const pendingEdit = (
-        await wait('等待撤销时的审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
-      ).chat.approval
-      assert.equal(pendingEdit?.kind, 'edit')
-      assert.ok(pendingEdit)
-      await action(host, { type: 'revoke', id: host.snapshot().host.devices[0].id })
-      await wait('撤销设备', (s) => s.client.status === 'offline')
-      assert.equal(work.snapshot().chat.status, 'idle')
-      assert.ok((await work.act({ type: 'approve', id: pendingEdit.id, accept: true })).error)
-      assert.equal(readFileSync(note, 'utf8'), '一段新值。\n')
-      assert.equal(host.snapshot().host.devices.length, 0)
+      expectedModel = 'orca-probe'
+      const revoked = await openWindow(false)
+      try {
+        await revoked.start()
+        nextTool = true
+        await revoked.submit('提出修改后撤销本机')
+        const pendingEdit = (
+          await wait('等待撤销时的审批', (s) => !!s.chat.approval || s.chat.status === 'ready')
+        ).chat.approval
+        assert.equal(pendingEdit?.kind, 'edit')
+        assert.ok(pendingEdit)
+        await action(host, { type: 'revoke', id: host.snapshot().host.devices[0].id })
+        await wait('撤销设备', (s) => s.client.status === 'offline')
+        assert.equal(work.snapshot().chat.status, 'idle')
+        assert.equal(work.snapshot().native.status, 'idle')
+        assert.ok((await work.act({ type: 'approve', id: pendingEdit.id, accept: true })).error)
+        assert.equal(readFileSync(note, 'utf8'), '一段新值。\n')
+        assert.equal(host.snapshot().host.devices.length, 0)
+      } finally {
+        await revoked.close()
+      }
       t.diagnostic('项目说明、拒绝命令、拒绝与批准编辑、切换工作区和中心撤销时使旧审批失效均已验证')
     } finally {
       await Promise.all([work.shutdown(), host.shutdown()])

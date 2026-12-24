@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, realpathSync, rmdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { connect, type TLSSocket } from 'node:tls'
 import type { TextAgent } from '../src/agents/types.ts'
 import { Controller } from '../src/core/controller.ts'
 import { cleanCatalog } from '../src/core/models.ts'
@@ -60,10 +63,16 @@ test(
       pi: fixture('pi', ['team/hidden', 'team/a', 'team/b', 'team/c']),
       cursor: fixture('cursor', ['cursor-hidden', 'cursor-b'])
     }
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-visibility-')))
+    const source = join(root, 'launcher')
+    writeFileSync(source, 'fixture')
+    const sockets: TLSSocket[] = []
+    const directory = (name: string) => join(root, 'native-' + name)
     const machine = (name: string, path?: string) => {
       const secrets = new Map<string, string>()
+      if (path) mkdirSync(path)
       return new Controller(
-        { binary: 'unused', adapters },
+        { binary: process.execPath, adapters },
         {
           secrets: {
             get: async (key) => secrets.get(key) ?? null,
@@ -77,21 +86,23 @@ test(
           getPrefs: async () => ({ name }),
           save: async () => {},
           focus: async () => (path ? { id: name, name, path } : null),
+          nativeInstall: {
+            directory: directory(name),
+            source,
+            digest: createHash('sha256').update('fixture').digest('hex')
+          },
           notify: () => {}
         }
       )
     }
-    const workspace = () => realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-visibility-')))
-    const aPath = workspace(),
-      bPath = workspace()
     const center = machine('测试中心'),
-      a = machine('甲', aPath),
-      b = machine('乙', bPath)
+      a = machine('甲', join(root, 'a')),
+      b = machine('乙', join(root, 'b'))
     t.after(async () => {
+      for (const socket of sockets) socket.destroy()
       await Promise.all([a.shutdown(), b.shutdown()])
       await center.shutdown()
-      rmdirSync(aPath)
-      rmdirSync(bPath)
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 })
     })
     await Promise.all([center, a, b].map((m) => m.init('test')))
     await perform(center, {
@@ -114,18 +125,54 @@ test(
       await until(name + '收到权限', () => work.snapshot().client.agents !== undefined)
       assert.equal(work.snapshot().client.status, 'online')
       assert.deepEqual(work.snapshot().client.agents, [])
-      const denied = await work.act({ type: 'workModels', agent: 'pi' })
+      await perform(work, { type: 'prepareNative' })
+      const denied = await work.act(arm(work, ['pi']))
       assert.match(denied.error, /未授权/)
-      assert.equal(denied.client.catalog, undefined)
+      assert.equal(denied.native.status, 'idle')
       return pending.id
     }
-    async function checkModels(work: Controller, agent: ExtraAgent, models: string[]) {
-      const { client } = await perform(work, { type: 'workModels', agent })
-      assert.deepEqual(client.catalog, { agent, models })
+    function arm(work: Controller, providers: ExtraAgent[]): Action {
+      const { client, workspace } = work.snapshot()
+      assert.ok(workspace)
+      return {
+        type: 'armNative',
+        host: client.host,
+        workspaceId: workspace.id,
+        workspacePath: workspace.path,
+        providers,
+        model: '',
+        fullAccess: false
+      }
     }
-    function start(work: Controller, model: string): Action {
-      const { id: workspaceId, path: workspacePath } = work.snapshot().workspace!
-      return { type: 'startChat', workspaceId, workspacePath, agent: 'pi', model }
+
+    // 与原生启动器使用相同的回环 TLS 握手，直接检查 Chat 实际能读到的模型和会话。
+    async function open(work: Controller, providers: ExtraAgent[]) {
+      const { name, workspace } = await perform(work, arm(work, providers))
+      const route = join(directory(name), 'route.json')
+      const { port, token, certificate } = JSON.parse(readFileSync(route, 'utf8'))
+      const socket = connect({ host: address, port, ca: certificate, rejectUnauthorized: true })
+      sockets.push(socket)
+      await once(socket, 'secureConnect')
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]()
+      socket.write(token + '\n')
+      assert.equal((await lines.next()).value, 'OK')
+      let id = 0
+      async function call(method: string, params: object = {}) {
+        socket.write(JSON.stringify({ id: ++id, method, params }) + '\n')
+        for (;;) {
+          const line = await lines.next()
+          assert.ok(!line.done)
+          const packet = JSON.parse(line.value)
+          if (packet.id === id) return packet
+        }
+      }
+      assert.ok((await call('initialize')).result)
+      return {
+        socket,
+        models: async () =>
+          (await call('model/list')).result.data.map((r: { model: string }) => r.model),
+        start: (model: string) => call('thread/start', { cwd: workspace!.path, model })
+      }
     }
 
     const aId = await pair(a),
@@ -145,33 +192,38 @@ test(
     )
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
     assert.deepEqual(b.snapshot().client.agents, ['cursor', 'pi'])
-    assert.match((await a.act({ type: 'workModels', agent: 'cursor' })).error, /未授权/)
-    await checkModels(b, 'cursor', ['cursor-b'])
-    await Promise.all([checkModels(a, 'pi', ['team/a', 'team/b']), checkModels(b, 'pi', ['team/c'])])
-    assert.match((await b.act(start(b, 'team/a'))).error, /模型授权/)
-    await Promise.all([perform(a, start(a, 'team/b')), perform(b, start(b, 'team/c'))])
+    assert.match((await a.act(arm(a, ['cursor']))).error, /未授权/)
+    const [first, second] = await Promise.all([open(a, ['pi']), open(b, ['pi', 'cursor'])])
+    const bModels = ['bridge-pi/team/c', 'bridge-cursor/cursor-b']
+    assert.deepEqual(await first.models(), ['bridge-pi/team/a', 'bridge-pi/team/b'])
+    assert.deepEqual(await second.models(), bModels)
+    assert.ok((await second.start('bridge-pi/team/a')).error)
+    assert.ok((await first.start('bridge-pi/team/b')).result)
+    assert.ok((await second.start('bridge-pi/team/c')).result)
     await until('两台工作机会话就绪', () => [a, b].every((m) => m.snapshot().chat.status === 'ready'))
 
     // 甲当前会话及缓存都包含将被撤销的模型。乙不应丢失现有会话或目录。
-    assert.deepEqual(a.snapshot().client.catalog?.models, ['team/a', 'team/b'])
-    assert.equal(a.snapshot().chat.model, 'team/b')
+    assert.equal(a.snapshot().native.model, 'team/b')
     const before = b.snapshot()
     await perform(center, { type: 'setAccess', id: aId, agent: 'pi', models: ['team/a'] })
     await until('甲断开连接', () => a.snapshot().client.status === 'offline')
     const offline = a.snapshot()
-    assert.equal(offline.client.catalog, undefined)
+    assert.equal(offline.native.status, 'idle')
+    await until('原授权窗口断开', () => first.socket.destroyed)
     assert.equal(offline.client.agents, undefined)
     assert.equal(offline.chat.status, 'idle')
     await until('甲自动重连', () => a.snapshot().client.agents !== undefined)
     assert.equal(a.snapshot().client.status, 'online')
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
-    assert.equal(a.snapshot().client.catalog, undefined)
-    await checkModels(a, 'pi', ['team/a'])
-    assert.match((await a.act(start(a, 'team/b'))).error, /模型授权/)
+    const renewed = await open(a, ['pi'])
+    assert.deepEqual(await renewed.models(), ['bridge-pi/team/a'])
+    assert.ok((await renewed.start('bridge-pi/team/b')).error)
     assert.equal(a.snapshot().chat.status, 'idle')
-    await perform(a, start(a, 'team/a'))
+    assert.ok((await renewed.start('bridge-pi/team/a')).result)
     await until('甲以保留的模型重新建立会话', () => a.snapshot().chat.status === 'ready')
     assert.equal(a.snapshot().chat.model, 'team/a')
+    assert.deepEqual(await second.models(), bModels)
+    assert.deepEqual(b.snapshot().native, before.native)
     assert.deepEqual(b.snapshot().chat, before.chat)
     assert.deepEqual(b.snapshot().client, before.client)
     const devices = center.snapshot().host.devices

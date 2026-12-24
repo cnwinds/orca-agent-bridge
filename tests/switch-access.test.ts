@@ -120,7 +120,7 @@ async function fixture(t: TestContext) {
     agent: 'pi' as const,
     fullAccess: false
   }
-  async function open(fullAccess: boolean, verifyMismatch = false) {
+  async function window(fullAccess: boolean, verifyMismatch = false) {
     const { port, certificate, token } = route()
     const socket = connect({ host: '127.0.0.1', port, ca: certificate, rejectUnauthorized: true })
     sockets.push(socket)
@@ -149,13 +149,19 @@ async function fixture(t: TestContext) {
     const reply = await start(fullAccess)
     assert.ok(reply.result, JSON.stringify(reply.error))
     const threadId = reply.result.thread.id
-    const turn = await call('turn/start', {
-      threadId,
-      input: [{ type: 'text', text: '测试' }],
-      ...(fullAccess ? { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } } : {})
-    })
-    assert.ok(turn.result)
-    await until(() => received.at(-1)?.kind === 'prompt')
+    const send = (text: string) =>
+      call('turn/start', {
+        threadId,
+        input: [{ type: 'text', text }],
+        ...(fullAccess ? { approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } } : {})
+      })
+    return { socket, send }
+  }
+  async function open(fullAccess: boolean, verifyMismatch = false) {
+    const { socket, send } = await window(fullAccess, verifyMismatch)
+    const before = received.length
+    assert.ok((await send('测试')).result)
+    await until(() => received.slice(before).some((r) => r.kind === 'prompt'))
     return socket
   }
   const write = (p: Packet) =>
@@ -172,6 +178,7 @@ async function fixture(t: TestContext) {
     work,
     grant,
     open,
+    window,
     until,
     route,
     received,
@@ -303,36 +310,28 @@ test(
   }
 )
 
-test('侧栏模式重建保持智能体和模型，不接受旧审批、跨项目或断线升权', { timeout: 15000 }, async (t) => {
+test('跨项目或失效的原生会话授权不能升权', { timeout: 15000 }, async (t) => {
   const f = await fixture(t)
-  await f.act({ type: 'startChat', ...f.grant })
-  await f.until((s) => s.chat.status === 'ready')
-  await f.act({ type: 'send', text: '编辑' })
-  await f.until(() => f.received.at(-1)?.kind === 'prompt')
-  f.write(f.received.at(-1)!)
-  const pending = await f.until((s) => !!s.chat.approval)
-  const upgrade = policy(pending.chat.grantId, true)
-  await f.act(upgrade)
-  const full = await f.until((s) => s.chat.status === 'ready')
-  assert.equal(full.chat.fullAccess, true)
-  assert.equal(full.chat.model, 'sample')
-  assert.equal(full.chat.agent, 'pi')
-  assert.equal(full.chat.approval, null)
-  assert.ok((await f.work.act({ type: 'approve', id: pending.chat.approval!.id, accept: true })).error)
-  assert.equal(existsSync(f.file), false)
-  await f.act(policy(full.chat.grantId, false))
-  const ask = await f.until((s) => s.chat.status === 'ready')
-  assert.equal(ask.chat.fullAccess, false)
-  assert.ok((await f.work.act(upgrade)).error)
+  const armed = await f.act({ type: 'armNative', ...f.grant })
+  await f.window(false)
+  const active = f.work.snapshot()
+  assert.equal(active.native.status, 'active')
+  assert.ok((await f.work.act(policy(armed.native.grantId, true))).error)
   f.move()
-  assert.ok((await f.work.act(policy(ask.chat.grantId, true))).error)
-  assert.equal(f.work.snapshot().chat.fullAccess, false)
+  const changed = await f.work.act(policy(active.native.grantId, true))
+  assert.ok(changed.error)
+  assert.equal(changed.native.fullAccess, false)
+  assert.equal(
+    f.received.some((p) => p.fullAccess === true),
+    false
+  )
 })
 
-test('侧栏等待焦点查询时优先降权，原消息不会误发到新会话', { timeout: 15000 }, async (t) => {
+test('原生窗口等待焦点查询时优先降权，原消息不会误发到新会话', { timeout: 15000 }, async (t) => {
   const f = await fixture(t)
-  await f.act({ type: 'startChat', ...f.grant, fullAccess: true })
-  const start = await f.until((s) => s.chat.status === 'ready')
+  await f.act({ type: 'armNative', ...f.grant, fullAccess: true })
+  const original = await f.window(true)
+  const start = f.work.snapshot()
   const focus = f.svc.focus
   const { promise: delay, resolve: release } = gate()
   const { promise: checking, resolve: entered } = gate()
@@ -341,12 +340,56 @@ test('侧栏等待焦点查询时优先降权，原消息不会误发到新会�
     await delay
     return focus()
   }
-  const pending = f.work.act({ type: 'send', text: '旧任务' })
+  // 降权时原连接会关闭，也可能先收到失败应答。两种情况都不能向中心发送消息。
+  const pending = original.send('旧任务').then(
+    (reply) => !reply.result,
+    () => true
+  )
   await checking
-  await f.act(policy(start.chat.grantId, false))
-  const after = await f.until((s) => s.chat.status === 'ready')
-  assert.equal(after.chat.fullAccess, false)
+  const after = await f.act(policy(start.native.grantId, false))
+  assert.equal(after.native.status, 'armed')
+  assert.equal(after.native.fullAccess, false)
+  f.svc.focus = focus
   release()
-  assert.ok((await pending).error)
-  assert.equal(f.received.filter((p) => p.kind === 'prompt').length, 0)
+  assert.ok(await pending)
+  await f.open(false)
+  assert.deepEqual(
+    f.received.filter((p) => p.kind === 'prompt').map((p) => p.text),
+    ['测试']
+  )
+})
+
+test('旧版侧栏请求不能查询模型、授权或向原生窗口注入消息', { timeout: 15000 }, async (t) => {
+  const f = await fixture(t)
+  // 模拟来自旧版面板的未类型化输入，生产 Action 不再声明这些操作。
+  const reject = async (payload: unknown) => {
+    const before = f.work.snapshot()
+    const after = await f.work.act(payload as Action)
+    assert.match(after.error, /不支持此操作/)
+    assert.ok(!Object.hasOwn(after.client, 'catalog'))
+    assert.ok(!Object.hasOwn(after.chat, 'grantId'))
+    assert.ok(!Object.hasOwn(after.chat, 'messages'))
+    assert.deepEqual(after.native, before.native)
+    assert.deepEqual(after.chat, before.chat)
+  }
+  const old = [
+    { type: 'workModels', agent: 'pi' },
+    { type: 'startChat', ...f.grant, fullAccess: true },
+    { type: 'send', text: '旧版侧栏消息' }
+  ]
+  for (const payload of old) await reject(payload)
+  assert.ok(!f.received.some((p) => ['nativeModels', 'start', 'prompt'].includes(String(p.kind))))
+  await f.act({ type: 'armNative', ...f.grant })
+  for (const payload of old) await reject(payload)
+  const native = await f.window(false)
+  for (const payload of old) await reject(payload)
+  assert.ok((await native.send('原生窗口消息')).result)
+  await f.until(() => f.received.some((p) => p.kind === 'prompt'))
+  assert.deepEqual(
+    f.received.filter((p) => p.kind === 'prompt').map((p) => p.text),
+    ['原生窗口消息']
+  )
+  assert.equal(f.received.filter((p) => p.kind === 'start').length, 1)
+  assert.equal(f.received.filter((p) => p.kind === 'nativeModels').length, 1)
+  assert.ok(!Object.hasOwn(f.work.snapshot().chat, 'messages'))
 })

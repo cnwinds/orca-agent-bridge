@@ -8,7 +8,8 @@ import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
 import { provider, extraAgent, grant, denied } from './access.ts'
-import { serveConnection, safeModel, hostCatalog, type Runtime } from './center.ts'
+import { serveConnection, safeModel, hostCatalog, codexCatalog, type Runtime } from './center.ts'
+import { CodexPool, type AccountReader, type PoolChoice } from './codex-pool.ts'
 import { nativeCatalog } from './native-catalog.ts'
 import { NativeLease } from '../native/lease.ts'
 import {
@@ -31,11 +32,13 @@ type Prefs = {
   host: string
   autoStart: boolean
   autoUpdate?: boolean
+  codexPool?: PoolChoice
   nativeInstalled?: boolean
   automation?: Automation
   antigravity?: boolean
 }
 export type Services = {
+  readAccounts?: AccountReader
   prepare?: PrepareRuntime
   installUpdate?: Install
   nativeInstall?: NativeInstall
@@ -69,7 +72,6 @@ export class Controller {
   private conversation?: Conversation
   private lease?: NativeLease
   private nativeGrant?: State['native']
-  private sidebarWorkspace = ''
   private changingAccess = false
   private installed?: Installed
   private closed = false
@@ -93,6 +95,14 @@ export class Controller {
     this.svc = svc
     this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
+    if (svc.readAccounts) {
+      cfg.codexPool = new CodexPool(
+        svc.readAccounts,
+        (row, signal) => codexCatalog(cfg, signal, row),
+        () => this.update(),
+        this.shutdownSignal.signal
+      )
+    }
     this.hub = new Hub(
       svc.secrets,
       () => this.update(),
@@ -105,6 +115,7 @@ export class Controller {
     const old = await this.svc.getPrefs().catch(() => ({}) as Partial<Prefs>)
     this.automation = restoreAutomation(old.automation)
     this.legacyAgy = old.antigravity === true
+    this.cfg.codexPool?.configure(old.codexPool)
     this.s.host.autoUpdate = old.autoUpdate !== false
     this.hub.setAutoUpdate(this.s.host.autoUpdate)
     this.s.name = old.name || hostname().slice(0, 40) || '本机'
@@ -197,7 +208,7 @@ export class Controller {
     }
     this.update()
   }
-  private save(autoUpdate?: boolean) {
+  private save(autoUpdate?: boolean, codexPool?: PoolChoice) {
     const { name, host, client } = this.s
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
@@ -214,8 +225,13 @@ export class Controller {
       await this.svc.save({
         ...prefs,
         automation: this.automation,
-        autoUpdate: autoUpdate ?? host.autoUpdate
+        autoUpdate: autoUpdate ?? host.autoUpdate,
+        ...(this.cfg.codexPool && { codexPool: codexPool ?? this.cfg.codexPool.preferences })
       })
+      if (codexPool && this.cfg.codexPool) {
+        this.cfg.codexPool.configure(codexPool)
+        if (host.catalog?.agent === 'codex') delete host.catalog
+      }
       if (autoUpdate !== undefined) {
         host.autoUpdate = autoUpdate
         this.hub.setAutoUpdate(autoUpdate)
@@ -232,6 +248,7 @@ export class Controller {
     h.expires = iv?.expires || 0
     h.pending = this.hub.pending()
     h.devices = this.hub.devices()
+    if (this.cfg.codexPool) h.codexPool = this.cfg.codexPool.snapshot()
     this.s.remembered = {
       count: this.automation.rules.length,
       all: this.automation.rules.some((r) => !r.id),
@@ -394,7 +411,6 @@ export class Controller {
       current: this.s.updates.current
     }
     delete this.s.client.agents
-    delete this.s.client.catalog
     this.s.client.status = this.s.client.saved ? 'offline' : 'idle'
     this.s.client.code = ''
     this.update()
@@ -798,7 +814,7 @@ export class Controller {
     const lease = this.lease
     const w = this.s.workspace
     const current = () => {
-      const grant = lease ? this.s.native : this.s.chat
+      const grant = this.s.native
       return (
         !!grantId &&
         grant.grantId === grantId &&
@@ -810,11 +826,12 @@ export class Controller {
         this.s.workspace?.id === w.id &&
         this.s.workspace.path === w.path &&
         grant.path === w.path &&
-        (lease ? !!this.nativeGrant : this.sidebarWorkspace === w.id)
+        !!this.nativeGrant
       )
     }
     if (
       typeof fullAccess !== 'boolean' ||
+      !lease ||
       !w ||
       !current() ||
       this.changingAccess ||
@@ -828,13 +845,6 @@ export class Controller {
       if (fullAccess) {
         await this.focus(true)
         if (!current()) throw Error('授权或项目已变化，请核对后重试。')
-      }
-      if (!lease) {
-        const { model, agent } = this.s.chat
-        session.stop()
-        session.start(w.path, model, fullAccess, !!agent, false, agent)
-        if (this.s.chat.status !== 'idle') this.s.chat.grantId = randomUUID()
-        return
       }
       const rule = lease.automatic ? matchRule(this.automation, w) : undefined
       if (lease.automatic && (!rule || this.automation.pin !== this.client?.id)) {
@@ -923,11 +933,7 @@ export class Controller {
       this.conversation?.stop()
       return this.snapshot()
     }
-    const bind =
-      action.type === 'configureCommands' ||
-      action.type === 'armNative' ||
-      action.type === 'startChat' ||
-      action.type === 'send'
+    const bind = action.type === 'configureCommands' || action.type === 'armNative'
     const bound = this.conversation
     const route = this.lease
     const chat = this.s.chat
@@ -954,43 +960,24 @@ export class Controller {
       [
         'startHost',
         'invite',
-        'startChat',
         'armNative',
         'configureCommands',
         'restoreCommand',
-        'setAutoUpdate'
+        'setAutoUpdate',
+        'setCodexPool'
       ].includes(a.type)
     )
       throw Error('更新安装中，请等待插件重载。')
     if (
-      [
-        'startHost',
-        'pair',
-        'reconnect',
-        'startChat',
-        'prepareNative',
-        'configureCommands',
-        'armNative'
-      ].includes(a.type) &&
+      ['startHost', 'pair', 'reconnect', 'prepareNative', 'configureCommands', 'armNative'].includes(
+        a.type
+      ) &&
       this.s.runtime.status !== 'ready'
     )
       throw Error(
         this.s.runtime.status === 'error' ? this.s.runtime.message : '正在准备执行器，请稍候。'
       )
     switch (a.type) {
-      case 'workModels': {
-        if (!provider(a.agent) || this.lease || this.s.chat.status !== 'idle')
-          throw Error('请先结束当前会话。')
-        const session = this.active()
-        delete this.s.client.catalog
-        const listing = await session.nativeModels(
-          a.agent === 'antigravity',
-          extraAgent(a.agent) ? a.agent : undefined
-        )
-        if (session !== this.conversation) throw Error('无法从中心获取模型列表，请重连后再试。')
-        this.s.client.catalog = { agent: a.agent, models: listing.data.map((r) => r.model) }
-        break
-      }
       case 'hostModels': {
         if (!h.running || !provider(a.agent)) throw Error('请先启动中心并选择智能体。')
         delete h.catalog
@@ -1021,6 +1008,16 @@ export class Controller {
       case 'updateDevice':
         this.hub.updateDevice(a.id, a.current, a.target)
         break
+      case 'loadCodexAccounts':
+        if (!this.cfg.codexPool) throw Error('请在桌面中心设置 Codex 账号。')
+        await this.cfg.codexPool.refresh()
+        break
+      case 'setCodexPool': {
+        if (!this.cfg.codexPool) throw Error('请在桌面中心设置 Codex 账号。')
+        const selection = await this.cfg.codexPool.validate(a.enabled, a.ids)
+        await this.save(undefined, selection)
+        break
+      }
       case 'setAutoUpdate':
         if (typeof a.enabled !== 'boolean') throw Error('请选择是否自动更新工作机。')
         if (h.autoUpdate !== a.enabled) await this.save(a.enabled)
@@ -1099,8 +1096,7 @@ export class Controller {
       case 'setFullAccess':
         await this.changeAccess(a)
         break
-      case 'armNative':
-      case 'startChat': {
+      case 'armNative': {
         if (this.lease) throw Error('请先撤销原生会话授权。')
         const session = this.active()
         await this.focus(true)
@@ -1115,41 +1111,7 @@ export class Controller {
           (a.fullAccess === true && (!a.host || a.host !== this.s.client.host))
         )
           throw Error('设备连接已变化，请核对中心后重新授权。')
-        if (a.type === 'armNative') await this.armNative(a, session)
-        else {
-          const w = this.s.workspace
-          const catalog = await session.nativeModels(false, a.agent)
-          if (a.model && !catalog.data.some((r) => r.model === a.model))
-            throw Error('中心未提供该模型，请核对模型授权。')
-          await this.focus(true)
-          if (
-            session !== this.conversation ||
-            this.s.workspace?.id !== w.id ||
-            this.s.workspace.path !== w.path
-          )
-            throw Error('工作区或中心已变化，请重试。')
-          session.start(
-            w.path,
-            a.model || catalog.model,
-            a.fullAccess === true,
-            a.agent !== undefined,
-            false,
-            a.agent
-          )
-          if (this.s.chat.status !== 'idle') {
-            this.sidebarWorkspace = w.id
-            this.s.chat.grantId = randomUUID()
-          }
-        }
-        break
-      }
-      case 'send': {
-        if (this.lease) throw Error('请在原生 Chat 中发送消息。')
-        const prior = this.s.chat
-        await this.focus(true)
-        // 权限切换可以优先中断等待中的操作，不能把原消息传到新建的对话。
-        if (this.s.chat !== prior) throw Error('会话已变化，请重新发送。')
-        this.active().send(a.text)
+        await this.armNative(a, session)
         break
       }
       case 'approve':

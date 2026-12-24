@@ -391,7 +391,7 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
               id: model,
               model,
               displayName: '个人设备桥 · ' + (model === 'bridge-default' ? '中心默认模型' : model),
-              description: '使用工作机已授权的个人中心。如需切换模型，请在侧栏重新选择。',
+              description: '使用工作机已授权的个人中心。请在原生 Chat 中选择模型。',
               isDefault: true,
               hidden: false,
               supportedReasoningEfforts: [],
@@ -465,7 +465,7 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
         if (!changing && desired != null && desired !== model && desired !== selected)
           return reject(
             starting
-              ? '侧栏已指定模型。请选择同一模型，或撤销授权、清空侧栏模型后重新授权。'
+              ? '原授权已锁定模型。请选择同一模型，或撤销后重新授权。'
               : '此会话已锁定模型。请切回原模型，或结束会话后重新授权。'
           )
         if (starting) return void open(id, target.model)

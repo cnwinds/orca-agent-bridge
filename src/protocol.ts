@@ -23,7 +23,6 @@ export type DeviceUpdate = {
 }
 export type Device = { id: string; name: string; online: boolean; access: Access; update?: DeviceUpdate }
 export type Pending = { id: string; name: string; code: string }
-export type Message = { role: 'user' | 'assistant' | 'info' | 'tool'; text: string }
 export type RuntimeStatus = {
   status: 'checking' | 'downloading' | 'verifying' | 'ready' | 'error'
   source: 'system' | 'managed' | ''
@@ -43,6 +42,20 @@ export type UpdateState = {
 }
 export type NativeCommand = 'codex' | 'antigravity'
 export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing' | 'changed'>>
+export type CodexPoolState = {
+  enabled: boolean
+  ids: string[]
+  accounts?: {
+    id: string
+    label: string
+    session?: number
+    weekly?: number
+    busy: number
+    limited?: boolean
+    plan?: string
+  }[]
+  error?: string
+}
 export type State = {
   nativeCommands?: NativeCommands
   updates: UpdateState
@@ -57,6 +70,7 @@ export type State = {
   host: {
     running: boolean
     autoUpdate: boolean
+    codexPool: CodexPoolState
     autoStart: boolean
     address: string
     port: number
@@ -69,7 +83,6 @@ export type State = {
   }
   client: {
     agents?: Provider[]
-    catalog?: { agent: Provider; models: string[] }
     status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
     code: string
     host: string
@@ -92,21 +105,21 @@ export type State = {
     path: string
   }
   chat: {
-    grantId?: string
     agent?: ExtraAgent
     fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
     path: string
     model: string
-    messages: Message[]
     approval: null | { kind?: 'edit'; id: string; command: string; cwd: string; reason: string }
   }
 }
 export type Action =
   | { type: 'retryRuntime' }
-  | { type: 'hostModels' | 'workModels'; agent: Provider }
+  | { type: 'hostModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
   | { type: 'setAutoUpdate'; enabled: boolean }
+  | { type: 'loadCodexAccounts' }
+  | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
   | { type: 'clearRemembered' }
@@ -143,16 +156,6 @@ export type Action =
   | { type: 'decide'; id: string; accept: boolean }
   | { type: 'revoke'; id: string }
   | { type: 'pair'; invitation: string; name: string }
-  | {
-      type: 'startChat'
-      agent?: ExtraAgent
-      workspaceId: string
-      workspacePath: string
-      model: string
-      fullAccess?: boolean
-      host?: string
-    }
-  | { type: 'send'; text: string }
   | { type: 'approve'; id: string; accept: boolean }
 export function initialState(): State {
   return {
@@ -174,6 +177,7 @@ export function initialState(): State {
     host: {
       running: false,
       autoUpdate: true,
+      codexPool: { enabled: false, ids: [] },
       autoStart: false,
       address: '',
       port: 47681,
@@ -185,7 +189,7 @@ export function initialState(): State {
     },
     client: { status: 'idle', code: '', host: '', saved: false },
     native: { command: '', status: 'idle', expires: 0, fullAccess: false, model: '', path: '' },
-    chat: { fullAccess: false, status: 'idle', path: '', model: '', messages: [], approval: null }
+    chat: { fullAccess: false, status: 'idle', path: '', model: '', approval: null }
   }
 }
 declare module 'orca' {
