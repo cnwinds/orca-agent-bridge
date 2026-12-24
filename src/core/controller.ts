@@ -288,6 +288,15 @@ export class Controller {
         if (!this.closed) this.svc.notify(this.snapshot())
       }, 80)
   }
+  async discoverPools(): Promise<State> {
+    if (!this.closed) {
+      await Promise.all([
+        this.cfg.codexPool?.discover(),
+        ...profileAgents.map((id) => this.cfg.profilePools?.[id]?.discover())
+      ])
+    }
+    return this.snapshot()
+  }
   snapshot(): State {
     return structuredClone(this.s)
   }

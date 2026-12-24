@@ -98,6 +98,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     await c.focus()
     return c.snapshot()
   })
+  orca.panels.handle('bridge.discoverPools', () => c.discoverPools())
   orca.panels.handle('bridge.act', (a) => c.act(a))
 }
 export async function deactivate() {

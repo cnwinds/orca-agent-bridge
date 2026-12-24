@@ -200,6 +200,7 @@ export function initialState(): State {
 declare module 'orca' {
   interface PluginRequests {
     'bridge.state': { output: State }
+    'bridge.discoverPools': { output: State }
     'bridge.act': { input: Action; output: State }
   }
   interface PluginPanelEvents {

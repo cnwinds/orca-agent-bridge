@@ -47,6 +47,9 @@ const poolAgent = atom<PoolAgent>('codex')
 function selection(s: State, agent: PoolAgent) {
   return agent === 'codex' ? s.host.codexPool : s.host.profilePools[agent]
 }
+function multiPools(s: State) {
+  return poolAgents.filter((id) => (selection(s, id).accounts?.length ?? 0) > 1)
+}
 const poolDraft = atom<string[] | null>(null)
 const port = atom<string | null>(null)
 const manualSetup = atom(false)
@@ -91,7 +94,14 @@ function receive(state: State, force = false) {
     resetAccess()
   }
   if (old?.host.running && !state.host.running) set(resumeHost, null)
+  const available = multiPools(state)
   const agent = read(poolAgent)
+  if (!available.includes(agent)) {
+    set(poolAgent, available[0] ?? 'codex')
+    set(poolDraft, null)
+    set(showPoolHelp, false)
+    if (!available.length) set(poolOpen, false)
+  }
   const pool = selection(state, agent)
   const previousPool = old && selection(old, agent)
   if (
@@ -139,12 +149,24 @@ function report(error: unknown) {
   set(failure, detail.slice(0, 800) || '暂时无法连接插件。请刷新重试。')
 }
 
+// 只有打开中心页才检查本机配置。账号发现与配对、授权和停止会话互不阻塞。
+async function discoverPools(ctx?: PanelContext) {
+  try {
+    const state = await plugin.request('bridge.discoverPools')
+    if (!ctx?.signal.aborted && read(page) === 'host') receive(state)
+  } catch (error) {
+    if (!ctx?.signal.aborted && read(page) === 'host') report(error)
+  }
+}
+
 export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(plugin.on('bridge.changed', receive))
   void plugin
     .request('bridge.state')
     .then((state) => {
-      if (!ctx.signal.aborted) receive(state)
+      if (ctx.signal.aborted) return
+      receive(state)
+      if (read(page) === 'host') return discoverPools(ctx)
     })
     .catch((error: unknown) => {
       if (!ctx.signal.aborted) report(error)
@@ -1273,6 +1295,7 @@ function deviceAccess(h: State['host'], d: Device) {
           if (choice) editDevice(d, choice)
         }}
       />
+      {agent !== 'antigravity' && recoverPool(h, agent)}
       {agent === 'antigravity' && (
         <Text size="xs" muted>
           使用中心登录的 Antigravity CLI 1.6.3。可先读取模型，确认登录可用。
@@ -1455,13 +1478,46 @@ function poolLabel(value: string) {
   return value.replace(/[^\s-]{17,}/gu, (word) => word.match(/.{1,12}/gu)!.join('\u200b'))
 }
 
+// 原先选中的配置已全部失效时，不自动改用其他登录。仅在用户排查设备权限时提供恢复操作。
+function recoverPool(h: State['host'], agent: PoolAgent) {
+  const pool = agent === 'codex' ? h.codexPool : h.profilePools[agent]
+  if (
+    !pool.enabled ||
+    (!pool.error &&
+      (!pool.accounts ||
+        pool.accounts.length > 1 ||
+        pool.accounts.some((row) => pool.ids.includes(row.id))))
+  )
+    return null
+  return (
+    <Stack gap="xs">
+      <Text size="xs" tone="warning">
+        {pool.error || '中心已选的登录不可用。'}
+      </Text>
+      {confirmAction(
+        'default/' + agent,
+        '恢复 ' + agentNames[agent] + ' 默认登录',
+        '所有获准使用该智能体的工作机，新会话将使用中心默认登录。',
+        agent === 'codex'
+          ? { type: 'setCodexPool', enabled: false, ids: [] }
+          : { type: 'setProfilePool', agent, enabled: false, ids: [] }
+      )}
+    </Stack>
+  )
+}
+
 function accountSettings(s: State) {
-  const agent = read(poolAgent)
+  const available = multiPools(s)
+  if (!available.length) return null
+  const agent = available.includes(read(poolAgent)) ? read(poolAgent) : available[0]
   const codex = agent === 'codex'
-  const { enabled, ids, accounts, error } = selection(s, agent)
-  const summary = poolAgents
-    .filter((id) => selection(s, id).enabled)
-    .map((id) => agentNames[id] + ' ' + selection(s, id).ids.length)
+  const { enabled, ids, accounts } = selection(s, agent)
+  const summary = available
+    .map((id) => {
+      const pool = selection(s, id)
+      const count = pool.accounts!.filter((row) => pool.ids.includes(row.id)).length
+      return agentNames[id] + (pool.enabled ? ' ' + count : '')
+    })
     .join(' · ')
   const load = (id: PoolAgent) =>
     act(id === 'codex' ? { type: 'loadCodexAccounts' } : { type: 'loadProfiles', agent: id })
@@ -1481,7 +1537,7 @@ function accountSettings(s: State) {
   const changed = !enabled || chosen.length !== ids.length || chosen.some((id) => !ids.includes(id))
   return (
     <Collapsible
-      title={'账号分配 · ' + (summary || '系统默认')}
+      title={'账号分配 · ' + summary}
       open={open}
       disabled={!open && pending}
       onChange={(v) => {
@@ -1493,21 +1549,23 @@ function accountSettings(s: State) {
     >
       {open && (
         <Stack gap="sm">
-          <RadioGroup
-            label="分配设置"
-            orientation="horizontal"
-            value={agent}
-            disabled={pending}
-            options={poolAgents.map((value) => ({ value, label: agentNames[value] }))}
-            onChange={(id) => {
-              const next = poolAgents.find((value) => value === id)
-              if (!next || next === agent) return
-              set(poolAgent, next)
-              set(showPoolHelp, false)
-              set(poolDraft, null)
-              return load(next)
-            }}
-          />
+          {available.length > 1 && (
+            <RadioGroup
+              label="分配设置"
+              orientation="horizontal"
+              value={agent}
+              disabled={pending}
+              options={available.map((value) => ({ value, label: agentNames[value] }))}
+              onChange={(id) => {
+                const next = available.find((value) => value === id)
+                if (!next || next === agent) return
+                set(poolAgent, next)
+                set(showPoolHelp, false)
+                set(poolDraft, null)
+                return load(next)
+              }}
+            />
+          )}
           <Row justify="between" wrap gap="xs">
             <Text size="xs" muted>
               {codex ? '仅对新会话生效' : '新会话优先选空闲项'}
@@ -1529,24 +1587,6 @@ function accountSettings(s: State) {
                 : '每个配置目录应使用不同登录。'}
             </Text>
           )}
-          {error && error !== s.error && (
-            <Text size="xs" tone="warning">
-              {error}
-            </Text>
-          )}
-          {!accounts?.length &&
-            !error &&
-            (pending ? (
-              <Spinner label="正在读取账号" />
-            ) : (
-              <Text size="sm" muted>
-                {codex
-                  ? '未找到可用的 Codex 账号'
-                  : agent === 'cursor'
-                    ? '未找到自建命令。'
-                    : '未找到 Pi 配置。'}
-              </Text>
-            ))}
           {accounts?.map(({ id, label, plan, session, weekly, busy, limited, unavailable: failed }) => {
             const limits = [
               session !== undefined && '5 小时剩余 ' + session + '%',
@@ -1719,7 +1759,10 @@ export default function Panel() {
             size="sm"
             variant="ghost"
             disabled={read(waiting)}
-            onPress={() => act({ type: 'refresh' })}
+            onPress={async () => {
+              await act({ type: 'refresh' })
+              if (read(page) === 'host') await discoverPools()
+            }}
           />
         </Row>
       </Row>
@@ -1751,8 +1794,10 @@ export default function Panel() {
             set(confirm, '')
             set(revealed, '')
             set(poolOpen, false)
-            set(poolAgent, 'codex')
+            set(poolAgent, multiPools(s)[0] ?? 'codex')
             set(poolDraft, null)
+            set(showPoolHelp, false)
+            if (v === 'host') return discoverPools()
           }}
         >
           <Tab value="work" label={s.chat.approval ? '本机工作 · 待批' : '本机工作'} icon="terminal">

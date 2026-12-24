@@ -26,12 +26,17 @@ function online() {
 
 async function render(s: State) {
   const actions: Action[] = []
+  let scans = 0
   function snapshot() {
     return JSON.parse(JSON.stringify(s)) as State
   }
   const host = mockHost({
     requests: {
       'bridge.state': snapshot,
+      'bridge.discoverPools': () => {
+        scans++
+        return snapshot()
+      },
       'bridge.act': (input) => {
         actions.push(input)
         s.rev++
@@ -43,6 +48,7 @@ async function render(s: State) {
   return {
     view,
     actions,
+    scans: () => scans,
     post: async () => {
       s.rev++
       await view.post('bridge.changed', snapshot())
@@ -847,18 +853,21 @@ const mainAccount = {
 const weekAccount = { id: 'b', label: 'b***@mail.test', weekly: 0, busy: 0 }
 const extraAccount = { id: 'c', label: 'c***@mail.test', busy: 0 }
 
-test('只有中心展开设置才读取账号，首次预选全部，点击启用才提交', async () => {
+test('只有中心多账号时显示，首次预选全部，点击启用才提交', async () => {
   const s = prepared()
   s.host.running = true
-  const { view, actions } = await render(s)
+  const { view, actions, scans } = await render(s)
+  assert.equal(scans(), 0)
+  s.host.codexPool.accounts = [mainAccount, weekAccount, extraAccount]
   assert.ok(!view.find(accountSettings))
   await view.select({ label: '使用方式' }, 'host')
-  assert.equal(view.find(accountSettings)?.label, '账号分配 · 系统默认')
+  assert.equal(scans(), 1)
+  assert.equal(view.find(accountSettings)?.label, '账号分配 · Codex')
   assert.equal(view.valueOf(accountSettings), false)
   assert.ok(!view.find({ text: '刷新账号' }))
   assert.deepEqual(actions, [])
-  s.host.codexPool.accounts = [mainAccount, weekAccount, extraAccount]
   await view.toggle(accountSettings)
+  assert.ok(!view.find({ label: '分配设置' }))
   assert.deepEqual(actions, [{ type: 'loadCodexAccounts' }])
   assert.ok(view.find({ text: '仅对新会话生效' }))
   const first = { label: '系统 · a***@mail.test · Plus' }
@@ -922,24 +931,96 @@ test('刷新保留账号勾选，不自动纳入新增账号，保存只提交�
   await clean(view)
 })
 
-test('读取账号失败或列表为空时仍能恢复系统默认', async () => {
+test('发现失败或已选登录全部消失时隐藏设置，设备权限里可单独确认恢复默认', async () => {
   const s = sample()
   s.host.running = true
+  s.host.devices = [{ id: 'test', name: '工作机', online: true, access: { codex: '*' } }]
   s.host.codexPool = { enabled: true, ids: ['a'], error: '无法读取 Codex 账号' }
-  const { view, actions } = await render(s)
-  await view.toggle(accountSettings)
+  const { view, actions, post } = await render(s)
+  assert.ok(!view.find(accountSettings))
+  assert.ok(!view.find({ text: '无法读取 Codex 账号' }))
+  await view.press({ text: '设备权限' })
   assert.ok(view.find({ text: '无法读取 Codex 账号' }))
-  assert.equal(view.find({ text: '保存调整' })?.disabled, true)
-  const restore = { text: '恢复系统默认' }
-  assert.equal(view.find(restore)?.disabled, false)
   s.host.codexPool = { enabled: true, ids: ['a'], accounts: [] }
-  await view.press({ text: '刷新账号' })
-  assert.ok(view.find({ text: '未找到可用的 Codex 账号' }))
-  s.host.codexPool = { enabled: false, ids: [] }
-  await view.press(restore)
-  assert.deepEqual(actions.at(-1), { type: 'setCodexPool', enabled: false, ids: [] })
-  assert.ok(!view.find(restore))
-  assert.equal(view.find(accountSettings)?.label, '账号分配 · 系统默认')
+  await post()
+  assert.ok(!view.find(accountSettings))
+  assert.ok(view.find({ text: '中心已选的登录不可用。' }))
+  s.host.codexPool.accounts = [weekAccount]
+  await post()
+  assert.ok(!view.find(accountSettings))
+  await view.press({ text: '恢复 Codex 默认登录' })
+  assert.deepEqual(actions, [])
+  s.host.codexPool = { enabled: false, ids: [], accounts: [weekAccount] }
+  await view.press({ text: '确认恢复 Codex 默认登录' })
+  assert.deepEqual(actions, [{ type: 'setCodexPool', enabled: false, ids: [] }])
+  assert.ok(!view.find(accountSettings))
+  assert.ok(!view.find({ text: '恢复 Codex 默认登录' }))
+  await clean(view)
+})
+
+test('各有一个登录时不显示分配，刷新识别新增的 Pi 配置，减少后自动收起', async () => {
+  const s = sample()
+  s.host.running = true
+  s.host.codexPool = { enabled: true, ids: ['a', 'b'], accounts: [mainAccount] }
+  s.host.profilePools.cursor.accounts = [{ id: 'cmd', label: 'agent-orca.cmd', busy: 0 }]
+  const pi = s.host.profilePools.pi
+  pi.accounts = [{ id: 'default', label: '默认', busy: 0 }]
+  const { view, scans, post, actions } = await render(s)
+  assert.equal(scans(), 1)
+  assert.ok(!view.find(accountSettings))
+  assert.ok(!view.find({ label: '分配设置' }))
+  pi.accounts.push({ id: 'second', label: 'second', busy: 0 })
+  await view.press({ label: '刷新状态' })
+  assert.equal(scans(), 2)
+  assert.equal(view.find(accountSettings)?.label, '账号分配 · Pi')
+  await view.toggle(accountSettings)
+  assert.deepEqual(actions.at(-1), { type: 'loadProfiles', agent: 'pi' })
+  assert.ok(!view.find({ label: '分配设置' }))
+  assert.ok(!view.find({ label: /系统 · a/ }))
+  await view.toggle({ label: 'second' })
+  assert.equal(view.valueOf({ label: 'second' }), true)
+  pi.accounts.pop()
+  await post()
+  assert.ok(!view.find(accountSettings))
+  assert.ok(!view.find({ text: '启用均衡分配' }))
+  pi.accounts.push({ id: 'second', label: 'second', busy: 0 })
+  await post()
+  assert.equal(view.valueOf(accountSettings), false)
+  await view.toggle(accountSettings)
+  assert.equal(view.valueOf({ label: 'second' }), false)
+  await view.select({ label: '使用方式' }, 'work')
+  await view.press({ label: '刷新状态' })
+  assert.equal(scans(), 2)
+  await view.select({ label: '使用方式' }, 'host')
+  assert.equal(scans(), 3)
+  assert.ok(!actions.some((a) => a.type === 'setCodexPool' || a.type === 'setProfilePool'))
+  await clean(view)
+})
+
+test('只列出多个配置的服务，展开时移除选中服务会切换且清除旧草稿', async () => {
+  const s = sample()
+  s.host.running = true
+  s.host.codexPool.accounts = [mainAccount, weekAccount]
+  s.host.profilePools.pi.accounts = [
+    { id: 'a', label: 'work', busy: 0 },
+    { id: 'b', label: 'test', busy: 0 }
+  ]
+  s.host.profilePools.cursor.accounts = [{ id: 'one', label: 'agent-orca.cmd', busy: 0 }]
+  const { view, post, actions } = await render(s)
+  await view.toggle(accountSettings)
+  const radio = { label: '分配设置' }
+  assert.equal(view.valueOf(radio), 'codex')
+  assert.equal(view.find(accountSettings)?.label, '账号分配 · Codex · Pi')
+  assert.ok(!JSON.stringify(view.find(radio)?.props.options).includes('cursor'))
+  await view.toggle({ label: weekAccount.label })
+  s.host.codexPool.accounts = [mainAccount]
+  await post()
+  assert.ok(!view.find(radio))
+  assert.ok(!view.find({ text: '刷新账号' }))
+  assert.equal(view.valueOf({ label: 'work' }), false)
+  await view.toggle({ label: 'work' })
+  await view.press({ text: '启用均衡分配' })
+  assert.deepEqual(actions.at(-1), { type: 'setProfilePool', agent: 'pi', enabled: true, ids: ['a'] })
   await clean(view)
 })
 
@@ -1415,11 +1496,15 @@ test('仅授权 Antigravity 时使用专属配置并仅授权 Antigravity', asyn
 test('各智能体单独勾选，切换不串用，Cursor 与 Pi 的新增配置默认不选', async () => {
   const s = sample()
   s.host.running = true
-  s.host.codexPool = { enabled: true, ids: ['a'], accounts: [mainAccount] }
+  s.host.codexPool = { enabled: true, ids: ['a'], accounts: [mainAccount, weekAccount] }
   const cursor = s.host.profilePools.cursor
   const pi = s.host.profilePools.pi
-  cursor.accounts = [{ id: 'cmd', label: 'agent-orca-dev.cmd', busy: 0 }]
-  pi.accounts = [{ id: 'dir', label: 'work', busy: 1 }]
+  const original = { id: 'original', label: 'agent-orca.cmd', busy: 0 }
+  cursor.accounts = [original, { id: 'cmd', label: 'agent-orca-dev.cmd', busy: 0 }]
+  pi.accounts = [
+    { id: 'dir', label: 'work', busy: 1 },
+    { id: 'default', label: '默认', busy: 0 }
+  ]
   const { view, actions } = await render(s)
   const radio = { label: '分配设置' }
   const script = { label: 'agent-orca-dev.cmd' }
@@ -1443,7 +1528,7 @@ test('各智能体单独勾选，切换不串用，Cursor 与 Pi 的新增配置
   pi.ids = ['dir']
   await view.press(start)
   assert.deepEqual(actions.at(-1), { type: 'setProfilePool', agent: 'pi', enabled: true, ids: ['dir'] })
-  assert.equal(view.find(accountSettings)?.label, '账号分配 · Codex 1 · Pi 1')
+  assert.equal(view.find(accountSettings)?.label, '账号分配 · Codex 1 · Cursor · Pi 1')
   await view.select(radio, 'cursor')
   assert.equal(view.valueOf(script), false)
   await view.toggle(script)
@@ -1456,7 +1541,7 @@ test('各智能体单独勾选，切换不串用，Cursor 与 Pi 的新增配置
     enabled: true,
     ids: ['cmd']
   })
-  cursor.accounts = [{ id: 'new', label: 'agent-orca-dev.cmd', busy: 0 }]
+  cursor.accounts = [original, { id: 'new', label: 'agent-orca-dev.cmd', busy: 0 }]
   await view.press({ text: '刷新' })
   assert.equal(view.valueOf(script), false)
   assert.ok(view.find({ text: /1 项已变更/ }))

@@ -139,6 +139,26 @@ const blocked = {
   client: { ...workstation.client, status: 'offline' as const },
   native: { ...fresh.native, command: armed.native.command, blocked: workstation.workspace.path }
 }
+const connected: State = {
+  ...deviceUpdates,
+  host: {
+    ...deviceUpdates.host,
+    autoStart: true,
+    devices: [
+      {
+        ...deviceUpdates.host.devices[0],
+        access: { codex: '*', cursor: '*', pi: '*' },
+        update: {
+          version: '0.9.2',
+          target: '0.9.2',
+          phase: 'current',
+          canUpdate: false,
+          percent: 0
+        }
+      }
+    ]
+  }
+}
 export default defineCheck({
   nativeBlocked: { requests: { 'bridge.state': blocked } },
   nativeArmed: { requests: { 'bridge.state': armed } },
@@ -161,33 +181,12 @@ export default defineCheck({
   unapproved: {
     requests: { 'bridge.state': { ...workstation, client: { ...workstation.client, agents: [] } } }
   },
-  server: { requests: { 'bridge.state': server } },
-  deviceUpdates: { requests: { 'bridge.state': deviceUpdates } },
-  codexPool: { requests: { 'bridge.state': codexPool, 'bridge.act': codexPool } },
-  connected: {
-    requests: {
-      'bridge.state': {
-        ...deviceUpdates,
-        host: {
-          ...deviceUpdates.host,
-          autoStart: true,
-          devices: [
-            {
-              ...deviceUpdates.host.devices[0],
-              access: { codex: '*', cursor: '*', pi: '*' },
-              update: {
-                version: '0.9.2',
-                target: '0.9.2',
-                phase: 'current',
-                canUpdate: false,
-                percent: 0
-              }
-            }
-          ]
-        }
-      }
-    }
+  server: { requests: { 'bridge.state': server, 'bridge.discoverPools': server } },
+  deviceUpdates: { requests: { 'bridge.state': deviceUpdates, 'bridge.discoverPools': deviceUpdates } },
+  codexPool: {
+    requests: { 'bridge.state': codexPool, 'bridge.discoverPools': codexPool, 'bridge.act': codexPool }
   },
+  connected: { requests: { 'bridge.state': connected, 'bridge.discoverPools': connected } },
   nativeFullAccess: {
     requests: {
       'bridge.state': {

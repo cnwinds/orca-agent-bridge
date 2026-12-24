@@ -119,9 +119,13 @@ export class AccountPool<R, B extends Bound> {
       })
     return this.loading
   }
-  async refresh() {
+  refresh() {
+    this.catalogs.clear()
+    return this.discover()
+  }
+  // 仅枚举账号，不启动智能体，也不打断其他工作机正在使用的模型目录缓存。
+  async discover() {
     try {
-      this.catalogs.clear()
       await this.load(true)
     } catch {
       /* 错误仅在本机账号设置内展示。 */
