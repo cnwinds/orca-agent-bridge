@@ -1,12 +1,13 @@
 import type { Access, Grant, Provider, ExtraAgent } from '../protocol.ts'
 import { cleanCatalog, safeModel, type ModelCatalog } from './models.ts'
 
-export const providers: Provider[] = ['codex', 'antigravity', 'cursor', 'pi']
+import { providerIds as providers } from '../protocol.ts'
+export { providers }
 export function extraAgent(id: unknown): id is ExtraAgent {
-  return id === 'cursor' || id === 'pi'
+  return provider(id) && id !== 'codex' && id !== 'antigravity'
 }
 export function provider(id: unknown): id is Provider {
-  return id === 'codex' || id === 'antigravity' || extraAgent(id)
+  return typeof id === 'string' && providers.includes(id as Provider)
 }
 export function grant(value: unknown): Grant {
   if (value === '*') return '*'

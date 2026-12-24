@@ -53,7 +53,20 @@ export function atomicWrite(path: string, data: Buffer | string, mode = 0o600) {
   const tmp = path + '.' + randomUUID()
   try {
     writeFileSync(tmp, data, { mode, flag: 'wx' })
-    renameSync(tmp, path)
+    // Windows 上 Orca 探测或文件扫描会短时占用路由。只重试原子替换，
+    // 保留旧路由直至成功，不能先删除目标而意外放行本地命令。
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(tmp, path)
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (process.platform !== 'win32' || attempt >= 3 || (code !== 'EPERM' && code !== 'EBUSY'))
+          throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * 2 ** attempt)
+        privateFolder(dirname(path))
+      }
+    }
   } finally {
     try {
       unlinkSync(tmp)

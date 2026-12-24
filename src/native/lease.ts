@@ -1,3 +1,5 @@
+import { piDirectory } from './hosted.ts'
+import { hosted, windowFor } from '../protocol.ts'
 import { createServer, type TLSSocket, type Server } from 'node:tls'
 import { readFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
@@ -44,6 +46,7 @@ const limit = 2 * 1024 * 1024
 const waitMs = 5 * 60 * 1000
 // 同时只服务一个原生会话。持续模式允许下个窗口接替空闲会话。目录探测不占用会话。
 export class NativeLease {
+  private readonly pi?: ReturnType<typeof piDirectory>
   private listener?: Server
   private abort = new AbortController()
   private sockets = new Set<TLSSocket>()
@@ -63,6 +66,12 @@ export class NativeLease {
   constructor(directory: string, binding: Binding) {
     this.path = join(directory, 'route.json')
     this.binding = binding
+    if (
+      binding.windows &&
+      (Object.keys(binding.windows).some((id) => hosted(id as ChatProvider)) ||
+        binding.windows.pi?.data.some((row) => row.model.startsWith('bridge-')))
+    )
+      this.pi = piDirectory(binding.windows)
   }
   async listen() {
     const identity = await newIdentity(true)
@@ -85,7 +94,11 @@ export class NativeLease {
     const info = {
       workspace: this.binding.workspace,
       port: addr.port,
-      ...(this.binding.windows && { windows: Object.keys(this.binding.windows) }),
+      ...(this.binding.windows && {
+        windows: [
+          ...new Set(Object.keys(this.binding.windows).map((id) => windowFor(id as ChatProvider)))
+        ]
+      }),
       ...(this.binding.agyVersion
         ? { agyVersion: this.binding.agyVersion, both: !!this.binding.agyCatalog }
         : {}),
@@ -192,6 +205,7 @@ export class NativeLease {
       args?: string[]
     ): NativeServer => {
       const direct = this.binding.windows
+      const pi = window === 'pi' ? this.pi : undefined
       const serve = agy
         ? createAgyServer
         : window === 'pi'
@@ -202,6 +216,7 @@ export class NativeLease {
       return serve(
         {
           direct: !!direct,
+          piRoute: pi?.resolve,
           agyVersion: this.binding.agyVersion,
           workspace: this.binding.workspace,
           model: this.binding.model,
@@ -209,7 +224,7 @@ export class NativeLease {
           catalog: agy
             ? (this.binding.agyCatalog ?? this.binding.catalog)
             : direct
-              ? direct[window]
+              ? (pi?.catalog ?? direct[window])
               : this.binding.catalog,
           fullAccess: this.binding.fullAccess,
           rejected: (reason) => {
@@ -220,8 +235,8 @@ export class NativeLease {
             if (
               !agy &&
               direct &&
-              ((provider ?? 'codex') !== window ||
-                !direct[window]?.data.some((row) => row.model === model))
+              (windowFor(provider ?? 'codex') !== window ||
+                !direct[provider ?? window]?.data.some((row) => row.model === model))
             )
               return Promise.reject(Error('当前智能体未获准使用该模型。'))
             if (this.closed || Date.now() >= this.expires || socket.destroyed)
@@ -308,7 +323,7 @@ export class NativeLease {
               agy
                 ? !this.binding.agyVersion
                 : direct
-                  ? !direct[window]
+                  ? !direct[window] && !(window === 'pi' && this.pi)
                   : window !== 'codex' || (this.binding.agyVersion && !this.binding.agyCatalog)
             )
               return socket.destroy()

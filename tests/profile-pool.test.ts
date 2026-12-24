@@ -5,7 +5,7 @@ import { Controller, type Services } from '../src/core/controller.ts'
 import { hostCatalog, type Runtime } from '../src/core/center.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { ProfilePool } from '../src/core/profile-pool.ts'
-import type { ExtraAgent } from '../src/protocol.ts'
+import type { ProfileAgent } from '../src/protocol.ts'
 
 const signal = new AbortController().signal
 test('从旧版迁移保留 Codex 选择，按智能体保存，仅明确选择后才探测，重启后保持', async (t) => {
@@ -15,7 +15,7 @@ test('从旧版迁移保留 Codex 选择，按智能体保存，仅明确选择�
   const reads: string[] = []
   let failSave = false
   let failRead = false
-  const reader = (agent: ExtraAgent) => (): Profile[] => {
+  const reader = (agent: ProfileAgent) => (): Profile[] => {
     reads.push(agent)
     if (failRead) throw Error('私密路径')
     return ['private-a', 'private-b'].map((id) => ({
@@ -55,7 +55,7 @@ test('从旧版迁移保留 Codex 选择，按智能体保存，仅明确选择�
   const { c, cfg } = await boot()
   assert.deepEqual(reads, [])
   assert.deepEqual(c.snapshot().host.codexPool.ids, codexPool.ids)
-  const load = async (agent: ExtraAgent) =>
+  const load = async (agent: ProfileAgent) =>
     (await c.act({ type: 'loadProfiles', agent })).host.profilePools[agent]
   const pi = await load('pi')
   const cursor = await load('cursor')
@@ -63,12 +63,12 @@ test('从旧版迁移保留 Codex 选择，按智能体保存，仅明确选择�
   const id = pi.accounts![0].id
   const other = cursor.accounts![0].id
   assert.notEqual(id, other)
-  const choose = async (agent: ExtraAgent, ids: string[]) =>
+  const choose = async (agent: ProfileAgent, ids: string[]) =>
     c.act({ type: 'setProfilePool', agent, enabled: !!ids.length, ids })
   assert.match((await choose('cursor', [id])).error, /已变化/)
   assert.match((await choose('cursor', ['../a'])).error, /请选择/)
   assert.match((await choose('cursor', [other, other])).error, /请选择/)
-  assert.match((await choose('codex' as ExtraAgent, [id])).error, /未知/)
+  assert.match((await choose('codex' as ProfileAgent, [id])).error, /未知/)
   failSave = true
   assert.match((await choose('pi', [id])).error, /保存失败/)
   assert.equal(cfg.profilePools?.pi?.enabled, false)

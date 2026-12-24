@@ -5,6 +5,7 @@ import type { ModelCatalog } from '../core/models.ts'
 export type NativeEvent =
   CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
 export type NativeTarget = {
+  piRoute?: (alias: string) => { agent: ChatProvider; model: string } | undefined
   direct?: boolean
   agyVersion?: string
   workspace: string

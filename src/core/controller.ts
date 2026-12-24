@@ -1,9 +1,10 @@
+import { windowFor, hosted } from '../protocol.ts'
 import { emptyAutomation, matchRule, restoreAutomation, withRule, type Automation } from './automatic.ts'
 import { verifiedAgy } from '../antigravity/catalog.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
-import type { Action, State, NativeCommands, ExtraAgent, Provider } from '../protocol.ts'
+import type { Action, State, NativeCommands, ProfileAgent, Provider } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
@@ -44,7 +45,7 @@ type Prefs = {
   autoStart: boolean
   autoUpdate?: boolean
   codexPool?: PoolChoice
-  profilePools?: Partial<Record<ExtraAgent, PoolChoice>>
+  profilePools?: Partial<Record<ProfileAgent, PoolChoice>>
   nativeInstalled?: boolean
   automation?: Automation
   antigravity?: boolean
@@ -53,7 +54,7 @@ export type Services = {
   directChat?: boolean
   usageFile?: string
   readAccounts?: AccountReader
-  profiles?: Partial<Record<ExtraAgent, ProfileReader>>
+  profiles?: Partial<Record<ProfileAgent, ProfileReader>>
   prepare?: PrepareRuntime
   installUpdate?: Install
   nativeInstall?: NativeInstall
@@ -234,7 +235,7 @@ export class Controller {
     }
     this.update()
   }
-  private save(autoUpdate?: boolean, change?: { agent: 'codex' | ExtraAgent; choice: PoolChoice }) {
+  private save(autoUpdate?: boolean, change?: { agent: 'codex' | ProfileAgent; choice: PoolChoice }) {
     const { name, host, client } = this.s
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
@@ -248,7 +249,7 @@ export class Controller {
     }
     // 与其他偏好串行保存。只有落盘成功才把新策略发给在线设备。
     const write = this.saveQueue.then(async () => {
-      const profilePools: Partial<Record<ExtraAgent, PoolChoice>> = {}
+      const profilePools: Partial<Record<ProfileAgent, PoolChoice>> = {}
       for (const id of profileAgents) {
         const pool = this.cfg.profilePools?.[id]
         if (pool) profilePools[id] = change?.agent === id ? change.choice : pool.preferences
@@ -428,7 +429,11 @@ export class Controller {
         if (!current()) return
         this.configuring = true
         try {
-          const status = await syncCommands(settings(), this.commands, installed.command, offered)
+          // 只有共享服务实际就绪后才借用 Pi 窗口，不因未安装的中心 CLI 覆盖工作机 Pi。
+          const active = offered.filter((id) => !hosted(id) || this.s.native.providers?.includes(id))
+          const status = await syncCommands(settings(), this.commands, installed.command, [
+            ...new Set(active.map(windowFor))
+          ])
           this.s.nativeCommands = status
           if (!current()) return
           if (Object.values(status).includes('changed'))
@@ -1252,7 +1257,7 @@ export class Controller {
       case 'loadCodexAccounts':
       case 'setCodexPool': {
         const native = a.type === 'loadCodexAccounts' || a.type === 'setCodexPool'
-        if (!native && !extraAgent(a.agent)) throw Error('未知智能体。')
+        if (!native && a.agent !== 'pi' && a.agent !== 'cursor') throw Error('未知智能体。')
         const agent = native ? 'codex' : a.agent
         const pool = agent === 'codex' ? this.cfg.codexPool : this.cfg.profilePools?.[agent]
         if (!pool) throw Error('请在桌面中心设置账号分配。')

@@ -6,7 +6,7 @@ import { hostCatalog, type Runtime } from '../src/core/center.ts'
 import { CodexSession } from '../src/core/codex.ts'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { cleanCatalog } from '../src/core/models.ts'
-import type { ExtraAgent, State } from '../src/protocol.ts'
+import type { ProfileAgent, State } from '../src/protocol.ts'
 
 const agents = ['codex', 'cursor', 'pi'] as const
 type Agent = (typeof agents)[number]
@@ -29,7 +29,7 @@ async function fixture(t: TestContext, options: { wait?: Promise<void>; fail?: A
   }
   // 目录预热也只走内存桩，不启动真实 Codex、Cursor 或 Pi。
   t.mock.method(CodexSession.prototype, 'models', async () => models('codex'))
-  function adapter(agent: ExtraAgent): TextAgent {
+  function adapter(agent: ProfileAgent): TextAgent {
     return {
       id: agent,
       name: agent,
@@ -40,7 +40,7 @@ async function fixture(t: TestContext, options: { wait?: Promise<void>; fail?: A
       }
     }
   }
-  const reader = (agent: ExtraAgent) => (): Profile[] => {
+  const reader = (agent: ProfileAgent) => (): Profile[] => {
     read(agent)
     return [{ id: 'private-id-' + agent, label: agent + '-fixture', adapter: adapter(agent) }]
   }

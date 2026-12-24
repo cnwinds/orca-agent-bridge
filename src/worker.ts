@@ -1,3 +1,4 @@
+import { agentNames, windowFor } from './protocol.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installUpdate } from './update/installer.ts'
@@ -18,18 +19,12 @@ function statusText(s: State) {
   if (
     s.native.status === 'armed' &&
     s.native.providers?.length &&
-    s.native.providers.every((id) => s.nativeCommands?.[id] === 'changed')
+    s.native.providers.every((id) => s.nativeCommands?.[windowFor(id)] === 'changed')
   )
     return '中心未接入'
   if (s.native.status === 'armed') return s.native.fullAccess ? '中心就绪 · 完全访问' : '中心就绪'
   if (s.native.status === 'active') {
-    const service = s.native.agy
-      ? 'Antigravity'
-      : s.native.agent === 'pi'
-        ? 'Pi'
-        : s.native.agent === 'cursor'
-          ? 'Cursor'
-          : 'Codex'
+    const service = agentNames[s.native.agy ? 'antigravity' : (s.native.agent ?? 'codex')]
     return '中心 · ' + service + (s.chat.fullAccess ? ' · 完全访问' : '')
   }
   if (s.host.pending.length) return '配对待确认'

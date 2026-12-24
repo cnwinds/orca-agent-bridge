@@ -22,7 +22,7 @@ import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 export type Runtime = {
   usage?: Usage
   codexPool?: CodexPool
-  profilePools?: Partial<Record<ExtraAgent, ProfilePool>>
+  profilePools?: Partial<Record<ProfileAgent, ProfilePool>>
   adapters?: Partial<Record<ExtraAgent, TextAgent>>
   pluginDir?: string
   binary: string
@@ -42,20 +42,45 @@ export function record(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
 
-import type { Provider, ExtraAgent } from '../protocol.ts'
+import type { Provider, ExtraAgent, ProfileAgent } from '../protocol.ts'
 import { allows, denied, extraAgent, providers, restrict } from './access.ts'
 import { TextSession } from '../agents/session.ts'
 import { cursor } from '../agents/cursor.ts'
+import { createDsh } from '../agents/dsh.ts'
+import { createClaude } from '../agents/claude.ts'
+import { createOpenCode } from '../agents/opencode.ts'
+import { createKiro } from '../agents/kiro.ts'
+import { createTextApi } from '../agents/text-api.ts'
 import { pi } from '../agents/pi.ts'
 import type { TextAgent } from '../agents/types.ts'
 
 function adapter(config: Runtime, id: ExtraAgent): TextAgent {
-  return config.adapters?.[id] ?? (id === 'cursor' ? cursor : pi)
+  const configured = config.adapters?.[id]
+  if (configured) return configured
+  switch (id) {
+    case 'cursor':
+      return cursor
+    case 'pi':
+      return pi
+    case 'dsh':
+      return createDsh()
+    case 'claude':
+      return createClaude()
+    case 'opencode':
+      return createOpenCode()
+    case 'kiro':
+      return createKiro()
+    case 'kimi':
+    case 'gemini':
+      return createTextApi(id)
+    default:
+      throw Error('中心未配置该智能体。')
+  }
 }
 
 function poolFor(config: Runtime, id: Provider) {
   if (id === 'codex') return config.codexPool
-  if (extraAgent(id)) return config.profilePools?.[id]
+  if (id === 'cursor' || id === 'pi') return config.profilePools?.[id]
 }
 
 export async function hostCatalog(
@@ -108,7 +133,10 @@ function service(packet: Record<string, unknown>): Provider {
   if (packet.agy === true || !extraAgent(packet.agent)) throw Error()
   return packet.agent
 }
-export function serveConnection(link: Link, config: Runtime) {
+export function serveConnection(link: Link, runtime: Runtime) {
+  // Claude 等适配器保留目录中已解析的模型 ID。目录和对话必须共用连接级实例，
+  // 其他设备刷新目录不应使当前连接的模型失效。
+  const config: Runtime = { ...runtime, adapters: { ...runtime.adapters } }
   let lookup: { id: Provider; controller: AbortController } | undefined
   const cache = new Map<Provider, { at: number; value: ModelCatalog; revision?: number }>()
   function cached(id: Provider) {
@@ -166,6 +194,7 @@ export function serveConnection(link: Link, config: Runtime) {
       const pool = poolFor(config, id)
       if (!entry || Date.now() - entry.at > 60000 || pool?.enabled) {
         const revision = pool?.revision
+        if (extraAgent(id)) config.adapters![id] ??= adapter(config, id)
         const value = await hostCatalog(config, id, controller.signal)
         if (controller.signal.aborted || !allowed(id) || closed) throw Error(denied)
         if (revision !== pool?.revision) throw Error(denied)
@@ -420,7 +449,7 @@ class Central {
     if (id !== 'codex') {
       if (!nativeControls || !catalog) throw Error(denied)
       this.timer = setTimeout(() => this.fail('中心智能体准备超时。'), 45000)
-      const pool = extraAgent(id) ? config.profilePools?.[id] : undefined
+      const pool = id === 'pi' || id === 'cursor' ? config.profilePools?.[id] : undefined
       let selected: TextAgent | undefined
       if (pool?.enabled) {
         const revision = pool.revision

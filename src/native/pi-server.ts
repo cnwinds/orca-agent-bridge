@@ -76,7 +76,7 @@ export function createPiServer(
   // Orca 对 Pi 原生界面仅支持 Full Access。实际工具权限始终由工作机授权决定。
   const opts = options(launch)
   const catalog = target.catalog
-  const rows = windowModels('pi', catalog, target.model)
+  const rows = target.piRoute ? (catalog?.data ?? []) : windowModels('pi', catalog, target.model)
   const models = rows.map(modelInfo)
   const selected = opts?.model ?? (target.model || catalog?.model)
   const initial = rows.find((row) => row.model === selected)
@@ -95,6 +95,9 @@ export function createPiServer(
   // Orca 需要绝对路径来标识此次连接。会话是临时的，不创建或修改任何 Pi 历史文件。
   const sessionFile = join(tmpdir(), 'orca-device-bridge', sessionId + '.jsonl')
   let turn: Turn | undefined
+  const route = (model: string) =>
+    target.piRoute ? target.piRoute(model) : { agent: 'pi' as const, model }
+  let owner: string | undefined
   let owned = false
   let closed = false
 
@@ -192,18 +195,21 @@ export function createPiServer(
   async function run(t: Turn, text: string, model: string, level?: string) {
     let opening = !owned
     try {
+      const actual = route(model)
+      if (!actual || (owner && actual.agent !== owner)) throw Error(unavailable)
       if (opening) {
         owned = true
-        const ready = await target.open(model, 'pi')
+        const ready = await target.open(actual.model, actual.agent)
+        owner = actual.agent
         if (t !== turn) return
         opening = false
-        if (ready.model !== model) {
+        if (ready.model !== actual.model) {
           finish(t, '', unavailable)
           return close()
         }
         if (t.cancelling) return finish(t, '')
       }
-      await target.send(text, level, model)
+      await target.send(text, level, actual.model)
       if (t !== turn) return
       t.sent = true
       if (t.cancelling) target.cancel()
@@ -253,6 +259,8 @@ export function createPiServer(
     if (p.type === 'set_model') {
       const index = models.findIndex((m) => m.provider === p.provider && m.id === p.modelId)
       if (index < 0) return reply(p, {}, unavailable)
+      if (owner && route(rows[index].model)?.agent !== owner)
+        return reply(p, {}, '切换中心智能体请新建 Pi Chat。')
       if (row !== rows[index]) {
         row = rows[index]
         effort = defaultLevel(row)

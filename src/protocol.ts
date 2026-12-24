@@ -1,5 +1,27 @@
-export type ExtraAgent = 'cursor' | 'pi'
-export type Provider = 'codex' | 'antigravity' | ExtraAgent
+export const agentNames = {
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  cursor: 'Cursor',
+  pi: 'Pi',
+  dsh: 'DSH',
+  opencode: 'OpenCode',
+  claude: 'Claude',
+  gemini: 'Gemini',
+  kimi: 'Kimi',
+  kiro: 'Kiro'
+} as const
+export type Provider = keyof typeof agentNames
+export const providerIds = Object.keys(agentNames) as Provider[]
+export type ProfileAgent = 'cursor' | 'pi'
+export type ExtraAgent = Exclude<Provider, 'codex' | 'antigravity'>
+export type NativeCommand = 'codex' | 'antigravity' | ProfileAgent
+export type HostedAgent = Exclude<Provider, NativeCommand>
+export function hosted(id: Provider): id is HostedAgent {
+  return id !== 'codex' && id !== 'antigravity' && id !== 'pi' && id !== 'cursor'
+}
+export function windowFor(id: Provider): NativeCommand {
+  return hosted(id) ? 'pi' : id
+}
 export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
 export type DeviceUpdate = {
@@ -96,7 +118,6 @@ export type UpdateState = {
   message: string
   percent: number
 }
-export type NativeCommand = Provider
 export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing' | 'changed'>>
 export type PoolState = {
   enabled: boolean
@@ -129,7 +150,7 @@ export type State = {
     running: boolean
     autoUpdate: boolean
     codexPool: PoolState
-    profilePools: Record<ExtraAgent, PoolState>
+    profilePools: Record<ProfileAgent, PoolState>
     autoStart: boolean
     address: string
     port: number
@@ -183,8 +204,8 @@ export type Action =
   | { type: 'hostModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
   | { type: 'setAutoUpdate'; enabled: boolean }
-  | { type: 'loadProfiles'; agent: ExtraAgent }
-  | { type: 'setProfilePool'; agent: ExtraAgent; enabled: boolean; ids: string[] }
+  | { type: 'loadProfiles'; agent: ProfileAgent }
+  | { type: 'setProfilePool'; agent: ProfileAgent; enabled: boolean; ids: string[] }
   | { type: 'loadCodexAccounts' }
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }

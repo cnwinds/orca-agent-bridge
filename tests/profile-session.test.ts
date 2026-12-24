@@ -9,7 +9,7 @@ import { ProfilePool } from '../src/core/profile-pool.ts'
 import type { Link } from '../src/core/transport.ts'
 import { Usage } from '../src/core/usage.ts'
 import { defaultUsage, type Device } from '../src/protocol.ts'
-import type { ExtraAgent, Grant } from '../src/protocol.ts'
+import type { ProfileAgent, Grant } from '../src/protocol.ts'
 
 type Frame = {
   kind: string
@@ -19,7 +19,7 @@ type Frame = {
   event?: { type: string; model?: string; text?: string }
 }
 
-async function fixture(t: TestContext, agent: ExtraAgent) {
+async function fixture(t: TestContext, agent: ProfileAgent) {
   const lifetime = new AbortController()
   const links: Link[] = []
   const calls: { index: number; prompt: string; model: string; signal: AbortSignal }[] = []

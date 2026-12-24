@@ -10,10 +10,10 @@ import { setTimeout as wait } from 'node:timers/promises'
 import type { TextAgent } from '../src/agents/types.ts'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { cleanCatalog } from '../src/core/models.ts'
-import type { Action, ExtraAgent, NativeCommand, State } from '../src/protocol.ts'
+import type { Action, NativeCommand, Provider, State } from '../src/protocol.ts'
 
 const original = { codex: 'local-codex', antigravity: '', pi: '', cursor: 'local-cursor --private TEST' }
-const model = { pi: 'test/glm-5.3-flash', cursor: 'grok-4.7' }
+const model = { dsh: 'same', opencode: 'same', pi: 'test/glm-5.3-flash', cursor: 'grok-4.7' }
 
 function memory(): Services {
   const data = new Map<string, string>()
@@ -61,14 +61,22 @@ async function fixture(t: TestContext) {
   const writes: NativeCommand[] = []
   let hold: (() => Promise<void>) | undefined
   const services = memory()
-  const adapter = (id: ExtraAgent): TextAgent => ({
+  const adapter = (id: keyof typeof model): TextAgent => ({
     id,
     name: id,
     models: async () => cleanCatalog({ data: [{ model: model[id] }] }),
     run: async () => assert.fail('自动连接不得发起模型调用')
   })
   const host = new Controller(
-    { binary: process.execPath, adapters: { pi: adapter('pi'), cursor: adapter('cursor') } },
+    {
+      binary: process.execPath,
+      adapters: {
+        dsh: adapter('dsh'),
+        opencode: adapter('opencode'),
+        pi: adapter('pi'),
+        cursor: adapter('cursor')
+      }
+    },
     memory()
   )
   const work = new Controller(
@@ -103,8 +111,8 @@ async function fixture(t: TestContext) {
     const { client, native, error } = work.snapshot()
     assert.fail(error || '等待工作机同步超时 ' + [client.status, client.agents, native.status].join(' '))
   }
-  function synced(...agents: ExtraAgent[]) {
-    const same = (ids?: NativeCommand[]) =>
+  function synced(...agents: (keyof typeof model)[]) {
+    const same = (ids?: Provider[]) =>
       ids?.length === agents.length && agents.every((id) => ids.includes(id))
     return until(
       (s) =>
@@ -161,7 +169,7 @@ async function fixture(t: TestContext) {
       focus = next
       await work.workspaceChanged(next.id)
     },
-    async grant(agent: ExtraAgent, enable = true) {
+    async grant(agent: keyof typeof model, enable = true) {
       if (enable) await act(host, { type: 'hostModels', agent })
       await act(host, { type: 'setAccess', id, agent, models: enable ? [model[agent]] : [] })
     }
@@ -306,5 +314,30 @@ test(
     assert.deepEqual(f.commands, { ...installed, cursor: manual })
     assert.equal(await f.services.secrets.get('bridge-command-cursor'), backup)
     assert.ok(!JSON.stringify([reconnect, await f.services.getPrefs()]).includes('--private'))
+  }
+)
+
+test(
+  '只授权 DSH 时自动接入 Pi 窗口，共用入口按最后一个授权撤回而恢复',
+  { timeout: 25000 },
+  async (t) => {
+    const f = await fixture(t)
+    const active: (keyof typeof model)[] = []
+    for (const id of ['dsh', 'opencode', 'pi'] as const) {
+      await f.grant(id)
+      active.push(id)
+      await f.synced(...active)
+      assert.deepEqual(f.route().windows, ['pi'])
+      assert.equal(f.commands.codex, original.codex)
+      assert.deepEqual(f.writes, ['pi'])
+    }
+    await f.grant('pi', false)
+    await f.synced('dsh', 'opencode')
+    await f.grant('opencode', false)
+    await f.synced('dsh')
+    assert.match(f.commands.pi, / --orca-pi$/)
+    await f.grant('dsh', false)
+    await f.synced()
+    assert.deepEqual(f.commands, original)
   }
 )

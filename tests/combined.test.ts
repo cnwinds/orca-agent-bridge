@@ -108,7 +108,7 @@ test('目录总数不超 2000，公平分配空余名额，保留各自的默认
   ])
   assert.equal(result.catalog.data.length, 2000)
   assert.equal(result.catalog.model, ids.at(-1))
-  const counts = { codex: 0, pi: 0, cursor: 0 }
+  const counts: Record<string, number> = { codex: 0, pi: 0, cursor: 0 }
   for (const { model } of result.catalog.data) counts[result.resolve(model).provider]++
   assert.equal(counts.pi, 1)
   assert.ok(Math.abs(counts.codex - counts.cursor) <= 1)

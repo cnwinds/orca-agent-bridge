@@ -1,3 +1,4 @@
+import { agentNames, providerIds, windowFor, hosted } from './protocol.ts'
 import {
   atom,
   Badge,
@@ -344,7 +345,7 @@ function localOnly(s: State) {
   return (
     s.native.status === 'armed' &&
     !!s.native.providers?.length &&
-    s.native.providers.every((id) => s.nativeCommands?.[id] === 'changed')
+    s.native.providers.every((id) => s.nativeCommands?.[windowFor(id)] === 'changed')
   )
 }
 
@@ -939,15 +940,16 @@ function nativeChat(s: State) {
         {s.client.direct && n.status === 'armed' && (
           <Row wrap gap="xs">
             {available.map((id) => (
-              <Badge key={id} tone={s.nativeCommands?.[id] === 'changed' ? 'warning' : 'success'}>
-                {agentNames[id] + (s.nativeCommands?.[id] === 'changed' ? ' · 本机' : '')}
+              <Badge
+                key={id}
+                tone={s.nativeCommands?.[windowFor(id)] === 'changed' ? 'warning' : 'success'}
+              >
+                {agentNames[id] + (s.nativeCommands?.[windowFor(id)] === 'changed' ? ' · 本机' : '')}
               </Badge>
             ))}
           </Row>
         )}
-        {modelLabel && (
-          <Text size="xs">{modelLabel + (n.effort ? ' · ' + n.effort : '')}</Text>
-        )}
+        {modelLabel && <Text size="xs">{modelLabel + (n.effort ? ' · ' + n.effort : '')}</Text>}
       </Box>
       {!localOnly(s) && grantControls(s)}
       {s.client.direct && n.status === 'active' && n.fullAccess && !c.fullAccess && (
@@ -965,7 +967,12 @@ function nativeChat(s: State) {
         <Text size="xs" muted>
           {localOnly(s)
             ? '当前使用本机命令，用量不计入中心。'
-            : '新建对应智能体的 Chat 即可使用中心模型。'}
+            : available.some(hosted)
+              ? available
+                  .filter(hosted)
+                  .map((id) => agentNames[id])
+                  .join('、') + ' 在 Pi Chat 中选择 🔗 模型。'
+              : '新建对应智能体的 Chat 即可使用中心模型。'}
         </Text>
       ) : n.status === 'armed' ? (
         <Stack gap="xs">
@@ -980,7 +987,7 @@ function nativeChat(s: State) {
               (n.fullAccess ? 'Full Access' : 'Ask') +
               '。'}
           </Text>
-          {merged?.some((a) => a === 'cursor' || a === 'pi') && (
+          {merged?.some((a) => a !== 'codex' && a !== 'antigravity') && (
             <Text size="xs" muted>
               {'Codex Chat 可选 ' +
                 merged
@@ -1284,13 +1291,6 @@ function invites(h: State['host']) {
   )
 }
 
-const agentNames: Record<Provider, string> = {
-  codex: 'Codex',
-  antigravity: 'Antigravity',
-  cursor: 'Cursor',
-  pi: 'Pi'
-}
-const providerIds: Provider[] = ['codex', 'antigravity', 'cursor', 'pi']
 type Edit = {
   id: string
   agent: Provider
@@ -1377,7 +1377,42 @@ function deviceAccess(h: State['host'], d: Device) {
           if (choice) editDevice(d, choice)
         }}
       />
-      {agent !== 'antigravity' && recoverPool(h, agent)}
+      {(agent === 'codex' || agent === 'cursor' || agent === 'pi') && recoverPool(h, agent)}
+      {hosted(agent) && (
+        <Text size="xs" muted>
+          工作机在 Pi Chat 选择带 🔗 的 {agentNames[agent]} 模型。
+        </Text>
+      )}
+      {agent === 'dsh' && (
+        <Text size="xs" muted>
+          使用中心 Comate 的 Zulu 1.8.1。
+        </Text>
+      )}
+      {agent === 'opencode' && (
+        <Text size="xs" muted>
+          需全局安装 OpenCode 1.19.6。
+        </Text>
+      )}
+      {agent === 'claude' && (
+        <Text size="xs" muted>
+          需登录 Claude Code 2.1.347。
+        </Text>
+      )}
+      {agent === 'gemini' && (
+        <Text size="xs" muted>
+          中心使用 Gemini API，需 GEMINI_API_KEY。
+        </Text>
+      )}
+      {agent === 'kimi' && (
+        <Text size="xs" muted>
+          中心使用 Moonshot API，需 MOONSHOT_API_KEY。
+        </Text>
+      )}
+      {agent === 'kiro' && (
+        <Text size="xs" muted>
+          中心需登录 Kiro CLI 3.13.0。先读取模型核对。
+        </Text>
+      )}
       {agent === 'antigravity' && (
         <Text size="xs" muted>
           使用中心登录的 Antigravity CLI 1.6.3。可先读取模型，确认登录可用。

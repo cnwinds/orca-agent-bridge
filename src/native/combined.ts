@@ -5,12 +5,12 @@ import type { Provider } from '../protocol.ts'
 export type ChatProvider = Exclude<Provider, 'antigravity'>
 type Source = { provider: ChatProvider; catalog: ModelCatalog }
 type Route = { provider: ChatProvider; model: string }
-const names = { codex: 'Codex', pi: 'Pi', cursor: 'Cursor' }
+import { agentNames as names } from '../protocol.ts'
 const missing = () => Error('此模型未在当前授权列表中，请在原生 Chat 重新选择。')
 
 // Orca 会记住模型 ID。Codex 原名保留，命名空间内的同名项即使单独授权也要转义。
 function modelId(provider: ChatProvider, model: string) {
-  if (provider === 'codex' && !/^bridge-(?:codex|pi|cursor)\//.test(model)) return model
+  if (provider === 'codex' && !/^bridge-[a-z]+\//.test(model)) return model
   const prefix = 'bridge-' + provider + '/'
   if (safeModel(prefix + model)) return prefix + model
   // 原始模型必须以字母或数字开头，短摘要前的连字符令两种编码互不重叠。
@@ -20,7 +20,8 @@ function modelId(provider: ChatProvider, model: string) {
 export function combineModels(input: Source[]) {
   const seen = new Set<ChatProvider>()
   const groups = input.map(({ provider, catalog }) => {
-    if (!Object.hasOwn(names, provider) || seen.has(provider)) throw Error('原生服务无效或重复。')
+    if (!Object.hasOwn(names, provider) || String(provider) === 'antigravity' || seen.has(provider))
+      throw Error('原生服务无效或重复。')
     seen.add(provider)
     const source = cleanCatalog(catalog)
     return { provider, source, count: source.data.length }

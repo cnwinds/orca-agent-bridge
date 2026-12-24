@@ -1,3 +1,4 @@
+import { providerIds } from '../src/protocol.ts'
 // Linux / Unix 个人服务器入口。只在交互终端展示邀请及验证码，服务模式只接受此前批准的设备。
 // 手工验收：--check 不监听；新目录权限应为 0700、文件为 0600。换成符号链接或放宽权限后必须拒绝启动。
 // 回环配对时先拒绝一次再核对批准。停止重启应能续连，撤销后再次续连应失败。
@@ -29,7 +30,9 @@ const HELP = [
   USAGE_HELP
 ].join('\n')
 const COMMANDS =
-  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭\n' +
+  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <' +
+  providerIds.join('|') +
+  '> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭\n' +
   USAGE_HELP
 const USAGE_DIR = 'usage'
 const USAGE_DB = 'usage.sqlite'

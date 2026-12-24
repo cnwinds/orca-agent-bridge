@@ -1,3 +1,4 @@
+import { providerIds, hosted } from '../src/protocol.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -29,7 +30,14 @@ function mockCenter() {
   })
   return {
     calls,
-    runtime: { binary: 'unused', adapters: { pi: fixture('pi'), cursor: fixture('cursor') } }
+    runtime: {
+      binary: 'unused',
+      adapters: {
+        ...Object.fromEntries(providerIds.filter(hosted).map((id) => [id, fixture(id)])),
+        pi: fixture('pi'),
+        cursor: fixture('cursor')
+      }
+    }
   }
 }
 
@@ -316,4 +324,20 @@ test('记住的授权还原正确的服务，丢弃冲突与未知组合', () =>
     rules: [r, { ...r, agy: true }, { ...r, agent: 'invalid' as 'pi' }]
   })
   assert.deepEqual(clean.rules, [r])
+})
+
+test('新增服务默认关闭，白名单与会话按设备和智能体隔离', async () => {
+  for (const agent of providerIds.filter(hosted)) {
+    const off = setup({ pi: '*' })
+    off.packet('nativeModels', { agent })
+    deniedCatalog(off.out.at(-1))
+    assert.deepEqual(off.calls, [])
+    const allowed = setup({ [agent]: ['team/allowed'] })
+    assert.deepEqual(allowed.out[0].agents, [agent])
+    assert.deepEqual(await allowed.models(agent), ['team/allowed'])
+    allowed.start({ agent, nativeControls: true, model: 'team/allowed' })
+    await allowed.first()
+    assert.deepEqual(allowed.calls, ['catalog ' + agent, agent + ' team/allowed'])
+    allowed.packet('stop')
+  }
 })

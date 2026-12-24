@@ -1,3 +1,5 @@
+import { hosted, windowFor, agentNames } from '../src/protocol.ts'
+import { hostedId } from '../src/native/hosted.ts'
 // Windows 联调。仅使用隔离宿主、内存配对和模拟模型，不读取实际账号。
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
@@ -49,11 +51,19 @@ async function until(c, check) {
 const source = resolve(process.argv[2] || 'dist/device-bridge/launchers/win32-x64.exe')
 const digest = createHash('sha256').update(readFileSync(source)).digest('hex')
 for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cursor']) {
-  assert.ok(['pi', 'cursor'].includes(agent))
+  assert.ok(Object.hasOwn(agentNames, agent) && (['pi', 'cursor'].includes(agent) || hosted(agent)))
+  const entry = windowFor(agent)
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-direct-host-')))
   const cwd = join(root, 'project')
   mkdirSync(cwd)
   const model = agent === 'pi' ? 'local-probe/glm-5.3-flash' : 'grok-4.7'
+  const alias = hosted(agent) ? hostedId(agent, model) : model
+  const label =
+    agent === 'pi'
+      ? '🔗 GLM 5.3 Flash'
+      : hosted(agent)
+        ? '🔗 ' + agentNames[agent] + ' · Test'
+        : '🔗 Grok 4.7'
   const challenge = randomUUID()
   const expected = 'ok-' + randomUUID()
   let calls = 0
@@ -65,7 +75,7 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
         data: [
           {
             model,
-            displayName: agent === 'pi' ? 'GLM 5.3 Flash' : 'Grok 4.7',
+            displayName: hosted(agent) ? 'Test' : agent === 'pi' ? 'GLM 5.3 Flash' : 'Grok 4.7',
             supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
             defaultReasoningEffort: 'high'
           },
@@ -95,20 +105,20 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
     await act(host, 'startHost', { address, port, name: 'test', autoStart: false })
     await act(host, 'setUsage', { settings: { ...defaultUsage(), mode: 'observe' } })
     const { version } = await probeNativeHost({
-      agent,
+      agent: entry,
       cwd,
       prompt: challenge,
       expected,
-      mode: agent === 'pi' ? 'full-access' : 'ask',
-      nativeModel: model,
+      mode: entry === 'pi' ? 'full-access' : 'ask',
+      nativeModel: alias,
       effort: 'high',
-      expectedModels: [model],
-      expectedLabels: { [model]: agent === 'pi' ? '🔗 GLM 5.3 Flash' : '🔗 Grok 4.7' },
+      expectedModels: [alias],
+      expectedLabels: { [alias]: label },
       timeout: 16000,
       async configureHost(profile) {
         const commands = () => localCommands(profile)
         const initial = await commands().read(true)
-        assert.equal(initial[agent], '')
+        assert.equal(initial[entry], '')
         work = new Controller(
           { binary: process.execPath },
           {
@@ -131,7 +141,7 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
         await act(host, 'setAccess', { id, agent, models: [model] })
         await until(work, (s) => !s.client.configuring && s.native.status === 'armed')
         const result = await commands().read(true)
-        assert.match(result[agent], new RegExp('--orca-' + agent + '$'))
+        assert.match(result[entry], new RegExp('--orca-' + entry + '$'))
         assert.equal(result.codex, initial.codex)
         assert.equal(work.snapshot().native.fullAccess, false)
         console.log(agent, '自动配置就绪')
@@ -141,11 +151,9 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
         assert.equal(calls, 2)
         const usage = host.snapshot().host.devices[0].usage.today
         assert.deepEqual([usage.turns, usage.tokens, usage.models[0].model], [2, 34, model])
+        assert.equal(usage.models[0].agent, agent)
         assert.equal(work.snapshot().chat.fullAccess, false)
-        assert.equal(
-          work.snapshot().native.modelLabel,
-          agent === 'pi' ? '🔗 GLM 5.3 Flash' : '🔗 Grok 4.7'
-        )
+        assert.equal(work.snapshot().native.modelLabel, hosted(agent) ? '🔗 Test' : label)
         await act(work, 'disconnect')
         assert.deepEqual(work.snapshot().nativeCommands, {})
       }
