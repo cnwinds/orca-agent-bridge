@@ -114,7 +114,7 @@ test('准备失败时仅显示一次错误，可重试，未就绪不能重连�
   assert.ok(!view.find({ text: '重试' }))
   s.runtime = { ...s.runtime, status: 'ready', source: 'system' }
   await post()
-  assert.ok(view.find({ text: 'Codex CLI 0.177.4 · 系统安装' }))
+  assert.ok(!view.find({ text: 'Codex CLI 0.177.4 · 系统安装' }))
   assert.equal(view.find({ text: '启动中心' })?.disabled, false)
   await view.select({ label: '使用方式' }, 'work')
   assert.equal(view.find({ text: '重新连接' })?.disabled, false)
@@ -231,7 +231,7 @@ test('切换工作区后重新同意，再用所选模型发起会话', async ()
   await clean(view)
 })
 
-const permissions = { label: '本次会话权限' }
+const permissions = { label: '执行权限' }
 const fullConsent = { label: '我同意本次会话完全访问本机' }
 const fullStart = { text: '以完全访问新建会话' }
 
@@ -242,7 +242,7 @@ const advanced = { label: '高级设置' }
 
 function compactSetup(view: TestPanel) {
   assert.equal(view.findAll(setup).length, 1)
-  assert.ok(!view.find({ label: /原生服务|会话窗口|获准模型|授权范围|本次会话权限/ }))
+  assert.ok(!view.find({ label: /原生服务|会话窗口|获准模型|授权范围|执行权限/ }))
   assert.ok(!view.find({ text: /移除中心|从中心选择模型|授权下一次原生会话/ }))
   assert.equal(view.valueOf(advanced), false)
   assert.ok(!view.find({ label: /Command|首次使用原生 Chat/ }))
@@ -265,6 +265,7 @@ function nativeState(status: 'armed' | 'active', fullAccess: boolean) {
   const s = prepared()
   s.native = {
     status,
+    grantId: 'active-id',
     command,
     path: s.workspace!.path,
     expires: status === 'armed' ? Date.now() + 300000 : 0,
@@ -286,12 +287,12 @@ test('重启后默认收起启动命令，可展开高级设置重新复制', as
   await clean(view)
 })
 
-test('原生模型留空时提示跟随 Chat，授权失败时直接显示原因并允许重试', async () => {
+test('原生等待时提示新建 Chat，授权失败时直接显示原因并允许重试', async () => {
   const s = nativeState('armed', true)
   s.native.model = ''
   s.error = '请将原生 Chat 权限设为完全访问（Full Access），或在侧栏重新授权。'
   const { view, post } = await render(s)
-  assert.ok(view.find({ text: '跟随原生 Chat 的模型选择' }))
+  assert.ok(view.find({ text: /新建 Codex Chat/ }))
   assert.ok(view.find({ text: s.error }))
   assert.ok(view.find({ text: '撤销原生授权' }))
   s.error = ''
@@ -336,7 +337,7 @@ test('双入口同时准备，按当前中心的服务展示手工命令', async
   s.native.command = command
   const { view, actions } = await render(s)
   compactSetup(view)
-  assert.ok(view.find({ text: /其他项目和本机 Antigravity/ }))
+  assert.ok(view.find({ text: /所有项目和 Antigravity/ }))
   await view.toggle(advanced)
   assert.equal(view.valueOf({ label: 'Codex Command' }), command)
   assert.equal(
@@ -357,16 +358,17 @@ test('中心仅在设备卡片内授权 Antigravity，两台同名设备互不�
   ]
   const { view, actions, post } = await render(s)
   assert.ok(!view.find({ label: '提供 Antigravity' }))
-  assert.equal(view.findAll({ text: 'Antigravity · 关闭' }).length, 2)
-  assert.ok(view.find({ text: 'Pi · 1 个模型' }))
+  assert.equal(view.findAll({ text: 'Antigravity · 关闭' }).length, 0)
+  assert.ok(view.find({ text: '设备 first' }))
+  assert.ok(view.find({ text: 'Pi (1)' }))
   await view.press(view.findAll({ text: '设备权限' })[0])
   await view.select({ label: '智能体' }, 'antigravity')
   await view.select({ label: '允许使用' }, 'all')
   s.host.devices[0].access.antigravity = '*'
   await view.press({ text: '保存 Antigravity 权限' })
   assert.deepEqual(actions, [{ type: 'setAccess', agent: 'antigravity', id: 'first', models: '*' }])
-  assert.ok(view.find({ text: 'Antigravity · 全部模型' }))
-  assert.equal(view.findAll({ text: 'Antigravity · 关闭' }).length, 1)
+  assert.equal(view.valueOf({ label: '允许使用' }), 'all')
+  assert.equal(view.findAll({ text: 'Antigravity · 关闭' }).length, 0)
   await view.press({ text: '设备权限' })
   await view.select({ label: '智能体' }, 'antigravity')
   assert.equal(view.valueOf({ label: '允许使用' }), 'off')
@@ -387,7 +389,7 @@ test('首次配置后仅显示授权，重新检查和恢复都不自动授权',
   s.client.agents = ['codex']
   const { view, actions } = await render(s)
   compactSetup(view)
-  assert.ok(view.find({ type: 'Text', text: /其他项目/ }))
+  assert.ok(view.find({ type: 'Text', text: /所有项目/ }))
   s.native.command = command
   s.nativeCommands = { codex: 'managed' }
   await view.press(setup)
@@ -567,7 +569,7 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   assert.equal(view.valueOf(advanced), false)
   assert.ok(!view.find(setup))
   assert.equal(view.find(arm)?.disabled, false)
-  assert.ok(view.find({ text: /本机操作需逐次审批/ }))
+  assert.ok(view.find({ text: /中心会收到对话/ }))
   await view.select(permissions, 'full')
   assert.equal(view.find(arm)?.disabled, true)
   assert.ok(view.find({ text: /项目外.*联网/ }))
@@ -588,7 +590,7 @@ test('首次使用原生 Chat 可复制完整命令，确认工作机权限后�
   })
   assert.ok(view.find({ text: '等待原生 Chat' }))
   assert.equal(view.find({ type: 'RelativeTime' })?.props.at, s.native.expires)
-  assert.ok(view.find({ text: /5 分钟内.*Full Access/ }))
+  assert.ok(view.find({ text: /新建 Codex Chat.*Full Access/ }))
   assert.ok(!view.find({ label: '发送消息' }))
   assert.ok(!view.find(arm))
   assert.ok(!view.find({ text: '完全访问已开启' }))
@@ -658,8 +660,8 @@ test('持续授权不显示单次到期提示，等待与接入状态都允许�
   const { view, actions, post } = await render(s)
   assert.ok(!view.find({ type: 'RelativeTime' }))
   assert.ok(!view.find({ text: /5 分钟|授权超时/ }))
-  assert.ok(view.find({ text: /所有本机项目已开启自动授权/ }))
-  assert.ok(view.find({ text: /新窗口可接替空闲会话/ }))
+  assert.ok(view.find({ text: /所有本机项目 · 自动授权/ }))
+  assert.ok(!view.find({ text: /新窗口可接替空闲会话/ }))
   assert.ok(view.find({ text: /Full Access/ }))
   assert.ok(view.find({ text: '关闭自动授权' }))
   assert.ok(!view.find({ text: '清除全部自动授权' }))
@@ -667,7 +669,7 @@ test('持续授权不显示单次到期提示，等待与接入状态都允许�
   s.chat.status = 'busy'
   s.remembered = { count: 2, current: true, all: false }
   await post()
-  assert.ok(view.find({ text: /此项目已开启自动授权/ }))
+  assert.ok(view.find({ text: /此项目 · 自动授权/ }))
   assert.ok(view.find({ text: '清除全部自动授权' }))
   assert.ok(view.find({ text: '停止本轮' }))
   await view.select({ label: '使用方式' }, 'host')
@@ -755,7 +757,7 @@ test('旧版未上报、离线、未授权、无发布包和工作机版本较�
   s.host.devices = [{ id: 'device', name: '演示工作机', access: {}, online: true }]
   const { view, actions, post } = await render(s)
   const d = s.host.devices[0]
-  assert.ok(view.find({ text: /未上报插件版本.*0\.9\.1/ }))
+  assert.ok(view.find({ text: /未上报插件版本.*0\.9\.2/ }))
   assert.ok(!view.find({ text: '更新' }))
   d.online = false
   await post()
@@ -767,7 +769,7 @@ test('旧版未上报、离线、未授权、无发布包和工作机版本较�
   assert.ok(!view.find({ text: '更新' }))
   d.online = true
   for (const [phase, text] of [
-    ['disabled', '请在工作机允许中心更新'],
+    ['disabled', '旧版需先在工作机升级'],
     ['newer', '高于中心版本'],
     ['unavailable', '中心暂无可用更新包'],
     ['error', '更新失败']
@@ -786,74 +788,88 @@ test('旧版未上报、离线、未授权、无发布包和工作机版本较�
   await clean(view)
 })
 
-test('工作机只在更新设置中显示中心更新选项，旧中心不会被误认为支持远程更新', async () => {
-  const s = online()
-  s.updates.current = '0.9.1'
-  s.updates.offered = '0.9.0'
-  s.updates.mode = 'center'
+test('中心统一决定所有工作机是否自动更新，工作机无本地更新开关', async () => {
+  const s = prepared()
+  s.host.running = true
   const { view, actions, post } = await render(s)
+  assert.ok(!view.find({ label: '从中心更新' }))
   assert.ok(!view.find({ label: '更新方式' }))
-  await view.toggle({ label: '从中心更新' })
-  assert.ok(view.find({ text: /此中心尚不支持一键更新/ }))
-  s.updates.mode = 'auto'
+  assert.ok(!view.find({ label: '自动更新工作机' }))
+  await view.select({ label: '使用方式' }, 'host')
+  const toggle = { label: '自动更新工作机' }
+  assert.equal(view.valueOf(toggle), true)
+  s.host.autoUpdate = false
+  await view.toggle(toggle)
+  assert.equal(view.valueOf(toggle), false)
+  s.host.autoUpdate = true
+  await view.toggle(toggle)
+  assert.deepEqual(actions, [
+    { type: 'setAutoUpdate', enabled: false },
+    { type: 'setAutoUpdate', enabled: true }
+  ])
+  await view.select({ label: '使用方式' }, 'work')
+  s.updates.status = 'downloading'
+  s.updates.offered = '0.9.3'
+  s.updates.percent = 42
   await post()
-  assert.ok(view.find({ text: /此中心尚不支持一键更新.*仍可自动跟随/ }))
-  assert.ok(!view.find({ text: /中心可发起更新/ }))
-  s.updates.mode = 'center'
-  s.updates.remote = true
-  s.updates.offered = '0.9.2'
+  assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
+  s.updates.status = 'ready'
   await post()
-  assert.ok(!view.find({ text: /此中心尚不支持一键更新/ }))
-  assert.ok(view.find({ text: /中心可发起更新/ }))
-  assert.deepEqual(actions, [])
+  assert.ok(view.find({ text: /空闲时安装/ }))
+  assert.ok(!view.find({ text: '安装更新' }))
+  s.updates.status = 'error'
+  s.updates.message = '签名不匹配'
+  await post()
+  assert.ok(view.find({ text: '签名不匹配' }))
+  assert.ok(!view.find({ text: '重试更新' }))
   await clean(view)
 })
 
-test('原生会话中能更改更新方式，空闲前禁止安装，更新失败可重试', async () => {
-  const s = nativeState('active', false)
-  const connection = (s.updates.connection = 'paired-session')
-  s.updates.current = '0.6.0'
-  s.updates.offered = '0.6.1'
-  const { view, actions, post } = await render(s)
-  const mode = { label: '更新方式' }
-  const details = { label: '从中心更新' }
-  const install = { text: '安装更新' }
-  assert.ok(!view.find(mode))
-  await view.toggle(details)
-  assert.equal(view.valueOf(mode), 'off')
-  assert.ok(view.find({ text: /新增权限.*Orca/ }))
-  for (const option of ['auto', 'off', 'center', 'download'] as const) {
-    s.updates.mode = option
-    await view.select(mode, option)
-    assert.deepEqual(actions.at(-1), { type: 'setUpdates', connection, mode: option })
-  }
-  s.updates.status = 'downloading'
-  s.updates.percent = 42
-  await post()
-  assert.equal(view.find({ label: '插件下载进度' })?.props.value, 42)
-  await view.toggle(details)
-  s.updates.status = 'ready'
-  s.updates.message = '更新已就绪'
-  await post()
-  assert.ok(view.find({ text: s.updates.message }))
-  assert.equal(view.find(install)?.disabled, true)
-  s.native = nativeState('armed', false).native
-  s.chat.status = 'idle'
-  await post()
-  assert.equal(view.find(install)?.disabled, true)
+test('等待原生 Chat 时可以直接降权，升权显示授权范围并且旧确认不能沿用', async () => {
+  const s = nativeState('armed', true)
   s.native.automatic = true
+  s.remembered = { all: true, count: 1, current: true }
+  const { view, actions, post } = await render(s)
+  const perms = { label: '执行权限' }
+  assert.equal(view.valueOf(perms), 'full')
+  s.native.fullAccess = false
+  s.native.grantId = 'second'
+  await view.select(perms, 'review')
+  assert.deepEqual(actions, [{ type: 'setFullAccess', grantId: 'active-id', fullAccess: false }])
+  await view.select(perms, 'full')
+  assert.equal(view.valueOf(perms), 'review')
+  assert.ok(view.find({ text: /所有本机项目.*项目外文件/ }))
+  s.native.grantId = 'third'
   await post()
-  s.updates.status = 'installing'
-  await view.press(install)
-  assert.deepEqual(actions.at(-1), { type: 'installUpdate', connection })
-  assert.equal(view.find(mode)?.disabled, true)
-  s.updates.status = 'error'
-  s.updates.message = '安装失败，请重试。'
-  await post()
-  assert.ok(view.find({ text: s.updates.message }))
-  await view.press({ text: '重试更新' })
-  assert.deepEqual(actions.at(-1), { type: 'retryUpdate', connection })
+  assert.ok(!view.find({ text: '确认切换' }))
+  await view.select(perms, 'full')
+  await view.press({ text: '确认切换' })
+  assert.deepEqual(actions[1], { type: 'setFullAccess', grantId: 'third', fullAccess: true })
   await clean(view)
+})
+
+test('原生或侧栏对话切换权限前说明任务会停止，取消切换不影响原授权', async () => {
+  for (const native of [true, false]) {
+    const s = nativeState('active', false)
+    s.chat.status = 'busy'
+    if (!native) {
+      s.native = initialState().native
+      s.chat.grantId = 'sidebar-id'
+    }
+    const { view, actions } = await render(s)
+    const perms = { label: '执行权限' }
+    await view.select(perms, 'full')
+    assert.ok(view.find({ text: native ? /停止当前任务.*新建 Chat/ : /停止当前任务.*重建侧栏/ }))
+    await view.press({ text: '取消' })
+    assert.deepEqual(actions, [])
+    assert.equal(view.valueOf(perms), 'review')
+    await view.select(perms, 'full')
+    await view.press({ text: '确认切换' })
+    assert.deepEqual(actions, [
+      { type: 'setFullAccess', fullAccess: true, grantId: native ? 'active-id' : 'sidebar-id' }
+    ])
+    await clean(view)
+  }
 })
 
 test('异常断开后离线也可恢复本地 Codex，恢复不依赖中心重连', async () => {
@@ -904,8 +920,8 @@ test('保护期间可给原项目重新授权，其他项目需先恢复本地 C
     }
   ])
   assert.ok(!view.find({ text: '恢复此项目的本地 Codex' }))
-  assert.ok(view.find({ text: /主动撤销授权或正常结束/ }))
-  assert.ok(view.find({ text: /授权超时后/ }))
+  assert.ok(view.find({ text: '撤销原生授权' }))
+  assert.ok(view.find({ text: /超时会暂停本地接入/ }))
   await clean(view)
 })
 
@@ -988,7 +1004,7 @@ test('原生会话仅在侧栏保留状态与审批控件，可停止本轮并�
   await view.press({ text: '仅允许这一次' })
   s.chat.status = 'ready'
   await view.press({ text: '停止本轮' })
-  assert.ok(view.find({ text: /原生会话窗继续对话/ }))
+  assert.ok(view.find({ text: /本机操作在这里审批/ }))
   s.chat = initialState().chat
   s.native = { ...initialState().native, command }
   await view.press({ text: '结束原生会话' })
@@ -1031,9 +1047,9 @@ test('逐次审批的同意不适用于完全访问，按中心和目录明确�
   await view.select(permissions, 'full')
   assert.equal(view.find(fullStart)?.disabled, true)
   assert.equal(view.find(fullConsent)?.props.checked, false)
-  assert.ok(view.find({ label: '授权给「个人中心」' }))
-  assert.ok(view.find({ text: /系统用户权限执行命令.*项目外.*联网.*无需逐次审批/ }))
-  assert.ok(String(view.find(fullConsent)?.props.description).includes('切换项目或断线后自动失效'))
+  assert.ok(view.find({ text: '个人中心' }))
+  assert.ok(view.find({ text: /用你的身份执行命令.*项目外.*联网.*无需审批/ }))
+  assert.ok(String(view.find(fullConsent)?.props.description).includes('切换项目、结束会话或断开后失效'))
   assert.ok(view.find({ text: s.workspace!.path }))
   await view.toggle(fullConsent)
   assert.equal(view.find(fullStart)?.disabled, false)

@@ -25,6 +25,7 @@ import {
   set,
   Spinner,
   Stack,
+  Switch,
   Tab,
   Tabs,
   Text,
@@ -47,7 +48,6 @@ const manualSetup = atom(false)
 const extraWindow = atom<ExtraAgent | ''>('')
 const showCommand = atom(false)
 const remember = atom<Remember>('once')
-const showUpdates = atom(false)
 const fullAccess = atom(false)
 const consent = atom('')
 const confirm = atom('')
@@ -81,7 +81,6 @@ function receive(state: State, force = false) {
   ) {
     set(showCommand, false)
   }
-  if (state.client.status !== 'online' || old?.client.host !== state.client.host) set(showUpdates, false)
   if (
     state.client.status !== 'online' ||
     old?.client.host !== state.client.host ||
@@ -103,11 +102,6 @@ function receive(state: State, force = false) {
     set(model, '')
     set(consent, '')
   }
-  if (
-    old?.updates.status !== state.updates.status &&
-    (state.updates.status === 'ready' || state.updates.status === 'error')
-  )
-    set(showUpdates, true)
   if (old?.host.running && !state.host.running) set(resumeHost, null)
   const edit = read(editing)
   if (edit) {
@@ -177,9 +171,10 @@ async function act(action: Action) {
   // 撤销不需要等待发送或刷新请求返回，旧请求的状态仍由 rev 过滤。
   const currentState = read(current)
   const revoke =
-    action.type === 'stopChat' &&
-    currentState &&
-    (currentState.chat.fullAccess || currentState.native.status !== 'idle')
+    (action.type === 'setFullAccess' && !action.fullAccess) ||
+    (action.type === 'stopChat' &&
+      currentState &&
+      (currentState.chat.fullAccess || currentState.native.status !== 'idle'))
   if (read(revoking) || (!revoke && read(waiting))) return
   if (action.type === 'configureCommands' || action.type === 'restoreCommand') resetAccess()
   const pending = revoke ? revoking : waiting
@@ -322,7 +317,7 @@ function pair(s: State) {
       <Card title="连接个人中心">
         <Stack gap="sm">
           <Text size="sm" muted>
-            先在已登录 Codex 的电脑上打开「作为中心」，或从服务器终端生成邀请，再粘贴到这里。
+            在中心生成邀请，粘贴到下方。
           </Text>
           {nameInput(s)}
           <Input
@@ -345,7 +340,7 @@ function pair(s: State) {
         </Stack>
       </Card>
       <Text size="xs" muted>
-        工作电脑无需登录 Codex。请只与本人控制的设备配对。
+        仅连接你自己的设备。
       </Text>
     </Stack>
   )
@@ -387,7 +382,7 @@ function connected(s: State) {
       {pending && (
         <Callout title="核对两台设备上的号码" tone="accent" icon="link">
           <Heading>{s.client.code}</Heading>
-          <Text size="sm">请在中心核对本机名称和号码，完全一致后再批准。</Text>
+          <Text size="sm">请在中心确认设备名和号码。</Text>
         </Callout>
       )}
       {connecting && <Spinner label="正在连接中心" />}
@@ -567,6 +562,11 @@ function commandDetails(s: State) {
                 )}
               </Stack>
             ))}
+          {s.updates.current && (
+            <Text muted size="xs">
+              {'插件 ' + s.updates.current}
+            </Text>
+          )}
           {s.runtime.status === 'ready' && runtimeVersion(s)}
           {removable && confirmAction('forget', '移除中心', '移除后需重新配对。', { type: 'forget' })}
         </Stack>
@@ -654,9 +654,11 @@ function newChat(s: State) {
   return (
     <Stack gap="sm">
       <Box background="muted" radius="sm" padding="sm" gap="xs">
-        <Text weight="medium">{'本机项目 · ' + w.name}</Text>
-        <Text size="sm">
-          <Code>{w.path}</Code>
+        <Text size="sm" weight="medium">
+          {w.name}
+        </Text>
+        <Text size="xs" muted>
+          {w.path}
         </Text>
       </Box>
       {!offered && (
@@ -673,17 +675,17 @@ function newChat(s: State) {
         <Stack gap="xs">
           {setupButton(s, target, true)}
           <Text size="xs" muted>
-            {target === 'codex'
-              ? '配置原生 Chat 会影响本机其他项目。'
-              : '配置会影响其他项目和本机 Antigravity。'}
-            停用插件或手动断开时恢复已备份的设置。
+            {target === 'codex' ? '原生配置对所有项目生效。' : '配置对所有项目和 Antigravity 生效。'}
+            断开或停用后自动恢复。
           </Text>
         </Stack>
       )}
       {ready && (
         <Stack gap="sm">
           {native ? (
-            <Text size="sm">{routeHint(providers)}</Text>
+            <Text size="xs" muted>
+              {routeHint(providers)}
+            </Text>
           ) : (
             <Stack gap="xs">
               <Select
@@ -728,7 +730,7 @@ function newChat(s: State) {
               options={[
                 { value: 'once', label: '仅下一次会话' },
                 { value: 'project', label: '记住此项目' },
-                { value: 'all', label: '此中心的所有本机项目' }
+                { value: 'all', label: '所有本机项目' }
               ]}
               disabled={read(waiting)}
               onChange={(value) => {
@@ -739,7 +741,7 @@ function newChat(s: State) {
             />
           )}
           <RadioGroup
-            label={keeps ? '自动接入权限' : '本次会话权限'}
+            label="执行权限"
             orientation="horizontal"
             value={full ? 'full' : 'review'}
             options={[
@@ -752,17 +754,15 @@ function newChat(s: State) {
               set(fullAccess, value === 'full')
             }}
           />
-          {native && !confirmation && (
+          {native && !full && (
             <Text size="xs" muted>
-              中心会收到对话和必要的文件片段。本机操作需逐次审批。
+              中心会收到对话和必要的文件片段。
             </Text>
           )}
           {full && (
-            <Callout title={'授权给「' + host + '」'} tone="warning" icon="terminal">
-              <Text size="sm">
-                中心会收到会话内容，可用你当前的系统用户权限执行命令、读写或删除项目外的文件、联网传输数据，无需逐次审批。
-              </Text>
-            </Callout>
+            <Text size="xs" tone="warning">
+              中心可用你的身份执行命令、读写或删除项目外文件、联网，无需审批。
+            </Text>
           )}
           {confirmation && (
             <Checkbox
@@ -778,15 +778,10 @@ function newChat(s: State) {
               }
               description={
                 keeps
-                  ? '「' +
-                    host +
-                    '」将自动接入' +
-                    (choice === 'all' ? '所有本机项目，包括以后新建的项目。' : '此项目的新会话。') +
-                    '重连或重启后仍有效，直到手动关闭。' +
-                    (full ? '' : '中心会收到会话内容和必要的文件片段。')
+                  ? (choice === 'all' ? '包括以后新建的项目。' : '') + '重启后仍有效，可随时关闭。'
                   : full
-                    ? '仅本次有效。结束会话、切换项目或断线后自动失效。'
-                    : '已连接的中心会收到会话内容和必要的文件片段。本机命令逐次审批。'
+                    ? '切换项目、结束会话或断开后失效。'
+                    : '对话和必要的文件片段将发送给中心。'
               }
               checked={agreed}
               disabled={read(waiting) || blockedElsewhere}
@@ -795,7 +790,6 @@ function newChat(s: State) {
           )}
           <Button
             tone={full ? 'danger' : 'accent'}
-            icon="add"
             disabled={!canStart || read(waiting)}
             onPress={() => {
               if (!canStart || (confirmation && read(consent) !== scope)) return
@@ -986,20 +980,87 @@ function approval(s: State) {
 }
 
 // 等待接入与使用中都保留跨页撤销入口，避免把尚未使用的一次授权误认为已开始执行。
+function grantControls(s: State, native: boolean) {
+  const g = native ? s.native : s.chat
+  const { grantId, fullAccess: full } = g
+  if (!grantId) return null
+  const waitingForChat = native && s.native.status === 'armed'
+  const scope =
+    native && s.native.automatic ? (s.remembered.all ? '所有本机项目' : '此项目') : '本次会话'
+  const id = 'grant/' + grantId + '/' + (waitingForChat ? 'armed' : 'active') + '/' + scope
+  const confirming = read(confirm) === id
+  const blocked =
+    read(revoking) ||
+    (!full && read(waiting)) ||
+    s.client.status !== 'online' ||
+    s.workspace?.path !== g.path
+  const change = () => act({ type: 'setFullAccess', grantId, fullAccess: !full })
+  return (
+    <Stack gap="xs">
+      <RadioGroup
+        label="执行权限"
+        orientation="horizontal"
+        value={full ? 'full' : 'review'}
+        disabled={blocked}
+        options={[
+          { value: 'review', label: '逐次审批' },
+          { value: 'full', label: '完全访问' }
+        ]}
+        onChange={(value) => {
+          if (blocked || (value !== 'full' && value !== 'review')) return
+          if ((value === 'full') === full) return set(confirm, '')
+          if (full && waitingForChat) return change()
+          set(confirm, id)
+        }}
+      />
+      {confirming && (
+        <Callout title={full ? '切换为逐次审批？' : '切换为完全访问？'} tone="warning">
+          {!full && <Text size="sm">{scope + '将允许中心直接执行命令、读写项目外文件和联网。'}</Text>}
+          {!waitingForChat && (
+            <Text size="sm">
+              {native ? '将停止当前任务并结束对话。请新建 Chat。' : '将停止当前任务并重建侧栏会话。'}
+            </Text>
+          )}
+          <Row gap="xs" wrap>
+            <Button size="sm" tone={full ? 'accent' : 'danger'} disabled={blocked} onPress={change}>
+              确认切换
+            </Button>
+            <Button size="sm" variant="ghost" onPress={() => set(confirm, '')}>
+              取消
+            </Button>
+          </Row>
+        </Callout>
+      )}
+    </Stack>
+  )
+}
+
 function nativeNotice(s: State) {
   const { fullAccess, status, automatic } = s.native
   const armed = status === 'armed'
   const connecting = !armed && (s.chat.status === 'starting' || s.chat.status === 'idle')
   return (
-    <Box border={fullAccess ? 'warning' : true} padding="sm" gap="xs" radius="md">
-      <Row wrap justify="between">
-        <Badge tone={fullAccess ? 'warning' : armed ? 'accent' : 'success'}>
+    <Stack gap="xs">
+      <Row wrap justify="between" gap="xs">
+        <Text weight="semibold" size="sm">
+          {s.client.host}
+        </Text>
+        <Badge tone={armed ? 'accent' : 'success'}>
           {armed ? '等待原生 Chat' : connecting ? '正在连接原生 Chat' : '原生 Chat 已接入'}
         </Badge>
+      </Row>
+      <Row wrap justify="between" gap="xs">
+        <Text size="xs" tone={fullAccess ? 'warning' : 'neutral'}>
+          {(automatic ? (s.remembered.all ? '所有本机项目' : '此项目') : '仅本次') +
+            (read(page) === 'host' || !s.native.grantId
+              ? ' · ' + (fullAccess ? '完全访问' : '逐次审批')
+              : automatic
+                ? ' · 自动授权'
+                : '')}
+        </Text>
         <Button
           size="sm"
-          tone="danger"
-          icon="stop"
+          variant="ghost"
           disabled={read(revoking)}
           onPress={() => act({ type: 'stopChat' })}
         >
@@ -1014,40 +1075,7 @@ function nativeNotice(s: State) {
                   : '结束原生会话'}
         </Button>
       </Row>
-      <Text size="sm">
-        {s.client.host +
-          (s.native.providers && armed
-            ? ''
-            : s.native.both && armed
-              ? ' · Codex / Antigravity'
-              : s.native.agy
-                ? ' · Antigravity'
-                : s.native.agent
-                  ? ' · ' + agentNames[s.native.agent]
-                  : '') +
-          ' · ' +
-          (fullAccess ? '完全访问' : '逐次审批')}
-      </Text>
-      {armed && !automatic && s.native.expires > 0 && (
-        <Text size="xs">
-          授权到期时间 <RelativeTime at={s.native.expires} />
-        </Text>
-      )}
-      <Text size="xs" muted>
-        {automatic
-          ? (s.remembered.all ? '所有本机项目' : '此项目') +
-            '已开启自动授权。' +
-            (armed ? '关闭后新会话将使用本地 Codex。' : '关闭会结束当前会话。')
-          : '主动撤销授权或正常结束会话后，新会话将使用本地 Codex。'}
-      </Text>
-      {fullAccess && (
-        <Text size="xs">
-          {armed
-            ? '接入后中心即可执行命令、写入文件和联网，无需逐次审批。'
-            : '中心可以执行命令、写入文件和联网。撤销会结束本次会话，已完成操作不会回滚。'}
-        </Text>
-      )}
-    </Box>
+    </Stack>
   )
 }
 
@@ -1061,47 +1089,54 @@ function nativeChat(s: State) {
   const missing = s.client.agents?.filter((a) => !available.includes(a))
   return (
     <Stack gap="sm">
-      <Text size="sm">
-        本机执行 · <Code>{n.path}</Code>
-      </Text>
-      {merged && n.status === 'armed' ? (
-        <Text size="sm">{routeHint(merged)}</Text>
-      ) : (
-        <Text size="sm" muted>
-          {c.model || n.model || (n.status === 'armed' ? '跟随原生 Chat 的模型选择' : '中心默认模型')}
+      {nativeNotice(s)}
+      <Box background="muted" padding="sm" radius="sm" gap="xs">
+        <Text size="sm" weight="medium">
+          {s.workspace?.path === n.path ? s.workspace.name : '本机项目'}
         </Text>
-      )}
+        <Text size="xs" muted>
+          {n.path}
+        </Text>
+        {(c.model || n.model) && (
+          <Text size="xs">{(c.model || n.model) + (n.effort ? ' · ' + n.effort : '')}</Text>
+        )}
+      </Box>
+      {grantControls(s, true)}
       {n.status === 'armed' && missing && missing.length > 0 && (
         <Text size="xs" tone="warning">
           {missing.map((a) => agentNames[a]).join('、') + ' 暂不可用。'}
           {n.automatic && '如需接入新增服务，请关闭自动授权后重新授权。'}
         </Text>
       )}
-      {n.effort && (
-        <Text size="xs" muted>
-          {'本轮推理强度 · ' + n.effort}
-        </Text>
-      )}
-      {n.automatic && (
-        <Text size="xs" muted>
-          同时只能接入一个 Chat。新窗口可接替空闲会话，旧窗口无法续聊。
-        </Text>
-      )}
       {n.status === 'armed' ? (
-        <Callout title="下一步" icon="agent">
+        <Stack gap="xs">
           <Text size="sm">
-            {(n.automatic ? '为上方项目新建 ' : '请在 5 分钟内为上方项目新建 ') +
+            {'新建 ' +
               (route === 'both'
                 ? 'Codex 或 Antigravity'
                 : route === 'antigravity'
                   ? 'Antigravity'
                   : 'Codex') +
-              ' Chat，权限选 ' +
-              (n.fullAccess ? 'Full Access（完全访问）' : 'Ask（询问）') +
+              ' Chat，选择 ' +
+              (n.fullAccess ? 'Full Access' : 'Ask') +
               '。'}
           </Text>
-          {!n.automatic && <Text size="xs">请新建对话。授权超时后，此项目会暂停使用本地 Codex。</Text>}
-        </Callout>
+          {merged?.some((a) => a === 'cursor' || a === 'pi') && (
+            <Text size="xs" muted>
+              {'Codex Chat 可选 ' +
+                merged
+                  .filter((a) => a !== 'antigravity')
+                  .map((a) => agentNames[a])
+                  .join('、')}
+            </Text>
+          )}
+          {!n.automatic && n.expires > 0 && (
+            <Text size="xs" muted>
+              <RelativeTime at={n.expires} />
+              到期，超时会暂停本地接入。
+            </Text>
+          )}
+        </Stack>
       ) : (
         <Stack gap="sm">
           {s.workspace?.path !== n.path && (
@@ -1110,13 +1145,6 @@ function nativeChat(s: State) {
             </Callout>
           )}
           {approval(s)}
-          {c.status === 'busy' && (
-            <Text muted size="xs">
-              {n.automatic
-                ? '停止本轮后仍可继续对话，自动授权仍有效。'
-                : '停止本轮后仍可继续对话，本次授权保留。'}
-            </Text>
-          )}
           {c.status === 'starting' || c.status === 'idle' ? (
             <Spinner label="正在启动原生会话" />
           ) : c.status === 'busy' ? (
@@ -1146,13 +1174,11 @@ function nativeChat(s: State) {
                 停止本轮
               </Button>
             </Row>
-          ) : (
-            <Text size="sm">
-              {n.fullAccess
-                ? '请在 Orca 原生会话窗继续对话。'
-                : '请在 Orca 原生会话窗继续对话，在这里审批操作。'}
+          ) : !n.fullAccess ? (
+            <Text size="xs" muted>
+              本机操作在这里审批。
             </Text>
-          )}
+          ) : null}
         </Stack>
       )}
     </Stack>
@@ -1209,6 +1235,7 @@ function chat(s: State) {
       <Text muted size="xs">
         本机执行 · <Code>{c.path}</Code>
       </Text>
+      {grantControls(s, false)}
       {switched && (
         <Callout tone="warning" title="当前工作区已切换">
           <Text size="sm">
@@ -1295,93 +1322,23 @@ function workSession(s: State) {
   )
 }
 
-function updateSettings(s: State) {
+// 更新策略只在中心配置。工作机仅在有进度或需要处理时显示。
+function updating(s: State) {
   const u = s.updates
-  const connection = u.connection
-  const pending = read(waiting) || read(revoking)
-  const busy =
-    s.chat.status !== 'idle' ||
-    s.native.status === 'active' ||
-    (s.native.status === 'armed' && !s.native.automatic) ||
-    !!s.host.pending.length ||
-    !!s.host.invitation ||
-    s.host.devices.some((device) => device.online)
+  if (u.status === 'idle' || s.client.status !== 'online') return null
+  if (u.status === 'downloading')
+    return <Progress label={'正在下载插件 ' + u.offered} value={u.percent} />
+  if (u.status === 'installing') return <Spinner label="正在更新插件" />
+  if (u.status === 'ready')
+    return (
+      <Text size="xs" muted>
+        {'插件 ' + u.offered + ' 将在空闲时安装'}
+      </Text>
+    )
   return (
-    <Collapsible title="从中心更新" open={read(showUpdates)} onChange={(v) => set(showUpdates, v)}>
-      <Stack gap="xs">
-        {u.current && (
-          <Text size="xs" muted>
-            {'本机插件 ' + u.current + (u.offered ? ' · 中心 ' + u.offered : '')}
-          </Text>
-        )}
-        <Text size="xs">仅信任自己的中心。安装会重载插件，新增权限需按 Orca 提示批准。</Text>
-        <Select
-          label="更新方式"
-          value={u.mode}
-          options={[
-            { value: 'off', label: '关闭' },
-            { value: 'center', label: '允许中心更新' },
-            { value: 'download', label: '自动下载，手动安装' },
-            { value: 'auto', label: '自动下载，空闲时安装' }
-          ]}
-          disabled={pending || u.status === 'installing'}
-          onChange={(mode) => {
-            if (
-              mode !== u.mode &&
-              (mode === 'off' || mode === 'center' || mode === 'download' || mode === 'auto')
-            )
-              return act({ type: 'setUpdates', connection, mode })
-          }}
-        />
-        {u.mode === 'center' || u.mode === 'auto' ? (
-          u.remote ? (
-            <Text size="xs" muted>
-              中心可发起更新，工作机空闲时安装。
-            </Text>
-          ) : (
-            s.client.agents && (
-              <Text size="xs" tone="warning">
-                {u.mode === 'center'
-                  ? '此中心尚不支持一键更新，请将中心升级到 0.9.1 或更高版本。'
-                  : '此中心尚不支持一键更新，工作机仍可自动跟随更新。'}
-              </Text>
-            )
-          )
-        ) : (
-          <Text size="xs" muted>
-            当前设置不允许中心发起更新。
-          </Text>
-        )}
-        {u.status === 'downloading' && <Progress label="插件下载进度" value={u.percent} />}
-        {u.message && (
-          <Text size="sm" tone={u.status === 'error' ? 'danger' : undefined}>
-            {u.message}
-          </Text>
-        )}
-        {u.status === 'ready' && (
-          <Stack gap="xs">
-            {busy && (
-              <Text size="xs" muted>
-                请等设备桥空闲后安装。关闭原生 Chat 可释放会话。
-              </Text>
-            )}
-            <Button
-              size="sm"
-              disabled={pending || busy}
-              onPress={() => act({ type: 'installUpdate', connection })}
-            >
-              安装更新
-            </Button>
-          </Stack>
-        )}
-        {u.status === 'error' && (
-          <Button size="sm" disabled={pending} onPress={() => act({ type: 'retryUpdate', connection })}>
-            重试更新
-          </Button>
-        )}
-        {u.status === 'installing' && <Spinner label="正在安装更新" />}
-      </Stack>
-    </Collapsible>
+    <Callout title="插件更新失败" tone="warning">
+      <Text size="xs">{u.message || '请在中心重试。'}</Text>
+    </Callout>
   )
 }
 
@@ -1406,7 +1363,7 @@ function work(s: State) {
           </Button>
         </Row>
       )}
-      {s.client.status === 'online' && updateSettings(s)}
+      {updating(s)}
     </Stack>
   )
 }
@@ -1427,9 +1384,8 @@ function startHost(s: State) {
       <Stack gap="sm">
         <Text size="sm" muted>
           {s.runtime.source === 'managed'
-            ? '提供 Codex 时，请按插件说明在终端用本人账号登录插件专用的 Codex CLI。'
-            : '提供 Codex 时，请在这台电脑上用本人账号登录 Codex CLI。'}
-          只提供其他智能体时，登录对应的服务即可。使用期间保持电脑在线。
+            ? '提供 Codex 前，按插件说明在终端登录专用 CLI。'
+            : '请先登录要提供的智能体。'}
         </Text>
         {nameInput(s)}
         {ips.length === 0 ? (
@@ -1465,7 +1421,6 @@ function startHost(s: State) {
         </Text>
         <Checkbox
           label="插件启动时恢复中心"
-          description="只使用本次选定的地址和端口。手动停止中心后取消自动启动。"
           checked={read(resumeHost) ?? h.autoStart}
           onChange={(v) => set(resumeHost, v)}
           disabled={read(waiting)}
@@ -1524,45 +1479,48 @@ function invites(h: State['host']) {
       </Stack>
     )
   }
-  const show = h.invitation && read(revealed) === h.invitation
+  const show = !!h.invitation && read(revealed) === h.invitation
+  if (!h.invitation)
+    return (
+      <Button
+        size="sm"
+        icon="link"
+        variant="outline"
+        disabled={read(waiting)}
+        onPress={() => act({ type: 'invite' })}
+      >
+        生成邀请
+      </Button>
+    )
   return (
-    <Card title="连接另一台电脑">
-      <Stack gap="sm">
-        {h.invitation ? (
-          <Text size="sm" muted>
-            邀请到期时间 <RelativeTime at={h.expires} />
+    <Box background="muted" padding="sm" gap="xs" radius="sm">
+      <Text size="sm">
+        邀请 <RelativeTime at={h.expires} />
+        到期
+      </Text>
+      {show && (
+        <Stack gap="xs">
+          <CodeView label="一次性邀请" code={h.invitation} wrap maxHeight="sm" />
+          <Text size="xs" tone="warning">
+            复制到工作机配对，请勿公开。
           </Text>
-        ) : (
-          <Text size="sm" muted>
-            在工作电脑的「本机工作」里粘贴一次性邀请，然后在这里核对号码。
-          </Text>
-        )}
-        {show && (
-          <Stack gap="xs">
-            <CodeView label="一次性邀请" code={h.invitation} wrap maxHeight="sm" />
-            <Text size="xs" tone="warning">
-              完整复制到本人的工作电脑，请勿公开或截图。
-            </Text>
-          </Stack>
-        )}
-        <Row wrap>
-          {h.invitation && (
-            <Button size="sm" variant="outline" onPress={() => set(revealed, show ? '' : h.invitation)}>
-              {show ? '隐藏邀请' : '显示邀请'}
-            </Button>
-          )}
-          <Button
-            size="sm"
-            icon={h.invitation ? 'refresh' : 'link'}
-            tone="accent"
-            disabled={read(waiting)}
-            onPress={() => act({ type: 'invite' })}
-          >
-            {h.invitation ? '重新生成' : '生成邀请'}
-          </Button>
-        </Row>
-      </Stack>
-    </Card>
+        </Stack>
+      )}
+      <Row wrap gap="xs">
+        <Button size="sm" variant="outline" onPress={() => set(revealed, show ? '' : h.invitation)}>
+          {show ? '隐藏邀请' : '显示邀请'}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          icon="refresh"
+          disabled={read(waiting)}
+          onPress={() => act({ type: 'invite' })}
+        >
+          重新生成
+        </Button>
+      </Row>
+    </Box>
   )
 }
 
@@ -1595,26 +1553,34 @@ function editDevice(device: Device, agent: Provider) {
 }
 function deviceAccess(h: State['host'], d: Device) {
   const edit = read(editing)
-  const summary = (
-    <Row wrap>
-      {providerIds.map((id) => {
-        const rule = d.access[id]
-        const label = rule === '*' ? '全部模型' : rule?.length ? rule.length + ' 个模型' : '关闭'
-        return (
-          <Badge key={id} tone={rule?.length ? 'success' : 'neutral'}>
-            {agentNames[id] + ' · ' + label}
-          </Badge>
-        )
-      })}
-    </Row>
-  )
+  const allowed = providerIds
+    .filter((id) => d.access[id]?.length)
+    .map((id) => {
+      const rule = d.access[id]
+      return agentNames[id] + (rule && rule !== '*' ? ' (' + rule.length + ')' : '')
+    })
   if (!edit || edit.id !== d.id)
     return (
       <Stack gap="xs">
-        {summary}
-        <Button size="sm" disabled={!h.running || read(waiting)} onPress={() => editDevice(d, 'codex')}>
-          设备权限
-        </Button>
+        <Text size="sm" muted>
+          {allowed.join(' · ') || '尚未授权智能体'}
+        </Text>
+        <Row wrap justify="between" gap="xs">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!h.running || read(waiting)}
+            onPress={() => editDevice(d, 'codex')}
+          >
+            设备权限
+          </Button>
+          {confirmAction(
+            'revoke/' + d.id,
+            '撤销授权',
+            '将断开「' + d.name + '」，再次使用需重新配对。',
+            { type: 'revoke', id: d.id }
+          )}
+        </Row>
       </Stack>
     )
   const agent = edit.agent
@@ -1637,8 +1603,10 @@ function deviceAccess(h: State['host'], d: Device) {
   const pending = read(waiting)
   return (
     <Stack gap="sm">
-      <Text weight="medium">{'设备权限 · ' + d.name}</Text>
-      {summary}
+      <Separator />
+      <Text size="xs" muted>
+        {'设备 ' + d.id.slice(0, 8)}
+      </Text>
       <Select
         label="智能体"
         value={agent}
@@ -1762,7 +1730,7 @@ function deviceUpdate(d: Device, running: boolean) {
   if (!u?.version)
     return (
       <Text size="xs" muted>
-        {d.online ? '未上报插件版本。请先在工作机升级到 0.9.1 或更高版本。' : '插件版本待连接后确认'}
+        {d.online ? '未上报插件版本，请升级工作机至 0.9.2' : '插件版本待连接后确认'}
       </Text>
     )
   const phase = d.online || u.phase === 'installing' ? u.phase : 'offline'
@@ -1783,7 +1751,7 @@ function deviceUpdate(d: Device, running: boolean) {
   const label = {
     current: '已是最新',
     available: '',
-    disabled: '请在工作机允许中心更新',
+    disabled: '旧版需先在工作机升级',
     newer: '高于中心版本',
     unavailable: '中心暂无可用更新包',
     requesting: '已请求更新',
@@ -1828,63 +1796,59 @@ function deviceUpdate(d: Device, running: boolean) {
 
 function hostPanel(s: State) {
   const h = s.host
+  const count = h.devices.length
+  const online = h.devices.filter((d) => d.online).length
+  const pairing = !!h.invitation || h.pending.length > 0
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       {h.running ? (
-        <Stack gap="sm">
-          <Row justify="between" wrap>
+        <Stack gap="xs">
+          <Row justify="between" wrap gap="xs">
             <Badge tone="success">中心已启动</Badge>
-            {confirmAction('stop', '停止中心', '连接中的设备将断开，正在运行的会话可能中止。', {
+            {confirmAction('stop', '停止中心', '将断开所有工作机，正在运行的任务会停止。', {
               type: 'stopHost'
             })}
           </Row>
-          <Text size="sm">
-            <Code>{h.address + ':' + h.port}</Code>
-            {h.autoStart && (
-              <Text size="xs" muted>
-                插件启动时将在此地址恢复中心。
-              </Text>
-            )}
+          <Text size="xs" muted>
+            {h.address + ':' + h.port + (h.autoStart ? ' · 自动启动' : '')}
           </Text>
-          {invites(h)}
+          {pairing && invites(h)}
         </Stack>
       ) : (
         startHost(s)
       )}
+      <Switch
+        label="自动更新工作机"
+        checked={h.autoUpdate}
+        disabled={read(waiting) || s.updates.status === 'installing'}
+        onChange={(enabled) => act({ type: 'setAutoUpdate', enabled })}
+      />
       <Separator />
-      <Row justify="between">
-        <Heading level={3}>已授权设备</Heading>
-        <Text size="xs" muted>
-          {h.devices.filter((d) => d.online).length} / {h.devices.length} 在线
+      <Row justify="between" wrap gap="xs">
+        <Text size="sm" weight="semibold">
+          {'工作机  ' + online + '/' + count + ' 在线'}
         </Text>
+        {h.running && !pairing && invites(h)}
       </Row>
-      <Text size="xs" muted>
-        每台设备单独授权。新设备默认全部关闭，工作机只显示获准的智能体和模型。
-      </Text>
-      {h.devices.length === 0 && (
+      {!count && (
         <Text muted size="sm">
-          配对成功的电脑会显示在这里。
+          {h.running ? '将邀请粘贴到工作机，在这里确认配对。' : '还没有配对的工作机。'}
         </Text>
       )}
       {h.devices.map((d) => (
         <Box key={d.id} padding="sm" gap="xs" border radius="sm">
-          <Row justify="between" wrap>
+          <Row justify="between" wrap gap="xs">
             <Text weight="semibold" size="sm">
               {d.name}
             </Text>
             <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>
           </Row>
-          <Row justify="between" wrap>
-            <Text muted size="xs">
-              设备 {d.id.slice(0, 8)}
-            </Text>
-            {confirmAction(
-              'revoke/' + d.id,
-              '撤销授权',
-              '将断开「' + d.name + '」，再次使用需重新配对。',
-              { type: 'revoke', id: d.id }
+          {h.devices.some((other) => other.id !== d.id && other.name === d.name) &&
+            read(editing)?.id !== d.id && (
+              <Text muted size="xs">
+                {'设备 ' + d.id.slice(0, 8)}
+              </Text>
             )}
-          </Row>
           {deviceUpdate(d, h.running)}
           {deviceAccess(h, d)}
         </Box>
@@ -1917,7 +1881,7 @@ export default function Panel() {
       </Row>
       {s &&
         (s.native.status !== 'idle'
-          ? nativeNotice(s)
+          ? active === 'host' && nativeNotice(s)
           : s.chat.fullAccess && s.chat.status !== 'idle' && accessNotice(s))}
       {s && s.runtime.status !== 'ready' && preparation(s)}
       {error && !(s?.runtime.status === 'error' && error === s.runtime.message) && (
@@ -1960,7 +1924,6 @@ export default function Panel() {
           </Tab>
         </Tabs>
       )}
-      {active === 'host' && s?.runtime.status === 'ready' && runtimeVersion(s)}
     </Stack>
   )
 }

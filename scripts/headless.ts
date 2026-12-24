@@ -22,12 +22,14 @@ const HELP = [
   '可用环境变量 ORCA_BRIDGE_ADDRESS、ORCA_BRIDGE_PORT、ORCA_BRIDGE_DIR、ORCA_BRIDGE_NAME。',
   '默认私有目录 ~/.orca-device-bridge，建议以普通用户运行，先在同一系统用户下完成 codex login。',
   '首次在有终端的私网会话中配对。非交互模式不接受新设备。不要把端口暴露到公网。',
-  '数据目录仅保存设备密钥和授权记录。请保护该目录及终端中的一次性邀请。'
+  '工作机默认自动更新。交互模式可通过 auto-update on|off 持久保存中心设置。',
+  '数据目录保存设备密钥、授权记录和更新设置。请保护该目录及终端中的一次性邀请。'
 ].join('\n')
 const COMMANDS =
-  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭'
+  'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <codex|antigravity|cursor|pi> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭'
 const LOCK = 'bridge-session.lock'
-const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed'])
+const UPDATE_POLICY = 'bridge-auto-update'
+const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed', UPDATE_POLICY])
 class UserError extends Error {}
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
@@ -137,6 +139,7 @@ function directoryStore(dir: string): SecretStore {
 }
 
 function list(hub: Hub) {
+  console.log('工作机自动更新', hub.autoUpdateEnabled ? '开启' : '关闭')
   if (!hub.pending().length && !hub.devices().length) console.log('暂无设备。')
   for (const row of hub.pending())
     console.log('待确认', row.id.slice(0, 12), row.name, '核对码', row.code)
@@ -147,7 +150,7 @@ function list(hub: Hub) {
       {
         current: '已是最新',
         available: '可更新至 ' + u.target,
-        disabled: '请在工作机允许中心更新',
+        disabled: '旧版工作机，请先手动升级',
         requesting: '已请求更新',
         waiting: '等待空闲',
         downloading: '下载中 ' + u.percent + '%',
@@ -161,13 +164,15 @@ function list(hub: Hub) {
       row.online ? '在线' : '离线',
       row.id.slice(0, 12),
       row.name,
-      u ? '插件 ' + u.version + ' · ' + status : '未上报插件版本',
+      u
+        ? '插件 ' + u.version + ' · ' + status + (u.managed === false ? '（旧版）' : '')
+        : '未上报插件版本',
       JSON.stringify(row.access)
     )
   }
 }
 
-async function command(hub: Hub, line: string) {
+async function command(hub: Hub, store: SecretStore, line: string) {
   const [verb, prefix, code, extra, surplus] = line.trim().split(/\s+/u)
   if (!verb || verb === 'help') return console.log(COMMANDS)
   if (verb === 'list') return list(hub)
@@ -176,6 +181,11 @@ async function command(hub: Hub, line: string) {
     console.log('一次性邀请，5 分钟内有效。仅发送给自己的工作机。')
     console.log(invite.invitation)
     return
+  }
+  if (verb === 'auto-update' && (prefix === 'on' || prefix === 'off') && !code) {
+    await store.set(UPDATE_POLICY, prefix)
+    hub.setAutoUpdate(prefix === 'on')
+    return list(hub)
   }
   if (verb === 'update' && /^[a-f0-9]{12}$/i.test(prefix ?? '') && !code) {
     const rows = hub.devices().filter((d) => d.id.startsWith(prefix.toLowerCase()))
@@ -281,6 +291,10 @@ async function main() {
   process.once('SIGHUP', stop)
   try {
     await guard.writeFile(String(process.pid))
+    const policy = await store.get(UPDATE_POLICY)
+    if (policy !== null && policy !== 'on' && policy !== 'off')
+      throw new UserError('自动更新设置损坏，请检查私有目录。')
+    hub.setAutoUpdate(policy !== 'off')
     await hub.start(address, port, name, values.antigravity === true)
     console.log('个人设备桥中心已启动，仅限本人设备。')
     if (stopped.signal.aborted) return
@@ -301,7 +315,9 @@ async function main() {
     input.prompt()
     for await (const line of input) {
       if (line.trim() === 'stop' || line.trim() === 'exit') break
-      await command(hub, line).catch(() => console.error('未完成操作，请检查设备状态和存储权限。'))
+      await command(hub, store, line).catch(() =>
+        console.error('未完成操作，请检查设备状态和存储权限。')
+      )
       input.prompt()
     }
   } finally {

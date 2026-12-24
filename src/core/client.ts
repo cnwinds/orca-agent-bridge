@@ -145,21 +145,27 @@ export class Conversation {
   private receive(packet: unknown) {
     if (!record(packet) || this.stopped) return
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
-      this.controls = true
-      delete this.state.client.catalog
-      this.hasAgy = packet.agy === true
-      if (Array.isArray(packet.agents)) {
-        this.state.client.agents = [...new Set(packet.agents.filter(provider))].filter(
-          (id) => id !== 'antigravity' || this.hasAgy
-        )
-      } else delete this.state.client.agents
-      this.signal()
-      this.featuresReady?.()
-      this.updates?.offer(packet.release, packet.deviceUpdates === 1)
+      if (!this.controls || packet.policyOnly !== true) {
+        this.controls = true
+        delete this.state.client.catalog
+        this.hasAgy = packet.agy === true
+        if (Array.isArray(packet.agents)) {
+          this.state.client.agents = [...new Set(packet.agents.filter(provider))].filter(
+            (id) => id !== 'antigravity' || this.hasAgy
+          )
+        } else delete this.state.client.agents
+        this.signal()
+        this.featuresReady?.()
+      }
+      this.updates?.offer(
+        packet.autoUpdate === false ? packet.managedRelease : packet.release,
+        packet.deviceUpdates === 1,
+        packet.autoUpdate
+      )
       return
     }
     if (packet.kind === 'requestUpdate') {
-      if (safeId(packet.sid)) this.updates?.request(packet.current, packet.target)
+      if (safeId(packet.sid)) this.updates?.request(packet.current, packet.target, packet.sid)
       return
     }
     if (packet.kind === 'releasePart') return this.updates?.receive(packet)

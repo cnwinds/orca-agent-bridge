@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { get } from 'node:https'
 import { execFile } from 'node:child_process'
 import {
   lstatSync,
@@ -18,8 +20,8 @@ import { files, newer, readRelease, verifyRelease } from './release.ts'
 const key = 'local.device-bridge'
 const run = promisify(execFile)
 type Package = Map<string, Buffer>
-type Command = 'list' | 'update'
-type Cli = (command: Command) => Promise<Record<string, unknown>>
+type Command = 'list' | 'update' | 'install'
+type Cli = (command: Command, target?: string) => Promise<Record<string, unknown>>
 
 function folder(path: string, allowRoot = false) {
   if (
@@ -55,11 +57,11 @@ function localCli(profile: string): Cli {
   )
     throw Error('未找到本机 Orca 随附的命令行程序，请使用桌面版 Orca。')
   const env = { ...cleanEnv(), ORCA_USER_DATA_PATH: profile }
-  return async (command) => {
+  return async (command, target) => {
     const args = [
       'plugin',
       command,
-      ...(command === 'update' ? [key] : []),
+      ...(command === 'update' ? [key] : command === 'install' ? [target!] : []),
       '--environment',
       'local',
       '--json'
@@ -90,6 +92,176 @@ function ensureIdle(idle: () => boolean) {
   if (!idle()) throw Error('设备桥有任务或设置已更改，已暂停更新。')
 }
 
+// Git URL 安装只能从已信任仓库读取固定版本。直接 update 会选最新标签，存在版本竞态。
+const gitKey = 'cnwinds.device-bridge'
+const repo = 'cnwinds/orca-agent-bridge'
+const httpsRepo = 'https://github.com/' + repo
+const github = 'https://api.github.com/repos/' + repo + '/git/'
+const commitId = /^[0-9a-f]{40}$/
+type Lookup = (url: string) => Promise<unknown>
+const githubLimit = Symbol('github-limit')
+
+function githubJson(url: string): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const req = get(
+      url,
+      {
+        signal: AbortSignal.timeout(20000),
+        agent: false,
+        rejectUnauthorized: true,
+        headers: { 'user-agent': 'Orca-Agent-Bridge', accept: 'application/vnd.github+json' }
+      },
+      (res) => {
+        res.on('error', reject)
+        if (res.statusCode !== 200) {
+          res.destroy()
+          return reject(res.statusCode === 429 || res.statusCode === 403 ? githubLimit : Error())
+        }
+        const chunks: Buffer[] = []
+        let size = 0
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length
+          if (size > 65536) return res.destroy(Error())
+          chunks.push(chunk)
+        })
+        res.on('end', () => {
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          } catch (e) {
+            reject(e)
+          }
+        })
+      }
+    )
+    req.on('error', reject)
+  })
+}
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+// 发布清单的 Ed25519 签名与各文件 SHA-256 已验证。Git 对象 ID 只用于核对该提交是否装入同一批字节。
+function gitTreeMatches(value: unknown, commit: string, data: Package) {
+  if (!record(value) || value.sha !== commit || value.truncated !== false || !Array.isArray(value.tree))
+    return false
+  const missing = new Set([...files, 'src', 'launchers'])
+  for (const item of value.tree) {
+    if (!record(item) || typeof item.path !== 'string' || !missing.delete(item.path)) return false
+    const bytes = data.get(item.path)
+    if (!bytes) {
+      if (item.type !== 'tree' || item.mode !== '040000') return false
+      continue
+    }
+    const executable = item.path.startsWith('launchers/') && !item.path.endsWith('.exe')
+    if (
+      item.type !== 'blob' ||
+      item.mode !== (executable ? '100755' : '100644') ||
+      item.size !== bytes.length ||
+      item.sha !==
+        createHash('sha1')
+          .update('blob ' + bytes.length + '\0')
+          .update(bytes)
+          .digest('hex')
+    )
+      return false
+  }
+  return missing.size === 0
+}
+
+async function releaseCommit(data: Package, version: string, lookup: Lookup) {
+  const tag = 'tags/v' + version
+  try {
+    const ref = await lookup(github + 'ref/' + tag)
+    if (
+      !record(ref) ||
+      ref.ref !== 'refs/' + tag ||
+      !record(ref.object) ||
+      ref.object.type !== 'commit' ||
+      typeof ref.object.sha !== 'string' ||
+      !commitId.test(ref.object.sha)
+    )
+      throw Error()
+    const commit = ref.object.sha
+    const tree = await lookup(github + 'trees/' + commit + '?recursive=1')
+    if (gitTreeMatches(tree, commit, data)) return commit
+  } catch (error) {
+    if (error === githubLimit) throw Error('GitHub 暂时限制访问，请稍后重试。')
+    throw Error('无法核对 GitHub 上的 v' + version + '，请检查网络和发布状态。')
+  }
+  throw Error('GitHub 安装包与中心签名包不一致，已停止更新。')
+}
+
+// 与 Orca 的 plugin-content-hash.ts 一致，长度前缀使用 8 字节大端序。
+function orcaHash(data: Package) {
+  const hash = createHash('sha256').update('orca-plugin-tree-v1\0')
+  for (const name of [...files].sort()) {
+    for (const part of [Buffer.from(name), data.get(name)!]) {
+      const size = Buffer.alloc(8)
+      size.writeBigUInt64BE(BigInt(part.length))
+      hash.update(size).update(part)
+    }
+  }
+  return hash.digest('hex')
+}
+
+async function installGit(
+  currentDir: string,
+  hash: string,
+  installed: string,
+  version: string,
+  data: Package,
+  idle: () => boolean,
+  cli: Cli,
+  lookup: Lookup
+) {
+  async function source() {
+    const result = await cli('list')
+    const entries = Array.isArray(result.plugins)
+      ? result.plugins.filter((p) => p?.pluginKey === gitKey)
+      : []
+    const entry = entries.length === 1 ? entries[0] : undefined
+    const s = entry?.source
+    // Orca 解析粘贴的 URL 时已去掉 #ref，列表中仅有原仓库和实际提交。
+    if (
+      entry?.version !== installed ||
+      (entry.status !== 'running' && entry.status !== 'idle') ||
+      entry.isDev ||
+      entry.needsReconsent ||
+      s?.kind !== 'git' ||
+      s.contentHash !== hash ||
+      typeof s.resolvedCommit !== 'string' ||
+      !commitId.test(s.resolvedCommit) ||
+      typeof s.reference !== 'string' ||
+      (s.url !== undefined && s.url !== s.reference) ||
+      ![httpsRepo, httpsRepo + '/', httpsRepo + '.git', httpsRepo + '.git/'].includes(s.reference)
+    )
+      throw Error('仅支持通过个人设备桥官方 GitHub 仓库安装的版本。')
+    return { url: s.reference as string, commit: s.resolvedCommit as string }
+  }
+  const before = await source()
+  ensureIdle(idle)
+  const commit = await releaseCommit(data, version, lookup)
+  const after = await source()
+  if (
+    before.url !== after.url ||
+    before.commit !== after.commit ||
+    before.commit === commit ||
+    orcaHash(readRelease(currentDir)) !== hash
+  )
+    throw Error('Git 安装来源已变化，请重新核对。')
+  ensureIdle(idle)
+  // 宿主按精确提交重新安装并核对原授权。新增权限仍须本人在 Orca 手动批准。
+  const result = await cli('install', before.url + '#' + commit)
+  if (
+    result.pluginKey !== gitKey ||
+    result.version !== version ||
+    result.resolvedCommit !== commit ||
+    result.contentHash !== orcaHash(data) ||
+    result.approval !== 'kept'
+  )
+    throw Error('Orca 未确认 Git 升级，请核对插件版本。')
+}
+
 // 独立的同盘暂存目录只含新包和换下的原副本。升级会关闭旧 Worker，不能依赖它收到成功应答。
 async function install(
   incoming: Package,
@@ -97,7 +269,8 @@ async function install(
   idle: () => boolean,
   profile: string,
   cli: Cli,
-  rename: (from: string, to: string) => void = renameSync
+  rename: (from: string, to: string) => void = renameSync,
+  lookup: Lookup = githubJson
 ): Promise<void> {
   ensureIdle(idle)
   folder(profile)
@@ -110,6 +283,10 @@ async function install(
   if (!newer(version, installed)) throw Error('只支持安装严格高于当前版本的签名包。')
   const plugins = join(profile, 'plugins')
   const hash = basename(currentDir)
+  if (/^[a-f0-9]{64}$/.test(hash) && relative(join(plugins, gitKey, hash), currentDir) === '') {
+    if (orcaHash(previous) !== hash) throw Error('Git 安装副本与记录不符。')
+    return installGit(currentDir, hash, installed, version, data, idle, cli, lookup)
+  }
   if (!/^[a-f0-9]{64}$/.test(hash) || relative(join(plugins, key, hash), currentDir) !== '')
     throw Error('只支持 Orca 已安装的个人设备桥，开发目录无法自动更新。')
   async function sourcePath() {

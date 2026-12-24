@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Link } from '../core/transport.ts'
-import type { UpdateMode, UpdateState } from '../protocol.ts'
+import type { UpdateState } from '../protocol.ts'
 import { versionPattern as offerPattern } from './device.ts'
 import { files, verifyRelease, readRelease, newer } from './release.ts'
 
@@ -33,6 +33,8 @@ export function publishRelease(link: Link, dir?: string) {
     offset = 0,
     last = 0
   let timer: NodeJS.Timeout | undefined
+  let automatic = link.autoUpdate !== false
+  let manual: { sid: string; expires: number } | undefined
   function clear() {
     data = undefined
     request = ''
@@ -40,6 +42,19 @@ export function publishRelease(link: Link, dir?: string) {
     clearTimeout(timer)
   }
   link.onClose(clear)
+  function setAutoUpdate(enabled: boolean) {
+    if (automatic === enabled) return
+    automatic = enabled
+    manual = undefined
+    last = 0
+    // 关闭后不再给旧客户端继续供包，开启时允许正在进行的单台更新完成。
+    if (!automatic) clear()
+  }
+  function permit(sid: string, managed: boolean) {
+    // 手动指令仅允许当前设备开始一次传输。0.9.1 自选分片请求编号。
+    if (!automatic) manual = { sid: managed ? sid : '', expires: Date.now() + 12000 }
+    last = 0
+  }
   function serve(p: Record<string, unknown>) {
     if (p.kind !== 'releaseGet') return false
     const sid = p.sid
@@ -47,6 +62,11 @@ export function publishRelease(link: Link, dir?: string) {
       if (!version || !dir || p.version !== version || typeof sid !== 'string') throw Error()
       if (sid !== request) {
         if (p.index !== 0 || p.offset !== 0 || Date.now() - last < 2000) throw Error()
+        if (!automatic) {
+          if (!manual || Date.now() >= manual.expires || (manual.sid && manual.sid !== sid))
+            throw Error()
+          manual = undefined
+        }
         last = Date.now()
         clear()
         data = readRelease(dir)
@@ -81,7 +101,7 @@ export function publishRelease(link: Link, dir?: string) {
     }
     return true
   }
-  return { version, serve }
+  return { version, serve, setAutoUpdate, permit }
 }
 
 // 每次只拉一片，使用固定的文件顺序。只在整包通过签名和版本校验后交给安装器。
@@ -152,7 +172,8 @@ export class UpdateClient {
         kind: 'deviceStatus',
         sid: randomUUID(),
         version: current,
-        enabled: mode === 'auto' || mode === 'center',
+        enabled: mode !== 'off',
+        managed: mode !== 'off',
         status,
         percent
       })
@@ -160,28 +181,42 @@ export class UpdateClient {
       this.link.close()
     }
   }
-  offer(value: unknown, remote = false) {
-    if (!this.closed && remote && !this.supportsRemote) {
-      this.supportsRemote = true
-      this.state.remote = true
-      this.report()
-    }
-    if (
-      this.closed ||
-      this.state.offered ||
-      typeof value !== 'string' ||
-      !offerPattern.test(value) ||
-      !this.state.current
-    )
+  offer(value: unknown, remote = false, autoUpdate?: unknown) {
+    if (this.closed) return
+    const s = this.state
+    const announce = remote && !this.supportsRemote
+    this.supportsRemote = remote
+    const version = typeof value === 'string' && offerPattern.test(value) ? value : ''
+    // 一次配对连接只接受一个发行版本。重复的模型权限公告不会重复下载。
+    const mismatch = !!s.offered && s.offered !== version
+    const mode =
+      !remote || mismatch || typeof autoUpdate !== 'boolean' ? 'off' : autoUpdate ? 'auto' : 'center'
+    const first = !!version && !s.offered
+    if (first) s.offered = version
+    if (!first && mode === s.mode) {
+      if (announce) this.report()
       return
-    this.state.offered = value
-    this.configure(this.state.mode)
+    }
+    s.mode = mode
+    this.requested = false
+    if (
+      s.status === 'installing' ||
+      (mode === 'auto' && (s.status === 'downloading' || s.status === 'ready'))
+    ) {
+      this.changed()
+      this.idleChanged()
+      return
+    }
+    this.reset()
+    Object.assign(s, { status: 'idle', percent: 0, message: '' })
+    if (mode === 'auto' && newer(version, s.current)) this.start(randomUUID())
+    else this.changed()
   }
-  request(current: unknown, target: unknown) {
+  request(current: unknown, target: unknown, sid: string) {
     const s = this.state
     if (this.closed || !this.supportsRemote) return
     if (
-      (s.mode !== 'center' && s.mode !== 'auto') ||
+      s.mode === 'off' ||
       current !== s.current ||
       target !== s.offered ||
       !newer(s.offered, s.current) ||
@@ -190,39 +225,13 @@ export class UpdateClient {
       this.report()
       return
     }
-    this.begin(s.mode, true)
+    this.requested = s.mode === 'center'
+    this.start(sid)
   }
-  retry() {
-    const s = this.state
-    if (s.status !== 'error') return
-    if (s.mode === 'center') this.request(s.current, s.offered)
-    else this.configure(s.mode)
-  }
-  configure(mode: UpdateMode) {
-    this.begin(mode, false)
-  }
-  private begin(mode: UpdateMode, requested: boolean) {
-    const s = this.state
-    if (this.closed || s.status === 'installing') return
-    this.requested = requested
-    if (mode !== 'off' && mode !== 'center' && (s.status === 'ready' || s.status === 'downloading')) {
-      s.mode = mode
-      if (s.status === 'ready') s.message = '签名校验通过，更新已就绪。'
-      this.changed()
-      this.idleChanged()
-      return
-    }
-    this.reset()
-    Object.assign(s, { mode, status: 'idle', percent: 0, message: '' })
-    if (
-      s.offered &&
-      newer(s.offered, s.current) &&
-      (mode === 'download' || mode === 'auto' || requested)
-    ) {
-      this.sid = randomUUID()
-      s.status = 'downloading'
-      this.pull()
-    }
+  private start(sid: string) {
+    this.sid = sid
+    Object.assign(this.state, { status: 'downloading', percent: 0, message: '' })
+    this.pull()
     this.changed()
   }
   private pull() {
@@ -285,10 +294,7 @@ export class UpdateClient {
       if (version !== this.state.offered || !newer(version, this.state.current)) throw Error()
       this.sid = ''
       this.state.status = 'ready'
-      this.state.message =
-        this.state.mode === 'center'
-          ? '中心已请求更新，签名校验通过，将在空闲时安装。'
-          : '签名校验通过，更新已就绪。'
+      this.state.message = '等待空闲后安装。'
       this.changed()
       this.idleChanged()
     } catch {
@@ -313,15 +319,15 @@ export class UpdateClient {
       this.deferred.unref()
     }
   }
-  apply() {
-    if (this.closed || this.state.status !== 'ready' || !this.live())
+  private apply() {
+    if (!this.allowInstall() || this.closed || this.state.status !== 'ready' || !this.live())
       throw Error('请等设备桥会话结束再安装更新。')
     clearTimeout(this.deferred)
     this.deferred = undefined
     this.state.status = 'installing'
     this.state.message = '正在安装，插件即将重载。'
     this.changed()
-    void this.install(this.data, this.dir, () => !this.closed && this.live())
+    void this.install(this.data, this.dir, () => !this.closed && this.allowInstall() && this.live())
       .then(() => {
         if (!this.closed) {
           this.reset()

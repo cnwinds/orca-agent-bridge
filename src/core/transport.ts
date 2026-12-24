@@ -12,7 +12,8 @@ export type SecretStore = {
 }
 export type Link = {
   access?: Access
-  announce?: () => void
+  autoUpdate?: boolean
+  announce?: (policyOnly?: boolean) => void
   updateStatus?: (info: DeviceUpdate) => void
   requestUpdate?: (current: string, target: string) => void
   id: string
@@ -141,7 +142,8 @@ function peer(socket: tls.TLSSocket): string {
 // 每条消息为 4 字节大端长度与一个 JSON 对象。认证前限制至 4 KiB，避免把未核对的连接当作数据通道。
 class Channel implements Link {
   access?: Access
-  announce?: () => void
+  autoUpdate?: boolean
+  announce?: (policyOnly?: boolean) => void
   updateStatus?: (info: DeviceUpdate) => void
   requestUpdate?: (current: string, target: string) => void
   readonly socket: tls.TLSSocket
@@ -291,6 +293,7 @@ export class Hub {
   private sockets = new Set<Socket>()
   private waiting = new Map<string, Approval>()
   private approved = new Map<string, RecordOfDevice>()
+  private autoUpdate = true
   private online = new Map<string, Channel>()
   private versions = new Map<string, DeviceUpdate>()
   private revoked = new Set<string>()
@@ -455,6 +458,24 @@ export class Hub {
     }))
   }
 
+  get autoUpdateEnabled() {
+    return this.autoUpdate
+  }
+
+  setAutoUpdate(enabled: boolean) {
+    if (typeof enabled !== 'boolean') throw Error('更新设置无效。')
+    if (this.autoUpdate === enabled) return
+    this.autoUpdate = enabled
+    for (const channel of this.online.values()) {
+      channel.autoUpdate = enabled
+      try {
+        channel.announce?.(true)
+      } catch {
+        channel.close()
+      }
+    }
+  }
+
   updateDevice(id: string, current: string, target: string) {
     const link = this.online.get(id)
     if (!this.endpoint || !link || link.ended || this.revoked.has(id) || !this.approved.has(id))
@@ -534,6 +555,7 @@ export class Hub {
     try {
       channel.write({ kind: 'accepted', host: this.name })
       channel.access = access
+      channel.autoUpdate = this.autoUpdate
       channel.open(id, name)
       this.connected(channel)
       this.changed()

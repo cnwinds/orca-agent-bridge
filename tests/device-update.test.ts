@@ -126,7 +126,13 @@ async function setup(t: TestContext) {
     }
     return { boot, pluginDir, services }
   }
-  const center = await profile('host').boot(target)
+  const server = profile('host')
+  let prefs: Parameters<Services['save']>[0] | undefined
+  server.services.save = async (value) => {
+    prefs = value
+  }
+  server.services.getPrefs = async () => prefs ?? {}
+  const center = await server.boot(target)
   await start(center, host)
   const device = (id: string) => {
     const d = center.snapshot().host.devices.find((d) => d.id === id)
@@ -150,7 +156,7 @@ async function setup(t: TestContext) {
     const status = () => device(id).update!
     return { ...pc, id, work, status }
   }
-  return { center, pair, device, installs, machines }
+  return { center, server, pair, device, installs, machines }
 }
 
 test(
@@ -158,16 +164,14 @@ test(
   { timeout: 45000 },
   async (t) => {
     const { center, pair, device, installs, machines } = await setup(t)
+    await act(center, { type: 'setAutoUpdate', enabled: false })
     const a = await pair('a', '0.9.1')
     const b = await pair('b', '0.9.2')
     assert.notEqual(a.id, b.id)
     for (const pc of [a, b]) {
-      await act(pc.work, {
-        type: 'setUpdates',
-        connection: pc.work.snapshot().updates.connection,
-        mode: 'center'
-      })
-      await until('允许中心更新', () => pc.status().canUpdate)
+      assert.equal(pc.status().managed, true)
+      assert.equal(pc.status().canUpdate, true)
+      assert.equal(pc.work.snapshot().updates.mode, 'center')
       assert.equal(pc.status().phase, 'available')
       assert.equal(pc.status().target, target)
       assert.equal(pc.work.snapshot().updates.status, 'idle')
@@ -214,37 +218,39 @@ test(
   }
 )
 
-test('关闭更新、仅手动安装或工作机版本更高时，中心不能强制安装', { timeout: 30000 }, async (t) => {
-  const { center, pair, installs } = await setup(t)
-  const old = await pair('old', '0.9.1')
-  const ahead = await pair('ahead', '0.11.0')
-  await act(ahead.work, {
-    type: 'setUpdates',
-    connection: ahead.work.snapshot().updates.connection,
-    mode: 'center'
-  })
-  assert.equal(ahead.status().phase, 'newer')
-  assert.equal(ahead.status().canUpdate, false)
-  assert.ok((await center.act(request(ahead.id, '0.11.0'))).error)
-  const update = request(old.id, '0.9.1')
-  await act(old.work, {
-    type: 'setUpdates',
-    connection: old.work.snapshot().updates.connection,
-    mode: 'off'
-  })
-  await until('关闭更新', () => old.status().phase === 'disabled')
-  assert.ok((await center.act(update)).error)
-  await act(old.work, {
-    type: 'setUpdates',
-    connection: old.work.snapshot().updates.connection,
-    mode: 'download'
-  })
-  await until('工作机手动安装就绪', () => old.work.snapshot().updates.status === 'ready')
-  assert.equal(old.status().canUpdate, false)
-  assert.ok((await center.act(update)).error)
-  assert.equal(old.work.snapshot().updates.mode, 'download')
-  assert.equal(installs.length, 0)
-})
+test(
+  '中心默认自动更新全部工作机，关闭会立即撤销空闲等待，重新开启后一起安装',
+  { timeout: 30000 },
+  async (t) => {
+    const { center, pair, installs } = await setup(t)
+    assert.equal(center.snapshot().host.autoUpdate, true)
+    const a = await pair('automatic-a', '0.9.2')
+    const b = await pair('automatic-b', '0.9.3')
+    const ahead = await pair('ahead', '0.11.0')
+    await until('新工作机首次连上即等待空闲', () =>
+      [a, b].every((pc) => pc.status().phase === 'waiting')
+    )
+    assert.equal(ahead.status().phase, 'newer')
+    assert.ok((await center.act(request(ahead.id, '0.11.0'))).error)
+    for (const pc of [a, b]) {
+      assert.equal(pc.work.snapshot().updates.mode, 'auto')
+      assert.equal(pc.status().managed, true)
+      assert.deepEqual(pc.work.snapshot().client.agents, [])
+      // 旧工作机面板的动作不能再覆盖中心设置。
+      await pc.work.act({ type: 'setUpdates', mode: 'off' } as unknown as Action)
+      assert.equal(pc.work.snapshot().updates.mode, 'auto')
+    }
+    await act(center, { type: 'setAutoUpdate', enabled: false })
+    await until('全部工作机停止等待', () => [a, b].every((pc) => pc.status().phase === 'available'))
+    assert.ok([a, b, ahead].every((pc) => pc.work.snapshot().updates.mode === 'center'))
+    await sleep(3300)
+    assert.equal(installs.length, 0)
+    await act(center, { type: 'setAutoUpdate', enabled: true })
+    await until('全部工作机自动更新', () => installs.length === 2)
+    assert.deepEqual(installs.map((i) => i.dir).sort(), [a.pluginDir, b.pluginDir].sort())
+    assert.ok(installs.every((i) => i.idle))
+  }
+)
 
 test(
   '模拟不支持版本上报的旧客户端，中心不能推送，客户端仍能自行请求更新包',
@@ -292,57 +298,156 @@ test(
   }
 )
 
-test('在空闲倒计时内关闭更新，即使保存偏好耗时也不会开始重载', { timeout: 30000 }, async (t) => {
-  const { center, pair, installs } = await setup(t)
-  const pc = await pair('slow-save', '0.9.1')
-  await act(pc.work, {
-    type: 'setUpdates',
-    connection: pc.work.snapshot().updates.connection,
-    mode: 'center'
-  })
-  await until('工作机开放更新', () => pc.status().canUpdate)
-  await act(center, request(pc.id, '0.9.1'))
-  await until('等待安装', () => pc.status().phase === 'waiting')
-  pc.services.save = async () => {
-    await sleep(3200)
-  }
-  await act(pc.work, {
-    type: 'setUpdates',
-    connection: pc.work.snapshot().updates.connection,
-    mode: 'off'
-  })
-  await until('关闭更新', () => pc.status().phase === 'disabled')
-  assert.equal(pc.work.snapshot().updates.status, 'idle')
-  assert.equal(installs.length, 0)
-})
-
-test('旧连接的授权无效，保存失败的更新方式不会随下一次保存写回', { timeout: 30000 }, async (t) => {
-  const { pair } = await setup(t)
-  const pc = await pair('retry-save', '0.9.1')
-  const { work } = pc
-  const stale = work.snapshot().updates.connection
-  await act(work, { type: 'disconnect' })
-  await act(work, { type: 'reconnect' })
-  await until('同名中心的新连接', () => work.snapshot().client.status === 'online')
-  const connection = work.snapshot().updates.connection
-  assert.ok(connection && connection !== stale)
-  assert.ok((await work.act({ type: 'setUpdates', mode: 'center', connection: stale })).error)
-  const saved: string[] = []
-  let rejectSave: (() => void) | undefined
-  pc.services.save = async ({ automation }) => {
-    if (!rejectSave) {
-      await new Promise<void>((_, reject) => {
-        rejectSave = () => reject(Error('模拟保存失败'))
-      })
+test(
+  '旧工作机在中心关闭时不能自行取包，0.9.1 已允许的设备仍可手动更新一次',
+  { timeout: 30000 },
+  async (t) => {
+    const { center, device } = await setup(t)
+    await act(center, { type: 'setAutoUpdate', enabled: false })
+    const { invitation } = (await act(center, { type: 'invite' })).host
+    let id = ''
+    const link = await connect(
+      { get: async () => null, set: async () => {}, delete: async () => {} },
+      name,
+      invitation,
+      () => {
+        id = center.snapshot().host.pending[0].id
+        void act(center, { type: 'decide', id, accept: true })
+      },
+      AbortSignal.timeout(10000)
+    )
+    t.after(() => link.close())
+    const messages: Record<string, unknown>[] = []
+    link.onMessage((packet) => messages.push(packet as Record<string, unknown>))
+    await until('旧客户端不能收到自动拉取入口', () => messages.some((m) => m.kind === 'nativeFeatures'))
+    assert.equal(messages[0].release, '')
+    const pull = async () => {
+      const sid = randomUUID()
+      link.send({ kind: 'releaseGet', sid, index: 0, offset: 0, version: target })
+      await until('拉取响应', () => messages.some((m) => m.sid === sid))
+      return messages.find((m) => m.sid === sid)!
     }
-    saved.push(automation!.updates)
+    assert.equal((await pull()).error, true)
+    const status = (enabled: boolean) =>
+      link.send({
+        kind: 'deviceStatus',
+        sid: randomUUID(),
+        enabled,
+        status: 'idle',
+        percent: 0,
+        version: '0.9.1'
+      })
+    status(false)
+    await until('旧工作机未授权', () => device(id).update?.phase === 'disabled')
+    assert.equal(device(id).update?.managed, false)
+    assert.ok((await center.act(request(id, '0.9.1'))).error)
+    status(true)
+    await until('旧工作机已授权', () => !!device(id).update?.canUpdate)
+    assert.equal((await pull()).error, true)
+    await act(center, request(id, '0.9.1'))
+    await until('补发旧版能力信息', () => messages.some((m) => m.kind === 'requestUpdate'))
+    const tail = messages.slice(-2)
+    assert.equal(tail[0].kind, 'nativeFeatures')
+    assert.equal(tail[0].release, target)
+    assert.equal(tail[1].kind, 'requestUpdate')
+    assert.ok((await pull()).body)
+    await sleep(2050)
+    assert.equal((await pull()).error, true)
   }
-  const enable = work.act({ type: 'setUpdates', connection, mode: 'center' })
-  await until('授权尚未保存', () => !!rejectSave)
-  const clear = work.act({ type: 'clearRemembered' })
-  rejectSave!()
-  await Promise.all([enable, clear])
-  assert.equal(work.snapshot().updates.mode, 'off')
-  assert.deepEqual(saved, ['off'])
-  assert.equal(pc.status()?.canUpdate, false)
-})
+)
+
+test(
+  '中心重启保留更新方式，保存失败不下发，重连和模型授权重发都不改变设置',
+  { timeout: 30000 },
+  async (t) => {
+    const { center, server, machines, pair, installs } = await setup(t)
+    await act(center, { type: 'setAutoUpdate', enabled: false })
+    const pc = await pair('persist', '0.9.1')
+    await act(center, { type: 'setAccess', id: pc.id, agent: 'codex', models: '*' })
+    await until('工作机收到授权', () => pc.work.snapshot().client.agents?.includes('codex') === true)
+    assert.equal(pc.work.snapshot().updates.mode, 'center')
+    const save = server.services.save
+    server.services.save = async () => {
+      throw Error('模拟保存失败')
+    }
+    assert.ok((await center.act({ type: 'setAutoUpdate', enabled: true })).error)
+    assert.equal(center.snapshot().host.autoUpdate, false)
+    server.services.save = save
+    await act(pc.work, { type: 'disconnect' })
+    await act(pc.work, { type: 'reconnect' })
+    await until(
+      '重新配对后遵守原策略',
+      () => pc.work.snapshot().client.status === 'online' && pc.work.snapshot().updates.mode === 'center'
+    )
+    assert.equal(pc.work.snapshot().updates.status, 'idle')
+    await center.shutdown()
+    machines.delete(center)
+    const next = await server.boot(target)
+    assert.equal(next.snapshot().host.autoUpdate, false)
+    assert.equal(installs.length, 0)
+  }
+)
+
+test(
+  '0.9.1 只为允许中心更新的旧设备补发一次，跳过已自动拉取、未授权和拒绝回执',
+  { timeout: 30000 },
+  async (t) => {
+    const { center, device } = await setup(t)
+    async function legacy() {
+      const { invitation } = (await act(center, { type: 'invite' })).host
+      let id = ''
+      const link = await connect(
+        { get: async () => null, set: async () => {}, delete: async () => {} },
+        name,
+        invitation,
+        () => {
+          id = center.snapshot().host.pending[0].id
+          void act(center, { type: 'decide', id, accept: true })
+        },
+        AbortSignal.timeout(10000)
+      )
+      t.after(() => link.close())
+      const packets: Record<string, unknown>[] = []
+      const status = (enabled: boolean, status = 'idle') =>
+        link.send({
+          kind: 'deviceStatus',
+          sid: randomUUID(),
+          version: '0.9.1',
+          enabled,
+          status,
+          percent: 0
+        })
+      link.onMessage((data) => {
+        const p = data as Record<string, unknown>
+        packets.push(p)
+        if (p.kind === 'requestUpdate') status(true)
+      })
+      await until('旧版收到版本公告', () =>
+        packets.some((p) => p.kind === 'nativeFeatures' && p.release === target)
+      )
+      return { status, id, count: () => packets.filter((p) => p.kind === 'requestUpdate').length }
+    }
+    const allowed = await legacy(),
+      auto = await legacy(),
+      off = await legacy(),
+      unknown = await legacy()
+    allowed.status(true)
+    allowed.status(true)
+    auto.status(true)
+    auto.status(true, 'downloading')
+    off.status(false)
+    await until('旧版已允许设备自动收到一次请求', () => allowed.count() === 1)
+    await until('拒绝回执', () => device(allowed.id).update?.phase === 'available')
+    await act(center, { type: 'setAccess', id: allowed.id, agent: 'codex', models: '*' })
+    auto.status(true, 'error')
+    await sleep(550)
+    assert.deepEqual([allowed.count(), auto.count(), off.count(), unknown.count()], [1, 0, 0, 0])
+    await act(center, { type: 'setAutoUpdate', enabled: false })
+    await act(center, { type: 'setAutoUpdate', enabled: true })
+    await until('重新开启后再尝试一次', () => allowed.count() === 2 && auto.count() === 1)
+    allowed.status(true, 'error')
+    auto.status(true, 'error')
+    await sleep(550)
+    assert.deepEqual([allowed.count(), auto.count(), off.count(), unknown.count()], [2, 1, 0, 0])
+  }
+)

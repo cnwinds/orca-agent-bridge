@@ -30,6 +30,7 @@ type Prefs = {
   auto: boolean
   host: string
   autoStart: boolean
+  autoUpdate?: boolean
   nativeInstalled?: boolean
   automation?: Automation
   antigravity?: boolean
@@ -67,6 +68,9 @@ export class Controller {
   private delay = 3000
   private conversation?: Conversation
   private lease?: NativeLease
+  private nativeGrant?: State['native']
+  private sidebarWorkspace = ''
+  private changingAccess = false
   private installed?: Installed
   private closed = false
   private auto = false
@@ -78,7 +82,6 @@ export class Controller {
   private restore: Partial<Prefs> = {}
   private automation = emptyAutomation()
   private updater?: UpdateClient
-  private changingUpdates = false
   private autoTicket = 0
   private saveQueue = Promise.resolve()
   private arming = false
@@ -102,7 +105,8 @@ export class Controller {
     const old = await this.svc.getPrefs().catch(() => ({}) as Partial<Prefs>)
     this.automation = restoreAutomation(old.automation)
     this.legacyAgy = old.antigravity === true
-    this.s.updates.mode = this.automation.updates
+    this.s.host.autoUpdate = old.autoUpdate !== false
+    this.hub.setAutoUpdate(this.s.host.autoUpdate)
     this.s.name = old.name || hostname().slice(0, 40) || '本机'
     this.s.host.addresses = addresses()
     this.s.host.address = this.s.host.addresses.includes(old.address || '')
@@ -193,7 +197,7 @@ export class Controller {
     }
     this.update()
   }
-  private save(updates?: Automation['updates']) {
+  private save(autoUpdate?: boolean) {
     const { name, host, client } = this.s
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
@@ -205,17 +209,17 @@ export class Controller {
       autoStart: host.autoStart,
       ...(this.installed ? { nativeInstalled: true } : {})
     }
-    // 更新方式只在落盘后生效，保存期间重连或清除项目授权不能把未生效的设置写回。
-    const pin = this.automation.pin
+    // 与其他偏好串行保存。只有落盘成功才把新策略发给在线设备。
     const write = this.saveQueue.then(async () => {
-      const current = this.automation
-      if (updates !== undefined && current.pin !== pin) throw Error('配对中心已变化。')
       await this.svc.save({
         ...prefs,
-        automation: updates === undefined ? current : { ...current, updates }
+        automation: this.automation,
+        autoUpdate: autoUpdate ?? host.autoUpdate
       })
-      if (updates !== undefined && this.automation.pin === pin)
-        this.automation = { ...this.automation, updates }
+      if (autoUpdate !== undefined) {
+        host.autoUpdate = autoUpdate
+        this.hub.setAutoUpdate(autoUpdate)
+      }
     })
     this.saveQueue = write.catch(() => {})
     return write
@@ -249,7 +253,7 @@ export class Controller {
       !this.closed &&
       !this.arming &&
       !this.configuring &&
-      !this.changingUpdates &&
+      !this.changingAccess &&
       !!this.client &&
       this.s.chat.status === 'idle' &&
       (!this.lease || (this.lease.automatic && !this.lease.claimed)) &&
@@ -387,8 +391,7 @@ export class Controller {
     // 已关闭的下载器不会再回写状态，重连时由新中心重新发布版本。
     this.s.updates = {
       ...initialState().updates,
-      current: this.s.updates.current,
-      mode: this.automation.updates
+      current: this.s.updates.current
     }
     delete this.s.client.agents
     delete this.s.client.catalog
@@ -433,9 +436,7 @@ export class Controller {
         if (this.automation.pin !== link.id) this.automation = emptyAutomation(link.id)
         this.s.updates = {
           ...initialState().updates,
-          connection: randomUUID(),
-          current: this.s.updates.current,
-          mode: this.automation.updates
+          current: this.s.updates.current
         }
         if (this.cfg.pluginDir && this.svc.installUpdate) {
           this.updater = new UpdateClient(
@@ -694,11 +695,11 @@ export class Controller {
               release: () => {
                 if (this.lease !== lease) return
                 session.stop()
-                this.s.native.status = 'armed'
-                if (both) this.s.native.agy = true
-                if (providers) delete this.s.native.agent
-                this.s.native.model = model
-                delete this.s.native.effort
+                this.s.native = {
+                  ...this.nativeGrant!,
+                  grantId: randomUUID(),
+                  fullAccess: lease.fullAccess
+                }
                 this.update()
               }
             }
@@ -708,13 +709,14 @@ export class Controller {
         ensureCurrent(isCurrent, () => {
           this.s.error = ''
           this.s.native.status = 'active'
+          this.s.native.grantId = randomUUID()
           this.s.native.expires = 0
           this.s.native.model = requestedModel
           if (both) this.s.native.agy = launchAgy
           const selected = extraAgent(provider) ? provider : agent
           if (selected) this.s.native.agent = selected
           else delete this.s.native.agent
-          session.start(path, requestedModel, fullAccess, true, launchAgy, selected)
+          session.start(path, requestedModel, lease.fullAccess, true, launchAgy, selected)
         }),
       send: (text, effort, nextModel, isCurrent) =>
         ensureCurrent(isCurrent, () => {
@@ -733,6 +735,7 @@ export class Controller {
       release: (reason) => {
         if (this.lease !== lease) return
         this.lease = undefined
+        this.nativeGrant = undefined
         this.s.native = { ...initialState().native, command: this.installed?.command || '' }
         try {
           this.syncNativeProtection()
@@ -752,7 +755,7 @@ export class Controller {
         return
       }
       // 本机端口和启动器路由均已就绪，此时才能提示用户新建原生窗口。
-      this.s.native = {
+      this.nativeGrant = {
         command: this.installed.command,
         status: 'armed',
         ...(providers ? { providers } : {}),
@@ -765,6 +768,7 @@ export class Controller {
         path,
         model
       }
+      this.s.native = { ...this.nativeGrant, grantId: randomUUID() }
       this.s.error = ''
       if (continuous && ticket === undefined) {
         await this.remember(
@@ -788,7 +792,109 @@ export class Controller {
       throw e
     }
   }
+  private async changeAccess(a: Extract<Action, { type: 'setFullAccess' }>) {
+    const { fullAccess, grantId } = a
+    const session = this.active()
+    const lease = this.lease
+    const w = this.s.workspace
+    const current = () => {
+      const grant = lease ? this.s.native : this.s.chat
+      return (
+        !!grantId &&
+        grant.grantId === grantId &&
+        grant.fullAccess !== fullAccess &&
+        session === this.conversation &&
+        lease === this.lease &&
+        !this.closed &&
+        !!w &&
+        this.s.workspace?.id === w.id &&
+        this.s.workspace.path === w.path &&
+        grant.path === w.path &&
+        (lease ? !!this.nativeGrant : this.sidebarWorkspace === w.id)
+      )
+    }
+    if (
+      typeof fullAccess !== 'boolean' ||
+      !w ||
+      !current() ||
+      this.changingAccess ||
+      this.s.updates.status === 'installing'
+    )
+      throw Error('授权已变化，请刷新后重试。')
+    this.changingAccess = true
+    this.updater?.idleChanged()
+    try {
+      // 升权前重新核对实际项目。降权不能等待宿主查询或偏好写入。
+      if (fullAccess) {
+        await this.focus(true)
+        if (!current()) throw Error('授权或项目已变化，请核对后重试。')
+      }
+      if (!lease) {
+        const { model, agent } = this.s.chat
+        session.stop()
+        session.start(w.path, model, fullAccess, !!agent, false, agent)
+        if (this.s.chat.status !== 'idle') this.s.chat.grantId = randomUUID()
+        return
+      }
+      const rule = lease.automatic ? matchRule(this.automation, w) : undefined
+      if (lease.automatic && (!rule || this.automation.pin !== this.client?.id)) {
+        lease.close()
+        throw Error('原自动授权已失效，请重新授权。')
+      }
+      const apply = () => {
+        const expires = lease.changeAccess(fullAccess)
+        if (this.s.chat.status !== 'idle') session.stop()
+        this.s.native = { ...this.nativeGrant!, expires, fullAccess, grantId: randomUUID() }
+        this.update()
+      }
+      if (!rule) return apply()
+      const previous = this.automation
+      // 保留原授权的项目范围和服务列表。只修改当前生效的那一条规则。
+      const next = {
+        ...previous,
+        rules: previous.rules.map((r) => (r === rule ? { ...r, fullAccess } : r))
+      }
+      if (!fullAccess) {
+        this.automation = next
+        try {
+          apply()
+        } finally {
+          try {
+            await this.save()
+          } catch {
+            throw Error('本次已关闭完全访问，保存失败。重启前请重新保存授权。')
+          }
+        }
+        return
+      }
+      try {
+        await this.remember(next)
+        if (!current() || this.automation !== next) throw Error('授权或连接已变化，未开启完全访问。')
+        apply()
+      } catch (error) {
+        // 保存期间切换项目、重新配对或撤销时，不能让迟到的操作恢复旧授权。
+        if (this.automation === next) {
+          this.automation = previous
+          await this.save()
+        }
+        throw error
+      }
+    } finally {
+      this.changingAccess = false
+      this.updater?.idleChanged()
+    }
+  }
   async act(action: Action) {
+    if (action.type === 'setFullAccess' && action.fullAccess === false && !this.arming) {
+      this.s.error = ''
+      try {
+        await this.changeAccess(action)
+      } catch (e) {
+        this.s.error = friendly(e)
+      }
+      this.update()
+      return this.snapshot()
+    }
     // 撤销优先于正在等待宿主查询的动作，先关闭执行器。
     if (action.type === 'clearRemembered' || (action.type === 'stopChat' && this.lease?.automatic)) {
       this.autoTicket++
@@ -812,7 +918,7 @@ export class Controller {
       this.lease.close()
       return this.snapshot()
     }
-    if (action.type === 'stopChat' && this.s.chat.fullAccess) {
+    if (action.type === 'stopChat' && (this.s.chat.fullAccess || this.changingAccess)) {
       this.s.error = ''
       this.conversation?.stop()
       return this.snapshot()
@@ -852,7 +958,7 @@ export class Controller {
         'armNative',
         'configureCommands',
         'restoreCommand',
-        'setUpdates'
+        'setAutoUpdate'
       ].includes(a.type)
     )
       throw Error('更新安装中，请等待插件重载。')
@@ -915,38 +1021,9 @@ export class Controller {
       case 'updateDevice':
         this.hub.updateDevice(a.id, a.current, a.target)
         break
-      case 'setUpdates': {
-        const updater = this.updater
-        if (
-          !updater ||
-          !this.client ||
-          this.client.id !== this.automation.pin ||
-          a.connection !== this.s.updates.connection ||
-          !['off', 'auto', 'download', 'center'].includes(a.mode)
-        )
-          throw Error('请先核对当前中心和更新方式。')
-        // 保存偏好也可能比空闲计时更久。先暂停安装，重连后也以保存结果为准。
-        this.changingUpdates = true
-        updater.idleChanged()
-        try {
-          await this.save(a.mode)
-        } finally {
-          this.changingUpdates = false
-          const mode = this.automation.updates
-          if (this.s.updates.mode !== mode) {
-            this.s.updates.mode = mode
-            this.updater?.configure(mode)
-          }
-          this.updater?.idleChanged()
-        }
-        break
-      }
-      case 'installUpdate':
-      case 'retryUpdate':
-        if (!this.updater || !this.client || a.connection !== this.s.updates.connection)
-          throw Error('请先核对当前中心。')
-        if (a.type === 'installUpdate') this.updater.apply()
-        else this.updater.retry()
+      case 'setAutoUpdate':
+        if (typeof a.enabled !== 'boolean') throw Error('请选择是否自动更新工作机。')
+        if (h.autoUpdate !== a.enabled) await this.save(a.enabled)
         break
       case 'retryRuntime':
         if (this.s.runtime.status === 'error') this.prepare()
@@ -1019,6 +1096,9 @@ export class Controller {
         this.prepareNative()
         await this.save()
         break
+      case 'setFullAccess':
+        await this.changeAccess(a)
+        break
       case 'armNative':
       case 'startChat': {
         if (this.lease) throw Error('请先撤销原生会话授权。')
@@ -1056,14 +1136,22 @@ export class Controller {
             false,
             a.agent
           )
+          if (this.s.chat.status !== 'idle') {
+            this.sidebarWorkspace = w.id
+            this.s.chat.grantId = randomUUID()
+          }
         }
         break
       }
-      case 'send':
+      case 'send': {
         if (this.lease) throw Error('请在原生 Chat 中发送消息。')
+        const prior = this.s.chat
         await this.focus(true)
+        // 权限切换可以优先中断等待中的操作，不能把原消息传到新建的对话。
+        if (this.s.chat !== prior) throw Error('会话已变化，请重新发送。')
         this.active().send(a.text)
         break
+      }
       case 'approve':
         if (a.accept) await this.focus(true)
         this.active().approve(a.id, a.accept === true)

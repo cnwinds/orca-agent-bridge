@@ -6,16 +6,61 @@ import { newer } from './release.ts'
 export const versionPattern = /^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})$/
 
 // 状态只属于上报它的配对连接。目标版本由本机提供，不能由设备指定。
-export function deviceUpdates(link: Link, target: string) {
+export function deviceUpdates(
+  link: Link,
+  target: string,
+  permit: (sid: string, managed: boolean) => void
+) {
   let last: DeviceUpdate | undefined
   let timeout: NodeJS.Timeout | undefined
   let closed = false
+  let automatic = link.autoUpdate !== false
+  let migration: NodeJS.Timeout | undefined
+  let attempted = false
+  function cancelMigration() {
+    clearTimeout(migration)
+    migration = undefined
+  }
+  // 0.9.1 把“允许中心更新”和“自动安装”都报告为 enabled。给自行拉取留出时间，
+  // 每次开启策略只补发一次，避免拒绝回执、失败状态或重复能力公告导致请求循环。
+  function migrate(retry = false) {
+    if (
+      !automatic ||
+      closed ||
+      attempted ||
+      migration ||
+      !last?.canUpdate ||
+      last.managed ||
+      last.version !== '0.9.1' ||
+      (!retry && last.phase === 'error')
+    )
+      return
+    migration = setTimeout(() => {
+      migration = undefined
+      if (!last?.canUpdate || closed || attempted || !automatic) return
+      attempted = true
+      try {
+        link.requestUpdate?.(last.version, target)
+      } catch {
+        if (!closed && last) publish({ ...last, phase: 'error', canUpdate: true })
+      }
+    }, 350)
+    migration.unref()
+  }
+  function setAutoUpdate(enabled: boolean) {
+    if (automatic === enabled) return
+    automatic = enabled
+    attempted = false
+    cancelMigration()
+    if (enabled) migrate(true)
+  }
   function publish(info: DeviceUpdate) {
     last = info
     link.updateStatus?.(info)
   }
   link.onClose(() => {
     closed = true
+    cancelMigration()
     clearTimeout(timeout)
   })
   link.requestUpdate = (current, wanted) => {
@@ -27,6 +72,8 @@ export function deviceUpdates(link: Link, target: string) {
       !newer(target, current)
     )
       throw Error('设备状态已变化，请刷新后核对版本和更新授权。')
+    cancelMigration()
+    attempted = true
     const previous = last
     publish({ ...last, phase: 'requesting', canUpdate: false })
     timeout = setTimeout(() => {
@@ -34,14 +81,16 @@ export function deviceUpdates(link: Link, target: string) {
     }, 12000)
     timeout.unref()
     try {
-      link.send({ kind: 'requestUpdate', sid: randomUUID(), current, target })
+      const sid = randomUUID()
+      permit(sid, previous.managed === true)
+      link.send({ kind: 'requestUpdate', sid, current, target })
     } catch {
       clearTimeout(timeout)
       if (!closed) publish(previous)
       throw Error('无法发送更新请求，请检查工作机连接。')
     }
   }
-  return (packet: Record<string, unknown>) => {
+  function report(packet: Record<string, unknown>) {
     const { version, status, enabled, percent } = packet
     if (
       closed ||
@@ -57,6 +106,8 @@ export function deviceUpdates(link: Link, target: string) {
       !['idle', 'downloading', 'ready', 'installing', 'error'].includes(status)
     )
       return
+    const managed = packet.managed === true
+    if (last && last.managed !== managed) return
     let phase: DeviceUpdate['phase']
     if (!target) phase = 'unavailable'
     else if (version === target) phase = 'current'
@@ -66,6 +117,17 @@ export function deviceUpdates(link: Link, target: string) {
     else if (status === 'downloading' || status === 'installing' || status === 'error') phase = status
     else phase = 'available'
     clearTimeout(timeout)
-    publish({ version, target, phase, percent, canUpdate: phase === 'available' || phase === 'error' })
+    if (phase !== 'available') cancelMigration()
+    if (automatic && enabled && status !== 'idle') attempted = true
+    publish({
+      version,
+      target,
+      phase,
+      percent,
+      managed,
+      canUpdate: phase === 'available' || phase === 'error'
+    })
+    migrate()
   }
+  return { report, setAutoUpdate }
 }

@@ -55,6 +55,7 @@ export class NativeLease {
   private path: string
   private binding: Binding
   private expires = 0
+  private writeRoute?: (expires: number, token: string) => void
   constructor(directory: string, binding: Binding) {
     this.path = join(directory, 'route.json')
     this.binding = binding
@@ -83,11 +84,11 @@ export class NativeLease {
       ...(this.binding.agyVersion
         ? { agyVersion: this.binding.agyVersion, both: !!this.binding.agyCatalog }
         : {}),
-      token: this.token,
-      certificate: identity.cert,
-      expires: this.expires
+      certificate: identity.cert
     }
-    atomicWrite(this.path, JSON.stringify(info))
+    this.writeRoute = (expires, token) =>
+      atomicWrite(this.path, JSON.stringify({ ...info, expires, token }))
+    this.writeRoute(this.expires, this.token)
     if (this.binding.continuous) {
       // 进程崩溃时路由仍在五分钟内过期。重载后的实例有自己的令牌，旧实例不能覆盖它。
       this.renewal = setInterval(() => {
@@ -96,7 +97,7 @@ export class NativeLease {
           if (JSON.parse(readFileSync(this.path, 'utf8')).token !== this.token)
             return this.close('原生会话授权已被替换。')
           this.expires = Date.now() + waitMs
-          atomicWrite(this.path, JSON.stringify({ ...info, expires: this.expires }))
+          this.writeRoute!(this.expires, this.token)
         } catch {
           this.close('无法续期原生会话授权，请检查启动器目录。')
         }
@@ -107,6 +108,38 @@ export class NativeLease {
       this.timer.unref()
     }
     return this.expires
+  }
+  get fullAccess() {
+    return this.binding.fullAccess
+  }
+  // 会话启动时已固定执行器和沙箱权限。切换必须废弃旧连接和旧令牌，
+  // 只保留项目、目录、模型与授权范围。未使用的单次授权沿用原截止时间。
+  changeAccess(fullAccess: boolean) {
+    const claimed = !!this.owner
+    const token = randomBytes(32).toString('base64url')
+    const expires = claimed && !this.automatic ? Date.now() + waitMs : this.expires
+    try {
+      if (
+        this.closed ||
+        !this.writeRoute ||
+        expires <= Date.now() ||
+        JSON.parse(readFileSync(this.path, 'utf8')).token !== this.token
+      )
+        throw Error()
+      this.writeRoute(expires, token)
+    } catch {
+      this.close('授权已失效，请重新授权。')
+      throw Error('授权已失效，请重新授权。')
+    }
+    this.token = token
+    this.expires = expires
+    this.binding.fullAccess = fullAccess
+    this.closeConnections('权限已切换，请新建 Chat。')
+    if (claimed && !this.automatic) {
+      this.timer = setTimeout(() => this.close('等待原生会话超时，请重新授权。'), waitMs)
+      this.timer.unref()
+    }
+    return this.automatic ? 0 : expires
   }
   get automatic() {
     return !!this.binding.continuous
@@ -138,6 +171,7 @@ export class NativeLease {
     socket.on('error', () => socket.destroy())
     if (this.closed || this.sockets.size >= 8) return socket.destroy()
     this.sockets.add(socket)
+    const token = this.token
     let authenticated = false
     let catalogOnly = false
     let buffer = ''
@@ -222,7 +256,8 @@ export class NativeLease {
         while ((end = buffer.indexOf('\n')) !== -1) {
           const line = buffer.slice(0, end)
           buffer = buffer.slice(end + 1)
-          if (this.closed || Buffer.byteLength(line) > limit) return socket.destroy()
+          if (this.closed || token !== this.token || Buffer.byteLength(line) > limit)
+            return socket.destroy()
           if (!authenticated) {
             catalogOnly = line.startsWith('catalog ')
             const full = line.startsWith('agy-full ')
@@ -286,6 +321,10 @@ export class NativeLease {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') reason = '请先在设备桥中恢复本地设置，再重试。'
     }
+    this.closeConnections(reason)
+    this.binding.release(reason)
+  }
+  private closeConnections(reason: string) {
     this.waiting?.reject(Error(reason || '授权已结束。'))
     this.waiting = undefined
     const owner = this.owner
@@ -295,6 +334,5 @@ export class NativeLease {
       if (socket.writable) socket.end()
       socket.setTimeout(1000, () => socket.destroy())
     }
-    this.binding.release(reason)
   }
 }

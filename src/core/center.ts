@@ -87,17 +87,29 @@ export function serveConnection(link: Link, config: Runtime) {
   let current: Central | undefined
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
-  const report = deviceUpdates(link, publisher.version)
   const allowed = (id: Provider) => !!link.access?.[id]?.length
-  link.announce = () =>
+  function announce(policyOnly = false, legacyRequest = false) {
+    const autoUpdate = link.autoUpdate !== false
+    publisher.setAutoUpdate(autoUpdate)
+    updates.setAutoUpdate(autoUpdate)
     link.send({
       kind: 'nativeFeatures',
       version: 1,
-      release: publisher.version,
+      // 0.9.1 及更早客户端只看 release。关闭自动更新时不向它们提供自动拉取入口。
+      release: autoUpdate || legacyRequest ? publisher.version : '',
+      ...(!autoUpdate && { managedRelease: publisher.version }),
+      autoUpdate,
+      ...(policyOnly && { policyOnly: true }),
       deviceUpdates: 1,
       ...(allowed('antigravity') ? { agy: true } : {}),
       agents: providers.filter(allowed)
     })
+  }
+  link.announce = announce
+  const updates = deviceUpdates(link, publisher.version, (sid, managed) => {
+    publisher.permit(sid, managed)
+    if (!managed && link.autoUpdate === false) announce(true, true)
+  })
   link.announce()
   async function list(sid: string, id: Provider) {
     const reply = (fields: Record<string, unknown>) => {
@@ -151,7 +163,7 @@ export function serveConnection(link: Link, config: Runtime) {
     try {
       if (!record(packet) || !safeId(packet.sid)) throw Error()
       const sid = packet.sid
-      if (packet.kind === 'deviceStatus') return report(packet)
+      if (packet.kind === 'deviceStatus') return updates.report(packet)
       if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
         void list(sid, service(packet)).catch(() => link.close())

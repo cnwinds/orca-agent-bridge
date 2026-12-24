@@ -85,6 +85,7 @@ const approval = {
   chat: {
     ...fresh.chat,
     path: workstation.workspace.path,
+    grantId: 'sidebar',
     status: 'busy' as const,
     messages: [
       { role: 'user' as const, text: '查看项目' },
@@ -118,6 +119,7 @@ const armed: State = {
     path: workstation.workspace.path,
     expires: Date.now() + 300000,
     fullAccess: true,
+    grantId: 'primary',
     providers: ['codex', 'cursor', 'pi'],
     status: 'armed' as const
   }
@@ -134,6 +136,16 @@ const blocked = {
 export default defineCheck({
   nativeBlocked: { requests: { 'bridge.state': blocked } },
   nativeArmed: { requests: { 'bridge.state': armed } },
+  automatic: {
+    requests: {
+      'bridge.state': {
+        ...armed,
+        client: { ...armed.client, agents: armed.native.providers },
+        native: { ...armed.native, automatic: true, expires: 0 },
+        remembered: { count: 1, all: true, current: true }
+      }
+    }
+  },
   nativeApproval: { theme: 'light', requests: { 'bridge.state': active } },
   downloading: { requests: { 'bridge.state': downloading } },
   failed: { theme: 'light', requests: { 'bridge.state': failed } },
@@ -145,6 +157,30 @@ export default defineCheck({
   },
   server: { requests: { 'bridge.state': server } },
   deviceUpdates: { requests: { 'bridge.state': deviceUpdates } },
+  connected: {
+    requests: {
+      'bridge.state': {
+        ...deviceUpdates,
+        host: {
+          ...deviceUpdates.host,
+          autoStart: true,
+          devices: [
+            {
+              ...deviceUpdates.host.devices[0],
+              access: { codex: '*', cursor: '*', pi: '*' },
+              update: {
+                version: '0.9.2',
+                target: '0.9.2',
+                phase: 'current',
+                canUpdate: false,
+                percent: 0
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
   unrestricted: { theme: 'light', requests: { 'bridge.state': unrestricted } },
   approval: { requests: { 'bridge.state': approval } }
 })

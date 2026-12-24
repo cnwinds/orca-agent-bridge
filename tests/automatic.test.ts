@@ -26,6 +26,9 @@ function memory(): SecretStore {
 
 test('损坏偏好不能升级为所有项目或完全访问', () => {
   const base = { pin: 'a'.repeat(64), updates: 'off' as const }
+  for (const updates of ['auto', 'center', 'download', 'off']) {
+    assert.deepEqual(restoreAutomation({ ...base, updates, rules: [] }), { pin: base.pin, rules: [] })
+  }
   const row = { id: '', path: '', model: '', fullAccess: true }
   for (const item of [
     { ...row, path: process.cwd() },
@@ -137,7 +140,6 @@ test(
     assert.notDeepEqual(configured, original)
     assert.equal(work.snapshot().remembered.count, 0)
     assert.equal(work.snapshot().updates.mode, 'off')
-    await act({ type: 'setUpdates', mode: 'auto', connection: work.snapshot().updates.connection })
     const grant = {
       type: 'armNative' as const,
       model: '',
@@ -168,7 +170,7 @@ test(
     await work.init('test')
     const reloaded = await armed()
     assert.deepEqual(commands, configured)
-    assert.equal(reloaded.updates.mode, 'auto')
+    assert.equal(reloaded.updates.mode, 'off')
     assert.equal(reloaded.native.fullAccess, true)
     assert.deepEqual(reloaded.client.agents, ['codex', 'antigravity'])
     assert.equal(route().agyVersion, undefined)

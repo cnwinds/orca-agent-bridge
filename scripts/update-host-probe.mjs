@@ -169,25 +169,25 @@ async function trialWorker(source, profile) {
             unlinkSync(marker('link'))
             stage = '工作机发起配对'
             const name = '隔离工作机'
+            // 先让工作机忙碌，避免默认自动安装抢在测试前重载。
+            await act({type: 'startHost', name, address: '127.0.0.1', port, autoStart: false})
+            const busy = await act({type: 'invite'})
+            if (!busy.host.invitation) throw Error()
             await act({type: 'pair', name, invitation})
             const {client} = await until(s => s.client.status === 'pending')
             publish('code', client.code)
             stage = '中心确认配对'
-            const connected = await until(s => s.client.status === 'online')
-            if (connected.updates.mode !== 'off') throw Error()
-            stage = '核对工作机授权前的中心状态'
-            await until(() => existsSync(marker('allow')))
-            // 未消费的回环邀请会让控制器认定工作机忙碌，不必发起模型请求。
-            stage = '工作机等待演示配对'
-            await act({type: 'startHost', name, address: '127.0.0.1', port, autoStart: false})
-            const busy = await act({type: 'invite'})
-            if (!busy.host.invitation) throw Error()
-            stage = '允许中心发起更新'
-            await act({type: 'setUpdates', mode: 'center', connection: connected.updates.connection})
+            await until(s=>s.client.status==='online' && s.updates.mode==='auto')
             publish('busy')
             stage = '等待签名包就绪'
             await until(s => s.updates.status === 'ready')
             publish('verified')
+            stage = '等待中心关闭自动更新'
+            await until(s=>s.updates.mode==='center' && s.updates.status==='idle')
+            publish('paused')
+            stage = '等待单台手动更新'
+            await until(s=>s.updates.mode==='center' && s.updates.status==='ready')
+            publish('manual')
             stage = '等待工作机恢复空闲'
             await until(() => existsSync(marker('resume')))
             const free = await act({type: 'stopHost'})
@@ -352,27 +352,29 @@ async function requestUpgrade(center, marker, oldVersion, newVersion) {
   await act({ type: 'decide', id, accept: true })
   const device = (h) => h.devices.find((d) => d.id === id)
   const request = { type: 'updateDevice', id, current: oldVersion, target: newVersion }
-  const disabled = await until('工作机上报版本和初始权限', (h) => {
+  assert.equal(center.snapshot().host.autoUpdate, true)
+  const ready = await until('默认自动更新', (h) => {
     const d = device(h)
-    if (d?.online && d.update?.phase === 'disabled') return d
-  })
-  assert.equal(disabled.update.version, oldVersion)
-  assert.equal(disabled.update.canUpdate, false)
-  assert.ok((await center.act(request)).error, '工作机允许前中心不得发起更新')
-  await writeFile(marker('allow'), '1', { flag: 'wx' })
-  const ready = await until('工作机上报旧版本', (h) => {
-    const d = device(h)
-    if (existsSync(marker('busy')) && d?.online && d.update?.phase === 'available') return d
+    if (
+      existsSync(marker('busy')) &&
+      existsSync(marker('verified')) &&
+      d?.online &&
+      d.update?.phase === 'waiting'
+    )
+      return d
   })
   assert.equal(ready.update.version, oldVersion)
   assert.equal(ready.update.target, newVersion)
-  assert.equal(ready.update.canUpdate, true)
+  assert.equal(ready.update.managed, true)
+  assert.equal(ready.update.canUpdate, false)
   assert.deepEqual(ready.access, {})
-  console.log('通过 中心能看到工作机测试副本的版本，仅获工作机授权后允许发起更新。')
+  await act({ type: 'setAutoUpdate', enabled: false })
+  await until('取消待安装包', (h) => existsSync(marker('paused')) && device(h)?.update?.canUpdate)
+  console.log('通过 首次配对默认自动更新，中心关闭策略后工作机取消待安装包。')
   await act(request)
   await until(
     '工作机验签并等待空闲',
-    (h) => existsSync(marker('verified')) && device(h)?.update?.phase === 'waiting'
+    (h) => existsSync(marker('manual')) && device(h)?.update?.phase === 'waiting'
   )
   // 跨越安装器的空闲防抖期，验证中心请求不会打断仍有任务的工作机。
   await wait(3500)

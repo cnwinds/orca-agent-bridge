@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "device-bridge",
   "name": "个人设备桥",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "在本人设备间配对，使用个人中心的 Codex、Antigravity、Cursor 和 Pi，支持原生 Chat 和按设备授权模型。",
   "engines": {
     "orca": ">=1.4.318"

@@ -3,6 +3,7 @@ export type Provider = 'codex' | 'antigravity' | ExtraAgent
 export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
 export type DeviceUpdate = {
+  managed?: boolean
   version: string
   target: string
   phase:
@@ -31,10 +32,8 @@ export type RuntimeStatus = {
   message: string
 }
 export type Remember = 'once' | 'project' | 'all'
-export type UpdateMode = 'off' | 'download' | 'auto' | 'center'
+export type UpdateMode = 'off' | 'auto' | 'center'
 export type UpdateState = {
-  connection: string
-  remote?: boolean
   mode: UpdateMode
   current: string
   offered: string
@@ -57,6 +56,7 @@ export type State = {
   workspace: { id: string; name: string; path: string } | null
   host: {
     running: boolean
+    autoUpdate: boolean
     autoStart: boolean
     address: string
     port: number
@@ -76,6 +76,7 @@ export type State = {
     saved: boolean
   }
   native: {
+    grantId?: string
     providers?: Provider[]
     agent?: ExtraAgent
     agy?: boolean
@@ -91,6 +92,7 @@ export type State = {
     path: string
   }
   chat: {
+    grantId?: string
     agent?: ExtraAgent
     fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
@@ -104,9 +106,9 @@ export type Action =
   | { type: 'retryRuntime' }
   | { type: 'hostModels' | 'workModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
-  | { type: 'setUpdates'; mode: UpdateMode; connection: string }
+  | { type: 'setAutoUpdate'; enabled: boolean }
   | { type: 'updateDevice'; id: string; current: string; target: string }
-  | { type: 'installUpdate' | 'retryUpdate'; connection: string }
+  | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
   | { type: 'clearRemembered' }
   | { type: 'prepareNative' }
   | { type: 'configureCommands'; target: NativeCommand | 'both' }
@@ -155,7 +157,6 @@ export type Action =
 export function initialState(): State {
   return {
     updates: {
-      connection: '',
       mode: 'off',
       current: '',
       offered: '',
@@ -172,6 +173,7 @@ export function initialState(): State {
     workspace: null,
     host: {
       running: false,
+      autoUpdate: true,
       autoStart: false,
       address: '',
       port: 47681,

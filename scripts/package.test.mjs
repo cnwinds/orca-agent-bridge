@@ -119,6 +119,21 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
       t.diagnostic('确认打包后的 Worker 可在独立目录准备并校验启动器')
     }
     await center.act('startHost', { name: '备用中心', address: '127.0.0.1', port, autoStart: true })
+    assert.equal((await center.state()).host.autoUpdate, true)
+    if (signed) {
+      // 工作机同时等待另一台设备配对，在本轮验证结束前不进入真实安装。
+      probe.listen(0, '127.0.0.1')
+      await once(probe, 'listening')
+      const workPort = probe.address().port
+      await new Promise((resolve) => probe.close(resolve))
+      await work.act('startHost', {
+        name: '工作机',
+        address: '127.0.0.1',
+        port: workPort,
+        autoStart: false
+      })
+      await work.act('invite')
+    }
     const { invitation } = (await center.act('invite')).host
     await work.act('pair', { name: '工作机', invitation })
     const { client } = await work.until('pending')
@@ -127,8 +142,6 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await center.act('decide', { id: pending.id, accept: true })
     await work.until('online')
     if (signed) {
-      const { connection } = (await work.state()).updates
-      await work.act('setUpdates', { connection, mode: 'download' })
       for (let i = 0; i < 240; i++) {
         const { updates } = await work.state()
         if (updates.status === 'ready' || updates.status === 'error') break
@@ -138,8 +151,13 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
       assert.equal(updates.offered, JSON.parse(signed).version)
       assert.equal(updates.current, '0.0.1')
       assert.equal(updates.status, 'ready', updates.message || '下载未完成')
-      t.diagnostic('完整发行包已通过配对的 TLS 连接分片传输，工作机已验签且等待手动安装')
-      await work.act('setUpdates', { connection, mode: 'off' })
+      assert.equal(updates.mode, 'auto')
+      t.diagnostic('首次连接自动下载完整签名包，工作机忙碌时完成验签并等待空闲。')
+      await center.act('setAutoUpdate', { enabled: false })
+      for (let i = 0; i < 100 && (await work.state()).updates.status !== 'idle'; i++) await sleep(30)
+      assert.equal((await work.state()).updates.status, 'idle')
+      assert.equal((await work.state()).updates.mode, 'center')
+      await work.act('stopHost')
     }
     assert.deepEqual((await center.state()).host.devices[0].access, {})
     await center.act('setAccess', { id: pending.id, agent: 'pi', models: '*' })
@@ -149,6 +167,7 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await work.until('offline')
     await center.start()
     const saved = (await center.state()).host
+    assert.equal(saved.autoUpdate, !signed)
     assert.equal(saved.port, port)
     assert.equal(saved.running, true)
     assert.equal(saved.devices.length, 1)

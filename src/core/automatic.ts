@@ -1,6 +1,6 @@
 import { isAbsolute } from 'node:path'
 import { extraAgent, provider, providers } from './access.ts'
-import type { State, UpdateMode, ExtraAgent, Provider } from '../protocol.ts'
+import type { State, ExtraAgent, Provider } from '../protocol.ts'
 import { safeModel } from './models.ts'
 // 新授权显式记录当时选用的服务。升级或中心追加授权不扩大已有自动接入范围。
 export function validProviders(ids: unknown): ids is Provider[] {
@@ -22,16 +22,15 @@ export type Rule = {
   model: string
   fullAccess: boolean
 }
-export type Automation = { pin: string; updates: UpdateMode; rules: Rule[] }
+export type Automation = { pin: string; rules: Rule[] }
 export function emptyAutomation(pin = ''): Automation {
-  return { pin, updates: 'off', rules: [] }
+  return { pin, rules: [] }
 }
-export function restoreAutomation(input?: Automation): Automation {
+export function restoreAutomation(input?: Automation & { updates?: unknown }): Automation {
   if (!input || typeof input.pin !== 'string' || !/^[a-f0-9]{64}$/.test(input.pin))
     return emptyAutomation()
   const value = emptyAutomation(input.pin)
-  if (input.updates === 'download' || input.updates === 'auto' || input.updates === 'center')
-    value.updates = input.updates
+  // 旧版工作机的更新设置不再保存；升级后由已配对中心下发策略。
   if (Array.isArray(input.rules))
     for (const r of input.rules) {
       if (

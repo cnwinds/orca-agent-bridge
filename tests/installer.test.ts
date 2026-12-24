@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { strict as assert } from 'node:assert'
 import { test, type TestContext } from 'node:test'
 import { build } from 'esbuild'
@@ -21,14 +22,15 @@ import { files } from '../src/update/release.ts'
 
 // 只在内存编译测试用的安装函数，使用临时公钥与模拟 CLI，真正的安装入口和个人配置均不调用。
 type Package = Map<string, Buffer>
-type Command = 'list' | 'update'
+type Command = 'list' | 'update' | 'install'
 type TestInstall = (
   data: Package,
   current: string,
   idle: () => boolean,
   profile: string,
-  cli: (cmd: Command) => Promise<Record<string, unknown>>,
-  rename?: (from: string, to: string) => void
+  cli: (cmd: Command, target?: string) => Promise<Record<string, unknown>>,
+  rename?: (from: string, to: string) => void,
+  lookup?: (url: string) => Promise<unknown>
 ) => Promise<void>
 const release = fixture()
 async function compile(): Promise<TestInstall> {
@@ -286,4 +288,222 @@ test('Orca 不允许更新时回退，保留其他程序在失败时写入的新
   assert.ok(existsSync(extra))
   check(f.backups()[0], f.old)
   check(f.source, f.next)
+})
+
+// 模拟 GitHub 标签和 Git 树。临时发布签名每次不同，目录名按宿主计算内容摘要。
+function installedHash(data: Package) {
+  const hash = createHash('sha256').update('orca-plugin-tree-v1\0')
+  for (const name of [...data.keys()].sort()) {
+    for (const buf of [Buffer.from(name), data.get(name)!]) {
+      const length = Buffer.alloc(8)
+      length.writeUInt32BE(buf.length, 4)
+      hash.update(length).update(buf)
+    }
+  }
+  return hash.digest('hex')
+}
+
+async function gitSetup(t: TestContext) {
+  const f = await setup(t)
+  const key = 'cnwinds.device-bridge'
+  const url = 'https://github.com/cnwinds/orca-agent-bridge'
+  const api = 'https://api.github.com/repos/cnwinds/orca-agent-bridge/git/'
+  const commit = 'c'.repeat(40)
+  const hash = installedHash(f.old)
+  const profile = join(f.base, 'profile')
+  const current = join(profile, 'plugins', key, hash)
+  writeRelease(current, f.old)
+  const source = { kind: 'git', reference: url, url, resolvedCommit: 'd'.repeat(40), contentHash: hash }
+  const entry = {
+    pluginKey: key,
+    version: '0.6.0',
+    status: 'running',
+    isDev: false,
+    needsReconsent: false,
+    source
+  }
+  const result = {
+    pluginKey: key,
+    version: '0.7.0',
+    contentHash: installedHash(f.next),
+    resolvedCommit: commit,
+    approval: 'kept'
+  }
+  const tag = { ref: 'refs/tags/v0.7.0', object: { type: 'commit', sha: commit } }
+  const blobs = [...f.next].map(([path, b]) => ({
+    path,
+    type: 'blob',
+    size: b.length,
+    sha: createHash('sha1')
+      .update(Buffer.concat([Buffer.from('blob ' + b.length + '\0'), b]))
+      .digest('hex'),
+    mode: path.startsWith('launchers/') && !path.endsWith('.exe') ? '100755' : '100644'
+  }))
+  const tree = {
+    sha: commit,
+    truncated: false,
+    tree: [...blobs, ...['src', 'launchers'].map((path) => ({ type: 'tree', path, mode: '040000' }))]
+  }
+  const calls: string[] = []
+  const opts = {
+    idle: true,
+    before: (_: string) => {},
+    plugins: [entry],
+    run: async (data = f.next) =>
+      (await compiled)(
+        data,
+        current,
+        () => opts.idle,
+        profile,
+        async (command, target) => {
+          calls.push(target ? command + ' ' + target : command)
+          opts.before(command)
+          if (command === 'list') return { plugins: opts.plugins }
+          assert.equal(command, 'install')
+          return result
+        },
+        () => assert.fail('Git 来源不得更改任何文件夹'),
+        async (request) => {
+          calls.push(request)
+          opts.before(request)
+          if (request === api + 'ref/tags/v0.7.0') return tag
+          assert.equal(request, api + 'trees/' + commit + '?recursive=1')
+          return tree
+        }
+      )
+  }
+  return {
+    ...f,
+    sourceFolder: f.source,
+    current,
+    opts,
+    source,
+    entry,
+    result,
+    tag,
+    tree,
+    blobs,
+    calls,
+    commit,
+    api,
+    url
+  }
+}
+
+test('仅从原 Git 仓库安装已签名目标的精确提交，不跟随最新版本，不传审批标志', async (t) => {
+  const f = await gitSetup(t)
+  for (const url of [f.url, f.url + '.git']) {
+    f.calls.length = 0
+    f.source.reference = f.source.url = url
+    await f.opts.run()
+    assert.deepEqual(f.calls, [
+      'list',
+      f.api + 'ref/tags/v0.7.0',
+      f.api + 'trees/' + f.commit + '?recursive=1',
+      'list',
+      'install ' + url + '#' + f.commit
+    ])
+  }
+  check(f.current, f.old)
+  check(f.sourceFolder, f.old)
+  assert.equal(f.backups().length, 0)
+})
+
+test('Git 安装拒绝混淆地址、未知发布者、需重新授权的插件和无效安装信息', async (t) => {
+  const f = await gitSetup(t)
+  for (const url of [
+    f.url + '.bad',
+    f.url + '?owner=other',
+    f.url + '#bad',
+    'https://github.com/other/orca-agent-bridge',
+    'https://github.com@example.org/cnwinds/orca-agent-bridge',
+    'file:///workspace/bridge',
+    f.url.toLowerCase().replace('https:', 'http:')
+  ]) {
+    f.source.reference = f.source.url = url
+    await assert.rejects(f.opts.run(), /官方/)
+  }
+  f.source.reference = f.url
+  await assert.rejects(f.opts.run(), /官方/)
+  f.source.url = f.url
+  f.entry.needsReconsent = true
+  await assert.rejects(f.opts.run(), /官方/)
+  f.entry.needsReconsent = false
+  f.opts.plugins.push(f.entry)
+  await assert.rejects(f.opts.run(), /官方/)
+  f.opts.plugins.pop()
+  f.source.resolvedCommit = 'bad'
+  await assert.rejects(f.opts.run(), /官方/)
+  f.source.resolvedCommit = 'd'.repeat(40)
+  f.entry.pluginKey = 'other.device-bridge'
+  await assert.rejects(f.opts.run(), /官方/)
+  assert.ok(f.calls.every((c) => c === 'list'))
+})
+
+test('Git 安装在请求仓库前拒绝损坏的签名和已被替换的安装副本', async (t) => {
+  const f = await gitSetup(t)
+  const corrupt = release.signed('0.7.0')
+  corrupt.get('worker.mjs')!.fill(0)
+  await assert.rejects(f.opts.run(corrupt))
+  await assert.rejects(f.opts.run(f.old))
+  const altered = release.signed('0.6.0', 8)
+  for (const [path, data] of altered) writeFileSync(join(f.current, path), data)
+  await assert.rejects(f.opts.run(), /副本/)
+  assert.equal(f.calls.length, 0)
+})
+
+test('Git 更新在标签错误、API 不可用、文件缺失或多余、内容变动、链接或重复时停止', async (t) => {
+  const f = await gitSetup(t)
+  f.opts.before = (cmd) => {
+    if (cmd.includes('api.github.com')) throw Error('network')
+  }
+  await assert.rejects(f.opts.run(), /无法核对/)
+  f.opts.before = () => {}
+  f.tag.object.sha = '../../other'
+  await assert.rejects(f.opts.run(), /无法核对/)
+  f.tag.object.sha = f.commit
+  f.tag.ref = 'refs/tags/v0.8.0'
+  await assert.rejects(f.opts.run(), /无法核对/)
+  f.tag.ref = 'refs/tags/v0.7.0'
+  f.tree.truncated = true
+  await assert.rejects(f.opts.run(), /不一致/)
+  f.tree.truncated = false
+  f.tree.sha = 'd'.repeat(40)
+  await assert.rejects(f.opts.run(), /不一致/)
+  f.tree.sha = f.commit
+  const items = f.tree.tree
+  for (const changed of [
+    items.slice(1),
+    [...items, f.blobs[0]],
+    [...items, { ...f.blobs[0], path: '.git/config' }],
+    [{ ...f.blobs[0], mode: '120000' }, ...items.slice(1)],
+    [{ ...f.blobs[0], sha: '0'.repeat(40) }, ...items.slice(1)]
+  ]) {
+    f.tree.tree = changed
+    await assert.rejects(f.opts.run(), /不一致/)
+  }
+  assert.ok(!f.calls.some((c) => c.startsWith('install')))
+})
+
+test('检查 Git 期间工作机开始工作或安装来源变化时不调用安装，宿主若需审批也不重试', async (t) => {
+  const f = await gitSetup(t)
+  f.opts.before = (cmd) => {
+    if (cmd.includes('trees/')) f.opts.idle = false
+  }
+  await assert.rejects(f.opts.run(), /暂停/)
+  f.opts.idle = true
+  f.opts.before = (cmd) => {
+    if (cmd.includes('trees/')) f.source.resolvedCommit = 'a'.repeat(40)
+  }
+  await assert.rejects(f.opts.run(), /来源/)
+  assert.ok(!f.calls.some((c) => c.startsWith('install')))
+  f.opts.before = (cmd) => {
+    if (cmd === 'install') throw Error('需要重新批准')
+  }
+  await assert.rejects(f.opts.run(), /批准/)
+  assert.equal(f.calls.filter((c) => c.startsWith('install')).length, 1)
+  f.opts.before = () => {}
+  f.result.contentHash = 'a'.repeat(64)
+  await assert.rejects(f.opts.run(), /未确认/)
+  check(f.current, f.old)
 })
