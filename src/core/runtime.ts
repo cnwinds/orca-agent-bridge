@@ -223,7 +223,7 @@ export function makePreparer(deps: Dependencies): PrepareRuntime {
     try {
       await privateFolder(root)
       if (await existsDirectory(target)) {
-        update('verifying', '正在校验插件专用的 Codex ' + CODEX_VERSION + '。')
+        update('verifying', '正在校验 Codex CLI')
         let valid = false
         try {
           await verifyTree(target, release, signal)
@@ -244,7 +244,7 @@ export function makePreparer(deps: Dependencies): PrepareRuntime {
       const extracted = join(staging, 'payload')
       try {
         let last = 0
-        const message = '正在从 npm 官方仓库下载 Codex ' + CODEX_VERSION + '。'
+        const message = '正在下载 Codex CLI'
         update('downloading', message, 0, release.size)
         await deps.download(url, release.integrity, archive, signal, (received) => {
           if (Date.now() - last >= 160 || received === release.size) {

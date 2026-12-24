@@ -91,11 +91,25 @@ test('准备期间保留配对输入，下载显示进度，校验完成后允�
   s.runtime.status = 'ready'
   s.version = 'codex-cli 0.177.4'
   await post()
-  assert.ok(!view.find({ text: 'Codex CLI 0.177.4 · 插件专用' }))
-  await view.toggle(advanced)
-  assert.ok(view.find({ text: 'Codex CLI 0.177.4 · 插件专用' }))
   assert.equal(view.valueOf({ label: '一次性邀请' }), 'sample-invite')
   assert.equal(view.find({ text: '申请配对' })?.disabled, false)
+  await clean(view)
+})
+
+test('高级设置只显示当前插件版本，隐藏执行器版本、来源和就绪标记', async () => {
+  const s = sample()
+  s.client.direct = true
+  s.updates.current = '1.2.3'
+  const { view, post } = await render(s)
+  assert.ok(!view.find({ text: '插件 1.2.3' }))
+  await view.toggle(advanced)
+  for (const source of ['system', 'managed'] as const) {
+    s.runtime.source = source
+    s.version = source === 'system' ? '0.177.4' : 'codex-cli 0.177.4'
+    await post()
+    assert.equal(view.findAll({ text: '插件 1.2.3' }).length, 1)
+    assert.ok(!view.find({ text: /已就绪|Codex CLI|0\.177\.4|插件专用|系统安装/ }))
+  }
   await clean(view)
 })
 
@@ -120,7 +134,6 @@ test('准备失败时仅显示一次错误，可重试，未就绪不能重连�
   assert.ok(!view.find({ text: '重试' }))
   s.runtime = { ...s.runtime, status: 'ready', source: 'system' }
   await post()
-  assert.ok(!view.find({ text: 'Codex CLI 0.177.4 · 系统安装' }))
   assert.equal(view.find({ text: '启动中心' })?.disabled, false)
   await view.select({ label: '使用方式' }, 'work')
   assert.equal(view.find({ text: '重新连接' })?.disabled, false)

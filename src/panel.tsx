@@ -303,20 +303,6 @@ function preparation(s: State) {
   )
 }
 
-function runtimeVersion(s: State) {
-  const source =
-    s.runtime.source === 'managed' ? '插件专用' : s.runtime.source === 'system' ? '系统安装' : ''
-  const version = s.version.replace(/^codex[- ]cli\s+/i, '')
-  return (
-    <Row gap="xs" wrap>
-      <Badge tone="success">已就绪</Badge>
-      <Text size="xs" muted>
-        {'Codex CLI ' + version + (source ? ' · ' + source : '')}
-      </Text>
-    </Row>
-  )
-}
-
 function pair(s: State) {
   const text = read(invitation).trim()
   const name = localName(s).trim()
@@ -600,7 +586,6 @@ function commandDetails(s: State) {
               {'插件 ' + s.updates.current}
             </Text>
           )}
-          {s.runtime.status === 'ready' && runtimeVersion(s)}
           {removable && confirmAction('forget', '移除中心', '移除后需重新配对。', { type: 'forget' })}
         </Stack>
       )}
