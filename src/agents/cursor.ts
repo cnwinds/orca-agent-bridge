@@ -1,5 +1,18 @@
 import { spawn, execFile } from 'node:child_process'
-import { lstatSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import {
+  closeSync,
+  fstatSync,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+  writeFileSync,
+  type BigIntStats
+} from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, isAbsolute, relative } from 'node:path'
@@ -14,6 +27,10 @@ const missing =
 const mismatch = 'Cursor 的会话或模型与本次请求不一致，已停止。'
 const failed = '中心自建 Cursor 命令返回异常，请检查代理、登录和模型。'
 const interrupted = '已取消中心 Cursor 请求。'
+const changed = 'Cursor 命令已变更或不可用，请在中心重新确认。'
+const defaultCommand = 'agent-orca.cmd'
+const commandName = /^agent-orca(?:-[a-z0-9][a-z0-9_-]{0,31})?\.cmd$/i
+type Command = Readonly<{ name: string; id: string }>
 const safeID = (v: string) =>
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(v) &&
   !/^(?:auto|default|router|bridge-default)(?:$|[-_.])/i.test(v)
@@ -83,41 +100,85 @@ function confirmedModel(row: Choice, actual: unknown) {
   return actual.replace(/ (?:[1-9]\d{0,3}[KM])(?= |$)/, '') === row.label
 }
 
-function localFile(path: string) {
+function localPath(path: string) {
   if (
     !isAbsolute(path) ||
     !/^[a-z]:\\/i.test(path) ||
-    /[%"!&|^<>\r\n]/.test(path) ||
-    !lstatSync(path).isFile() ||
+    /[:%"!&|^<>\r\n]/.test(path.slice(2)) ||
     relative(path, realpathSync.native(path))
   )
     throw Error(missing)
   return path
 }
-function paths(env: NodeJS.ProcessEnv) {
+
+export function cursorRoot(env: NodeJS.ProcessEnv) {
+  if (process.platform !== 'win32' || !env.LOCALAPPDATA) throw Error(missing)
+  const base = localPath(join(env.LOCALAPPDATA, 'cursor-agent'))
+  if (!lstatSync(base).isDirectory()) throw Error(missing)
+  return base
+}
+
+// 指纹只在中心使用。绑定路径、文件身份和内容；同名替换或原地改写都需重新选择。
+function stamp(info: BigIntStats) {
+  if (!info.isFile() || info.nlink !== 1n || info.size < 1n || info.size > 1024n * 1024n)
+    throw Error(changed)
+  return [info.dev, info.ino, info.birthtimeNs, info.mtimeNs, info.size].join(':')
+}
+export function cursorCommand(env: NodeJS.ProcessEnv, name = defaultCommand): Command {
   try {
-    if (process.platform !== 'win32' || !env.LOCALAPPDATA || !env.SystemRoot) throw Error()
-    const base = join(env.LOCALAPPDATA, 'cursor-agent')
-    const runtime = join(base, 'versions', version)
-    localFile(join(runtime, 'node.exe'))
-    return {
-      launcher: localFile(join(base, 'agent-orca.cmd')),
-      runtime,
-      sys: join(env.SystemRoot, 'System32')
+    if (!commandName.test(name)) throw Error()
+    const path = localPath(join(cursorRoot(env), name))
+    const original = stamp(lstatSync(path, { bigint: true }))
+    const fd = openSync(path, 'r')
+    try {
+      const info = fstatSync(fd, { bigint: true })
+      if (stamp(info) !== original) throw Error()
+      const data = Buffer.alloc(Number(info.size))
+      try {
+        if (readSync(fd, data) !== data.length) throw Error()
+        if (stamp(lstatSync(localPath(path), { bigint: true })) !== original) throw Error()
+        const id = createHash('sha256')
+          .update(path.toLowerCase() + '\0' + original + '\0')
+          .update(data)
+          .digest('hex')
+        return { name, id }
+      } finally {
+        data.fill(0)
+      }
+    } finally {
+      closeSync(fd)
     }
   } catch {
     throw Error(missing)
   }
 }
+
+function paths(env: NodeJS.ProcessEnv, selected: Command) {
+  try {
+    if (!env.SystemRoot) throw Error()
+    const base = cursorRoot(env)
+    const runtime = join(base, 'versions', version)
+    const node = lstatSync(localPath(join(runtime, 'node.exe')))
+    if (!node.isFile() || node.nlink !== 1) throw Error()
+    if (cursorCommand(env, selected.name).id !== selected.id) throw Error()
+    return {
+      launcher: join(base, selected.name),
+      runtime,
+      sys: join(env.SystemRoot, 'System32')
+    }
+  } catch {
+    throw Error(changed)
+  }
+}
 type Query = { prompt: string; row: Choice }
 function invoke(
   env: NodeJS.ProcessEnv,
+  selected: Command,
   root: string,
   what: 'version' | 'list' | Query,
   signal?: AbortSignal
 ): Promise<string> {
   if (signal?.aborted) throw Error(interrupted)
-  const { launcher, runtime, sys } = paths(env)
   if (
     !isAbsolute(root) ||
     relative(root, realpathSync.native(root)) ||
@@ -140,6 +201,8 @@ function invoke(
     join(cfg, 'hooks.json'),
     JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: 'exit 2', failClosed: true }] } })
   )
+  // 版本查询、模型目录和每次请求均在启动前复核，不把上次验证结果当作下一次的凭据。
+  const { launcher, runtime, sys } = paths(env, selected)
   const powershell = join(sys, 'WindowsPowerShell', 'v1.0')
   // 脚本负责本机代理和登录。仅允许读取固定运行时、空目录和 PowerShell 文件，不给 Node 子进程权限。
   // CLI 自带原生模块，Node 权限不能替代系统级隔离。目录及工具协议均与中心工程隔开。
@@ -284,12 +347,12 @@ function invoke(
   })
 }
 
-export function createCursor(env: NodeJS.ProcessEnv): TextAgent {
-  let directory: Directory | undefined
-  async function probe(what: 'version' | 'list', signal?: AbortSignal) {
+export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAgent {
+  let current: { selected: Command; directory: Directory } | undefined
+  async function probe(selected: Command, what: 'version' | 'list', signal?: AbortSignal) {
     const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-cursor-')))
     try {
-      return await invoke(env, cwd, what, signal)
+      return await invoke(env, selected, cwd, what, signal)
     } finally {
       void rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 180 }).catch(() => {})
     }
@@ -298,14 +361,16 @@ export function createCursor(env: NodeJS.ProcessEnv): TextAgent {
     id: 'cursor',
     name: 'Cursor',
     async models(signal) {
-      if ((await probe('version', signal)).trim() !== version) throw Error(missing)
-      directory = cursorDirectory(await probe('list', signal))
+      const selected = command ?? cursorCommand(env)
+      if ((await probe(selected, 'version', signal)).trim() !== version) throw Error(missing)
+      const directory = cursorDirectory(await probe(selected, 'list', signal))
+      current = { selected, directory }
       return directory.catalog
     },
     async run(input) {
-      const row = directory?.variants.get(key(input.model, input.effort))
-      if (!row || !safeID(input.model) || !input.prompt.trim()) throw Error(mismatch)
-      return await invoke(env, input.cwd, { row, prompt: input.prompt }, input.signal)
+      const row = current?.directory.variants.get(key(input.model, input.effort))
+      if (!current || !row || !safeID(input.model) || !input.prompt.trim()) throw Error(mismatch)
+      return await invoke(env, current.selected, input.cwd, { row, prompt: input.prompt }, input.signal)
     }
   }
 }

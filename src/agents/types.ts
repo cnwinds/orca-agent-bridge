@@ -1,5 +1,8 @@
 import type { ModelCatalog } from '../core/models.ts'
 
+// 只在中心持有。标识绑定本机配置，适配器同时负责目录查询和会话执行。
+export type Profile = { id: string; label: string; adapter: TextAgent }
+
 export type TextAgent = {
   id: string
   name: string

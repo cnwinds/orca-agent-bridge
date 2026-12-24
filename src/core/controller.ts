@@ -3,13 +3,15 @@ import { verifiedAgy } from '../antigravity/catalog.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
-import type { Action, State, NativeCommands } from '../protocol.ts'
+import type { Action, State, NativeCommands, ExtraAgent } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
 import { provider, extraAgent, grant, denied } from './access.ts'
 import { serveConnection, safeModel, hostCatalog, codexCatalog, type Runtime } from './center.ts'
-import { CodexPool, type AccountReader, type PoolChoice } from './codex-pool.ts'
+import { CodexPool, type AccountReader } from './codex-pool.ts'
+import type { PoolChoice } from './account-pool.ts'
+import { ProfilePool, type ProfileReader } from './profile-pool.ts'
 import { nativeCatalog } from './native-catalog.ts'
 import { NativeLease } from '../native/lease.ts'
 import {
@@ -23,6 +25,7 @@ import type { CommandSettings } from '../native/orca-commands.ts'
 import { CommandBackups, configureCommands, restoreCommand } from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
+const profileAgents = ['cursor', 'pi'] as const
 type LocalWorkspace = State['workspace']
 type Prefs = {
   name: string
@@ -33,12 +36,14 @@ type Prefs = {
   autoStart: boolean
   autoUpdate?: boolean
   codexPool?: PoolChoice
+  profilePools?: Partial<Record<ExtraAgent, PoolChoice>>
   nativeInstalled?: boolean
   automation?: Automation
   antigravity?: boolean
 }
 export type Services = {
   readAccounts?: AccountReader
+  profiles?: Partial<Record<ExtraAgent, ProfileReader>>
   prepare?: PrepareRuntime
   installUpdate?: Install
   nativeInstall?: NativeInstall
@@ -103,6 +108,12 @@ export class Controller {
         this.shutdownSignal.signal
       )
     }
+    for (const id of profileAgents) {
+      const read = svc.profiles?.[id]
+      if (!read) continue
+      cfg.profilePools ??= {}
+      cfg.profilePools[id] = new ProfilePool(id, read, () => this.update(), this.shutdownSignal.signal)
+    }
     this.hub = new Hub(
       svc.secrets,
       () => this.update(),
@@ -116,6 +127,7 @@ export class Controller {
     this.automation = restoreAutomation(old.automation)
     this.legacyAgy = old.antigravity === true
     this.cfg.codexPool?.configure(old.codexPool)
+    for (const id of profileAgents) this.cfg.profilePools?.[id]?.configure(old.profilePools?.[id])
     this.s.host.autoUpdate = old.autoUpdate !== false
     this.hub.setAutoUpdate(this.s.host.autoUpdate)
     this.s.name = old.name || hostname().slice(0, 40) || '本机'
@@ -208,7 +220,7 @@ export class Controller {
     }
     this.update()
   }
-  private save(autoUpdate?: boolean, codexPool?: PoolChoice) {
+  private save(autoUpdate?: boolean, change?: { agent: 'codex' | ExtraAgent; choice: PoolChoice }) {
     const { name, host, client } = this.s
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
@@ -222,15 +234,25 @@ export class Controller {
     }
     // 与其他偏好串行保存。只有落盘成功才把新策略发给在线设备。
     const write = this.saveQueue.then(async () => {
+      const profilePools: Partial<Record<ExtraAgent, PoolChoice>> = {}
+      for (const id of profileAgents) {
+        const pool = this.cfg.profilePools?.[id]
+        if (pool) profilePools[id] = change?.agent === id ? change.choice : pool.preferences
+      }
       await this.svc.save({
         ...prefs,
         automation: this.automation,
         autoUpdate: autoUpdate ?? host.autoUpdate,
-        ...(this.cfg.codexPool && { codexPool: codexPool ?? this.cfg.codexPool.preferences })
+        ...(this.cfg.codexPool && {
+          codexPool: change?.agent === 'codex' ? change.choice : this.cfg.codexPool.preferences
+        }),
+        ...(this.cfg.profilePools && { profilePools })
       })
-      if (codexPool && this.cfg.codexPool) {
-        this.cfg.codexPool.configure(codexPool)
-        if (host.catalog?.agent === 'codex') delete host.catalog
+      if (change) {
+        const pool =
+          change.agent === 'codex' ? this.cfg.codexPool : this.cfg.profilePools?.[change.agent]
+        pool?.configure(change.choice)
+        if (host.catalog?.agent === change.agent) delete host.catalog
       }
       if (autoUpdate !== undefined) {
         host.autoUpdate = autoUpdate
@@ -249,6 +271,10 @@ export class Controller {
     h.pending = this.hub.pending()
     h.devices = this.hub.devices()
     if (this.cfg.codexPool) h.codexPool = this.cfg.codexPool.snapshot()
+    for (const id of profileAgents) {
+      const pool = this.cfg.profilePools?.[id]
+      if (pool) h.profilePools[id] = pool.snapshot()
+    }
     this.s.remembered = {
       count: this.automation.rules.length,
       all: this.automation.rules.some((r) => !r.id),
@@ -964,7 +990,8 @@ export class Controller {
         'configureCommands',
         'restoreCommand',
         'setAutoUpdate',
-        'setCodexPool'
+        'setCodexPool',
+        'setProfilePool'
       ].includes(a.type)
     )
       throw Error('更新安装中，请等待插件重载。')
@@ -1008,14 +1035,17 @@ export class Controller {
       case 'updateDevice':
         this.hub.updateDevice(a.id, a.current, a.target)
         break
+      case 'loadProfiles':
+      case 'setProfilePool':
       case 'loadCodexAccounts':
-        if (!this.cfg.codexPool) throw Error('请在桌面中心设置 Codex 账号。')
-        await this.cfg.codexPool.refresh()
-        break
       case 'setCodexPool': {
-        if (!this.cfg.codexPool) throw Error('请在桌面中心设置 Codex 账号。')
-        const selection = await this.cfg.codexPool.validate(a.enabled, a.ids)
-        await this.save(undefined, selection)
+        const native = a.type === 'loadCodexAccounts' || a.type === 'setCodexPool'
+        if (!native && !extraAgent(a.agent)) throw Error('未知智能体。')
+        const agent = native ? 'codex' : a.agent
+        const pool = agent === 'codex' ? this.cfg.codexPool : this.cfg.profilePools?.[agent]
+        if (!pool) throw Error('请在桌面中心设置账号分配。')
+        if (a.type === 'loadCodexAccounts' || a.type === 'loadProfiles') await pool.refresh()
+        else await this.save(undefined, { agent, choice: await pool.validate(a.enabled, a.ids) })
         break
       }
       case 'setAutoUpdate':

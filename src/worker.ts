@@ -6,6 +6,8 @@ import { localCommands } from './native/orca-commands.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Controller, type Services } from './core/controller.ts'
 import { prepareRuntime } from './core/runtime.ts'
+import { discoverCursorProfiles } from './agents/cursor-profiles.ts'
+import { discoverPiProfiles } from './agents/pi-profiles.ts'
 import { readOrcaAccounts } from './native/orca-accounts.ts'
 import type { State } from './protocol.ts'
 
@@ -17,6 +19,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   const services: Services = {
     prepare: prepareRuntime,
     readAccounts: readOrcaAccounts,
+    profiles: { cursor: discoverCursorProfiles, pi: discoverPiProfiles },
     installUpdate,
     commandSettings: (timeout) => localCommands(process.env.ORCA_USER_DATA_PATH || '', timeout),
     isDisabled: () => disabledByOrca(() => orca.storage.get('preferences'), pluginDir),

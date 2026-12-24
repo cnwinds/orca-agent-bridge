@@ -42,7 +42,7 @@ export type UpdateState = {
 }
 export type NativeCommand = 'codex' | 'antigravity'
 export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing' | 'changed'>>
-export type CodexPoolState = {
+export type PoolState = {
   enabled: boolean
   ids: string[]
   accounts?: {
@@ -52,6 +52,7 @@ export type CodexPoolState = {
     weekly?: number
     busy: number
     limited?: boolean
+    unavailable?: boolean
     plan?: string
   }[]
   error?: string
@@ -70,7 +71,8 @@ export type State = {
   host: {
     running: boolean
     autoUpdate: boolean
-    codexPool: CodexPoolState
+    codexPool: PoolState
+    profilePools: Record<ExtraAgent, PoolState>
     autoStart: boolean
     address: string
     port: number
@@ -118,6 +120,8 @@ export type Action =
   | { type: 'hostModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
   | { type: 'setAutoUpdate'; enabled: boolean }
+  | { type: 'loadProfiles'; agent: ExtraAgent }
+  | { type: 'setProfilePool'; agent: ExtraAgent; enabled: boolean; ids: string[] }
   | { type: 'loadCodexAccounts' }
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
@@ -178,6 +182,7 @@ export function initialState(): State {
       running: false,
       autoUpdate: true,
       codexPool: { enabled: false, ids: [] },
+      profilePools: { cursor: { enabled: false, ids: [] }, pi: { enabled: false, ids: [] } },
       autoStart: false,
       address: '',
       port: 47681,

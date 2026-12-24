@@ -40,6 +40,13 @@ const deviceName = atom<string | null>(null)
 const address = atom('')
 const resumeHost = atom<boolean | null>(null)
 const poolOpen = atom(false)
+const showPoolHelp = atom(false)
+const poolAgents = ['codex', 'cursor', 'pi'] as const
+type PoolAgent = (typeof poolAgents)[number]
+const poolAgent = atom<PoolAgent>('codex')
+function selection(s: State, agent: PoolAgent) {
+  return agent === 'codex' ? s.host.codexPool : s.host.profilePools[agent]
+}
 const poolDraft = atom<string[] | null>(null)
 const port = atom<string | null>(null)
 const manualSetup = atom(false)
@@ -84,10 +91,12 @@ function receive(state: State, force = false) {
     resetAccess()
   }
   if (old?.host.running && !state.host.running) set(resumeHost, null)
-  const pool = state.host.codexPool
+  const agent = read(poolAgent)
+  const pool = selection(state, agent)
+  const previousPool = old && selection(old, agent)
   if (
-    old?.host.codexPool.enabled !== pool.enabled ||
-    JSON.stringify(old.host.codexPool.ids) !== JSON.stringify(pool.ids)
+    previousPool?.enabled !== pool.enabled ||
+    JSON.stringify(previousPool.ids) !== JSON.stringify(pool.ids)
   )
     set(poolDraft, null)
   const edit = read(editing)
@@ -1271,7 +1280,7 @@ function deviceAccess(h: State['host'], d: Device) {
       )}
       {agent === 'cursor' && (
         <Text size="xs" muted>
-          使用中心自建的 agent-orca.cmd。该脚本控制网络、代理和登录，请仅在信任时授权。
+          使用中心自建命令，脚本控制网络、代理和登录。
         </Text>
       )}
       {agent === 'pi' && (
@@ -1441,43 +1450,85 @@ function deviceUpdate(d: Device, running: boolean) {
   )
 }
 
-function codexPool(s: State) {
-  const { enabled, ids, accounts, error } = s.host.codexPool
+// 在窄侧栏给长文件名和域名留出折行位置。选择和持久化始终使用未经处理的标识。
+function poolLabel(value: string) {
+  return value.replace(/[^\s-]{17,}/gu, (word) => word.match(/.{1,12}/gu)!.join('\u200b'))
+}
+
+function accountSettings(s: State) {
+  const agent = read(poolAgent)
+  const codex = agent === 'codex'
+  const { enabled, ids, accounts, error } = selection(s, agent)
+  const summary = poolAgents
+    .filter((id) => selection(s, id).enabled)
+    .map((id) => agentNames[id] + ' ' + selection(s, id).ids.length)
+    .join(' · ')
+  const load = (id: PoolAgent) =>
+    act(id === 'codex' ? { type: 'loadCodexAccounts' } : { type: 'loadProfiles', agent: id })
+  const save = (enabled: boolean, ids: string[]) =>
+    act(
+      agent === 'codex'
+        ? { type: 'setCodexPool', enabled, ids }
+        : { type: 'setProfilePool', agent, enabled, ids }
+    )
   const open = read(poolOpen)
   const pending = read(waiting) || read(revoking) || s.updates.status === 'installing'
   const listed = (accounts ?? []).map((a) => a.id)
-  const selected = read(poolDraft) ?? (enabled ? ids : listed)
+  const selected = read(poolDraft) ?? (enabled ? ids : codex ? listed : [])
   const chosen = listed.filter((id) => selected.includes(id))
   const missing = ids.filter((id) => !listed.includes(id)).length
   const tooMany = chosen.length > 32
   const changed = !enabled || chosen.length !== ids.length || chosen.some((id) => !ids.includes(id))
   return (
     <Collapsible
-      title={'Codex 账号 · ' + (enabled ? '智能分配 ' + ids.length + ' 个' : '系统默认')}
+      title={'账号分配 · ' + (summary || '系统默认')}
       open={open}
       disabled={!open && pending}
       onChange={(v) => {
         set(poolOpen, v)
+        set(showPoolHelp, false)
         set(poolDraft, null)
-        if (v) return act({ type: 'loadCodexAccounts' })
+        if (v) return load(agent)
       }}
     >
       {open && (
         <Stack gap="sm">
+          <RadioGroup
+            label="分配设置"
+            orientation="horizontal"
+            value={agent}
+            disabled={pending}
+            options={poolAgents.map((value) => ({ value, label: agentNames[value] }))}
+            onChange={(id) => {
+              const next = poolAgents.find((value) => value === id)
+              if (!next || next === agent) return
+              set(poolAgent, next)
+              set(showPoolHelp, false)
+              set(poolDraft, null)
+              return load(next)
+            }}
+          />
           <Row justify="between" wrap gap="xs">
             <Text size="xs" muted>
-              仅对新会话生效
+              {codex ? '仅对新会话生效' : '新会话优先选空闲项'}
             </Text>
             <Button
               size="sm"
               variant="ghost"
               icon="refresh"
               disabled={pending}
-              onPress={() => act({ type: 'loadCodexAccounts' })}
+              onPress={() => load(agent)}
             >
-              刷新账号
+              {codex ? '刷新账号' : '刷新'}
             </Button>
           </Row>
+          {!codex && (
+            <Text size="xs" muted>
+              {agent === 'cursor'
+                ? '只勾选可信命令，每条使用不同登录。'
+                : '每个配置目录应使用不同登录。'}
+            </Text>
+          )}
           {error && error !== s.error && (
             <Text size="xs" tone="warning">
               {error}
@@ -1489,10 +1540,14 @@ function codexPool(s: State) {
               <Spinner label="正在读取账号" />
             ) : (
               <Text size="sm" muted>
-                未找到可用的 Codex 账号
+                {codex
+                  ? '未找到可用的 Codex 账号'
+                  : agent === 'cursor'
+                    ? '未找到自建命令。'
+                    : '未找到 Pi 配置。'}
               </Text>
             ))}
-          {accounts?.map(({ id, label, plan, session, weekly, busy, limited }) => {
+          {accounts?.map(({ id, label, plan, session, weekly, busy, limited, unavailable: failed }) => {
             const limits = [
               session !== undefined && '5 小时剩余 ' + session + '%',
               weekly !== undefined && '周剩余 ' + weekly + '%'
@@ -1505,17 +1560,27 @@ function codexPool(s: State) {
             return (
               <Checkbox
                 key={id}
-                label={label + (plan ? ' · ' + plan : '')}
-                description={quota + (unavailable ? ' · 暂不可用' : '') + usage}
+                label={poolLabel(label + (plan ? ' · ' + plan : ''))}
+                description={
+                  failed
+                    ? '上次读取模型失败' + (busy ? ' · ' + busy + ' 个会话' : '')
+                    : codex
+                      ? quota + (unavailable ? ' · 暂不可用' : '') + usage
+                      : busy
+                        ? busy + ' 个会话'
+                        : '空闲'
+                }
                 checked={chosen.includes(id)}
                 disabled={pending}
                 onChange={(v) => set(poolDraft, v ? [...chosen, id] : chosen.filter((x) => x !== id))}
               />
             )
           })}
-          {enabled && !!accounts?.length && missing > 0 && (
+          {enabled && accounts && missing > 0 && (
             <Text size="xs" tone="warning">
-              {missing + ' 个已选账号不可用，保存后将移除。'}
+              {codex
+                ? missing + ' 个已选账号不可用，保存后将移除。'
+                : missing + ' 项已变更或移除，请重新选择。'}
             </Text>
           )}
           {tooMany && (
@@ -1528,21 +1593,44 @@ function codexPool(s: State) {
               size="sm"
               tone="accent"
               disabled={pending || !chosen.length || tooMany || !changed}
-              onPress={() => act({ type: 'setCodexPool', enabled: true, ids: chosen })}
+              onPress={() => save(true, chosen)}
             >
-              {enabled ? '保存调整' : '启用智能分配'}
+              {enabled ? '保存调整' : codex ? '启用智能分配' : '启用均衡分配'}
             </Button>
             {enabled && (
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={pending}
-                onPress={() => act({ type: 'setCodexPool', enabled: false, ids: [] })}
-              >
+              <Button size="sm" variant="ghost" disabled={pending} onPress={() => save(false, [])}>
                 恢复系统默认
               </Button>
             )}
           </Row>
+          {!codex && (
+            <Collapsible
+              title={agent === 'cursor' ? '如何添加命令' : '如何添加配置'}
+              open={read(showPoolHelp)}
+              onChange={(v) => set(showPoolHelp, v)}
+            >
+              {read(showPoolHelp) &&
+                (agent === 'cursor' ? (
+                  <Stack gap="xs">
+                    <Text size="xs" muted>
+                      在原命令旁添加使用独立登录的脚本，再点「刷新」。
+                    </Text>
+                    <CodeView
+                      code={'%LOCALAPPDATA%\\cursor-agent\\agent-orca-work.cmd'}
+                      wrap
+                      maxHeight="sm"
+                    />
+                  </Stack>
+                ) : (
+                  <Stack gap="xs">
+                    <Text size="xs" muted>
+                      在中心终端运行下面的命令，用 /login 登录后点「刷新」。
+                    </Text>
+                    <CodeView code="pi --agent-dir ~/.pi/profiles/work" wrap maxHeight="sm" />
+                  </Stack>
+                ))}
+            </Collapsible>
+          )}
         </Stack>
       )}
     </Collapsible>
@@ -1578,7 +1666,7 @@ function hostPanel(s: State) {
         disabled={read(waiting) || s.updates.status === 'installing'}
         onChange={(enabled) => act({ type: 'setAutoUpdate', enabled })}
       />
-      {codexPool(s)}
+      {accountSettings(s)}
       <Separator />
       <Row justify="between" wrap gap="xs">
         <Text size="sm" weight="semibold">
@@ -1663,6 +1751,7 @@ export default function Panel() {
             set(confirm, '')
             set(revealed, '')
             set(poolOpen, false)
+            set(poolAgent, 'codex')
             set(poolDraft, null)
           }}
         >

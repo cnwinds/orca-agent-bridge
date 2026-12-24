@@ -4,14 +4,14 @@ import { once } from 'node:events'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 import { mkdirSync, writeFileSync } from 'node:fs'
-import { createPi } from '../src/agents/pi.ts'
+import { discoverPiProfiles } from '../src/agents/pi-profiles.ts'
 import { localCommands } from '../src/native/orca-commands.ts'
 import { launcher } from './native-launcher.ts'
 import { probeNativeHost } from './native-host-probe.mjs'
 
 export async function fixture(dir, code) {
   const home = join(dir, 'pi-home')
-  const path = join(home, '.pi', 'agent')
+  const path = join(home, '.pi', 'profiles', 'demo')
   mkdirSync(path, { recursive: true })
   const model = 'local-probe/text-one'
   const seen = []
@@ -84,7 +84,6 @@ export async function fixture(dir, code) {
     windir: process.env.windir,
     PATH: ''
   }
-  const pi = createPi(env)
   const cursor = {
     id: 'cursor',
     name: 'Cursor',
@@ -95,7 +94,19 @@ export async function fixture(dir, code) {
     }
   }
   return {
-    adapters: { pi, cursor },
+    profiles: {
+      pi: () => discoverPiProfiles(env),
+      cursor: () => [{ id: 'command', label: 'demo', adapter: cursor }]
+    },
+    // 如果中心误用默认入口，测试立即失败，避免触达任何真实账号。
+    adapters: Object.fromEntries(
+      ['pi', 'cursor'].map((id) => {
+        const unexpected = async () => {
+          throw Error('隔离会话意外调用默认适配器')
+        }
+        return [id, { id, name: id, models: unexpected, run: unexpected }]
+      })
+    ),
     close() {
       http.closeAllConnections()
       http.close()
@@ -109,6 +120,14 @@ export async function fixture(dir, code) {
         model: ''
       }
       const grant = async (agent, selected) => {
+        const { host } = await act(center, { type: 'loadProfiles', agent })
+        const { accounts, enabled } = host.profilePools[agent]
+        assert.equal(enabled, false)
+        assert.deepEqual(
+          accounts.map((item) => item.label),
+          ['demo']
+        )
+        await act(center, { type: 'setProfilePool', agent, enabled: true, ids: [accounts[0].id] })
         const s = await act(center, { type: 'hostModels', agent })
         assert.equal(s.host.catalog.models.length, 2)
         assert.ok((await center.act({ type: 'setAccess', id, agent, models: ['bogus'] })).error)
@@ -156,6 +175,7 @@ export async function fixture(dir, code) {
             const threadId = start.result?.thread?.id
             assert.ok(threadId, JSON.stringify(start.error))
             assert.equal(work.snapshot().native.agent, 'cursor')
+            assert.equal(center.snapshot().host.profilePools.cursor.accounts[0].busy, 1)
             assert.equal(work.snapshot().chat.model, 'cursor-local')
             const turn = await cli.rpc('turn/start', {
               threadId,
@@ -191,6 +211,9 @@ export async function fixture(dir, code) {
         beforeClose: async () => {
           const s = work.snapshot()
           assert.equal(s.native.agent, 'pi')
+          const { profilePools } = center.snapshot().host
+          assert.equal(profilePools.cursor.accounts[0].busy, 0)
+          assert.equal(profilePools.pi.accounts[0].busy, 1)
           assert.equal(s.native.status, 'active')
           assert.equal(s.native.effort, 'high')
           assert.equal(s.chat.model, model)
@@ -216,7 +239,7 @@ export async function fixture(dir, code) {
           console.log('工作机手动断开后真实 Orca 已恢复原值，配对保留。')
         }
       })
-      console.log('真实原生 Chat + 真实 Pi 1.8 + 回环模拟模型 + 工作机工具已通过', result.version)
+      console.log('真实原生 Chat + Pi 1.8 独立配置 + 回环模拟模型 + 工作机工具已通过', result.version)
     }
   }
 }

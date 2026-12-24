@@ -15,6 +15,7 @@ import type { TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
+type PiDirectory = { path: string; current: () => boolean }
 const version = '1.8.0'
 const packageName = '@earendil-works/pi-coding-agent'
 const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
@@ -23,6 +24,7 @@ const login = '中心没有可用 Pi 模型，请在中心启动 pi 并通过 /l
 const failed = '中心 Pi 未完成本次请求，请检查登录及模型可用性。'
 const mismatch = '中心 Pi 的模型或推理强度与所选值不一致，已停止请求。'
 const cancelled = 'Pi 请求已取消。'
+const profileChanged = '中心 Pi 配置已变化，请在中心刷新账号。'
 const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
 
 // 直接运行全局官方包，避免解释项目目录里的 pi.cmd、脚本包装器或工作机传来的路径。
@@ -149,12 +151,15 @@ const flags = [
 async function invoke(
   cwd: string,
   env: NodeJS.ProcessEnv,
+  directory?: PiDirectory,
   signal?: AbortSignal,
   input?: Input
 ): Promise<ModelCatalog | string> {
   if (signal?.aborted) throw Error(cancelled)
+  if (directory && !directory.current()) throw Error(profileChanged)
   const { binary, entry } = launcher()
   const args = [entry, ...flags]
+  if (directory) args.push('--agent-dir', directory.path)
   if (input) {
     const slash = input.model.indexOf('/')
     if (
@@ -221,6 +226,8 @@ async function invoke(
           return send('get_available_models')
         }
         if (msg.id === 'get_available_models' && state && !requested) {
+          // CLI 启动期间配置可能被移除或替换，发送提示前再次核对。
+          if (directory && !directory.current()) return stop(profileChanged)
           let models: ModelCatalog
           try {
             models = catalog(msg.data.models, state)
@@ -314,20 +321,20 @@ async function invoke(
   })
 }
 
-export function createPi(environment: NodeJS.ProcessEnv): TextAgent {
+export function createPi(environment: NodeJS.ProcessEnv, directory?: PiDirectory): TextAgent {
   return {
     id: 'pi',
     name: 'Pi',
     async models(signal) {
       const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-pi-')))
       try {
-        return (await invoke(cwd, environment, signal)) as ModelCatalog
+        return (await invoke(cwd, environment, directory, signal)) as ModelCatalog
       } finally {
         await rm(cwd, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
       }
     },
     async run(input) {
-      return (await invoke(input.cwd, environment, input.signal, input)) as string
+      return (await invoke(input.cwd, environment, directory, input.signal, input)) as string
     }
   }
 }

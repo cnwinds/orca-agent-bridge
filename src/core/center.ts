@@ -13,11 +13,13 @@ import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
 import { cleanEnv } from './platform.ts'
 import type { AccountRow } from '../native/orca-accounts.ts'
+import type { ProfilePool, ProfileLease } from './profile-pool.ts'
 import type { AccountLease, CodexPool } from './codex-pool.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 
 export type Runtime = {
   codexPool?: CodexPool
+  profilePools?: Partial<Record<ExtraAgent, ProfilePool>>
   adapters?: Partial<Record<ExtraAgent, TextAgent>>
   pluginDir?: string
   binary: string
@@ -48,15 +50,21 @@ function adapter(config: Runtime, id: ExtraAgent): TextAgent {
   return config.adapters?.[id] ?? (id === 'cursor' ? cursor : pi)
 }
 
+function poolFor(config: Runtime, id: Provider) {
+  if (id === 'codex') return config.codexPool
+  if (extraAgent(id)) return config.profilePools?.[id]
+}
+
 export async function hostCatalog(
   config: Runtime,
   id: Provider,
   signal: AbortSignal
 ): Promise<ModelCatalog> {
   signal.throwIfAborted()
+  const pool = poolFor(config, id)
+  if (pool?.enabled) return pool.catalog(signal)
   if (extraAgent(id)) return adapter(config, id).models(signal)
   if (id === 'antigravity') return agyCatalog(signal)
-  if (config.codexPool?.enabled) return config.codexPool.catalog(signal)
   return codexCatalog(config, signal)
 }
 
@@ -102,7 +110,7 @@ export function serveConnection(link: Link, config: Runtime) {
   const cache = new Map<Provider, { at: number; value: ModelCatalog; revision?: number }>()
   function cached(id: Provider) {
     const entry = cache.get(id)
-    return id === 'codex' && entry?.revision !== config.codexPool?.revision ? undefined : entry
+    return entry?.revision !== poolFor(config, id)?.revision ? undefined : entry
   }
   let current: Central | undefined
   let closed = false
@@ -152,11 +160,12 @@ export function serveConnection(link: Link, config: Runtime) {
     lookup = { id, controller }
     try {
       let entry = cached(id)
-      if (!entry || Date.now() - entry.at > 60000 || (id === 'codex' && config.codexPool?.enabled)) {
-        const revision = config.codexPool?.revision
+      const pool = poolFor(config, id)
+      if (!entry || Date.now() - entry.at > 60000 || pool?.enabled) {
+        const revision = pool?.revision
         const value = await hostCatalog(config, id, controller.signal)
         if (controller.signal.aborted || !allowed(id) || closed) throw Error(denied)
-        if (id === 'codex' && revision !== config.codexPool?.revision) throw Error(denied)
+        if (revision !== pool?.revision) throw Error(denied)
         cache.set(id, (entry = { value, at: Date.now(), revision }))
       }
       reply({ catalog: restrict(entry.value, link.access?.[id]) })
@@ -259,7 +268,7 @@ class Central {
   private selected = ''
   private dir?: string
   private ended = false
-  private account?: AccountLease
+  private account?: AccountLease | ProfileLease
   private abort = new AbortController()
   private state: 'starting' | 'ready' | 'busy' = 'starting'
   private approval = ''
@@ -309,6 +318,19 @@ class Central {
     if (id !== 'codex') {
       if (!nativeControls || !catalog) throw Error(denied)
       this.timer = setTimeout(() => this.fail('中心智能体准备超时。'), 45000)
+      const pool = extraAgent(id) ? config.profilePools?.[id] : undefined
+      let selected: TextAgent | undefined
+      if (pool?.enabled) {
+        const revision = pool.revision
+        const lease = await pool.acquire(model, this.abort.signal)
+        if (this.ended || pool.revision !== revision || !allows(this.link.access?.[id], model)) {
+          lease.release()
+          throw Error(denied)
+        }
+        this.account = lease
+        selected = lease.adapter
+        catalog = restrict(lease.catalog, this.link.access?.[id])
+      }
       const options = {
         fullAccess,
         model,
@@ -323,7 +345,7 @@ class Central {
       this.agent = this.work =
         id === 'antigravity'
           ? new AntigravitySession(options)
-          : new TextSession({ ...options, catalog, adapter: adapter(config, id) })
+          : new TextSession({ ...options, catalog, adapter: selected ?? adapter(config, id) })
       await this.agent.start()
       return
     }
@@ -390,7 +412,7 @@ class Central {
       nativeControls,
       fullAccess,
       model,
-      ...login(config, this.account),
+      ...login(config, this.account && 'email' in this.account ? this.account : undefined),
       onLimited: this.account?.limited,
       emit: (e) => this.emit(e)
     })

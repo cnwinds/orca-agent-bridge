@@ -91,7 +91,7 @@ async function verify() {
       }
     }
   }
-  const center = new Controller({ binary, adapters }, services(null))
+  const center = new Controller({ binary, adapters }, { ...services(null), profiles: text?.profiles })
   const workServices = services(workspace)
   const work = new Controller({ binary }, workServices)
   const act = async (c, action) => {
