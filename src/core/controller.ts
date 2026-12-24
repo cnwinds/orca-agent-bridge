@@ -15,6 +15,7 @@ import type { PoolChoice } from './account-pool.ts'
 import { ProfilePool, type ProfileReader } from './profile-pool.ts'
 import { nativeCatalog } from './native-catalog.ts'
 import { NativeLease } from '../native/lease.ts'
+import { windowModels } from '../native/model-labels.ts'
 import {
   installNative,
   localRouting,
@@ -889,6 +890,16 @@ export class Controller {
       this.s.workspace.path !== path
     )
       throw Error('读取模型期间项目或中心已变化，请重新授权。')
+    const showModel = (id: string) => {
+      const state = this.s.native
+      state.model = id
+      delete state.modelLabel
+      if (!this.svc.directChat || !windows) return
+      const provider = state.agy ? 'antigravity' : (state.agent ?? 'codex')
+      const source = provider === 'antigravity' ? (second ?? catalog) : windows[provider]
+      const row = windowModels(provider, source, model).find((row) => row.model === id)
+      if (row) state.modelLabel = row.displayName
+    }
     const lease: NativeLease = new NativeLease(this.installed.directory, {
       ...(agy ? { agyVersion: verifiedAgy, agyCatalog: second } : {}),
       catalog,
@@ -933,11 +944,11 @@ export class Controller {
           this.s.native.status = 'active'
           this.s.native.grantId = randomUUID()
           this.s.native.expires = 0
-          this.s.native.model = requestedModel
           if (both) this.s.native.agy = launchAgy
           const selected = extraAgent(provider) ? provider : agent
           if (selected) this.s.native.agent = selected
           else delete this.s.native.agent
+          showModel(requestedModel)
           session.start(path, requestedModel, lease.fullAccess && !reviewOnly, true, launchAgy, selected)
         }),
       send: (text, effort, nextModel, isCurrent) =>
@@ -945,7 +956,7 @@ export class Controller {
           session.send(text, effort, nextModel)
           if (catalog) {
             if (nextModel && this.s.native.model !== nextModel) {
-              this.s.native.model = nextModel
+              showModel(nextModel)
               delete this.s.native.effort
             }
             if (effort) this.s.native.effort = effort

@@ -69,7 +69,7 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
             supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
             defaultReasoningEffort: 'high'
           },
-          { model: agent === 'pi' ? 'local-probe/hidden' : 'hidden' }
+          { model: agent === 'pi' ? 'hidden/glm-5.3-flash' : 'hidden' }
         ]
       }),
     async run(input) {
@@ -103,6 +103,7 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
       nativeModel: model,
       effort: 'high',
       expectedModels: [model],
+      expectedLabels: { [model]: agent === 'pi' ? '🔗 GLM 5.3 Flash' : '🔗 Grok 4.7' },
       timeout: 16000,
       async configureHost(profile) {
         const commands = () => localCommands(profile)
@@ -141,6 +142,10 @@ for (const agent of process.argv.length > 3 ? process.argv.slice(3) : ['pi', 'cu
         const usage = host.snapshot().host.devices[0].usage.today
         assert.deepEqual([usage.turns, usage.tokens, usage.models[0].model], [2, 34, model])
         assert.equal(work.snapshot().chat.fullAccess, false)
+        assert.equal(
+          work.snapshot().native.modelLabel,
+          agent === 'pi' ? '🔗 GLM 5.3 Flash' : '🔗 Grok 4.7'
+        )
         await act(work, 'disconnect')
         assert.deepEqual(work.snapshot().nativeCommands, {})
       }

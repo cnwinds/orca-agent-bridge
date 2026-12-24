@@ -919,6 +919,8 @@ function nativeChat(s: State) {
   const available: Provider[] =
     merged ?? (n.both ? ['codex', 'antigravity'] : [n.agy ? 'antigravity' : (n.agent ?? 'codex')])
   const missing = s.client.agents?.filter((a) => !available.includes(a))
+  const model = c.model || n.model
+  const modelLabel = model === n.model ? n.modelLabel || model : model
   return (
     <Stack gap="sm">
       {!s.client.direct && nativeNotice(s)}
@@ -943,8 +945,8 @@ function nativeChat(s: State) {
             ))}
           </Row>
         )}
-        {(c.model || n.model) && (
-          <Text size="xs">{(c.model || n.model) + (n.effort ? ' · ' + n.effort : '')}</Text>
+        {modelLabel && (
+          <Text size="xs">{modelLabel + (n.effort ? ' · ' + n.effort : '')}</Text>
         )}
       </Box>
       {!localOnly(s) && grantControls(s)}

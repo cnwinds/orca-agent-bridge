@@ -87,6 +87,7 @@ test('Cursor 的 ACP 探测直接列授权模型及各自的推理强度，不�
   assert.ok(call('initialize', initialize)?.result)
   assert.ok(call('initialize', initialize)?.error)
   const models = call('cursor/list_available_models')?.result?.models
+  assert.equal(models?.[0].name, '🔗 Grok 4.7')
   assert.deepEqual(
     models?.map((m) => m.value),
     [model, 'other']

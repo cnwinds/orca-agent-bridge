@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { safeModel, supportsEffort, type BridgeModel } from '../core/models.ts'
+import { supportsEffort, type BridgeModel } from '../core/models.ts'
+import { windowModels } from './model-labels.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
 type Packet = Record<string, unknown>
@@ -20,7 +21,7 @@ function modelInfo(row: BridgeModel) {
   return {
     provider,
     id,
-    name: '中心 · ' + row.displayName,
+    name: row.displayName,
     input: ['text'],
     reasoning: levels.some((level) => supportsEffort(row, level)),
     thinkingLevelMap
@@ -75,13 +76,7 @@ export function createPiServer(
   // Orca 对 Pi 原生界面仅支持 Full Access。实际工具权限始终由工作机授权决定。
   const opts = options(launch)
   const catalog = target.catalog
-  const rows = (catalog?.data ?? []).filter(
-    (row) =>
-      (!target.model || row.model === target.model) &&
-      safeModel(row.model) &&
-      /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9]/.test(row.model) &&
-      !row.model.startsWith('unknown/')
-  )
+  const rows = windowModels('pi', catalog, target.model)
   const models = rows.map(modelInfo)
   const selected = opts?.model ?? (target.model || catalog?.model)
   const initial = rows.find((row) => row.model === selected)
@@ -230,7 +225,7 @@ export function createPiServer(
         return reply(p, {
           sessionId,
           sessionFile,
-          model: modelInfo(row),
+          model: models[rows.indexOf(row)],
           thinkingLevel: effort,
           isStreaming: !!turn,
           isCompacting: false,

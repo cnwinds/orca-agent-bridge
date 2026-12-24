@@ -113,9 +113,14 @@ function catalog(raw: unknown, state: Packet): ModelCatalog {
               map[level] !== null && (!['xhigh', 'max'].includes(level) || map[level] !== undefined)
           )
         : []
+    // 只接受与模型 ID 同文的大小写、空格和分隔符变化，避免转发私有配置别名。
+    const name = typeof item.name === 'string' ? item.name.trim() : ''
+    const compact = (s: string) => s.replace(/[-_ ]/g, '').toLowerCase()
+    const friendly =
+      /^[a-zA-Z0-9][a-zA-Z0-9 ._-]{0,99}$/.test(name) && compact(name) === compact(item.id)
     const row: BridgeModel = {
       model,
-      displayName: model,
+      displayName: friendly ? name : model,
       isDefault: model === selected,
       supportedReasoningEfforts: choices.map((reasoningEffort) => ({
         reasoningEffort,

@@ -49,6 +49,7 @@ export async function probeNativeHost({
   nativeModel = '',
   effort = 'xhigh',
   expectedModels,
+  expectedLabels,
   expectedProviders,
   catalogOnly = false,
   timeout,
@@ -184,6 +185,9 @@ export async function probeNativeHost({
         [...expectedModels].sort(),
         '原生 Chat 模型目录必须与本设备的授权一致'
       )
+    if (expectedLabels)
+      for (const [id, label] of Object.entries(expectedLabels))
+        assert.equal(catalog.models.find((row) => row.id === id)?.label, label, '原生 Chat 模型名不符')
     if (expectedProviders)
       for (const [id, provider] of Object.entries(expectedProviders)) {
         const option = catalog.models.find((row) => row.id === id)

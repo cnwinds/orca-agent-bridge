@@ -375,10 +375,13 @@ test('直连显示准备和使用状态，Pi 直接新建对话，无配置、�
   s.native.status = 'active'
   s.native.agent = 'pi'
   s.chat.model = 'local/glm-5.3-flash'
+  s.native.model = s.chat.model
+  s.native.modelLabel = '🔗 GLM 5.3 Flash'
   s.chat.status = 'ready'
   await post()
   assert.ok(view.find({ text: '中心会话' }))
-  assert.ok(view.find({ text: 'local/glm-5.3-flash' }))
+  assert.ok(view.find({ text: '🔗 GLM 5.3 Flash' }))
+  assert.ok(!view.find({ text: 'local/glm-5.3-flash' }))
   delete s.native.agent
   s.native.fullAccess = true
   s.chat.fullAccess = false

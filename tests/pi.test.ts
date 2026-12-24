@@ -106,6 +106,7 @@ async function setup(t: TestContext) {
         apiKey: 'NOT_A_REAL_KEY',
         models: [
           { id: 'text-one', name: 'DO_NOT_FORWARD_INTERNAL_DETAILS', reasoning: true },
+          { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash' },
           { id: 'vendor/text-two', name: 'Two' }
         ]
       },
@@ -158,7 +159,15 @@ test(
     if (!f) return
     const { catalog, run, requests, agent, cwd, settings, marker } = f
     assert.equal(catalog.model, 'bridge-fixture/vendor/text-two')
-    assert.deepEqual(catalog.data.map((x) => x.model).sort(), [model, 'bridge-fixture/vendor/text-two'])
+    assert.deepEqual(catalog.data.map((x) => x.model).sort(), [
+      'bridge-fixture/glm-5.3-flash',
+      model,
+      'bridge-fixture/vendor/text-two'
+    ])
+    assert.equal(
+      catalog.data.find((x) => x.model === 'bridge-fixture/glm-5.3-flash')?.displayName,
+      'GLM 5.3 Flash'
+    )
     assert.deepEqual(
       catalog.data
         .find((x) => x.model === model)

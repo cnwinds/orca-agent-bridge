@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative } from 'node:path'
 import { safeEffort, safeModel, supportsEffort } from '../core/models.ts'
 import { CODEX_VERSION } from '../core/releases.ts'
+import { windowModels } from './model-labels.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
 type Packet = Record<string, unknown>
@@ -94,7 +95,9 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
   const combined = target.combined
   const catalog = combined?.catalog ?? target.catalog
   const preferred = target.model || catalog?.model
-  const listed = catalog?.data.filter((row) => !target.model || row.model === target.model)
+  const listed = combined
+    ? catalog?.data.filter((row) => !target.model || row.model === target.model)
+    : windowModels('codex', catalog, target.model)
   const defaultLevel = (name: string) =>
     name === catalog?.model
       ? catalog?.effort
@@ -395,7 +398,7 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
             {
               id: model,
               model,
-              displayName: '个人设备桥 · ' + (model === 'bridge-default' ? '中心默认模型' : model),
+              displayName: '🔗 ' + (model === 'bridge-default' ? '默认模型' : model),
               description: '使用工作机已授权的个人中心。请在原生 Chat 中选择模型。',
               isDefault: true,
               hidden: false,

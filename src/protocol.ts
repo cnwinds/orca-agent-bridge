@@ -158,6 +158,7 @@ export type State = {
     blocked?: string
     automatic?: boolean
     effort?: string
+    modelLabel?: string
     command: string
     status: 'idle' | 'armed' | 'active'
     expires: number

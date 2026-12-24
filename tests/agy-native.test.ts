@@ -64,6 +64,22 @@ function fixture(full = false, overrides: Partial<NativeTarget> = {}) {
   }
   return { api, output, calls, call, start }
 }
+test('Antigravity 只标记模型名称，保留模型 ID 和推理强度', () => {
+  const f = fixture(false, { direct: true })
+  const result = f.call('session/new', { cwd: workspace, mcpServers: [] })!.result!
+  const choices = result.models as { availableModels: { modelId: string; name: string }[] }
+  assert.deepEqual(choices.availableModels[0], {
+    modelId: model + ':low',
+    name: '🔗 Gemini Helium (low)'
+  })
+  const menu = result.configOptions as { id: string; options: { value: string; name: string }[] }[]
+  assert.deepEqual(menu.find((row) => row.id === 'model')!.options[0], {
+    value: model,
+    name: '🔗 Gemini Helium'
+  })
+  f.api.close()
+})
+
 test('Antigravity ACP 探测不占授权、不提供中心历史，临时目录不能发消息', () => {
   const { api, calls, call, start } = fixture()
   assert.deepEqual(call('session/list')?.result, { sessions: [] })

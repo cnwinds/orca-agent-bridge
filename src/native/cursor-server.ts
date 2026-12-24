@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative } from 'node:path'
 import { supportsEffort, type BridgeModel } from '../core/models.ts'
+import { windowModels } from './model-labels.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
 type Id = string | number
@@ -45,7 +46,7 @@ export function createCursorServer(
   _launchFull: boolean,
   launch?: string[]
 ): NativeServer {
-  const rows = target.catalog?.data.filter((r) => !target.model || target.model === r.model) ?? []
+  const rows = windowModels('cursor', target.catalog, target.model)
   const validLaunch =
     !launch ||
     !launch.length ||

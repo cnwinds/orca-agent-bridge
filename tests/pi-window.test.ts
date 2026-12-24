@@ -71,7 +71,7 @@ test('Pi 目录探测只列授权模型，模型档位按 Orca 的 thinkingLevel
   assert.deepEqual(listed[0], {
     provider: 'demo',
     id: 'glm-5.3-flash',
-    name: '中心 · GLM 5.3 Flash',
+    name: '🔗 GLM 5.3 Flash',
     input: ['text'],
     reasoning: true,
     thinkingLevelMap: {
@@ -88,6 +88,64 @@ test('Pi 目录探测只列授权模型，模型档位按 Orca 的 thinkingLevel
   rpc('set_thinking_level', { level: 'high' }, false)
   server.close()
   assert.deepEqual(calls, [])
+})
+
+test('Pi 仅为可见同名模型补供应商，列表、选中状态与实际调用一致', async () => {
+  const id = 'glm-5.3-flash'
+  const other = 'second/' + id
+  const catalog = cleanCatalog({
+    data: [
+      { model },
+      { model: other, displayName: 'GLM 5.3 Flash' },
+      { model: 'demo/MiniMax-M4' },
+      { model: second },
+      { model: 'demo/deepseek-v4.1-flash' }
+    ]
+  })
+  const f = setup([], { catalog })
+  const listed = f.rpc('get_available_models').models as { name: string }[]
+  assert.deepEqual(
+    listed.map((m) => m.name),
+    [
+      '🔗 GLM 5.3 Flash · demo',
+      '🔗 GLM 5.3 Flash · second',
+      '🔗 MiniMax M4',
+      '🔗 vendor/model',
+      '🔗 DeepSeek V4.1 Flash'
+    ]
+  )
+  assert.deepEqual(f.rpc('get_state').model, listed[0])
+  assert.deepEqual(f.rpc('set_model', { provider: 'second', modelId: id }), listed[1])
+  assert.deepEqual(f.rpc('get_state').model, listed[1])
+  f.rpc('prompt', { message: 'hi' })
+  await setImmediate()
+  assert.deepEqual(f.calls, [
+    ['open', other, 'pi'],
+    ['send', 'hi', undefined, other]
+  ])
+  f.server.close()
+  const locked = setup([], { catalog, model })
+  assert.deepEqual(locked.rpc('get_available_models').models, [
+    { ...listed[0], name: '🔗 GLM 5.3 Flash' }
+  ])
+  assert.equal(catalog.data[0].displayName, model)
+  locked.server.close()
+})
+
+test('Pi 同一供应商的不同 ID 共用名称时用 ID 区分，不添加重复链接符号', () => {
+  const catalog = cleanCatalog({
+    data: [
+      { model: 'p/fast', displayName: '🔗 Sample' },
+      { model: 'p/slow', displayName: 'Sample' }
+    ]
+  })
+  const f = setup([], { catalog })
+  const rows = f.rpc('get_available_models').models as { name: string }[]
+  assert.deepEqual(
+    rows.map((r) => r.name),
+    ['🔗 Sample · fast', '🔗 Sample · slow']
+  )
+  f.server.close()
 })
 
 test('Pi 原生协议先读状态再选择模型，首条消息才接入，工具、回复、结算顺序明确', async () => {

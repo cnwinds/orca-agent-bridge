@@ -205,6 +205,7 @@ test('目录过滤隐藏项和多余字段，按模型保留档位，正确处�
     JSON.parse(JSON.stringify((await call('model/list', { limit: 1, cursor })).result))
   const first = await page(null)
   assert.equal(first.data[0].model, 'main')
+  assert.equal(first.data[0].displayName, '🔗 主模型')
   const second = await page(first.nextCursor)
   assert.equal(second.data[0].model, 'other')
   assert.equal(second.nextCursor, null)

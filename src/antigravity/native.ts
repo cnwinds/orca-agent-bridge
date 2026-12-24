@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative } from 'node:path'
+import { windowModels } from '../native/model-labels.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from '../native/types.ts'
 
 type Id = string | number
@@ -37,7 +38,7 @@ export function createAgyServer(
   launchFull: boolean
 ): NativeServer {
   const catalog = target.catalog
-  const rows = catalog?.data.filter((row) => !target.model || row.model === target.model) ?? []
+  const rows = windowModels('antigravity', catalog, target.model)
   const choices = rows.flatMap((row) => {
     const levels = row.supportedReasoningEfforts.map((x) => x.reasoningEffort)
     return (levels.length ? levels : [undefined]).map((effort) => ({
