@@ -348,22 +348,53 @@ function pair(s: State) {
         </Stack>
       </Card>
       <Text size="xs" muted>
-        仅连接你自己的设备。
+        {s.client.direct ? '连接后，新建对话使用中心模型。断开后恢复本机设置。' : '仅连接你自己的设备。'}
       </Text>
     </Stack>
   )
 }
 
+function localOnly(s: State) {
+  return (
+    s.native.status === 'armed' &&
+    !!s.native.providers?.length &&
+    s.native.providers.every((id) => s.nativeCommands?.[id] === 'changed')
+  )
+}
+
 function connected(s: State) {
   const online = s.client.status === 'online'
+  const direct = online && s.client.direct
+  const preparing = direct && (s.client.configuring || !s.client.agents)
+  const active = s.native.status === 'active'
+  const changed = localOnly(s)
+  const status = preparing
+    ? '准备中'
+    : s.native.status === 'idle' || changed
+      ? '未接入'
+      : active
+        ? '中心会话'
+        : '中心就绪'
   const pending = s.client.status === 'pending'
   const connecting = s.client.status === 'connecting'
   return (
     <Stack gap="xs">
       <Row justify="between" wrap gap="xs">
         <Text weight="semibold">{s.client.host || '个人中心'}</Text>
-        <Badge tone={online ? 'success' : pending ? 'warning' : 'neutral'}>
-          {online ? '已连接' : pending ? '待确认' : connecting ? '连接中' : '已断开'}
+        <Badge
+          tone={
+            preparing
+              ? 'neutral'
+              : direct && (s.native.status === 'idle' || changed)
+                ? 'warning'
+                : online
+                  ? 'success'
+                  : pending
+                    ? 'warning'
+                    : 'neutral'
+          }
+        >
+          {direct ? status : online ? '已连接' : pending ? '待确认' : connecting ? '连接中' : '已断开'}
         </Badge>
         {online || pending || connecting ? (
           <Button
@@ -425,10 +456,10 @@ function nativeProtection(s: State) {
 // 启动命令属于这台工作机。即使移除中心或失去服务授权，也能单独还原。
 function nativeCommandStatus(s: State) {
   const commands = s.nativeCommands
-  if (!commands?.codex && !commands?.antigravity) return null
+  if (!commands?.codex && !commands?.antigravity && !commands?.pi && !commands?.cursor) return null
   return (
     <Stack gap="xs">
-      {(['codex', 'antigravity'] as const).map((target) => {
+      {(['codex', 'antigravity', 'pi', 'cursor'] as const).map((target) => {
         const status = commands[target]
         if (!status) return null
         const label = agentNames[target] + ' Command'
@@ -851,6 +882,7 @@ function grantControls(s: State) {
 }
 
 function nativeNotice(s: State) {
+  if (s.client.direct) return connected(s)
   const { fullAccess, status, automatic } = s.native
   const armed = status === 'armed'
   const connecting = !armed && (s.chat.status === 'starting' || s.chat.status === 'idle')
@@ -904,26 +936,51 @@ function nativeChat(s: State) {
   const missing = s.client.agents?.filter((a) => !available.includes(a))
   return (
     <Stack gap="sm">
-      {nativeNotice(s)}
+      {!s.client.direct && nativeNotice(s)}
       <Box background="muted" padding="sm" radius="sm" gap="xs">
         <Text size="sm" weight="medium">
-          {s.workspace?.path === n.path ? s.workspace.name : '本机项目'}
+          {(s.workspace?.path === n.path ? s.workspace.name : '本机项目') +
+            (s.client.direct && n.status === 'active'
+              ? ' · ' + agentNames[n.agy ? 'antigravity' : n.agent || 'codex']
+              : '')}
         </Text>
-        <Text size="xs" muted>
-          {n.path}
-        </Text>
+        {!s.client.direct && (
+          <Text size="xs" muted>
+            {n.path}
+          </Text>
+        )}
+        {s.client.direct && n.status === 'armed' && (
+          <Row wrap gap="xs">
+            {available.map((id) => (
+              <Badge key={id} tone={s.nativeCommands?.[id] === 'changed' ? 'warning' : 'success'}>
+                {agentNames[id] + (s.nativeCommands?.[id] === 'changed' ? ' · 本机' : '')}
+              </Badge>
+            ))}
+          </Row>
+        )}
         {(c.model || n.model) && (
           <Text size="xs">{(c.model || n.model) + (n.effort ? ' · ' + n.effort : '')}</Text>
         )}
       </Box>
-      {grantControls(s)}
+      {!localOnly(s) && grantControls(s)}
+      {s.client.direct && n.status === 'active' && n.fullAccess && !c.fullAccess && (
+        <Text size="xs" muted>
+          当前 Chat 仍按原生设置逐次审批。
+        </Text>
+      )}
       {n.status === 'armed' && missing && missing.length > 0 && (
         <Text size="xs" tone="warning">
           {missing.map((a) => agentNames[a]).join('、') + ' 暂不可用。'}
-          {n.automatic && '如需接入新增服务，请关闭自动授权后重新授权。'}
+          {n.automatic && !s.client.direct && '如需接入新增服务，请关闭自动授权后重新授权。'}
         </Text>
       )}
-      {n.status === 'armed' ? (
+      {n.status === 'armed' && s.client.direct ? (
+        <Text size="xs" muted>
+          {localOnly(s)
+            ? '当前使用本机命令，用量不计入中心。'
+            : '新建对应智能体的 Chat 即可使用中心模型。'}
+        </Text>
+      ) : n.status === 'armed' ? (
         <Stack gap="xs">
           <Text size="sm">
             {'新建 ' +
@@ -1003,6 +1060,30 @@ function nativeChat(s: State) {
 }
 
 function workSession(s: State) {
+  if (s.client.direct && s.client.status === 'online') {
+    return (
+      <Stack gap="sm">
+        {connected(s)}
+        {s.client.configuring || !s.client.agents ? (
+          <Spinner label="正在同步中心模型" />
+        ) : !s.client.agents.length ? (
+          <Text size="sm" muted>
+            等待中心为这台工作机授权智能体。
+          </Text>
+        ) : !s.workspace ? (
+          <Text size="sm" muted>
+            打开本机项目后自动接入。
+          </Text>
+        ) : s.native.status === 'idle' ? (
+          <Text size="sm" muted>
+            中心模型暂不可用，正在自动重试。
+          </Text>
+        ) : (
+          nativeChat(s)
+        )}
+      </Stack>
+    )
+  }
   if (s.native.status !== 'idle') return nativeChat(s)
   const unpaired = !s.client.saved && (s.client.status === 'idle' || s.client.status === 'offline')
   return (
@@ -1039,7 +1120,7 @@ function work(s: State) {
   return (
     <Stack gap="sm">
       {workSession(s)}
-      {rules.count > (s.native.automatic ? 1 : 0) && (
+      {!s.client.direct && rules.count > (s.native.automatic ? 1 : 0) && (
         <Row justify="between" wrap>
           <Text size="xs">
             {rules.all ? '所有本机项目已自动授权' : '已记住 ' + rules.count + ' 个项目的授权'}
@@ -2221,7 +2302,9 @@ export default function Panel() {
           }}
         >
           <Tab value="work" label={s.chat.approval ? '本机工作 · 待批' : '本机工作'} icon="terminal">
-            {active === 'work' && nativeProtection(s)}
+            {active === 'work' &&
+              (!s.client.direct || s.client.status !== 'online') &&
+              nativeProtection(s)}
             {active === 'work' && work(s)}
           </Tab>
           <Tab

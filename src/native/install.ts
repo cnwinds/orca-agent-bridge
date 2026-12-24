@@ -81,7 +81,15 @@ export function protectedWorkspace(directory: string, restore = false) {
   return info.workspace as string
 }
 
-export function installNative(binary: string, config: NativeInstall = distribution()): Installed {
+export function localRouting(directory: string, binary: string, direct: boolean) {
+  atomicWrite(join(directory, 'local.json'), JSON.stringify({ binary, ...(direct && { direct: true }) }))
+}
+
+export function installNative(
+  binary: string,
+  config: NativeInstall = distribution(),
+  direct = false
+): Installed {
   const { directory, digest, source } = config
   if (!digest || !existsSync(source)) throw Error('发布包没有此平台的原生启动器，请使用对应平台的版本。')
   if (!isAbsolute(binary) || !existsSync(binary)) throw Error('本机 Codex 未就绪。')
@@ -95,7 +103,7 @@ export function installNative(binary: string, config: NativeInstall = distributi
   if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1))
     throw Error('启动器位置存在链接。')
   if (!existing || hash(readFileSync(launch)) !== digest) atomicWrite(launch, data, 0o700)
-  atomicWrite(join(directory, 'local.json'), JSON.stringify({ binary }))
+  localRouting(directory, binary, direct)
   // 配置带前缀参数的命令，Orca 才会在所选工作区中列举模型。
   return { command: '"' + launch + '" --orca-workspace', directory }
 }

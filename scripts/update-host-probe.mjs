@@ -588,16 +588,39 @@ async function main() {
     // 新包只换了临时验签公钥，直接走发布版 activate、Controller 和 deactivate。
     const settings = localCommands(profile)
     const launcher = '"' + join(profile, '工作机 夹具', 'orca-bridge.exe') + '"'
-    const applied = {
-      codex: launcher + ' --orca-workspace',
-      antigravity: launcher + ' --orca-antigravity'
-    }
     const original = { codex: launcher + ' --custom-test', antigravity: '' }
-    assert.deepEqual(await settings.read(), applied)
+    // 已连接的设备尚未得到任何服务权限，应先恢复旧版留下的两项命令。
+    const currentSettings = async (check) => {
+      for (let i = 0; i < 120; i++) {
+        const values = await settings.read(true)
+        if (check(values)) return values
+        await wait(100)
+      }
+      throw Error('等待隔离工作机更新启动命令超时。')
+    }
+    const local = await currentSettings((v) => v.codex === original.codex && !v.antigravity)
+    assert.deepEqual(local, { ...original, pi: '', cursor: '' })
+    const id = center.snapshot().host.devices[0].id
+    const agents = ['pi', 'cursor', 'antigravity', 'codex']
+    async function grant(models) {
+      for (const agent of agents) {
+        const state = await center.act({ type: 'setAccess', id, agent, models })
+        assert.equal(state.error, '')
+      }
+    }
+    await grant('*')
+    const applied = await currentSettings(
+      (v) => v.codex.endsWith(' --orca-workspace') && v.pi && v.cursor && v.antigravity
+    )
+    for (const agent of agents) {
+      const suffix = agent === 'codex' ? 'workspace' : agent
+      assert.equal(applied[agent], applied.codex.replace(/ --orca-workspace$/, ' --orca-' + suffix))
+    }
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     await cli('plugin', 'disable', pluginKey)
     assert.equal((await list()).status, 'disabled')
     assert.deepEqual(await settings.read(), original)
+    await grant([])
     const enable = await cli('plugin', 'enable', pluginKey)
     if (enable.approvalFingerprint) {
       assert.equal(enable.pluginKey, pluginKey)
@@ -607,7 +630,7 @@ async function main() {
     }
     await running(newVersion)
     assert.deepEqual(await settings.read(), original)
-    console.log('通过 新版 Worker 已在停用时恢复自定义和空命令，再次启用未覆盖。')
+    console.log('通过 新版按权限自动配置四项命令，停用时恢复自定义和空命令，撤权后重新启用未覆盖。')
   } finally {
     try {
       await center?.shutdown()

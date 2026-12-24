@@ -93,6 +93,42 @@ function fixture(overrides: Partial<NativeTarget> = {}) {
   return { server, count, out, prompts, call, open }
 }
 
+test('直接接入取两侧更严格的权限，Orca 的 Auto 不会自动升级工作机权限', async () => {
+  const auto = {
+    sandbox: 'workspace-write',
+    approvalPolicy: 'on-request',
+    approvalsReviewer: 'auto_review'
+  }
+  const autoTurn = {
+    sandboxPolicy: { type: 'workspaceWrite' },
+    approvalPolicy: 'on-request',
+    approvalsReviewer: 'auto_review'
+  }
+  for (const fullAccess of [true, false]) {
+    for (const [start, next] of [
+      [full, fullTurn],
+      [ask, askTurn],
+      [auto, autoTurn]
+    ] as const) {
+      let review
+      const { open, call, server } = fixture({
+        direct: true,
+        fullAccess,
+        open: async (_m, provider, lower) => {
+          assert.equal(provider, 'codex')
+          review = lower
+          return { model: 'chosen-at-center' }
+        }
+      })
+      const threadId = await open({ cwd, ...start })
+      assert.equal(review, !fullAccess || start !== full)
+      if (!review) assert.ok((await call('turn/start', { threadId, input, ...askTurn })).error)
+      assert.ok((await call('turn/start', { threadId, input, ...next })).result?.turn?.id)
+      server.close()
+    }
+  }
+})
+
 test('原生模型留空时采用 Orca 记住的模型，未指定或选择桥默认时由中心决定', async () => {
   for (const chosen of ['gpt-6.3-astra', 'bridge-default', undefined, null]) {
     const forwarded: string[] = []

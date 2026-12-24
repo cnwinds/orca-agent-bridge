@@ -1,4 +1,4 @@
-// Orca 自定义命令。Codex 和 Antigravity 分开路由，后者仅连接明确授权的工作机。
+// Orca 自定义命令。各原生窗口使用独立协议，启动参数不交给中心执行。
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -27,8 +28,12 @@ type route struct {
 	Expires     int64
 	AgyVersion  string
 	Both        bool
+	Windows     []string
 }
-type localConfig struct{ Binary string }
+type localConfig struct {
+	Binary string
+	Direct bool
+}
 
 func read(path string, target any) error {
 	f, err := os.Open(path)
@@ -117,6 +122,92 @@ func antigravity(dir string, args []string) error {
 	return remote(r, prefix)
 }
 
+func sameProject(workspace string) bool {
+	if !filepath.IsAbs(workspace) {
+		return false
+	}
+	project, e1 := os.Stat(workspace)
+	cwd, e2 := os.Stat(".")
+	return e1 == nil && e2 == nil && os.SameFile(project, cwd)
+}
+
+// 只允许原生 RPC。宿主附带的说明和扩展路径不读取、不执行，也不放入握手数据。
+func piArgs(args []string) ([]string, bool, error) {
+	invalid := errors.New("设备桥仅支持新建 Pi Chat，请勿恢复本机历史或传入自定义工具")
+	if len(args) < 2 || args[0] != "--mode" || args[1] != "rpc" {
+		return nil, false, invalid
+	}
+	probe := false
+	out := []string{"--mode", "rpc"}
+	for i := 2; i < len(args); i++ {
+		key, value, hasValue := strings.Cut(args[i], "=")
+		switch key {
+		case "--no-session", "--no-mcp", "--no-tools":
+			if hasValue {
+				return nil, false, invalid
+			}
+			if key == "--no-session" {
+				probe = true
+			}
+			out = append(out, key)
+		case "--provider", "--model", "-m", "--thinking", "--extension", "--skill", "--append-system-prompt":
+			if !hasValue {
+				i++
+				if i >= len(args) {
+					return nil, false, invalid
+				}
+				value = args[i]
+			}
+			if value == "" || strings.HasPrefix(value, "-") {
+				return nil, false, invalid
+			}
+			if key != "--extension" && key != "--skill" && key != "--append-system-prompt" {
+				out = append(out, key, value)
+			}
+		default:
+			return nil, false, invalid
+		}
+	}
+	return out, probe, nil
+}
+
+func nativeChat(dir, agent string, args []string) error {
+	// Orca 仅在 Cursor 会话前添加 --trust。它不改变设备桥在工作机上的执行权限。
+	if agent == "cursor" && len(args) > 0 && args[0] == "--trust" {
+		args = args[1:]
+	}
+	if slices.Equal(args, []string{"--version"}) || slices.Equal(args, []string{"-v"}) {
+		if agent == "pi" {
+			fmt.Println("1.8.0")
+		} else {
+			fmt.Println("2026.12.04-3564be9")
+		}
+		return nil
+	}
+	var r route
+	if read(filepath.Join(dir, "route.json"), &r) != nil || !slices.Contains(r.Windows, agent) {
+		return errors.New("中心模型尚未就绪，请检查设备桥连接和设备权限")
+	}
+	if agent == "pi" {
+		clean, probe, err := piArgs(args)
+		if err != nil {
+			return err
+		}
+		if !probe && !sameProject(r.Workspace) {
+			return errors.New("Pi Chat 不在当前项目，请切回对应项目新建会话")
+		}
+		args = clean
+	} else if !slices.Equal(args, []string{"--disable-auto-update", "acp"}) && !slices.Equal(args, []string{"acp"}) {
+		return errors.New("设备桥仅支持 Cursor Chat")
+	}
+	// Cursor 在临时目录查询模型，在 session/new 时再由工作机核实项目。
+	data, err := json.Marshal(args)
+	if err != nil || len(data) > 16000 {
+		return errors.New("原生会话启动参数无效")
+	}
+	return remote(r, agent+" "+string(data)+" ")
+}
+
 func run() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -124,6 +215,9 @@ func run() error {
 	}
 	dir := filepath.Dir(exe)
 	args := os.Args[1:]
+	if len(args) > 0 && (args[0] == "--orca-pi" || args[0] == "--orca-cursor") {
+		return nativeChat(dir, strings.TrimPrefix(args[0], "--orca-"), args[1:])
+	}
 	if len(args) > 0 && args[0] == "--orca-antigravity" {
 		return antigravity(dir, args[1:])
 	}
@@ -135,6 +229,9 @@ func run() error {
 	if len(args) > 0 && args[len(args)-1] == "app-server" {
 		var r route
 		err = read(filepath.Join(dir, "route.json"), &r)
+		if err == nil && r.Windows != nil && !slices.Contains(r.Windows, "codex") {
+			return errors.New("中心未提供 Codex，请在对应的智能体窗口中使用模型")
+		}
 		if err == nil && (r.AgyVersion == "" || r.Both) {
 			project, e1 := os.Stat(r.Workspace)
 			cwd, e2 := os.Stat(".")
@@ -154,6 +251,9 @@ func run() error {
 	var local localConfig
 	if read(filepath.Join(dir, "local.json"), &local) != nil || !filepath.IsAbs(local.Binary) {
 		return errors.New("未配置本机执行器，请在个人设备桥中准备启动器")
+	}
+	if local.Direct && len(args) > 0 && args[len(args)-1] == "app-server" {
+		return errors.New("当前项目尚未接入中心，请等待同步完成后新建 Chat。使用本机账号请先断开中心")
 	}
 	self, e1 := os.Stat(exe)
 	actual, e2 := os.Stat(local.Binary)

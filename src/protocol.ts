@@ -96,7 +96,7 @@ export type UpdateState = {
   message: string
   percent: number
 }
-export type NativeCommand = 'codex' | 'antigravity'
+export type NativeCommand = Provider
 export type NativeCommands = Partial<Record<NativeCommand, 'managed' | 'existing' | 'changed'>>
 export type PoolState = {
   enabled: boolean
@@ -141,6 +141,8 @@ export type State = {
     catalog?: { agent: Provider; models: { model: string; displayName: string }[] }
   }
   client: {
+    direct?: boolean
+    configuring?: boolean
     agents?: Provider[]
     status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
     code: string

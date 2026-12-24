@@ -2,9 +2,13 @@ import { lstatSync, readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type { NativeCommand, NativeCommands } from '../protocol.ts'
 import type { SecretStore } from '../core/transport.ts'
-import { type CommandSettings, validCommand } from './orca-commands.ts'
+import {
+  type CommandSettings,
+  type Overrides,
+  nativeCommandNames as names,
+  validCommand
+} from './orca-commands.ts'
 
-const names: NativeCommand[] = ['codex', 'antigravity']
 const key = (agent: NativeCommand) => 'bridge-command-' + agent
 const conflict = () =>
   Error('Orca 的 Command 已在其他地方修改，未覆盖。请核对设置，填回设备桥命令或原值后再恢复。')
@@ -19,8 +23,14 @@ type Plan = {
   attempted: boolean
 }
 
+const flags: Record<NativeCommand, string> = {
+  codex: ' --orca-workspace',
+  antigravity: ' --orca-antigravity',
+  pi: ' --orca-pi',
+  cursor: ' --orca-cursor'
+}
 function launcher(value: unknown, agent: NativeCommand) {
-  const suffix = agent === 'codex' ? ' --orca-workspace' : ' --orca-antigravity'
+  const suffix = flags[agent]
   return (
     validCommand(value) && value.endsWith(suffix) && /^"[^"\r\n]+"$/.test(value.slice(0, -suffix.length))
   )
@@ -62,12 +72,15 @@ export async function savedCommands(store: SecretStore): Promise<NativeCommands>
 }
 async function read(settings: CommandSettings) {
   try {
-    const values = await settings.read()
-    if (!names.every((agent) => validCommand(values[agent]))) throw unavailable()
-    return values
+    return await settings.read(true)
   } catch {
     throw unavailable()
   }
+}
+function valueOf(values: Overrides, agent: NativeCommand) {
+  const value = values?.[agent]
+  if (!validCommand(value)) throw unavailable()
+  return value
 }
 
 // 写前备份到本机插件的密钥存储。只在能核实当前值仍是本次写入时回滚。
@@ -76,9 +89,9 @@ async function undo(settings: CommandSettings, store: SecretStore, plans: Plan[]
   for (const { agent, original, applied, saved, attempted } of plans.reverse()) {
     try {
       if (attempted) {
-        const now = (await read(settings))[agent]
+        const now = valueOf(await read(settings), agent)
         if (now === applied) await settings.write(agent, original)
-        if ((await read(settings))[agent] !== original) throw conflict()
+        if (valueOf(await read(settings), agent) !== original) throw conflict()
       }
       await save(store, agent, saved)
     } catch {
@@ -91,20 +104,78 @@ export async function configureCommands(
   settings: CommandSettings,
   store: SecretStore,
   command: string,
-  target: NativeCommand | 'both'
+  target: NativeCommand | 'both' | NativeCommand[]
 ): Promise<NativeCommands> {
-  if ((target !== 'both' && !names.includes(target)) || !launcher(command, 'codex'))
+  // 旧版 both 只代表 Codex 和 Antigravity，不能因为新增智能体就扩大修改范围。
+  const agents: NativeCommand[] = Array.isArray(target)
+    ? target
+    : target === 'both'
+      ? ['codex', 'antigravity']
+      : [target]
+  return applyCommands(settings, store, command, agents, false)
+}
+
+export async function syncCommands(
+  settings: CommandSettings,
+  store: SecretStore,
+  command: string,
+  agents: NativeCommand[]
+): Promise<NativeCommands> {
+  return applyCommands(settings, store, command, agents, true)
+}
+
+async function applyCommands(
+  settings: CommandSettings,
+  store: SecretStore,
+  command: string,
+  agents: NativeCommand[],
+  sync: boolean
+): Promise<NativeCommands> {
+  if (
+    !Array.isArray(agents) ||
+    (!sync && !agents.length) ||
+    agents.length > names.length ||
+    new Set(agents).size !== agents.length ||
+    !Array.from(agents).every((agent) => names.includes(agent)) ||
+    !launcher(command, 'codex')
+  )
     throw Error('无效的本机启动器或服务。')
+  const selected = new Set(agents)
   const result: NativeCommands = {}
   const plans: Plan[] = []
+  // 先还原已撤销的入口。新增入口写失败时也不能重新接管已经撤销的项。
+  if (sync) {
+    let failed = false
+    for (const agent of names) {
+      if (selected.has(agent)) continue
+      try {
+        const saved = await backup(store, agent)
+        if (!saved) continue
+        const current = valueOf(await read(settings), agent)
+        if (current !== saved.applied && current !== saved.original) {
+          result[agent] = 'changed'
+          continue
+        }
+        await restoreValue(settings, saved)
+        await save(store, agent, null)
+      } catch {
+        failed = true
+      }
+    }
+    if (failed) throw Error('部分已撤销的启动设置未能恢复。请检查 Orca 设置和本机密钥存储。')
+    if (!selected.size) return result
+  }
   const current = await read(settings)
   for (const agent of names) {
-    if (target !== 'both' && agent !== target) continue
+    if (!selected.has(agent)) continue
     const saved = await backup(store, agent)
-    const original = current[agent]
-    const applied =
-      agent === 'codex' ? command : command.replace(/ --orca-workspace$/, ' --orca-antigravity')
-    if (saved && original !== saved.applied) throw conflict()
+    const original = valueOf(current, agent)
+    const applied = command.slice(0, -flags.codex.length) + flags[agent]
+    if (saved && original !== saved.applied) {
+      if (!sync) throw conflict()
+      result[agent] = 'changed'
+      continue
+    }
     if (original === applied) {
       result[agent] = saved ? 'managed' : 'existing'
       continue
@@ -123,7 +194,7 @@ export async function configureCommands(
     phase = 'apply'
     for (const plan of plans) {
       const { agent, applied, original } = plan
-      if ((await read(settings))[agent] !== original) {
+      if (valueOf(await read(settings), agent) !== original) {
         phase = 'conflict'
         throw conflict()
       }
@@ -132,7 +203,7 @@ export async function configureCommands(
     }
     if (plans.length) {
       const after = await read(settings)
-      if (plans.some((p) => after[p.agent] !== p.applied)) throw unavailable()
+      if (plans.some((p) => valueOf(after, p.agent) !== p.applied)) throw unavailable()
     }
     return result
   } catch {
@@ -157,19 +228,19 @@ export async function restoreCommand(
 
 async function restoreValue(settings: CommandSettings, saved: Backup) {
   const agent = saved.agent
-  const now = (await read(settings))[agent]
+  const now = valueOf(await read(settings), agent)
   if (now !== saved.original) {
     if (now !== saved.applied) throw conflict()
     try {
       await settings.write(agent, saved.original)
-      if ((await read(settings))[agent] !== saved.original) throw unavailable()
+      if (valueOf(await read(settings), agent) !== saved.original) throw unavailable()
     } catch {
       throw Error('无法确认已恢复原命令，备份仍保留，请核对 Orca 设置。')
     }
   }
 }
 
-// 停用后 Orca 可能已收回密钥存储访问权。只缓存一键配置读回的两项备份，
+// 停用后 Orca 可能已收回密钥存储访问权。只缓存本机已配置入口的备份，
 // 不把原命令放入偏好、面板状态、日志或其他文件。
 export class CommandBackups implements SecretStore {
   #store: SecretStore
@@ -209,7 +280,7 @@ export class CommandBackups implements SecretStore {
       try {
         const saved = await backup(this, agent)
         if (!saved) continue
-        const current = (await read(open()))[agent]
+        const current = valueOf(await read(open()), agent)
         if (current === saved.original) await save(this, agent, null)
         else status[agent] = current === saved.applied ? 'managed' : 'changed'
       } catch {

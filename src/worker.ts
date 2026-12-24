@@ -12,12 +12,42 @@ import { discoverPiProfiles } from './agents/pi-profiles.ts'
 import { readOrcaAccounts } from './native/orca-accounts.ts'
 import type { State } from './protocol.ts'
 
+function statusText(s: State) {
+  if (s.chat.approval) return '等待审批'
+  if (s.client.configuring) return '同步中心模型'
+  if (
+    s.native.status === 'armed' &&
+    s.native.providers?.length &&
+    s.native.providers.every((id) => s.nativeCommands?.[id] === 'changed')
+  )
+    return '中心未接入'
+  if (s.native.status === 'armed') return s.native.fullAccess ? '中心就绪 · 完全访问' : '中心就绪'
+  if (s.native.status === 'active') {
+    const service = s.native.agy
+      ? 'Antigravity'
+      : s.native.agent === 'pi'
+        ? 'Pi'
+        : s.native.agent === 'cursor'
+          ? 'Cursor'
+          : 'Codex'
+    return '中心 · ' + service + (s.chat.fullAccess ? ' · 完全访问' : '')
+  }
+  if (s.host.pending.length) return '配对待确认'
+  if (s.client.status === 'online') return '中心未接入'
+  if (s.host.running) return '设备中心在线'
+  if (s.runtime.status === 'error') return '执行器准备失败'
+  if (s.runtime.status === 'downloading') return '正在下载 Codex'
+  if (s.runtime.status === 'verifying') return '正在校验 Codex'
+  return '设备桥'
+}
+
 let current: Controller | undefined
 
 export default async function activate(orca: OrcaWorkerApi) {
   let previous = ''
   const pluginDir = dirname(fileURLToPath(import.meta.url))
   const services: Services = {
+    directChat: true,
     usageFile: usageFile(pluginDir),
     prepare: prepareRuntime,
     readAccounts: readOrcaAccounts,
@@ -41,38 +71,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     },
     notify: (s: State) => {
       orca.panels.post('bridge.changed', s)
-      const text = s.chat.approval
-        ? '等待审批'
-        : s.native.status === 'armed'
-          ? s.native.automatic
-            ? s.native.fullAccess
-              ? '自动接入 · 完全访问'
-              : '原生 Chat · 自动接入'
-            : '原生 Chat 待接入'
-          : s.native.status === 'active'
-            ? s.chat.fullAccess
-              ? '原生 Chat · 完全访问'
-              : '原生 Chat 已接入'
-            : s.chat.fullAccess
-              ? s.chat.status === 'busy'
-                ? '完全访问 · 工作中'
-                : '设备桥 · 完全访问'
-              : s.host.pending.length
-                ? '配对待确认'
-                : s.chat.status === 'busy'
-                  ? (s.chat.agent === 'cursor' ? 'Cursor' : s.chat.agent === 'pi' ? 'Pi' : 'Codex') +
-                    ' 工作中'
-                  : s.client.status === 'online'
-                    ? '设备桥已连接'
-                    : s.host.running
-                      ? '设备中心在线'
-                      : s.runtime.status === 'error'
-                        ? '执行器准备失败'
-                        : s.runtime.status === 'downloading'
-                          ? '正在下载 Codex'
-                          : s.runtime.status === 'verifying'
-                            ? '正在校验 Codex'
-                            : '设备桥'
+      const text = statusText(s)
       if (text === previous) return
       previous = text
       void orca.host
@@ -80,7 +79,8 @@ export default async function activate(orca: OrcaWorkerApi) {
           id: 'bridge',
           text,
           tone:
-            s.native.status === 'armed' ||
+            (s.native.status === 'armed' && s.native.fullAccess) ||
+            text === '中心未接入' ||
             s.chat.fullAccess ||
             s.chat.approval ||
             s.host.pending.length ||

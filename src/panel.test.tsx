@@ -328,6 +328,54 @@ test('原生等待时提示新建 Chat，授权失败时直接显示原因并允
   assert.ok(!view.find({ text: '跟随原生 Chat 的模型选择' }))
 })
 
+test('直连显示准备和使用状态，Pi 直接新建对话，无配置、授权和 Codex 中转步骤', async () => {
+  const s = online()
+  s.client.direct = true
+  s.client.agents = ['pi', 'cursor']
+  s.client.configuring = true
+  const { view, post, actions } = await render(s)
+  assert.ok(view.find({ text: '准备中' }))
+  assert.ok(!view.find(setup))
+  s.client.configuring = false
+  Object.assign(s.native, {
+    status: 'armed',
+    automatic: true,
+    grantId: 'direct',
+    providers: ['pi', 'cursor'],
+    path: s.workspace!.path
+  })
+  await post()
+  assert.ok(view.find({ text: '中心就绪' }))
+  assert.ok(view.find({ text: 'Pi' }))
+  assert.ok(view.find({ text: 'Cursor' }))
+  assert.ok(!view.find({ text: /Codex Chat|授权下一次|一键配置|关闭自动授权/ }))
+  s.nativeCommands = { pi: 'changed', cursor: 'managed' }
+  await post()
+  assert.ok(view.find({ text: 'Pi · 本机' }))
+  assert.ok(view.find({ text: '中心就绪' }))
+  s.nativeCommands.cursor = 'changed'
+  await post()
+  assert.ok(view.find({ text: '未接入' }))
+  assert.ok(view.find({ text: /用量不计入中心/ }))
+  assert.ok(!view.find({ text: '中心就绪' }))
+  s.nativeCommands = { pi: 'managed', cursor: 'managed' }
+  s.native.status = 'active'
+  s.native.agent = 'pi'
+  s.chat.model = 'local/glm-5.3-flash'
+  s.chat.status = 'ready'
+  await post()
+  assert.ok(view.find({ text: '中心会话' }))
+  assert.ok(view.find({ text: 'local/glm-5.3-flash' }))
+  delete s.native.agent
+  s.native.fullAccess = true
+  s.chat.fullAccess = false
+  await post()
+  assert.ok(view.find({ text: /按原生设置逐次审批/ }))
+  await view.press({ text: '断开连接' })
+  assert.deepEqual(actions, [{ type: 'disconnect' }])
+  await clean(view)
+})
+
 test('多智能体一次授权原生 Chat，仅提交此设备的可用服务', async () => {
   const s = prepared()
   s.client.agents = ['pi', 'cursor', 'antigravity']

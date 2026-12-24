@@ -3,7 +3,7 @@ import { verifiedAgy } from '../antigravity/catalog.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
-import type { Action, State, NativeCommands, ExtraAgent } from '../protocol.ts'
+import type { Action, State, NativeCommands, ExtraAgent, Provider } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
 import { connect, Hub, type Link, type SecretStore } from './transport.ts'
@@ -17,13 +17,19 @@ import { nativeCatalog } from './native-catalog.ts'
 import { NativeLease } from '../native/lease.ts'
 import {
   installNative,
+  localRouting,
   protectedWorkspace,
   type NativeInstall,
   type Installed
 } from '../native/install.ts'
 import { Conversation } from './client.ts'
 import type { CommandSettings } from '../native/orca-commands.ts'
-import { CommandBackups, configureCommands, restoreCommand } from '../native/command-setup.ts'
+import {
+  CommandBackups,
+  configureCommands,
+  restoreCommand,
+  syncCommands
+} from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
 const profileAgents = ['cursor', 'pi'] as const
@@ -43,6 +49,7 @@ type Prefs = {
   antigravity?: boolean
 }
 export type Services = {
+  directChat?: boolean
   usageFile?: string
   readAccounts?: AccountReader
   profiles?: Partial<Record<ExtraAgent, ProfileReader>>
@@ -93,6 +100,8 @@ export class Controller {
   private automation = emptyAutomation()
   private updater?: UpdateClient
   private autoTicket = 0
+  private directRetry?: NodeJS.Timeout
+  private refreshAfterSession = false
   private saveQueue = Promise.resolve()
   private arming = false
   private configuring = false
@@ -268,6 +277,7 @@ export class Controller {
   }
   private update() {
     if (this.closed) return
+    if (this.svc.directChat) this.s.client.direct = true
     const h = this.s.host
     const iv = this.hub.currentInvite()
     h.invitation = iv?.invitation || ''
@@ -308,6 +318,7 @@ export class Controller {
   private idleForUpdate() {
     return (
       !this.closed &&
+      !this.s.client.configuring &&
       !this.arming &&
       !this.configuring &&
       !this.changingAccess &&
@@ -329,7 +340,124 @@ export class Controller {
       throw e
     }
   }
+  private retryDirect() {
+    clearTimeout(this.directRetry)
+    if (this.closed || !this.client || !this.svc.directChat) return
+    this.directRetry = setTimeout(() => {
+      // 部分目录暂不可用时，不能为了重试而断开正在选模型、尚未发首条消息的窗口。
+      if (this.lease?.hasConnections && !this.lease.claimed) this.retryDirect()
+      else this.prepareDirect()
+    }, 30000)
+    this.directRetry.unref()
+  }
+  // 配对信任只决定模型来自哪台中心。没有旧的执行授权时，一律逐次审批。
+  // 同一轮工作中收到追加授权时，等窗口释放，避免中断正在执行的命令。
+  private prepareDirect() {
+    const session = this.conversation
+    const workspace = this.s.workspace
+    const offered = this.s.client.agents
+    const settings = this.svc.commandSettings
+    if (
+      !this.svc.directChat ||
+      this.closed ||
+      !session ||
+      !offered ||
+      !settings ||
+      !this.client ||
+      this.client.id !== this.automation.pin
+    )
+      return
+    clearTimeout(this.directRetry)
+    if (this.lease?.claimed) {
+      this.refreshAfterSession = true
+      return
+    }
+    this.refreshAfterSession = false
+    const ticket = ++this.autoTicket
+    const current = () => !this.closed && this.conversation === session && this.autoTicket === ticket
+    this.s.client.configuring = true
+    this.update()
+    const run = this.queue.then(async () => {
+      if (!current()) return
+      try {
+        if (this.s.updates.status === 'installing') return
+        if (this.lease?.claimed) {
+          this.refreshAfterSession = true
+          return
+        }
+        this.lease?.close()
+        this.s.error = ''
+        if (!this.installed && (offered.length || this.commands.pending)) {
+          this.prepareNative()
+          await this.save()
+        }
+        const installed = this.installed
+        if (!current() || !installed) return
+        localRouting(installed.directory, this.cfg.binary, offered.includes('codex'))
+        // 先发布临时路由，再更新宿主命令，保证 Orca 首次探测就能读取中心目录。
+        let failure: unknown
+        if (workspace && offered.length) {
+          const rule = matchRule(this.automation, workspace)
+          const approved: Provider[] =
+            rule?.providers ??
+            (rule?.both
+              ? ['codex', 'antigravity']
+              : [rule?.agent ?? (rule?.agy ? 'antigravity' : 'codex')])
+          const fullAccess =
+            rule?.fullAccess === true && !rule.model && offered.every((id) => approved.includes(id))
+          try {
+            await this.armNative(
+              {
+                type: 'armNative',
+                host: this.s.client.host,
+                workspaceId: workspace.id,
+                workspacePath: workspace.path,
+                model: '',
+                providers: [...offered],
+                fullAccess,
+                remember: 'project'
+              },
+              session,
+              ticket
+            )
+          } catch (e) {
+            failure = e
+          }
+        }
+        if (!current()) return
+        this.configuring = true
+        try {
+          const status = await syncCommands(settings(), this.commands, installed.command, offered)
+          this.s.nativeCommands = status
+          if (!current()) return
+          if (Object.values(status).includes('changed'))
+            this.s.error = '检测到手动修改，已保留对应的本机命令。其他智能体不受影响。'
+        } finally {
+          this.configuring = false
+        }
+        if (failure) throw failure
+        if (workspace && this.s.native.providers?.length !== offered.length && offered.length)
+          this.retryDirect()
+      } catch (e) {
+        if (current()) {
+          this.lease?.close()
+          this.s.error = friendly(e)
+          this.retryDirect()
+        }
+      } finally {
+        if (current()) {
+          delete this.s.client.configuring
+          this.update()
+        }
+      }
+    })
+    this.queue = run.catch(() => {})
+  }
   private autoArm() {
+    if (this.svc.directChat) {
+      if (!this.lease && !this.s.client.configuring) this.prepareDirect()
+      return
+    }
     const w = this.s.workspace
     const session = this.conversation
     const rule = matchRule(this.automation, w)
@@ -407,7 +535,10 @@ export class Controller {
     this.queue = run.catch(() => {})
   }
   workspaceChanged(id: string | undefined) {
-    if (!id || id !== this.s.workspace?.id) this.autoTicket++
+    if (!id || id !== this.s.workspace?.id) {
+      this.autoTicket++
+      delete this.s.client.configuring
+    }
     // 先处理事件中的工作区变化，不能等异步查询结束后才撤销。终端改名也会触发同一事件。
     if (this.lease && (!id || id !== this.s.workspace?.id))
       this.lease.close(this.lease.automatic ? '' : '工作区已切换，原生会话授权已撤销。')
@@ -442,9 +573,23 @@ export class Controller {
       this.conversation?.stop('工作区变更，本次会话已停止。')
     }
     this.update()
-    if (moved || (!requireCurrent && !this.lease && !this.arming && !this.s.error)) this.autoArm()
+    if (this.svc.directChat) {
+      if (
+        moved ||
+        (!requireCurrent &&
+          !this.lease &&
+          !this.s.client.configuring &&
+          w &&
+          this.s.client.agents?.length &&
+          !this.s.error)
+      )
+        this.prepareDirect()
+    } else if (moved || (!requireCurrent && !this.lease && !this.arming && !this.s.error)) this.autoArm()
   }
   private offline() {
+    clearTimeout(this.directRetry)
+    this.refreshAfterSession = false
+    delete this.s.client.configuring
     // 已关闭的下载器不会再回写状态，重连时由新中心重新发布版本。
     this.s.updates = {
       ...initialState().updates,
@@ -516,7 +661,10 @@ export class Controller {
             else if (e.type === 'closed') lease.close(e.text)
             else lease.event(e)
           },
-          this.updater
+          this.updater,
+          () => {
+            if (this.svc.directChat && this.client === link) this.prepareDirect()
+          }
         )
         link.onClose(() => {
           if (this.client !== link) return
@@ -570,15 +718,23 @@ export class Controller {
         this.automation = emptyAutomation()
         this.s.updates = { ...initialState().updates, current: this.s.updates.current }
         this.s.client = initialState().client
+        if (this.svc.directChat) this.s.client.direct = true
       }
       await this.save()
     } finally {
       const open = this.svc.commandSettings
+      if (this.svc.directChat && this.installed) {
+        try {
+          localRouting(this.installed.directory, this.cfg.binary, false)
+        } catch {
+          this.s.error = '恢复本机启动器失败，请检查本机存储。'
+        }
+      }
       if (open && this.commands.pending && !this.closed) {
         const restored = await this.commands.onDisconnect(open)
         const before = this.s.nativeCommands
         const status: NativeCommands = restored ? {} : await this.commands.load(open)
-        for (const agent of ['codex', 'antigravity'] as const) {
+        for (const agent of ['codex', 'antigravity', 'pi', 'cursor'] as const) {
           if (before?.[agent] === 'existing') status[agent] = 'existing'
         }
         this.s.nativeCommands = status
@@ -601,7 +757,11 @@ export class Controller {
   }
 
   private prepareNative() {
-    this.installed = installNative(this.cfg.binary, this.svc.nativeInstall)
+    this.installed = installNative(
+      this.cfg.binary,
+      this.svc.nativeInstall,
+      !!this.svc.directChat && (this.auto || this.restore.auto === true)
+    )
     this.s.native.command = this.installed.command
     this.syncNativeProtection()
   }
@@ -684,7 +844,8 @@ export class Controller {
     if (
       blocked &&
       blocked !== path &&
-      (ticket === undefined || !this.automation.rules.some((r) => !r.id || r.path === blocked))
+      (ticket === undefined ||
+        (!this.svc.directChat && !this.automation.rules.some((r) => !r.id || r.path === blocked)))
     )
       throw Error('请先恢复上一个项目的本地 Codex。')
     const ensureCurrent = async (isCurrent: () => boolean, run: () => void) => {
@@ -709,7 +870,7 @@ export class Controller {
       run()
     }
     const agent = a.agent
-    const { agy, both, catalog, second, combined, providers } = await nativeCatalog(
+    const { agy, both, catalog, second, combined, providers, windows } = await nativeCatalog(
       session,
       a,
       () =>
@@ -732,6 +893,7 @@ export class Controller {
       ...(agy ? { agyVersion: verifiedAgy, agyCatalog: second } : {}),
       catalog,
       combined,
+      ...(this.svc.directChat ? { windows } : {}),
       workspace: path,
       fullAccess,
       model,
@@ -756,12 +918,16 @@ export class Controller {
                   grantId: randomUUID(),
                   fullAccess: lease.fullAccess
                 }
+                if (this.refreshAfterSession)
+                  queueMicrotask(() => {
+                    if (this.lease === lease && !lease.claimed) this.prepareDirect()
+                  })
                 this.update()
               }
             }
           }
         : {}),
-      start: (requestedModel, isCurrent, launchAgy, provider) =>
+      start: (requestedModel, isCurrent, launchAgy, provider, reviewOnly) =>
         ensureCurrent(isCurrent, () => {
           this.s.error = ''
           this.s.native.status = 'active'
@@ -772,7 +938,7 @@ export class Controller {
           const selected = extraAgent(provider) ? provider : agent
           if (selected) this.s.native.agent = selected
           else delete this.s.native.agent
-          session.start(path, requestedModel, lease.fullAccess, true, launchAgy, selected)
+          session.start(path, requestedModel, lease.fullAccess && !reviewOnly, true, launchAgy, selected)
         }),
       send: (text, effort, nextModel, isCurrent) =>
         ensureCurrent(isCurrent, () => {
@@ -801,6 +967,7 @@ export class Controller {
         if (this.s.chat.status !== 'idle' && session === this.conversation) session.stop()
         if (reason) this.s.error = reason
         this.update()
+        if (reason && this.svc.directChat) this.retryDirect()
       }
     })
     this.lease = lease
@@ -887,7 +1054,10 @@ export class Controller {
         if (!current()) throw Error('授权或项目已变化，请核对后重试。')
       }
       const rule = lease.automatic ? matchRule(this.automation, w) : undefined
-      if (lease.automatic && (!rule || this.automation.pin !== this.client?.id)) {
+      if (
+        lease.automatic &&
+        ((!rule && !this.svc.directChat) || this.automation.pin !== this.client?.id)
+      ) {
         lease.close()
         throw Error('原自动授权已失效，请重新授权。')
       }
@@ -897,13 +1067,21 @@ export class Controller {
         this.s.native = { ...this.nativeGrant!, expires, fullAccess, grantId: randomUUID() }
         this.update()
       }
-      if (!rule) return apply()
+      if (!rule && !this.svc.directChat) return apply()
       const previous = this.automation
       // 保留原授权的项目范围和服务列表。只修改当前生效的那一条规则。
-      const next = {
-        ...previous,
-        rules: previous.rules.map((r) => (r === rule ? { ...r, fullAccess } : r))
-      }
+      const next = this.svc.directChat
+        ? withRule(previous, {
+            id: rule && !rule.id ? '' : w.id,
+            path: rule && !rule.id ? '' : w.path,
+            providers: [...this.s.native.providers!],
+            model: '',
+            fullAccess
+          })
+        : {
+            ...previous,
+            rules: previous.rules.map((r) => (r === rule ? { ...r, fullAccess } : r))
+          }
       if (!fullAccess) {
         this.automation = next
         try {
@@ -935,6 +1113,13 @@ export class Controller {
     }
   }
   async act(action: Action) {
+    // 连接设置可能仍在等某个目录超时。先中止请求，再按顺序恢复命令。
+    if (
+      this.svc.directChat &&
+      (action.type === 'disconnect' || action.type === 'forget') &&
+      this.s.client.configuring
+    )
+      this.disconnect()
     if (action.type === 'setFullAccess' && action.fullAccess === false && !this.arming) {
       this.s.error = ''
       try {
@@ -1117,6 +1302,7 @@ export class Controller {
       case 'refresh':
         h.addresses = addresses()
         await this.focus()
+        if (this.svc.directChat && !this.lease?.claimed) this.prepareDirect()
         break
       case 'clearError':
         break

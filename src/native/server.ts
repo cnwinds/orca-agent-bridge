@@ -89,7 +89,8 @@ type Turn = ReturnType<typeof beginTurn>
 
 // 每个连接至多认领一次会话。探测模型、配置和版本不会占用或关闭设备桥。
 export function createNativeServer(target: NativeTarget, write: (packet: Packet) => void): NativeServer {
-  const { workspace, fullAccess } = target
+  const { workspace } = target
+  let fullAccess = target.fullAccess
   const combined = target.combined
   const catalog = combined?.catalog ?? target.catalog
   const preferred = target.model || catalog?.model
@@ -272,7 +273,11 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
     try {
       // 只在新建线程时选择智能体。对 Orca 保留带来源的 ID，中心只接收实际模型名。
       const choice = combined?.resolve(requested)
-      result = choice ? await target.open(choice.model, choice.provider) : await target.open(requested)
+      result = choice
+        ? await target.open(choice.model, choice.provider)
+        : target.direct
+          ? await target.open(requested, 'codex', !fullAccess)
+          : await target.open(requested)
       if (choice && combined)
         result = { ...result, model: combined.alias(choice.provider, result.model) }
     } catch {
@@ -439,7 +444,23 @@ export function createNativeServer(target: NativeTarget, write: (packet: Packet)
         }
         if ((starting || p.cwd != null) && !sameFolder(workspace, p.cwd))
           return reject('原生 Chat 目录与设备桥授权的工作区不一致。请在已授权的项目新建 Chat。')
-        if (!policyMatches(p, fullAccess, starting))
+        // 自动接入取两侧更严格的权限。原生 Full Access 不能越过工作机逐次审批。
+        // 既有完全访问的执行器不可在切为 Ask 后继续使用。
+        const nativeFull = target.direct && policyMatches(p, true, starting)
+        if (starting && target.direct) fullAccess = target.fullAccess && !!nativeFull
+        const nativeAuto =
+          target.direct &&
+          !fullAccess &&
+          p.approvalsReviewer === 'auto_review' &&
+          p.approvalPolicy === 'on-request' &&
+          p.permissions == null &&
+          p.environments == null &&
+          p.runtimeWorkspaceRoots == null &&
+          (starting
+            ? p.sandbox === 'workspace-write' && p.sandboxPolicy == null
+            : p.sandbox == null && object(p.sandboxPolicy) && p.sandboxPolicy.type === 'workspaceWrite')
+        // Auto 中的写入目录、联网和自动批准参数不参与工作机执行器配置。
+        if (!nativeFull && !nativeAuto && !policyMatches(p, fullAccess, starting))
           return reject(
             fullAccess
               ? '请将原生 Chat 权限设为完全访问（Full Access），或在侧栏重新授权。'

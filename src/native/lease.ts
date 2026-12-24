@@ -7,11 +7,14 @@ import { newIdentity } from '../core/transport.ts'
 import { atomicWrite } from './install.ts'
 import { createAgyServer } from '../antigravity/native.ts'
 import { createNativeServer } from './server.ts'
+import { createPiServer } from './pi-server.ts'
+import { createCursorServer } from './cursor-server.ts'
 import type { ModelCatalog } from '../core/models.ts'
 import type { ChatProvider, combineModels } from './combined.ts'
 import type { NativeEvent, NativeServer } from './types.ts'
 
 type Binding = {
+  windows?: Partial<Record<ChatProvider, ModelCatalog>>
   agyVersion?: string
   agyCatalog?: ModelCatalog
   catalog?: ModelCatalog
@@ -24,7 +27,8 @@ type Binding = {
     model: string,
     isCurrent: () => boolean,
     agy: boolean,
-    provider?: ChatProvider
+    provider?: ChatProvider,
+    reviewOnly?: boolean
   ) => Promise<void>
   rejected: (reason: string) => void
   send: (
@@ -81,6 +85,7 @@ export class NativeLease {
     const info = {
       workspace: this.binding.workspace,
       port: addr.port,
+      ...(this.binding.windows && { windows: Object.keys(this.binding.windows) }),
       ...(this.binding.agyVersion
         ? { agyVersion: this.binding.agyVersion, both: !!this.binding.agyCatalog }
         : {}),
@@ -147,6 +152,9 @@ export class NativeLease {
   get claimed() {
     return !!this.owner
   }
+  get hasConnections() {
+    return this.sockets.size > 0
+  }
   ready(model: string, effort?: string) {
     this.waiting?.resolve({ model, effort })
     this.waiting = undefined
@@ -177,19 +185,45 @@ export class NativeLease {
     let buffer = ''
     let api: NativeServer
     const applies = () => !this.closed && this.owner?.api === api && !socket.destroyed
-    const create = (launchFull: boolean, agy: boolean) =>
-      (agy ? createAgyServer : createNativeServer)(
+    const create = (
+      launchFull: boolean,
+      agy: boolean,
+      window: ChatProvider,
+      args?: string[]
+    ): NativeServer => {
+      const direct = this.binding.windows
+      const serve = agy
+        ? createAgyServer
+        : window === 'pi'
+          ? createPiServer
+          : window === 'cursor'
+            ? createCursorServer
+            : createNativeServer
+      return serve(
         {
+          direct: !!direct,
           agyVersion: this.binding.agyVersion,
           workspace: this.binding.workspace,
           model: this.binding.model,
-          combined: agy ? undefined : this.binding.combined,
-          catalog: agy ? (this.binding.agyCatalog ?? this.binding.catalog) : this.binding.catalog,
+          combined: agy || direct ? undefined : this.binding.combined,
+          catalog: agy
+            ? (this.binding.agyCatalog ?? this.binding.catalog)
+            : direct
+              ? direct[window]
+              : this.binding.catalog,
           fullAccess: this.binding.fullAccess,
           rejected: (reason) => {
             if (!this.closed && !catalogOnly && (!this.owner || applies())) this.binding.rejected(reason)
           },
-          open: (model, provider) => {
+          open: (model, provider, reviewOnly) => {
+            if (!agy && direct && !model) model = direct[window]?.model ?? ''
+            if (
+              !agy &&
+              direct &&
+              ((provider ?? 'codex') !== window ||
+                !direct[window]?.data.some((row) => row.model === model))
+            )
+              return Promise.reject(Error('当前智能体未获准使用该模型。'))
             if (this.closed || Date.now() >= this.expires || socket.destroyed)
               return Promise.reject(Error('此次授权不可用。'))
             if (this.owner) {
@@ -208,7 +242,7 @@ export class NativeLease {
             socket.setTimeout(0)
             return new Promise((resolve, reject) => {
               this.waiting = { resolve, reject }
-              void this.binding.start(model, applies, agy, provider).catch(() => {
+              void this.binding.start(model, applies, agy, provider, reviewOnly).catch(() => {
                 if (applies()) this.close('无法核对当前项目或设备，请重新授权。')
               })
             })
@@ -240,8 +274,10 @@ export class NativeLease {
           }
           socket.write(frame)
         },
-        launchFull
+        launchFull,
+        args
       )
+    }
     socket.once('close', () => {
       this.sockets.delete(socket)
       if (this.owner?.api === api) this.releaseOwner('原生 Chat 连接已断开，授权已停止。')
@@ -262,16 +298,45 @@ export class NativeLease {
             catalogOnly = line.startsWith('catalog ')
             const full = line.startsWith('agy-full ')
             const agy = full || line.startsWith('agy ')
-            if (agy ? !this.binding.agyVersion : this.binding.agyVersion && !this.binding.agyCatalog)
+            const window = line.startsWith('pi ')
+              ? 'pi'
+              : line.startsWith('cursor ')
+                ? 'cursor'
+                : 'codex'
+            const direct = this.binding.windows
+            if (
+              agy
+                ? !this.binding.agyVersion
+                : direct
+                  ? !direct[window]
+                  : window !== 'codex' || (this.binding.agyVersion && !this.binding.agyCatalog)
+            )
+              return socket.destroy()
+            const extra = window !== 'codex'
+            if (line.length > 16384 || (extra && line.at(-token.length - 1) !== ' '))
               return socket.destroy()
             const bytes = Buffer.from(
-              agy ? line.slice(full ? 9 : 4) : catalogOnly ? line.slice('catalog '.length) : line
+              extra
+                ? line.slice(-token.length)
+                : agy
+                  ? line.slice(full ? 9 : 4)
+                  : catalogOnly
+                    ? line.slice('catalog '.length)
+                    : line
             )
             if (bytes.length !== this.token.length || !timingSafeEqual(bytes, Buffer.from(this.token)))
               return socket.destroy()
+            const args = extra ? JSON.parse(line.slice(window.length + 1, -token.length - 1)) : undefined
+            if (
+              extra &&
+              (!Array.isArray(args) ||
+                args.length > 128 ||
+                !args.every((x) => typeof x === 'string' && x.length <= 4096))
+            )
+              return socket.destroy()
             authenticated = true
-            api = create(full, agy)
-            socket.setTimeout(agy ? 0 : 45000)
+            api = create(full, agy, window, args)
+            socket.setTimeout(agy || extra ? 0 : 45000)
             socket.write('OK\n')
           } else if (line.trim()) {
             const packet = JSON.parse(line)
@@ -298,7 +363,7 @@ export class NativeLease {
             api.receive(packet)
           }
         }
-        if (buffer.length > (authenticated ? limit : 64)) socket.destroy()
+        if (buffer.length > (authenticated ? limit : 16384)) socket.destroy()
       } catch {
         socket.destroy()
       }

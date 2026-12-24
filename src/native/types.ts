@@ -5,13 +5,18 @@ import type { ModelCatalog } from '../core/models.ts'
 export type NativeEvent =
   CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
 export type NativeTarget = {
+  direct?: boolean
   agyVersion?: string
   workspace: string
   model: string
   fullAccess: boolean
   catalog?: ModelCatalog
   combined?: ReturnType<typeof combineModels>
-  open: (model: string, provider?: ChatProvider) => Promise<{ model: string; effort?: string }>
+  open: (
+    model: string,
+    provider?: ChatProvider,
+    reviewOnly?: boolean
+  ) => Promise<{ model: string; effort?: string }>
   rejected?: (reason: string) => void
   send: (text: string, effort?: string, model?: string) => Promise<void>
   cancel: () => void

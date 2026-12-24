@@ -7,6 +7,7 @@ import { validProviders } from './automatic.ts'
 
 type Request = Extract<Action, { type: 'armNative' }>
 type Catalogs = {
+  windows?: Partial<Record<ChatProvider, ModelCatalog>>
   catalog: ModelCatalog
   second?: ModelCatalog
   combined?: ReturnType<typeof combineModels>
@@ -71,6 +72,7 @@ export async function nativeCatalog(
   const catalog = combined?.catalog ?? antigravity
   if (!catalog) throw Error('中心没有可用模型。')
   return {
+    windows: Object.fromEntries(sources.map(({ provider, catalog }) => [provider, catalog])),
     providers: available,
     catalog,
     combined,

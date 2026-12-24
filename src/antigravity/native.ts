@@ -135,7 +135,9 @@ export function createAgyServer(
     try {
       if (!attached) {
         attached = true
-        const opened = await target.open(selected.model)
+        const opened = target.direct
+          ? await target.open(selected.model, undefined, !launchFull)
+          : await target.open(selected.model)
         if (turn !== t || closed) return
         if (opened.model !== selected.model) {
           end('中心返回了不同的模型，请检查设备桥设置。', true)
@@ -236,7 +238,7 @@ export function createAgyServer(
       case 'session/prompt': {
         if (!validDirs || !sameProject(cwd, target.workspace))
           return reject(id, '请在设备桥授权的项目内新建 Antigravity Chat，不能添加额外目录。')
-        if (launchFull !== target.fullAccess)
+        if (!target.direct && launchFull !== target.fullAccess)
           return reject(
             id,
             target.fullAccess

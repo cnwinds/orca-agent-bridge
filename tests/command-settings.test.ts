@@ -8,7 +8,7 @@ import type { NativeCommand } from '../src/protocol.ts'
 
 // 仅使用合成数据。特殊标记用来确认错误与面板状态不会带出原命令或存储异常的内容。
 const marker = '私有标记-SYNTHETIC'
-const defaults = { codex: '"custom codex" --profile ' + marker, antigravity: 'custom-agy' }
+const defaults: Overrides = { codex: '"custom codex" --profile ' + marker, antigravity: 'custom-agy' }
 const executable = resolve('临时 测试', process.platform === 'win32' ? 'orca-bridge.exe' : 'orca-bridge')
 const command = '"' + executable + '" --orca-workspace'
 const agyCommand = '"' + executable + '" --orca-antigravity'

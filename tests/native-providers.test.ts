@@ -106,7 +106,7 @@ async function fixture(t: TestContext, offered: Provider[]) {
     }
   )
   let stored: Parameters<Services['save']>[0] | undefined
-  const commands = { codex: '', antigravity: '' }
+  const commands: import('../src/native/orca-commands.ts').Overrides = { codex: '', antigravity: '' }
   const work = new Controller(
     { binary: process.execPath, pluginDir: root },
     {

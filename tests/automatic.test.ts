@@ -88,7 +88,7 @@ test(
     )
     let disabled = false
     const original = { codex: 'my-codex --custom', antigravity: '' }
-    const commands = { ...original }
+    const commands: import('../src/native/orca-commands.ts').Overrides = { ...original }
     const svc: Services = {
       secrets: memory(),
       commandSettings: () => ({

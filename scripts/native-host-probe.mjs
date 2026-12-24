@@ -57,7 +57,7 @@ export async function probeNativeHost({
 }) {
   assert.equal(process.platform, 'win32', '该实验使用 Windows 桌面版 Orca')
   assert.ok(['full-access', 'ask'].includes(mode))
-  assert.ok(['codex', 'antigravity'].includes(agent))
+  assert.ok(['codex', 'antigravity', 'pi', 'cursor'].includes(agent))
   assert.ok((command || configureHost) && (catalogOnly || (prompt && expected)) && isAbsolute(cwd))
   const workspace = realpathSync.native(cwd)
   const orca = (process.env.PATH || '')

@@ -4,9 +4,11 @@ import { createConnection } from 'node:net'
 import { dirname, join, isAbsolute, relative } from 'node:path'
 import type { NativeCommand } from '../protocol.ts'
 
-export type Overrides = Record<NativeCommand, string>
+export const nativeCommandNames: readonly NativeCommand[] = ['codex', 'antigravity', 'pi', 'cursor']
+export type Overrides = { codex: string; antigravity: string; pi?: string; cursor?: string }
 export interface CommandSettings {
-  read(): Promise<Overrides>
+  // 旧适配器只返回两个入口。写入前必须能明确读到目标，即使原值是空字符串。
+  read(includeEmpty?: boolean): Promise<Overrides>
   write(agent: NativeCommand, value: string): Promise<void>
 }
 
@@ -119,9 +121,9 @@ export function localCommands(profile: string, timeoutMs = 5000): CommandSetting
                 return finish()
               const values = frame.result?.settings?.agentCmdOverrides
               if (!values || typeof values !== 'object' || Array.isArray(values)) return finish()
-              const { codex = '', antigravity = '' } = values
-              if (!validCommand(codex) || !validCommand(antigravity)) return finish()
-              return finish({ codex, antigravity })
+              const { codex = '', antigravity = '', pi = '', cursor = '' } = values
+              if (![codex, antigravity, pi, cursor].every(validCommand)) return finish()
+              return finish({ codex, antigravity, pi, cursor })
             }
           } catch {
             finish()
@@ -133,10 +135,16 @@ export function localCommands(profile: string, timeoutMs = 5000): CommandSetting
     }
   }
   return {
-    read: () => call(),
+    async read(includeEmpty = false) {
+      const values = await call()
+      if (!includeEmpty) {
+        if (!values.pi) delete values.pi
+        if (!values.cursor) delete values.cursor
+      }
+      return values
+    },
     async write(agent, value) {
-      if ((agent !== 'codex' && agent !== 'antigravity') || !validCommand(value) || !pinned)
-        throw unavailable()
+      if (!nativeCommandNames.includes(agent) || !validCommand(value) || !pinned) throw unavailable()
       const next = await call({ type: 'command', agent, value })
       if (next[agent] !== value) throw unavailable()
     }

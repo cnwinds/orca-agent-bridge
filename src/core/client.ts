@@ -32,6 +32,7 @@ export class Conversation {
   private binary: string
   private controls = false
   private featuresReady?: () => void
+  private permissionsChanged?: () => void
   private updates?: UpdateClient
   private usingControls = false
   private probe?: { id: string; finish: (data?: unknown, packet?: Record<string, unknown>) => void }
@@ -45,10 +46,12 @@ export class Conversation {
     binary: string,
     signal: () => void,
     native?: Conversation['native'],
-    updates?: UpdateClient
+    updates?: UpdateClient,
+    permissionsChanged?: () => void
   ) {
     delete state.client.agents
     this.updates = updates
+    this.permissionsChanged = permissionsChanged
     this.native = native
     this.link = link
     this.state = state
@@ -153,6 +156,7 @@ export class Conversation {
         } else delete this.state.client.agents
         this.signal()
         this.featuresReady?.()
+        this.permissionsChanged?.()
       }
       this.updates?.offer(
         packet.autoUpdate === false ? packet.managedRelease : packet.release,
