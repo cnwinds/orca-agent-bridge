@@ -37,7 +37,12 @@ export function gate() {
 }
 
 // 使用与启动器相同的握手。不传参数时等同于 Orca 在 cwd 新建一个 Pi Chat。
-export async function openPi(route: Route, args: string[] = ['--mode', 'rpc'], cwd = process.cwd()) {
+export async function openPi(
+  route: Route,
+  args: string[] = ['--mode', 'rpc'],
+  cwd = process.cwd(),
+  agentDir?: string
+) {
   const socket = connect({
     host: '127.0.0.1',
     port: route.port,
@@ -69,7 +74,7 @@ export async function openPi(route: Route, args: string[] = ['--mode', 'rpc'], c
       waiting.add(check)
       check()
     })
-  socket.write('pi ' + JSON.stringify({ args, cwd }) + ' ' + route.token + '\n')
+  socket.write('pi ' + JSON.stringify({ args, cwd, agentDir }) + ' ' + route.token + '\n')
   await until(() => accepted)
   let id = 0
   async function rpc(type: string, fields: Packet = {}): Promise<Packet> {
@@ -103,6 +108,8 @@ type Options = {
   agents: Provider[]
   // 中心公布的会话上限。不填时等同于只支持一个会话的旧版中心。
   sessions?: number
+  // 中心支持图片、恢复会话和子任务。
+  chat?: boolean
   // 返回 false 时由测试自行回复这条消息。
   onPrompt?: (packet: Packet, link: Link) => boolean
 }
@@ -125,6 +132,8 @@ export async function workstation(t: TestContext, options: Options) {
   const failing = new Set<Provider>()
   let agents = options.agents
   const { sessions } = options
+  const chat = options.chat ? 1 : undefined
+  let forgets = true
   let pause: ((reply: () => void) => void) | undefined
   let pending = 0
   let maxPending = 0
@@ -139,6 +148,7 @@ export async function workstation(t: TestContext, options: Options) {
           kind: 'nativeFeatures',
           version: 1,
           sessions,
+          chat,
           agents,
           agy: agents.includes('antigravity')
         })
@@ -176,6 +186,7 @@ export async function workstation(t: TestContext, options: Options) {
           if (pause) pause(reply)
           else setTimeout(reply, 5)
         }
+        if (kind === 'forget') peer.send({ kind: 'forgotten', sid, done: forgets })
         const event = (value: Packet) => peer.send({ kind: 'event', sid, event: value })
         if (kind === 'start') event({ type: 'ready', model, fullAccess })
         if (kind === 'prompt' && options.onPrompt?.(packet, peer) !== false)
@@ -267,6 +278,10 @@ export async function workstation(t: TestContext, options: Options) {
     },
     of: (kind: string) => received.filter((p) => p.kind === kind),
     serial: () => assert.equal(maxPending, 1, '同一连接只能有一个目录请求'),
+    // 中心能否删除保存的会话。
+    forgetting(done: boolean) {
+      forgets = done
+    },
     // 改变 Orca 中的项目列表。
     list: (...next: typeof listed) => {
       listed = next

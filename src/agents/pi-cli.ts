@@ -116,6 +116,7 @@ export function catalog(raw: unknown, state: Packet): ModelCatalog {
       model,
       displayName: friendly ? name : model,
       isDefault: model === selected,
+      images: Array.isArray(item.input) && item.input.includes('image'),
       supportedReasoningEfforts: choices.map((reasoningEffort) => ({
         reasoningEffort,
         description: reasoningEffort

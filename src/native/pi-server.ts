@@ -1,28 +1,43 @@
 // Pi Chat 通过逐行 JSON RPC 调用。目录探测和 get_state 均不能占用中心会话。
 import { randomUUID } from 'node:crypto'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { supportsEffort, type BridgeModel } from '../core/models.ts'
+import {
+  contextLimit,
+  imageLimit,
+  imageSize,
+  isImage,
+  legacyTextLimit,
+  textLimit,
+  withContext,
+  type Extra,
+  type Image
+} from '../core/input.ts'
+import type { BridgeModel } from '../core/models.ts'
 import type { Provider } from '../protocol.ts'
+import { attachedPaths, readAttachments } from './attachments.ts'
+import { ChatLog, transcript, type Exchange } from './chat-log.ts'
+import { adjustable, effortFor, ignoresLevel, levelOf, levels } from './hosted.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
 type Packet = Record<string, unknown>
-const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+// 窗口在本机的位置，以及聊天记录和图片的处理方式。
+export type Place = {
+  cwd: string
+  // Pi 的数据目录。没有时不保存聊天记录。
+  agentDir?: string
+  // 使用了一份聊天记录，供以后清除。
+  saved?: (path: string) => void
+  // 把图片缩到 max 个 base64 字符以内，做不到时返回空值。
+  shrink?: (image: Image, max: number) => Promise<Image | undefined>
+}
 const unavailable = '请在 Pi Chat 中重新选择中心已授权的模型和推理强度。'
 const unknownModel =
   '中心没有向这台电脑开放所选模型。请运行 orca agent models --agent pi 查看可用的模型 ID。'
-const invalidLaunch = '设备桥只支持新建 Pi Chat，不支持恢复会话或自定义工具。'
+const invalidLaunch = '设备桥不支持自定义工具或这种启动方式，请新建 Pi Chat。'
+const oldCenter = '中心的插件版本较旧，还不能接收图片。请先升级中心。'
+const noImages = '所选模型不支持图片，请换一个模型。'
+const tooLarge = '图片过大，请压缩后再发。'
 
-// 各服务的档位名称不完全相同，在 Pi 的七档里取含义一致的一项。
-const synonyms: Record<string, string[]> = { off: ['off', 'none'], max: ['max', 'ultra'] }
-const effortFor = (row: BridgeModel, level: unknown) =>
-  typeof level === 'string' && levels.includes(level)
-    ? (synonyms[level] ?? [level]).find((effort) => supportsEffort(row, effort))
-    : undefined
-const levelOf = (row: BridgeModel, effort?: string) =>
-  effort ? levels.find((level) => effortFor(row, level) === effort) : undefined
-
-function modelInfo(row: BridgeModel) {
+function modelInfo(row: BridgeModel, images: boolean) {
   const i = row.model.indexOf('/')
   const provider = row.model.slice(0, i)
   const id = row.model.slice(i + 1)
@@ -33,12 +48,13 @@ function modelInfo(row: BridgeModel) {
     provider,
     id,
     name: row.displayName,
-    input: ['text'],
-    reasoning: levels.some((level) => effortFor(row, level)),
+    input: images ? ['text', 'image'] : ['text'],
+    reasoning: adjustable(row),
     thinkingLevelMap
   }
 }
 
+const accepted = ['--provider', '--model', '--thinking', '--session', '--fork']
 // Orca 注入的扩展和说明文件只在原生 Pi 进程中有意义。绝不读取、执行或转发这些路径。
 function options(args: string[]) {
   const values = new Map<string, string>()
@@ -60,42 +76,38 @@ function options(args: string[]) {
     if (!value || value.startsWith('-')) return
     if (['--extension', '--append-system-prompt', '--skill'].includes(key)) continue
     const name = key === '-m' ? '--model' : key
-    if (!['--provider', '--model', '--thinking'].includes(name) || values.has(name)) return
+    if (!accepted.includes(name) || values.has(name)) return
     values.set(name, value)
   }
   if (noTools && !catalog) return
+  const session = values.get('--session')
+  const fork = values.get('--fork')
+  if ([catalog, session, fork].filter(Boolean).length > 1) return
   const provider = values.get('--provider')
   const model = values.get('--model')
   if (provider && (!model || provider.includes('/'))) return
-  return { catalog, model: provider ? provider + '/' + model : model, effort: values.get('--thinking') }
-}
-
-type Exchange = { user: string; assistant: string }
-const promptLimit = 24000
-const clip = (text: string, max: number) =>
-  text.length <= max ? text : text.slice(0, max) + ' [truncated]'
-
-// 换用另一个服务或会话意外结束后，新会话看不到之前的对话，把最近的问答随首条消息带过去。
-function withHistory(history: Exchange[], text: string) {
-  const head =
-    'Earlier conversation in this chat, for context only. Its tool results are not included.\n'
-  const tail = '\nCurrent message:\n' + text
-  let budget = Math.min(12000, promptLimit - head.length - tail.length)
-  const items: string[] = []
-  for (const { user, assistant } of [...history].reverse()) {
-    const item = JSON.stringify({ user: clip(user, 2000), assistant: clip(assistant, 4000) }) + '\n'
-    if (item.length > budget) break
-    budget -= item.length
-    items.unshift(item)
+  return {
+    catalog,
+    session,
+    fork,
+    model: provider ? provider + '/' + model : model,
+    effort: values.get('--thinking')
   }
-  return items.length ? head + items.join('') + tail : text
 }
+
+// 这几个服务每一步都要重新发送全部内容，总量有限，附件和早先的对话要少带一些。
+const compact: Provider[] = ['cursor', 'dsh', 'kiro']
 
 type Turn = {
   prompt: string
+  images: Image[]
   cancelling: boolean
-  sent: boolean
+  // 已交给中心，或正在逐张发送图片。
+  sending: boolean
   text: string
+  // 用户消息是否已写入记录，以及回答中已写入的长度。
+  asked: boolean
+  logged: number
   stamp: number
   tools: Map<string, string>
 }
@@ -103,32 +115,54 @@ type Turn = {
 export function createPiServer(
   target: NativeTarget,
   write: (packet: Packet) => void,
-  launch: string[] = []
+  launch: string[] = [],
+  place: Place = { cwd: process.cwd() }
 ): NativeServer {
   // Orca 对 Pi 原生界面仅支持 Full Access。实际工具权限始终由工作机授权决定。
   const opts = options(launch)
   const { catalog, find, route } = target
   const rows = catalog.data
-  const models = rows.map(modelInfo)
-  const selected = opts?.model === undefined ? catalog.model : find(opts.model)
+  const { extended } = target
+  const models = rows.map((row) => modelInfo(row, extended && row.images === true))
+  let log: ChatLog | undefined
+  let unreadable = ''
+  try {
+    const { cwd, agentDir, saved } = place
+    if (opts?.fork && agentDir) log = ChatLog.fork(opts.fork, cwd, agentDir, saved)
+    else if (opts?.fork) unreadable = invalidLaunch
+    else if (opts?.session) {
+      log = ChatLog.open(opts.session, saved)
+      saved?.(log.path)
+    } else log = ChatLog.create(cwd, opts?.catalog ? undefined : agentDir, saved)
+  } catch (e) {
+    unreadable = e instanceof Error && !('code' in e) ? e.message : '无法读取聊天记录，请新建 Pi Chat。'
+  }
+  const resuming = !!log?.model
+  // 恢复会话时沿用当时的模型。中心已不再提供时改用默认模型，窗口会显示实际使用的一个。
+  const selected =
+    opts?.model === undefined
+      ? (find(log?.model ?? '') ?? catalog.model)
+      : (find(opts.model) ?? (resuming ? catalog.model : undefined))
   const defaultEffort = (row: BridgeModel) =>
     row.model === catalog.model
       ? (catalog.effort ?? row.defaultReasoningEffort)
       : row.defaultReasoningEffort
   let row = rows.find((row) => row.model === selected)
-  let effort = row && (opts?.effort ? effortFor(row, opts.effort) : defaultEffort(row))
+  const wanted = row && ignoresLevel(row, opts?.effort) ? undefined : opts?.effort
+  let effort = row && (wanted ? effortFor(row, wanted) : defaultEffort(row))
+  if (row && resuming) effort = (wanted ? effort : effortFor(row, log?.effort)) ?? defaultEffort(row)
   const invalid = !opts
     ? invalidLaunch
-    : !row && opts.model
-      ? unknownModel
-      : !row || (opts.effort && !effort)
-        ? unavailable
-        : ''
-  const sessionId = randomUUID()
-  // Orca 需要绝对路径来标识此次连接。会话是临时的，不创建或修改任何 Pi 历史文件。
-  const sessionFile = join(tmpdir(), 'orca-device-bridge', sessionId + '.jsonl')
+    : unreadable
+      ? unreadable
+      : !row && opts.model
+        ? unknownModel
+        : !row || (wanted && !effort && !resuming)
+          ? unavailable
+          : ''
   let turn: Turn | undefined
-  const history: Exchange[] = []
+  let subagents = new Set<string>()
+  let warned = false
   let owner: Provider | undefined
   let owned = false
   let closed = false
@@ -143,11 +177,61 @@ export function createPiServer(
       })
   }
 
+  function note(text: string) {
+    write({
+      type: 'tool_execution_end',
+      toolName: '工作机',
+      toolCallId: randomUUID(),
+      result: { content: [{ type: 'text', text: text.slice(0, 2600) }] }
+    })
+  }
+
+  function ask(t: Turn, images: Image[]) {
+    if (t.asked || !row || !log) return
+    t.asked = true
+    log.ask(t.prompt, images, row.model, levelOf(row, effort))
+  }
+
+  // 子任务的状态由 Orca 显示在聊天上方，格式与 Pi 的子任务扩展相同。
+  function roster(e: Extract<NativeEvent, { type: 'agents' }>) {
+    subagents = new Set(e.running.map(({ id }) => id))
+    write({
+      type: 'extension_ui_request',
+      id: randomUUID(),
+      method: 'setStatus',
+      statusKey: 'orca-subagents',
+      statusText: JSON.stringify({
+        subagents: e.running.map(({ id, name, startedAt }) => ({
+          id,
+          state: 'working',
+          startedAt,
+          description: name
+        })),
+        ended: e.ended
+      })
+    })
+  }
+
   function finish(t: Turn, result: string, error = '') {
     turn = undefined
-    if (t.text || result) history.push({ user: t.prompt, assistant: result || t.text })
-    if (history.length > 12) history.shift()
+    if (subagents.size)
+      roster({
+        type: 'agents',
+        running: [],
+        ended: Object.fromEntries([...subagents].map((id) => [id, 'aborted'] as const))
+      })
     const stopReason = t.cancelling ? 'aborted' : error ? 'error' : 'stop'
+    // Orca 收到结算后会立即核对记录，必须先写完。
+    ask(t, [])
+    log?.finish(
+      t.text ? t.text.slice(t.logged) : result,
+      stopReason,
+      stopReason === 'error' ? error.slice(0, 1000) : undefined
+    )
+    if (log?.failed && !warned) {
+      warned = true
+      note('聊天记录无法写入磁盘。对话可以继续，但关闭窗口后不能恢复。')
+    }
     write({
       type: 'message_end',
       message: {
@@ -184,6 +268,7 @@ export function createPiServer(
       return
     }
     if (!t) return
+    if (e.type === 'agents') return roster(e)
     if (e.type === 'complete') return finish(t, e.text)
     if (e.type === 'failure') return finish(t, '', e.text || '中心模型请求失败。')
     if (t.cancelling) return
@@ -221,40 +306,114 @@ export function createPiServer(
           isError: e.status !== 'completed',
           result: { content: [{ type: 'text', text }] }
         })
+        step(t, 'bash', e.text, text, e.status !== 'completed')
       }
     } else if (e.type === 'tool' && e.text) {
-      write({
-        type: 'tool_execution_end',
-        toolName: '工作机',
-        toolCallId: randomUUID(),
-        result: { content: [{ type: 'text', text: e.text.slice(0, 2600) }] }
-      })
+      note(e.text)
+      if (!e.notice) step(t, '工作机', '', e.text)
     }
   }
 
-  async function run(t: Turn, model: string, level?: string) {
+  function step(t: Turn, tool: string, input: string, output: string, failed = false) {
+    log?.step(t.text.slice(t.logged), { tool, input, output }, failed)
+    t.logged = t.text.length
+  }
+
+  // 按张数分摊总量，超出的先缩小。大图即使放得下也缩小，避免拖慢每一轮。
+  async function fit(images: Image[], room = imageLimit.total) {
+    const max = Math.floor(Math.min(imageLimit.each, room / images.length))
+    const result: Image[] = []
+    for (const image of images) {
+      const large = image.data.length > Math.min(max, 1024 * 1024)
+      const next = (large && (await place.shrink?.(image, max))) || image
+      if (next.data.length > max) throw Error(tooLarge)
+      result.push(next)
+    }
+    return result
+  }
+
+  // 中心没有这段上下文时，最近几张图片也一起带上。
+  async function earlierImages(exchanges: Exchange[], room: number) {
+    const found: Image[] = []
+    for (const { user, images } of [...exchanges].reverse())
+      for (const image of [...images, ...readAttachments(user, 0).images].reverse()) {
+        if (found.length === 4) return found
+        // 放不下的早先图片不影响当前消息。
+        const [next] = await fit([image], room / 4).catch(() => [])
+        if (next) found.unshift(next)
+      }
+    return found
+  }
+
+  // 中心缺少的早先对话。exchanges 只含当前消息之前的部分。
+  async function background(exchanges: Exchange[], used: number, viewable: boolean, small: boolean) {
+    if (!exchanges.length) return { context: '', images: [] }
+    if (!extended) {
+      const budget = Math.min(12000, legacyTextLimit - used - 40)
+      const size = (text: string) => text.length
+      return { context: transcript(exchanges, budget, { steps: false, size }), images: [] }
+    }
+    const images = viewable ? await earlierImages(exchanges, imageLimit.total - used) : []
+    const intro = images.length
+      ? `The first ${images.length} attached image(s) belong to the earlier conversation.\n`
+      : ''
+    const context = transcript(exchanges, small ? 32 * 1024 : contextLimit - 200, {
+      steps: true,
+      size: (text) => Buffer.byteLength(text),
+      expand: (user) => user + readAttachments(user, 6000, false).text
+    })
+    return { context: context && context + intro, images }
+  }
+
+  async function run(t: Turn, { model, images: viewable = false }: BridgeModel, level?: string) {
     let opening = false
     try {
       const actual = route(model)
-      if (!actual) throw Error(unavailable)
-      let text = t.prompt
-      if (!owned || owner !== actual.agent) {
+      if (!actual || !log) throw Error(unavailable)
+      const images = t.images.length ? await fit(t.images) : []
+      if (t !== turn) return
+      ask(t, images)
+      if (t.cancelling) return finish(t, '')
+      const { agent } = actual
+      const small = compact.includes(agent)
+      const text = t.prompt.trim() ? t.prompt : '[image]'
+      const files = attachedPaths(t.prompt).length
+        ? readAttachments(
+            t.prompt,
+            Math.min(small ? 40000 : 300000, (extended ? textLimit : legacyTextLimit) - text.length),
+            extended && viewable
+          )
+        : { text: '', images: [] }
+      const attached = files.images.length ? await fit([...images, ...files.images]) : images
+      if (t !== turn) return
+      const message = text + files.text
+      let extra: Extra = { images: attached }
+      let whole = message
+      if (!owned || owner !== agent) {
         opening = owned = true
-        const ready = await target.open(actual.model, actual.agent)
+        // 每份记录对应中心的一个 Codex 会话。换用其他服务后再换回来，仍接着用它。
+        const thread = agent === 'codex' && extended ? log.thread : undefined
+        const ready = await target.open(actual.model, agent, thread?.id)
         if (t !== turn) return
         opening = false
-        owner = actual.agent
+        owner = agent
         if (ready.model !== actual.model) {
           finish(t, '', unavailable)
           return close()
         }
         if (t.cancelling) return finish(t, '')
-        text = withHistory(history, text)
+        const from = ready.resumed && thread ? thread.seen : 0
+        if (ready.thread) log.link(ready.thread)
+        const missing = log.exchanges.slice(from, -1)
+        const used = extended ? imageSize(attached) : message.length
+        const { context, images: earlier } = await background(missing, used, viewable, small)
+        if (t !== turn) return
+        if (t.cancelling) return finish(t, '')
+        extra = { images: [...earlier, ...attached].slice(-imageLimit.count), context }
+        if (!extended) whole = withContext(message, context)
       }
-      await target.send(text, level, actual.model)
-      if (t !== turn) return
-      t.sent = true
-      if (t.cancelling) target.cancel()
+      t.sending = true
+      await target.send(whole, actual.effort ?? level, actual.model, extended ? extra : undefined)
     } catch (e) {
       if (t !== turn) return
       // 会话数已达上限等原因会使 open 失败。保留 RPC，供 Orca 结算后在此窗口重试。
@@ -270,12 +429,12 @@ export function createPiServer(
     if (closed || !input || typeof input !== 'object' || Array.isArray(input)) return
     const p = input as Packet
     if (typeof p.type !== 'string' || (p.id !== undefined && typeof p.id !== 'string')) return
-    if (invalid || !row || !opts) return reply(p, {}, invalid || unavailable)
+    if (invalid || !row || !opts || !log) return reply(p, {}, invalid || unavailable)
     switch (p.type) {
       case 'get_state':
         return reply(p, {
-          sessionId,
-          sessionFile,
+          sessionId: log.id,
+          sessionFile: log.path,
           model: models[rows.indexOf(row)],
           thinkingLevel: levelOf(row, effort),
           isStreaming: !!turn,
@@ -287,17 +446,31 @@ export function createPiServer(
         return reply(p, { models })
       case 'get_commands':
         return reply(p, { commands: [] })
-      case 'get_entries':
-        return reply(p, { entries: [], leafId: null })
+      case 'get_entries': {
+        const since = typeof p.since === 'string' ? p.since : undefined
+        let found
+        try {
+          found = log.entries(since)
+        } catch {
+          return reply(p, {}, '聊天记录已损坏或被移走。')
+        }
+        return found ? reply(p, found) : reply(p, {}, 'Entry not found: ' + since)
+      }
       case 'get_session_stats':
-        return reply(p, { sessionId, sessionFile })
+        return reply(p, { sessionId: log.id, sessionFile: log.path })
     }
     if (opts.catalog) return reply(p, {}, '模型探测不能启动 Pi 会话。')
     if (p.type === 'abort') {
       if (turn && !turn.cancelling) {
         turn.cancelling = true
-        if (turn.sent) target.cancel()
+        if (turn.sending) target.cancel()
       }
+      return reply(p)
+    }
+    if (p.type === 'set_session_name') {
+      const name = typeof p.name === 'string' ? p.name.trim().slice(0, 200) : ''
+      if (!name) return reply(p, {}, '名称不能为空。')
+      log.rename(name)
       return reply(p)
     }
     if (turn) return reply(p, {}, '请等当前 Pi 请求完成后再操作。')
@@ -312,35 +485,44 @@ export function createPiServer(
       return reply(p, models[index])
     }
     if (p.type === 'set_thinking_level') {
+      if (ignoresLevel(row, p.level)) return reply(p)
       const next = effortFor(row, p.level)
       if (!next) return reply(p, {}, unavailable)
       effort = next
       return reply(p)
     }
     if (p.type !== 'prompt') return reply(p, {}, '设备桥不支持此 Pi 操作。')
-    if (
-      typeof p.message !== 'string' ||
-      !p.message.trim() ||
-      p.message.length > promptLimit ||
-      (p.images !== undefined && (!Array.isArray(p.images) || p.images.length !== 0))
-    ) {
-      return reply(p, {}, '设备桥仅支持 1 至 24000 字符的纯文本。')
+    const { message, images = [] } = p
+    const limit = extended ? textLimit : legacyTextLimit
+    if (typeof message !== 'string' || !Array.isArray(images) || !(message.trim() || images.length))
+      return reply(p, {}, '消息无效，请重新输入。')
+    if (message.length > limit) return reply(p, {}, '消息过长，最多 ' + limit + ' 个字符。')
+    if (images.length) {
+      if (!extended) return reply(p, {}, oldCenter)
+      if (!row.images) return reply(p, {}, noImages)
+      if (images.length > imageLimit.count)
+        return reply(p, {}, '一次最多发送 ' + imageLimit.count + ' 张图片。')
+      if (!images.every(isImage))
+        return reply(p, {}, '图片格式不受支持，请使用 PNG、JPEG、GIF 或 WebP。')
     }
     // Pi 无 id 的 prompt 依靠 agent_start 和用户回显确认接收。先确认，再接收中心的同步事件。
     const stamp = Date.now()
     const t: Turn = {
-      prompt: p.message,
+      prompt: message,
+      images: images.map(({ mimeType, data }) => ({ mimeType, data })),
       stamp,
-      sent: false,
+      sending: false,
       cancelling: false,
       text: '',
+      asked: false,
+      logged: 0,
       tools: new Map()
     }
     turn = t
     write({ type: 'agent_start' })
-    write({ type: 'message_end', message: { role: 'user', content: p.message, timestamp: stamp } })
+    write({ type: 'message_end', message: { role: 'user', content: message, timestamp: stamp } })
     reply(p, { disposition: 'started' })
-    void run(t, row.model, effort)
+    void run(t, row, effort)
   }
-  return { receive, event, close }
+  return { receive, event, close, forget: () => log?.forget() }
 }

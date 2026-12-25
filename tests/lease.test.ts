@@ -29,12 +29,14 @@ async function fixture(t: TestContext) {
   const sockets: { destroy(): void }[] = []
   const windows: Window[] = []
   const closed: string[] = []
+  const saved: string[] = []
   const lease: NativeLease = new NativeLease(dir, {
     windows: { pi: catalog('team/one', 'team/two'), codex: catalog('gpt') },
     window: (cwd, event) => {
       const calls: string[] = []
       windows.push({ cwd, calls, event })
       return {
+        extended: false,
         open: async (model, provider) => {
           if (!lease.offers(provider, model)) throw Error('中心未授权使用该模型。')
           calls.push('open ' + provider + ' ' + model)
@@ -48,7 +50,8 @@ async function fixture(t: TestContext) {
         stop: () => calls.push('stop')
       }
     },
-    closed: (reason) => closed.push(reason)
+    closed: (reason) => closed.push(reason),
+    saved: (path) => saved.push(path)
   })
   t.after(() => {
     lease.close()
@@ -56,8 +59,8 @@ async function fixture(t: TestContext) {
     rmSync(dir, { recursive: true, force: true })
   })
   await lease.listen()
-  async function open(launch?: string[], cwd?: string) {
-    const chat = await openPi(route(), launch, cwd)
+  async function open(launch?: string[], cwd?: string, agentDir?: string) {
+    const chat = await openPi(route(), launch, cwd, agentDir)
     sockets.push(chat.socket)
     return chat
   }
@@ -74,7 +77,7 @@ async function fixture(t: TestContext) {
     await end
     assert.equal(reply, '', '未授权的连接不能收到握手确认')
   }
-  return { windows, closed, lease, path, route, open, refused }
+  return { windows, closed, saved, lease, path, route, open, refused }
 }
 
 test(
@@ -173,6 +176,25 @@ test('旧实例续期时不覆盖新的路由，不删除新令牌', async (t) =
   t.mock.timers.tick(fiveMinutes)
   assert.equal(closed.length, 1)
   assert.deepEqual(route(), next)
+})
+
+test('只在启动器给出的本机目录保存记录，相对路径和网络路径不保存', { timeout: 10000 }, async (t) => {
+  const { open, saved } = await fixture(t)
+  const agentDir = mkdtempSync(join(tmpdir(), 'bridge-agent-'))
+  t.after(() => rmSync(agentDir, { recursive: true, force: true }))
+  for (const dir of [
+    undefined,
+    'relative/agent',
+    '\\\\server\\share\\agent',
+    '//server/share/agent',
+    agentDir
+  ]) {
+    const chat = await open(undefined, undefined, dir)
+    await chat.prompt('一')
+    chat.socket.destroy()
+  }
+  assert.equal(saved.length, 1)
+  assert.ok(saved[0].startsWith(join(agentDir, 'sessions')))
 })
 
 test('握手只接受 Pi 启动信息和正确令牌', { timeout: 10000 }, async (t) => {

@@ -14,6 +14,7 @@ import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.t
 import { addresses, probeCodex } from '../src/core/platform.ts'
 import { provider } from '../src/core/access.ts'
 import { serveConnection } from '../src/core/center.ts'
+import { Threads } from '../src/core/threads.ts'
 import { Usage } from '../src/core/usage.ts'
 import { USAGE_HELP, usageCommand } from './headless-usage.ts'
 
@@ -86,7 +87,10 @@ async function prepareDirectory(path: string, create: boolean) {
       const files = await readdir(folder)
       if (files.length && !files.includes(USAGE_DB)) throw new UserError('缺少用量主数据库。')
       for (const file of files) {
-        if (!['', '-journal', '-wal', '-shm'].some((ext) => file === USAGE_DB + ext))
+        if (
+          !['', '-journal', '-wal', '-shm'].some((ext) => file === USAGE_DB + ext) &&
+          !/^threads\.json(\.\d+\.tmp)?$/.test(file)
+        )
           throw new UserError('用量目录中包含未知文件。')
         requirePrivate(await lstat(join(folder, file)), false, Infinity)
       }
@@ -283,6 +287,8 @@ async function main() {
   const lock = join(dir, LOCK)
   const guard = await open(lock, 'wx', 0o600)
   const usage = new Usage(join(dir, USAGE_DIR, USAGE_DB))
+  // 各工作机的 Codex 会话归属，重启后仍能恢复。
+  const threads = new Threads(join(dir, USAGE_DIR, 'threads.json'))
   let seen = new Set<string>()
   const hub = new Hub(
     store,
@@ -306,6 +312,7 @@ async function main() {
       serveConnection(link, {
         ...runtime,
         usage,
+        threads,
         pluginDir: join(dirname(fileURLToPath(import.meta.url)), 'device-bridge')
       })
   )

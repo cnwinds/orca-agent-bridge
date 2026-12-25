@@ -1,5 +1,5 @@
 import { agentNames } from './protocol.ts'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installUpdate } from './update/installer.ts'
 import { disabledByOrca } from './native/command-setup.ts'
@@ -53,6 +53,7 @@ export default async function activate(orca: OrcaWorkerApi) {
   }
   const services: Services = {
     usageFile: usageFile(pluginDir),
+    threadsFile: join(dirname(usageFile(pluginDir)), 'threads.json'),
     prepare: prepareRuntime,
     readAccounts: readOrcaAccounts,
     profiles: { cursor: discoverCursorProfiles, pi: discoverPiProfiles },

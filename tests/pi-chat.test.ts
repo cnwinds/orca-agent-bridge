@@ -195,7 +195,7 @@ test(
     )
     if (!f) return
     const { session, events, requests, calls } = f
-    await session.send('检查项目', 'high', model, 'first')
+    await session.send('检查项目', 'high', model, undefined, 'first')
     assert.deepEqual(
       calls.map((c) => [c.turn, c.tool, c.args]),
       [
@@ -223,7 +223,7 @@ test(
     )
     assert.equal(counts.length, 3)
     assert.equal(steps, 4)
-    await session.send('继续', 'high', model, 'second')
+    await session.send('继续', 'high', model, undefined, 'second')
     assert.deepEqual(events.at(-1), { type: 'complete', text: '第二轮完成' })
     const history = JSON.stringify(requests[3].messages)
     assert.match(history, /检查项目.*第一轮完成.*继续/)
@@ -254,16 +254,16 @@ test('把工具标记当正文输出时不执行也不显示，要求重新调�
   )
   if (!f) return
   const { session, events, calls, requests } = f
-  await session.send('列出文件', undefined, model, 'first')
+  await session.send('列出文件', undefined, model, undefined, 'first')
   assert.equal(calls.length, 1)
   assert.deepEqual(events.at(-1), { type: 'complete', text: '我来查看。\n\n\n共 3 个文件' })
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /printed a tool call as plain text/)
-  await session.send('再试', undefined, model, 'second')
+  await session.send('再试', undefined, model, undefined, 'second')
   assert.equal(calls.length, 1)
   assert.equal(events.at(-1)?.type, 'failure')
   assert.match(JSON.stringify(events.at(-1)), /没有正确调用工具/)
   assert.doesNotMatch(JSON.stringify(events), /DSML/)
-  await session.send('继续', undefined, model, 'third')
+  await session.send('继续', undefined, model, undefined, 'third')
   assert.deepEqual(events.at(-1), { type: 'complete', text: '正常回复' })
 })
 
@@ -285,16 +285,16 @@ test('拒绝操作会告知模型，取消后保留上下文，迟到结果不�
   )
   if (!f) return
   const { session, events, requests, fatal } = f
-  await session.send('写文件', undefined, model, 'first')
+  await session.send('写文件', undefined, model, undefined, 'first')
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /已拒绝执行/)
-  const running = session.send('运行', undefined, model, 'second')
+  const running = session.send('运行', undefined, model, undefined, 'second')
   for (let i = 0; i < 200 && !waiting; i++) await wait(20)
   assert.ok(waiting)
   session.cancel()
   await running
   assert.equal(events.at(-1)?.type, 'complete')
   session.result({ ...waiting, output: 'STALE' })
-  await session.send('继续', undefined, model, 'third')
+  await session.send('继续', undefined, model, undefined, 'third')
   assert.deepEqual(events.at(-1), { type: 'complete', text: '新一轮' })
   const last = JSON.stringify(requests.at(-1)!.messages)
   assert.match(last, /写文件.*已停止写入.*运行.*继续/)
@@ -309,18 +309,18 @@ test('同一对话可换模型和推理强度，上游错误脱敏且不丢上�
   )
   if (!f) return
   const { session, events, requests } = f
-  await session.send('问题一', 'low', model, 'a')
-  await session.send('问题二', undefined, 'fixture/two', 'b')
+  await session.send('问题一', 'low', model, undefined, 'a')
+  await session.send('问题二', undefined, 'fixture/two', undefined, 'b')
   assert.equal(events.at(-1)?.type, 'failure')
   assert.doesNotMatch(JSON.stringify(events), /DO_NOT_FORWARD/)
-  await session.send('问题三', undefined, 'fixture/two', 'c')
+  await session.send('问题三', undefined, 'fixture/two', undefined, 'c')
   assert.equal(requests[2].model, 'two')
   assert.equal(requests[2].reasoning_effort, undefined)
-  await session.send('问题四', 'high', model, 'd')
+  await session.send('问题四', 'high', model, undefined, 'd')
   assert.equal(requests[3].model, 'one')
   assert.equal(requests[3].reasoning_effort, 'high')
   assert.match(JSON.stringify(requests[3].messages), /问题一.*问题三.*问题四/)
-  await assert.rejects(session.send('x', 'max', 'fixture/two', 'e'), /推理强度/)
+  await assert.rejects(session.send('x', 'max', 'fixture/two', undefined, 'e'), /推理强度/)
 })
 
 test(
@@ -345,17 +345,17 @@ test(
     )
     if (!f) return
     const { session, events, calls, fatal, requests } = f
-    await session.send('时间', undefined, model, 'first')
+    await session.send('时间', undefined, model, undefined, 'first')
     assert.equal(calls.length, 0)
     assert.match(JSON.stringify(events.at(-1)), /用量限制/)
     const count = requests.length
-    const running = session.send('再来', undefined, model, 'second')
+    const running = session.send('再来', undefined, model, undefined, 'second')
     for (let i = 0; i < 300 && requests.length === count; i++) await wait(20)
     const chat = await (session as unknown as { chat: Promise<{ kill: () => void }> }).chat
     chat.kill()
     await running
     for (let i = 0; i < 100 && !fatal.length; i++) await wait(20)
     assert.match(fatal[0], /新建 Pi Chat/)
-    await assert.rejects(session.send('后续', undefined, model, 'third'))
+    await assert.rejects(session.send('后续', undefined, model, undefined, 'third'))
   }
 )

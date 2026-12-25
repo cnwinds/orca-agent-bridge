@@ -21,7 +21,7 @@ export const platformLauncher = process.platform + '-' + process.arch + suffix
 const hash = (data: Buffer | string) => createHash('sha256').update(data).digest('hex')
 
 export type NativeInstall = { directory: string; source: string; digest: string }
-export type Installed = { directory: string; command: string }
+export type Installed = { directory: string; command: string; launcher: string }
 export const routeFile = (directory: string) => join(directory, 'route.json')
 
 export function distribution(): NativeInstall {
@@ -97,5 +97,5 @@ export function installNative(binary: string, config: NativeInstall = distributi
   atomicWrite(join(directory, 'local.json'), JSON.stringify({ binary }))
   rmSync(routeFile(directory), { force: true })
   // 配置带前缀参数的命令，Orca 才会在所选工作区中列举模型。
-  return { command: '"' + launch + '" --orca-workspace', directory }
+  return { command: '"' + launch + '" --orca-workspace', directory, launcher: launch }
 }

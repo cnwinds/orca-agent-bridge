@@ -5,6 +5,8 @@ import { posix, win32 } from 'node:path'
 import type { AgentSession, CodexEvent, StartOptions } from './api.ts'
 import { cleanCatalog, safeEffort, safeModel, type ModelCatalog } from './models.ts'
 import { commandEvent } from './commands.ts'
+import { dataUrl, withContext, type Extra } from './input.ts'
+import { lineReader } from './lines.ts'
 import { CodexQuota, CodexUsage, type Meter, type QuotaSnapshot } from './meter.ts'
 type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint' | 'expectedEmail'> & {
   catalogOnly: true
@@ -29,13 +31,24 @@ type Turn = {
   text: string
   lastItem?: string
   lastMessage?: string
+  // 正在执行的命令、等待等步骤，期间可能很久没有消息。
+  steps: Set<string>
+  // 主任务已经结束，还在等子任务。
+  outcome?: CodexEvent
 }
-type Approval = { id: string; rpcId: RpcId; timer: NodeJS.Timeout; kind: 'edit' | 'command' }
+type Prompt = Extract<CodexEvent, { type: 'edit' | 'approval' }>
+type Approval = { rpcId: RpcId; event: Prompt }
+// 同一会话里由模型分派的子任务，对应 Codex 的子线程。
+type Child = { name: string; startedAt: number; running: boolean; turn?: string }
 
 const RPC_TIMEOUT_MS = 30_000
 const APPROVAL_TIMEOUT_MS = 3 * 60_000
 const IDLE_TIMEOUT_MS = 10 * 60_000
-const MAX_FRAME_BYTES = 8 * 1024 * 1024
+// 编译、测试或模型主动等待时，单个步骤可以持续数小时。
+const STEP_TIMEOUT_MS = 12 * 60 * 60_000
+// Codex 会把收到的图片原样回传。
+const MAX_FRAME = 32 * 1024 * 1024
+const MAX_APPROVALS = 32
 const FEATURE_OFF = [
   'features.hooks',
   'features.plugin_hooks',
@@ -50,6 +63,7 @@ const FEATURE_OFF = [
   'features.memories',
   'orchestrator.mcp.enabled'
 ]
+const missingThread = '中心已没有这份会话。'
 const NOT_ALLOWED = '需要在工作机确认的命令，不能申请网络、额外权限或永久授权。'
 
 const EDIT_TOOL = {
@@ -127,12 +141,15 @@ function errorMessage(method: string, value: unknown): string {
   if (/429|rate.limit|usage.limit|quota/i.test(hint)) return '模型额度或速率受限，请稍后再试。'
   if (/model.*(not found|unsupported|not supported|does not exist)/i.test(hint))
     return '中心端不支持所选模型，请尝试默认模型。'
+  if (method === 'thread/delete' && /no rollout found|not found/i.test(hint)) return missingThread
   if (method === 'environment/add') return '无法绑定工作机，请检查 Codex 版本和执行器连接。'
   if (method === 'thread/start') return '启动失败，请检查中心与工作机版本、工作目录和沙箱策略。'
   return 'Codex 请求失败（' + method + '），请在中心检查登录与版本。'
 }
 
 function checkOptions(opts: StartOptions): void {
+  if (opts.resume !== undefined && (!opts.persist || !/^[A-Za-z0-9_-]{1,64}$/.test(opts.resume)))
+    throw new Error('要恢复的会话无效。')
   if (
     !/^ws:\/\/127\.0\.0\.1:\d{1,5}(?:\/[A-Za-z0-9_/-]*)?$/.test(opts.endpoint) ||
     !opts.token ||
@@ -154,23 +171,34 @@ function checkOptions(opts: StartOptions): void {
 // 每个工作机会话独享一个进程。仅向插件暴露高层操作，拒绝通过网络转发任意 RPC。
 export class CodexSession implements AgentSession {
   private readonly opts: StartOptions | CatalogOptions
-  private child?: ChildProcessWithoutNullStreams
+  private proc?: ChildProcessWithoutNullStreams
   private closed = false
   private threadId = ''
   private requestNo = 0
   private readonly pending = new Map<number, Pending>()
   private turn?: Turn
-  private approval?: Approval
+  // 依次交给工作机确认，只有第一项正在显示。
+  private approvals: Approval[] = []
+  private approvalTimer?: NodeJS.Timeout
+  private readonly children = new Map<string, Child>()
+  // 恢复的会话在第一条消息时才绑定工作机。
+  private environments?: JsonObject[]
   private idle?: NodeJS.Timeout
-  private buffer = ''
-  private readonly usage = new CodexUsage()
+  private usage = new CodexUsage()
   private readonly quota = new CodexQuota()
   private identityValid = false
   private quotaRead?: Promise<QuotaSnapshot | undefined>
   private accountRevision = 0
 
+  // 进程完全退出后完成，之后才能在别处打开同一份会话。
+  readonly exited: Promise<void>
+  private exit!: () => void
+
   constructor(options: StartOptions | CatalogOptions) {
     this.opts = options
+    this.exited = new Promise((resolve) => {
+      this.exit = resolve
+    })
   }
 
   private emit(event: CodexEvent): void {
@@ -183,7 +211,12 @@ export class CodexSession implements AgentSession {
   }
 
   private async initialize() {
-    if (this.child || this.closed) throw new Error('会话已启动或已关闭。')
+    await this.launch()
+    return this.sessionPolicy()
+  }
+
+  private async launch() {
+    if (this.proc || this.closed) throw new Error('会话已启动或已关闭。')
     const opts = this.opts
     const args = [
       'app-server',
@@ -193,7 +226,7 @@ export class CodexSession implements AgentSession {
       'notify=[]',
       ...FEATURE_OFF.flatMap((key) => ['-c', key + '=false'])
     ]
-    const proc = (this.child = spawn(opts.binary, args, {
+    const proc = (this.proc = spawn(opts.binary, args, {
       cwd: opts.cwd,
       env: { ...opts.env, CODEX_EXEC_SERVER_URL: 'none' },
       shell: false,
@@ -204,10 +237,24 @@ export class CodexSession implements AgentSession {
     proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。'))
     proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。'))
     proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。'))
-    proc.on('error', () => this.fatal('无法启动中心端 Codex，请检查命令路径。'))
-    proc.once('exit', () => this.fatal('中心端 Codex 进程已退出。'))
+    proc.on('error', () => {
+      this.exit()
+      this.fatal('无法启动中心端 Codex，请检查命令路径。')
+    })
+    proc.once('exit', () => {
+      this.exit()
+      this.fatal('中心端 Codex 进程已退出。')
+    })
+    const read = lineReader(MAX_FRAME, (line) => this.read(line))
     proc.stdout.setEncoding('utf8')
-    proc.stdout.on('data', (chunk: string) => this.read(chunk))
+    proc.stdout.on('data', (chunk: string) => {
+      if (this.closed) return
+      try {
+        read(chunk)
+      } catch {
+        this.fatal('中心 Codex 返回了损坏或过大的消息。')
+      }
+    })
     proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
 
     await this.rpc('initialize', {
@@ -215,7 +262,6 @@ export class CodexSession implements AgentSession {
       capabilities: { experimentalApi: true }
     })
     this.write({ method: 'initialized', params: {} })
-    return this.sessionPolicy()
   }
   // 独立的目录探测不绑定执行器、不创建线程，且不接受任何来自工作机的 RPC 参数。
   async models(): Promise<ModelCatalog> {
@@ -244,6 +290,27 @@ export class CodexSession implements AgentSession {
       this.close()
     }
   }
+  // 删除保存在中心的会话，不需要登录。返回已经不存在的会话。
+  async forget(ids: readonly string[]): Promise<string[]> {
+    if (!('catalogOnly' in this.opts)) throw Error('当前会话不能删除其他会话。')
+    const gone: string[] = []
+    try {
+      await this.launch()
+      for (const threadId of ids) {
+        try {
+          await this.rpc('thread/delete', { threadId })
+          gone.push(threadId)
+        } catch (e) {
+          if (this.closed) break
+          if (e instanceof Error && e.message === missingThread) gone.push(threadId)
+        }
+      }
+    } finally {
+      this.close()
+    }
+    return gone
+  }
+
   async start(): Promise<void> {
     const opts = this.opts
     if ('catalogOnly' in opts) throw Error('模型目录查询不允许创建会话。')
@@ -256,49 +323,79 @@ export class CodexSession implements AgentSession {
         authBearerToken: opts.token
       })
       const full = opts.fullAccess === true
-      const reply = await this.rpc('thread/start', {
+      const environments = [
+        {
+          environmentId: opts.environmentId,
+          cwd: opts.workspace,
+          runtimeWorkspaceRoots: [opts.workspace]
+        }
+      ]
+      const policy = {
         cwd: opts.cwd,
-        ephemeral: true,
         ...(full
           ? { sandbox: 'danger-full-access', approvalPolicy: 'never' }
           : { sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' }),
         modelProvider: provider,
         ...(opts.model ? { model: opts.model } : {}),
-        dynamicTools: full ? [] : [EDIT_TOOL],
         developerInstructions: full
           ? '本次会话已在工作机获授权。仅在所选工作机环境执行任务，可用项目命令、apply_patch 和联网查询。仅处理用户请求的内容，避免无关改动。不得读取登录令牌或私钥。'
-          : '只在已选工作机目录操作。编辑或新建文本只能调用 propose_file_edit，等待工作机确认结果。禁止通过命令、apply_patch 或其他手段写入。请求被拒绝后不换其他途径重试。不要读取密钥、令牌或登录配置。',
-        environments: [
-          {
-            environmentId: opts.environmentId,
-            cwd: opts.workspace,
-            runtimeWorkspaceRoots: [opts.workspace]
-          }
-        ],
+          : '只在已选工作机目录操作。编辑或新建文本只能调用 propose_file_edit，等待工作机确认结果。禁止通过命令、apply_patch 或其他手段写入。请求被拒绝后不换其他途径重试。子任务没有 propose_file_edit，只能查阅和运行命令，修改由主任务提交。不要读取密钥、令牌或登录配置。',
         config: { mcp_servers: mcpServers, web_search: full ? 'live' : 'disabled' }
+      }
+      const confirmed = (reply: JsonObject, resumed: boolean) => {
+        const roots = reply.runtimeWorkspaceRoots
+        return (
+          object(reply.thread) &&
+          !!text(reply.thread.id) &&
+          reply.modelProvider === provider &&
+          Array.isArray(roots) &&
+          // 恢复后还没有任何执行环境，发送首条消息时才绑定所选工作机。
+          (resumed
+            ? roots.length === 0
+            : roots.length === 1 && inRoot(opts.workspace, text(roots[0]), true)) &&
+          object(reply.sandbox) &&
+          (full
+            ? reply.sandbox.type === 'dangerFullAccess' && reply.approvalPolicy === 'never'
+            : reply.sandbox.type === 'readOnly' &&
+              reply.sandbox.networkAccess === false &&
+              reply.approvalsReviewer === 'user' &&
+              reply.approvalPolicy === 'on-request')
+        )
+      }
+      let reply: JsonObject | undefined
+      if (opts.resume) {
+        // 会话可能已在中心删除或无法读取，此时照常新建，由工作机补上最近的对话。
+        try {
+          reply = await this.rpc('thread/resume', {
+            ...policy,
+            threadId: opts.resume,
+            excludeTurns: true
+          })
+          if (!confirmed(reply, true) || (object(reply.thread) && reply.thread.id !== opts.resume))
+            reply = undefined
+        } catch (e) {
+          if (this.closed) throw e
+        }
+      }
+      const resumed = !!reply
+      reply ??= await this.rpc('thread/start', {
+        ...policy,
+        ephemeral: !opts.persist,
+        dynamicTools: full ? [] : [EDIT_TOOL],
+        environments
       })
-      const roots = reply.runtimeWorkspaceRoots
-      if (
-        !object(reply.thread) ||
-        !text(reply.thread.id) ||
-        reply.modelProvider !== provider ||
-        !Array.isArray(roots) ||
-        roots.length !== 1 ||
-        !inRoot(opts.workspace, text(roots[0]), true) ||
-        !object(reply.sandbox) ||
-        (full
-          ? reply.sandbox.type !== 'dangerFullAccess' || reply.approvalPolicy !== 'never'
-          : reply.sandbox.type !== 'readOnly' ||
-            reply.sandbox.networkAccess !== false ||
-            reply.approvalsReviewer !== 'user' ||
-            reply.approvalPolicy !== 'on-request')
-      ) {
+      if (!confirmed(reply, resumed) || !object(reply.thread)) {
         throw new Error('Codex 未确认目标工作区、模型来源或所选权限，已停止会话。')
       }
       this.threadId = text(reply.thread.id)
+      if (resumed) {
+        this.environments = environments
+        this.usage = new CodexUsage(true)
+      }
       this.emit({
         type: 'ready',
         model: text(reply.model) || opts.model,
+        ...(opts.persist && { thread: this.threadId, resumed }),
         ...(opts.nativeControls && safeEffort(reply.reasoningEffort)
           ? { effort: reply.reasoningEffort }
           : {}),
@@ -350,8 +447,8 @@ export class CodexSession implements AgentSession {
   }
 
   private write(value: JsonObject): void {
-    if (this.closed || !this.child?.stdin.writable) throw new Error('Codex 会话已关闭。')
-    this.child.stdin.write(JSON.stringify(value) + '\n')
+    if (this.closed || !this.proc?.stdin.writable) throw new Error('Codex 会话已关闭。')
+    this.proc.stdin.write(JSON.stringify(value) + '\n')
   }
 
   // 只由中心策略在真正需要时调用。余额接口失败不使现有聊天线程失效。
@@ -400,42 +497,28 @@ export class CodexSession implements AgentSession {
     })
   }
 
-  private read(chunk: string): void {
-    if (this.closed) return
-    this.buffer += chunk
-    try {
-      let end: number
-      while (!this.closed && (end = this.buffer.indexOf('\n')) >= 0) {
-        const line = this.buffer.slice(0, end)
-        this.buffer = this.buffer.slice(end + 1)
-        if (!line.trim()) continue
-        if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new Error()
-        const msg: unknown = JSON.parse(line)
-        if (!object(msg)) throw new Error()
-        if (typeof msg.method === 'string') {
-          const params = object(msg.params) ? msg.params : {}
-          if (typeof msg.id === 'string' || typeof msg.id === 'number')
-            this.serverRequest(msg.id, msg.method, params)
-          else this.notify(msg.method, params)
-        } else if (typeof msg.id === 'number') {
-          const req = this.pending.get(msg.id)
-          if (!req) continue
-          clearTimeout(req.timer)
-          this.pending.delete(msg.id)
-          if (msg.error || !object(msg.result))
-            req.reject(new Error(errorMessage(req.method, msg.error)))
-          else {
-            // 通知可能与应答同批到达，不能等到 await 恢复后才登记本轮。
-            if (req.method === 'turn/start' && this.turn && !this.turn.id && object(msg.result.turn)) {
-              this.bindTurn(this.turn, text(msg.result.turn.id))
-            }
-            req.resolve(msg.result)
-          }
+  private read(line: string): void {
+    if (this.closed || !line.trim()) return
+    const msg: unknown = JSON.parse(line)
+    if (!object(msg)) throw new Error()
+    if (typeof msg.method === 'string') {
+      const params = object(msg.params) ? msg.params : {}
+      if (typeof msg.id === 'string' || typeof msg.id === 'number')
+        this.serverRequest(msg.id, msg.method, params)
+      else this.notify(msg.method, params)
+    } else if (typeof msg.id === 'number') {
+      const req = this.pending.get(msg.id)
+      if (!req) return
+      clearTimeout(req.timer)
+      this.pending.delete(msg.id)
+      if (msg.error || !object(msg.result)) req.reject(new Error(errorMessage(req.method, msg.error)))
+      else {
+        // 通知可能与应答同批到达，不能等到 await 恢复后才登记本轮。
+        if (req.method === 'turn/start' && this.turn && !this.turn.id && object(msg.result.turn)) {
+          this.bindTurn(this.turn, text(msg.result.turn.id))
         }
+        req.resolve(msg.result)
       }
-      if (Buffer.byteLength(this.buffer) > MAX_FRAME_BYTES) throw new Error()
-    } catch {
-      this.fatal('中心 Codex 返回了损坏或过大的消息。')
     }
   }
 
@@ -444,16 +527,21 @@ export class CodexSession implements AgentSession {
     if (!('catalogOnly' in this.opts) && this.opts.meter) this.usage.bind(id, turn.report)
   }
 
-  async send(prompt: string, effort?: string, model?: string): Promise<void> {
+  async send(
+    prompt: string,
+    effort?: string,
+    model?: string,
+    { images = [], context }: Extra = {}
+  ): Promise<void> {
     if (model !== undefined && (!safeModel(model) || !model)) throw Error('模型名称无效。')
     if (effort !== undefined && !safeEffort(effort)) throw Error('无效的推理强度。')
     if (this.closed || !this.threadId) throw new Error('请先建立会话。')
     if (this.turn) throw new Error('本轮仍在进行。')
-    if (!prompt.trim() || Buffer.byteLength(prompt) > 128 * 1024)
-      throw new Error('消息为空或超过大小限制。')
+    if (!prompt.trim()) throw new Error('消息为空。')
     const current: Turn = {
       text: '',
       cancelling: false,
+      steps: new Set(),
       report: 'catalogOnly' in this.opts ? undefined : this.opts.meter?.bindUsage?.()
     }
     this.turn = current
@@ -461,10 +549,15 @@ export class CodexSession implements AgentSession {
     try {
       const result = await this.rpc('turn/start', {
         threadId: this.threadId,
-        input: [{ type: 'text', text: prompt }],
+        input: [
+          { type: 'text', text: withContext(prompt, context) },
+          ...images.map((image) => ({ type: 'image', url: dataUrl(image) }))
+        ],
         ...(effort ? { effort } : {}),
-        ...(model ? { model } : {})
+        ...(model ? { model } : {}),
+        ...(this.environments && { environments: this.environments })
       })
+      this.environments = undefined
       if (this.turn !== current) return
       const id = object(result.turn) ? text(result.turn.id) : ''
       if (!id || (current.id && current.id !== id)) {
@@ -481,7 +574,101 @@ export class CodexSession implements AgentSession {
 
   private watch(): void {
     clearTimeout(this.idle)
-    this.idle = setTimeout(() => this.fatal('会话长时间无响应，请重新连接。'), IDLE_TIMEOUT_MS)
+    this.idle = setTimeout(
+      () => this.fatal('会话长时间无响应，请重新连接。'),
+      this.turn?.steps.size ? STEP_TIMEOUT_MS : IDLE_TIMEOUT_MS
+    )
+  }
+
+  // 记录仍在进行的步骤。主任务和子任务的步骤编号各自独立。
+  private track(turn: Turn, method: string, p: JsonObject) {
+    if (!object(p.item)) return
+    const key = text(p.threadId) + '/' + text(p.item.id)
+    if (method === 'item/started') turn.steps.add(key)
+    else if (method === 'item/completed') turn.steps.delete(key)
+  }
+
+  private child(id: string, name = ''): Child {
+    let child = this.children.get(id)
+    if (!child) {
+      child = { name: name || '子任务', startedAt: Date.now(), running: false }
+      this.children.set(id, child)
+    } else if (name) child.name = name
+    return child
+  }
+
+  // 只登记由本轮主任务分派的线程，其他线程的事件和审批一律不认。
+  private childEvent(turn: Turn, id: string, method: string, p: JsonObject): void {
+    const known = this.children.get(id)
+    if (method === 'turn/started' && object(p.turn)) {
+      if (!turn.id || (p.turn.rootTurnId !== turn.id && !known)) return
+      const child = this.child(id)
+      child.turn = text(p.turn.id)
+      this.begin(child)
+      if (turn.cancelling) this.interruptChild(id, child)
+      return
+    }
+    if (!known) return
+    if (method === 'thread/tokenUsage/updated') {
+      this.watch()
+      const report = turn.report ?? ('catalogOnly' in this.opts ? undefined : this.opts.meter?.usage)
+      if (report) this.usage.child(id, p.tokenUsage, report)
+      return
+    }
+    const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
+    if (!known.turn || known.turn !== incoming) return
+    this.track(turn, method, p)
+    this.watch()
+    if (method === 'error' && p.willRetry === false) return this.recordLimit(turn, p.error)
+    if (method === 'turn/completed' && object(p.turn)) {
+      const { status } = p.turn
+      if (status === 'failed') this.recordLimit(turn, p.turn.error)
+      return this.settleChild(
+        turn,
+        id,
+        known,
+        status === 'completed' ? 'completed' : status === 'interrupted' ? 'aborted' : 'failed'
+      )
+    }
+    if (!turn.cancelling) this.activity(turn, method, p)
+  }
+
+  private begin(child: Child) {
+    if (child.running) return
+    child.running = true
+    child.startedAt = Date.now()
+    this.roster('子任务 ' + child.name + ' 已开始。')
+  }
+
+  private settleChild(turn: Turn, id: string, child: Child, result: 'completed' | 'failed' | 'aborted') {
+    child.running = false
+    child.turn = undefined
+    for (const key of turn.steps) if (key.startsWith(id + '/')) turn.steps.delete(key)
+    const word = { completed: '已完成', failed: '失败', aborted: '已停止' }[result]
+    this.roster('子任务 ' + child.name + ' ' + word + '。', { [id]: result })
+    this.conclude(turn)
+  }
+
+  // 旧版工作机不认识名册，只给出文字说明。
+  private roster(note: string, ended: Record<string, 'completed' | 'failed' | 'aborted'> = {}) {
+    if ('catalogOnly' in this.opts) return
+    if (!this.opts.persist) return this.emit({ type: 'tool', text: note })
+    this.emit({
+      type: 'agents',
+      running: [...this.children]
+        .filter(([, child]) => child.running)
+        .map(([id, { name, startedAt }]) => ({ id, name, startedAt })),
+      ended
+    })
+  }
+
+  // 主任务可能先结束，子任务仍在工作机上执行。全部停下后才算本轮完成。
+  private conclude(turn: Turn) {
+    if (this.turn !== turn || !turn.outcome) return
+    if ([...this.children.values()].some((child) => child.running)) return
+    const outcome = turn.outcome
+    this.finish()
+    this.emit(outcome)
   }
 
   // app-server 的 error 和 turn/completed 可能携带同一个 TurnError。
@@ -513,7 +700,11 @@ export class CodexSession implements AgentSession {
     }
     if (method === 'environment/disconnected' && p.environmentId === this.opts.environmentId)
       return this.fatal('工作机已断开。')
-    if (!this.threadId || p.threadId !== this.threadId) return
+    if (!this.threadId || typeof p.threadId !== 'string') return
+    if (p.threadId !== this.threadId) {
+      if (this.turn) this.childEvent(this.turn, p.threadId, method, p)
+      return
+    }
     if (method === 'thread/closed') return this.fatal('中心会话已断开。')
     const turn = this.turn
     if (method === 'thread/tokenUsage/updated' && meter) {
@@ -525,25 +716,28 @@ export class CodexSession implements AgentSession {
     if (!turn) return
     const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
     if (method === 'turn/started' && !turn.id) this.bindTurn(turn, incoming)
-    if (!turn.id || turn.id !== incoming) return
+    if (!turn.id || turn.id !== incoming || turn.outcome) return
+    this.track(turn, method, p)
     this.watch()
     if (method === 'error' && p.willRetry === false && p.turnId === turn.id)
       return this.recordLimit(turn, p.error)
     if (method === 'turn/completed' && object(p.turn)) {
       if (p.turn.status === 'failed') this.recordLimit(turn, p.turn.error)
-      this.finish()
       if (turn.cancelling || p.turn.status === 'interrupted') {
-        this.emit({ type: 'failure', text: '本轮已取消。' })
+        turn.outcome = { type: 'failure', text: '本轮已取消。' }
+        this.interruptChildren()
       } else if (p.turn.status === 'completed') {
-        this.emit({ type: 'complete', text: turn.lastMessage || turn.text })
+        turn.outcome = { type: 'complete', text: turn.lastMessage || turn.text }
       } else {
-        this.emit({
+        turn.outcome = {
           type: 'failure',
           text: turn.usageLimited
             ? '中心当前账号的 Codex 用量已达上限。'
             : errorMessage('turn', p.turn.error)
-        })
+        }
+        this.interruptChildren()
       }
+      this.conclude(turn)
       return
     }
     if (turn.cancelling) return
@@ -557,6 +751,25 @@ export class CodexSession implements AgentSession {
       turn.text += p.delta
       if (turn.text.length > 512 * 1024) return this.fatal('消息过长，请缩小处理范围。')
       this.emit({ type: 'delta', text: p.delta })
+    }
+    if (method === 'item/completed' && object(p.item)) {
+      const { type, text: message } = p.item
+      if (type === 'agentMessage' && typeof message === 'string') turn.lastMessage = message
+    }
+    this.activity(turn, method, p)
+  }
+
+  // 主任务和子任务共有的事件：执行的命令，以及分派出去的子任务。
+  private activity(turn: Turn, method: string, p: JsonObject): void {
+    if (object(p.item) && p.item.type === 'subAgentActivity') {
+      const { kind, agentThreadId: id, agentPath } = p.item
+      if (typeof id !== 'string' || !id || id === this.threadId) return
+      const child = this.child(id, text(agentPath).split('/').at(-1)?.slice(0, 80))
+      if (kind === 'started' && method === 'item/started') this.begin(child)
+      // 没有收到它的回合通知时，以主任务看到的结果为准。
+      else if ((kind === 'completed' || kind === 'interrupted') && child.running && !child.turn)
+        this.settleChild(turn, id, child, kind === 'completed' ? 'completed' : 'aborted')
+      return
     }
     if (
       (method === 'item/started' || method === 'item/completed') &&
@@ -583,9 +796,7 @@ export class CodexSession implements AgentSession {
     }
     if (method === 'item/completed' && object(p.item)) {
       const item = p.item
-      if (item.type === 'agentMessage' && typeof item.text === 'string') {
-        turn.lastMessage = item.text
-      } else if (item.type === 'commandExecution') {
+      if (item.type === 'commandExecution') {
         const outcome =
           item.status === 'completed'
             ? '命令已完成'
@@ -605,22 +816,18 @@ export class CodexSession implements AgentSession {
     }
     if (method === 'item/tool/call') {
       const args = p.arguments
-      const turn = this.turn
       if (
         !this.opts.fullAccess &&
-        !this.approval &&
-        turn?.id &&
-        !turn.cancelling &&
-        p.threadId === this.threadId &&
-        p.turnId === turn.id &&
+        this.approvals.length < MAX_APPROVALS &&
+        this.current(p) &&
         (p.environmentId == null || p.environmentId === this.opts.environmentId) &&
         p.tool === EDIT_TOOL.name &&
         !p.namespace &&
         validEdit(args)
       ) {
-        this.emit({
+        this.prompt(id, {
           type: 'edit',
-          id: this.prompt(id, 'edit'),
+          id: randomUUID(),
           path: args.path,
           before: args.before,
           after: args.after
@@ -648,10 +855,7 @@ export class CodexSession implements AgentSession {
     const cwd = text(p.cwd)
     const valid =
       !this.opts.fullAccess &&
-      turn?.id &&
-      !turn.cancelling &&
-      this.threadId === p.threadId &&
-      p.turnId === turn.id &&
+      this.current(p) &&
       p.environmentId === this.opts.environmentId &&
       inRoot(this.opts.workspace, cwd) &&
       (p.kind == null || p.kind === 'command' || p.kind === 'humanCommand') &&
@@ -663,24 +867,24 @@ export class CodexSession implements AgentSession {
       command.trim() &&
       command.length <= 8192 &&
       !/[\0\x1b\u202A-\u202E\u2066-\u2069]/.test(command)
-    if (!valid || this.approval) {
+    if (!valid || this.approvals.length >= MAX_APPROVALS) {
       this.write({ id, result: { decision: 'decline' } })
       if (turn)
         this.emit({
           type: 'tool',
           text: this.opts.fullAccess
             ? '本次操作要求额外权限，已按主机策略拒绝。'
-            : this.approval
-              ? '另有待审批的命令，已拒绝并行请求。'
+            : valid
+              ? '等待确认的命令过多，已拒绝新的请求。'
               : p.networkApprovalContext || p.additionalPermissions
                 ? '逐次审批模式限制联网及额外权限。若要使用 GitHub 等网络服务，可在新会话选择完全访问。'
                 : NOT_ALLOWED
         })
       return
     }
-    this.emit({
+    this.prompt(id, {
       type: 'approval',
-      id: this.prompt(id, 'command'),
+      id: randomUUID(),
       command,
       cwd,
       reason: text(p.reason).slice(0, 512)
@@ -694,50 +898,83 @@ export class CodexSession implements AgentSession {
     this.write({ id, result: { success, contentItems: [{ type: 'inputText', text: message }] } })
   }
 
-  private prompt(id: RpcId, kind: Approval['kind']): string {
-    const promptId = randomUUID()
-    const timer = setTimeout(() => {
-      if (this.approval?.id === promptId) this.cancel()
+  // 请求来自本轮的主任务，或由它分派且仍在进行的子任务。
+  private current(p: JsonObject): boolean {
+    const turn = this.turn
+    if (!turn?.id || turn.cancelling) return false
+    if (p.threadId === this.threadId) return p.turnId === turn.id && !turn.outcome
+    const child = this.children.get(text(p.threadId))
+    return !!child?.turn && child.turn === p.turnId
+  }
+
+  // 子任务会同时提出请求，逐个显示。等待时间从显示时算起。
+  private prompt(rpcId: RpcId, event: Prompt): void {
+    this.approvals.push({ rpcId, event })
+    if (this.approvals.length === 1) this.show()
+  }
+
+  private show(): void {
+    const next = this.approvals[0]
+    if (!next) return
+    const { event } = next
+    this.approvalTimer = setTimeout(() => {
+      if (this.approvals[0]?.event.id === event.id) this.cancel()
     }, APPROVAL_TIMEOUT_MS)
-    this.approval = { id: promptId, rpcId: id, timer, kind }
-    return promptId
+    this.emit(event)
   }
 
   approve(id: string, accept: boolean): void {
-    const approval = this.approval
-    if (this.closed || !approval || !this.turn || approval.id !== id) throw new Error('审批已失效。')
-    clearTimeout(approval.timer)
-    this.approval = undefined
-    if (approval.kind === 'edit') return this.editResult(approval.rpcId, accept === true)
-    this.write({ id: approval.rpcId, result: { decision: accept === true ? 'accept' : 'decline' } })
+    const [approval] = this.approvals
+    if (this.closed || !approval || !this.turn || approval.event.id !== id)
+      throw new Error('审批已失效。')
+    clearTimeout(this.approvalTimer)
+    this.approvals.shift()
+    if (approval.event.type === 'edit') this.editResult(approval.rpcId, accept === true)
+    else this.write({ id: approval.rpcId, result: { decision: accept === true ? 'accept' : 'decline' } })
+    this.show()
   }
 
   cancel(): void {
     const turn = this.turn
     if (!turn || turn.cancelling || this.closed) return
     turn.cancelling = true
-    if (this.approval) {
-      const { timer, rpcId, kind } = this.approval
-      clearTimeout(timer)
-      this.approval = undefined
-      if (kind === 'edit') this.editResult(rpcId, false)
+    clearTimeout(this.approvalTimer)
+    for (const { rpcId, event } of this.approvals.splice(0)) {
+      if (event.type === 'edit') this.editResult(rpcId, false)
       else this.write({ id: rpcId, result: { decision: 'cancel' } })
     }
-    if (turn.id) this.interrupt(turn)
+    // 主任务已经结束时只需停下子任务。
+    if (turn.outcome) turn.outcome = { type: 'failure', text: '本轮已取消。' }
+    else if (turn.id) this.interrupt(turn)
+    this.interruptChildren()
   }
 
   private interrupt(turn: Turn): void {
     if (turn.interruptSent) return
     turn.interruptSent = true
     void this.rpc('turn/interrupt', { threadId: this.threadId, turnId: turn.id }).catch(() => {
-      if (this.turn === turn) this.fatal('中断请求失败，已关闭中心会话。')
+      if (this.turn === turn && !turn.outcome) this.fatal('中断请求失败，已关闭中心会话。')
+    })
+  }
+
+  // 主任务停止后，Codex 不会自动停下已分派的子任务。
+  private interruptChildren(): void {
+    for (const [id, child] of this.children) if (child.turn) this.interruptChild(id, child)
+  }
+
+  private interruptChild(threadId: string, child: Child): void {
+    const { turn: turnId } = child
+    if (!turnId) return
+    void this.rpc('turn/interrupt', { threadId, turnId }).catch(() => {
+      // 子任务恰好已经结束。没有收到结束通知时在这里收尾，避免一直等待。
+      if (this.turn && child.turn === turnId) this.settleChild(this.turn, threadId, child, 'aborted')
     })
   }
 
   private finish(): void {
     clearTimeout(this.idle)
-    clearTimeout(this.approval?.timer)
-    this.approval = undefined
+    clearTimeout(this.approvalTimer)
+    this.approvals = []
     this.turn = undefined
   }
 
@@ -758,14 +995,15 @@ export class CodexSession implements AgentSession {
     if (this.closed) return
     this.closed = true
     this.finish()
-    this.buffer = ''
+    this.children.clear()
     for (const { timer, reject } of this.pending.values()) {
       clearTimeout(timer)
       reject(new Error(reason))
     }
     this.pending.clear()
-    const child = this.child
-    if (child && child.exitCode === null && child.signalCode === null && child.pid) {
+    const child = this.proc
+    if (!child?.pid) this.exit()
+    else if (child.exitCode === null && child.signalCode === null) {
       child.stdin.end()
       const force = setTimeout(() => child.kill('SIGKILL'), 1_000)
       force.unref()

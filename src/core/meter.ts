@@ -59,12 +59,26 @@ function breakdown(v: unknown): Counts | undefined {
   return c
 }
 
-// 仅用于本进程创建的临时新线程，初始基线为零。按总量水位处理重复、乱序与延迟通知。
+// 新线程的初始基线为零。恢复的线程带有以前的累计值，首次只采纳最后一次调用。
+// 按总量水位处理重复、乱序与延迟通知。
 export class CodexUsage {
   private turns = new Map<string, { index: number; report?: Meter['usage'] }>()
   private index = 0
-  private last = 0
+  private last: number
+  private children = new Map<string, number>()
   private baseline: Counts = { total: 0, input: 0, output: 0, cached: 0, reasoning: 0 }
+  constructor(resumed = false) {
+    this.last = resumed ? -1 : 0
+  }
+  // 子任务可能带着主任务的上下文开始，累计值不能相减，每次只计最近一次调用。
+  child(thread: string, data: unknown, report: Meter['usage']) {
+    if (!object(data)) return
+    const next = breakdown(data.total)
+    const tail = breakdown(data.last)
+    if (!next || !tail?.total || next.total <= (this.children.get(thread) ?? 0)) return
+    this.children.set(thread, next.total)
+    report(tail)
+  }
   bind(id: string, report?: Meter['usage']) {
     if (!id || this.turns.has(id)) return
     this.turns.set(id, { index: ++this.index, report })

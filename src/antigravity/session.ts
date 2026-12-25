@@ -4,6 +4,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { AgentSession, CodexEvent } from '../core/api.ts'
+import { withContext, type Extra } from '../core/input.ts'
+import { lineReader } from '../core/lines.ts'
 import type { ModelCatalog } from '../core/models.ts'
 import {
   agyBinary,
@@ -64,7 +66,8 @@ export class AntigravitySession implements AgentSession {
   }
   private write(data: Obj) {
     const p = this.proc
-    if (!p || this.closed || !p.stdin.writable || p.stdin.writableLength > 2 * 1024 * 1024) throw Error()
+    if (!p || this.closed || !p.stdin.writable || p.stdin.writableLength > 32 * 1024 * 1024)
+      throw Error()
     p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n')
   }
   private rpc(method: string, params: Obj, timeout = 16000) {
@@ -177,19 +180,15 @@ export class AntigravitySession implements AgentSession {
       this.fatal()
       void removeScratch(this.dir)
     })
-    let buffer = ''
+    // 发出的图片可能在历史消息里原样回传。
+    const read = lineReader(32 * 1024 * 1024, (line) => {
+      if (line.trim()) this.packet(JSON.parse(line))
+    })
     p.stdout.setEncoding('utf8')
     p.stdout.on('data', (chunk: string) => {
       if (this.closed) return
       try {
-        buffer += chunk
-        if (buffer.length > 4 * 1024 * 1024) throw Error()
-        let nl
-        while ((nl = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, nl).trim()
-          buffer = buffer.slice(nl + 1)
-          if (line) this.packet(JSON.parse(line))
-        }
+        read(chunk)
       } catch {
         this.fatal()
       }
@@ -287,7 +286,13 @@ export class AntigravitySession implements AgentSession {
     )
       this.call.finish(data.output, data.error === true)
   }
-  async send(text: string, effort?: string, model?: string, turn?: string) {
+  async send(
+    text: string,
+    effort?: string,
+    model?: string,
+    { images = [], context }: Extra = {},
+    turn?: string
+  ) {
     if (!this.catalog || !turn || this.turn || this.closed) throw Error()
     const prev = chooseModel(this.catalog, model || this.opts.model, effort)
     this.cancelled = false
@@ -297,10 +302,16 @@ export class AntigravitySession implements AgentSession {
       if ((model || effort) && this.selected !== prev.id) await this.select(prev.id)
       if (!this.cancelled) {
         // 保持为普通用户文本，禁止从工作机调用中心斜杠命令。
-        const content = /^\s*\//.test(text) ? 'User message:\n' + text : text
+        const content = withContext(/^\s*\//.test(text) ? 'User message:\n' + text : text, context)
         const r = await this.rpc(
           'session/prompt',
-          { sessionId: this.session, prompt: [{ type: 'text', text: content }] },
+          {
+            sessionId: this.session,
+            prompt: [
+              { type: 'text', text: content },
+              ...images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
+            ]
+          },
           30 * 60 * 1000
         )
         if (!this.cancelled && !['end_turn', 'cancelled', 'max_tokens'].includes(String(r.stopReason)))

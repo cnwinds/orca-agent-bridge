@@ -1,23 +1,34 @@
+import { isAbsolute } from 'node:path'
 import { createServer, type TLSSocket, type Server } from 'node:tls'
 import { readFileSync, unlinkSync } from 'node:fs'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import type { Provider } from '../protocol.ts'
+import { lineReader } from '../core/lines.ts'
 import type { Windows } from '../core/native-catalog.ts'
 import { newIdentity } from '../core/transport.ts'
 import { piDirectory } from './hosted.ts'
 import { atomicWrite, routeFile } from './install.ts'
+import { shrinkImage } from './images.ts'
 import { createPiServer } from './pi-server.ts'
 import type { NativeEvent, NativeServer, NativeWindow } from './types.ts'
 
-type Launch = { args: string[]; cwd: string }
+type Launch = { args: string[]; cwd: string; agentDir?: string }
 type Binding = {
   windows: Windows
   // 每个 Pi Chat 窗口各有一个会话，cwd 是 Orca 启动它的目录。
   window: (cwd: string, event: (event: NativeEvent) => void) => NativeWindow
   closed: (reason: string) => void
+  // 中心支持图片、恢复会话和子任务，可以列出 Ultra 这类强度。
+  chat?: boolean
+  // 启动器程序，用来缩小图片。
+  launcher?: string
+  // 某个窗口建立或打开了一份聊天记录。
+  saved?: (path: string) => void
 }
-const limit = 2 * 1024 * 1024
+// Orca 一次最多发送 64 MB 图片，编码后更长。
+const inputLimit = 96 * 1024 * 1024
+const outputLimit = 64 * 1024 * 1024
 const lifetime = 5 * 60 * 1000
 // 窗口打开后一直保持连接，闲置窗口不占用中心会话。
 const connections = 64
@@ -37,7 +48,7 @@ export class NativeLease {
   constructor(directory: string, binding: Binding) {
     this.path = routeFile(directory)
     this.binding = binding
-    this.directory = piDirectory(binding.windows)
+    this.directory = piDirectory(binding.windows, binding.chat)
   }
   async listen() {
     const identity = await newIdentity(true)
@@ -95,7 +106,7 @@ export class NativeLease {
       const previous = this.binding.windows[id]
       if (!next[id] && previous) next[id] = previous
     }
-    this.directory = piDirectory(next)
+    this.directory = piDirectory(next, this.binding.chat)
     this.binding.windows = next
   }
   offers(provider: Provider, model: string) {
@@ -104,21 +115,32 @@ export class NativeLease {
   label(provider: Provider, model: string) {
     return this.directory.label(provider, model)
   }
-  private serve(socket: TLSSocket, { args, cwd }: Launch): NativeServer {
+  // 聊天记录已被清除，打开的窗口也不能再带上旧的对话。
+  forget() {
+    for (const api of this.sockets.values()) api?.forget()
+  }
+  private serve(socket: TLSSocket, { args, cwd, agentDir }: Launch): NativeServer {
     const { catalog, find, resolve } = this.directory
+    const { launcher, saved } = this.binding
     const window = this.binding.window(cwd, (event) => api.event(event))
     const api: NativeServer = createPiServer(
       { ...window, catalog, find, route: resolve },
       (packet) => {
         if (socket.destroyed || !socket.writable) return
         const frame = JSON.stringify(packet) + '\n'
-        if (Buffer.byteLength(frame) > limit || socket.writableLength > 2 * limit) {
+        if (frame.length > outputLimit || socket.writableLength > 2 * outputLimit) {
           socket.destroy()
           return
         }
         socket.write(frame)
       },
-      args
+      args,
+      {
+        cwd,
+        agentDir,
+        saved,
+        shrink: launcher ? (image, max) => shrinkImage(launcher, image, max) : undefined
+      }
     )
     return api
   }
@@ -135,7 +157,7 @@ export class NativeLease {
       return
     const launch: unknown = JSON.parse(line.slice(prefix.length, -this.token.length - 1))
     if (!launch || typeof launch !== 'object') return
-    const { args, cwd } = launch as Record<string, unknown>
+    const { args, cwd, agentDir } = launch as Record<string, unknown>
     if (
       Array.isArray(args) &&
       args.length <= 128 &&
@@ -143,14 +165,35 @@ export class NativeLease {
       typeof cwd === 'string' &&
       cwd.length <= 4096
     )
-      return { args, cwd }
+      return {
+        args,
+        cwd,
+        // 只在本机目录保存。旧版启动器不提供位置，此时不保存。
+        ...(typeof agentDir === 'string' &&
+          agentDir.length <= 4096 &&
+          isAbsolute(agentDir) &&
+          !/^[\\/]{2}/.test(agentDir) && { agentDir })
+      }
   }
   private connect(socket: TLSSocket) {
     socket.on('error', () => socket.destroy())
     if (this.closed || this.sockets.size >= connections) return socket.destroy()
     this.sockets.set(socket, undefined)
-    let buffer = ''
     let api: NativeServer | undefined
+    const read = lineReader(inputLimit, (line) => {
+      if (this.closed || socket.destroyed) return
+      if (api) {
+        if (line.trim()) api.receive(JSON.parse(line))
+        return
+      }
+      const launch = this.authenticate(line)
+      if (!launch) return socket.destroy()
+      api = this.serve(socket, launch)
+      this.sockets.set(socket, api)
+      socket.setTimeout(0)
+      socket.write('OK\n')
+    })
+    let early = 0
     socket.once('close', () => {
       this.sockets.delete(socket)
       api?.close()
@@ -159,22 +202,9 @@ export class NativeLease {
     socket.setEncoding('utf8')
     socket.on('data', (chunk: string) => {
       try {
-        buffer += chunk
-        let end
-        while ((end = buffer.indexOf('\n')) !== -1) {
-          const line = buffer.slice(0, end)
-          buffer = buffer.slice(end + 1)
-          if (this.closed || Buffer.byteLength(line) > limit) return socket.destroy()
-          if (!api) {
-            const launch = this.authenticate(line)
-            if (!launch) return socket.destroy()
-            api = this.serve(socket, launch)
-            this.sockets.set(socket, api)
-            socket.setTimeout(0)
-            socket.write('OK\n')
-          } else if (line.trim()) api.receive(JSON.parse(line))
-        }
-        if (buffer.length > (api ? limit : 16384)) socket.destroy()
+        // 没有通过认证的连接只能发送很少的数据。
+        if (!api && (early += chunk.length) > 16384 && !chunk.includes('\n')) return socket.destroy()
+        read(chunk)
       } catch {
         socket.destroy()
       }

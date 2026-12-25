@@ -20,6 +20,8 @@ import { CodexPool, type AccountReader } from './codex-pool.ts'
 import type { PoolChoice } from './account-pool.ts'
 import { ProfilePool, type ProfileReader } from './profile-pool.ts'
 import { nativeCatalogs } from './native-catalog.ts'
+import { Threads } from './threads.ts'
+import { ChatFiles } from '../native/chat-files.ts'
 import { NativeLease } from '../native/lease.ts'
 import { installNative, type NativeInstall, type Installed } from '../native/install.ts'
 import { CenterClient } from './client.ts'
@@ -43,11 +45,15 @@ type Prefs = {
   codexPool?: PoolChoice
   profilePools?: Partial<Record<ProfileAgent, PoolChoice>>
   nativeInstalled?: boolean
+  // 本机记录已清除，中心保存的部分还没有删除。
+  forgetChats?: boolean
   trust?: Trust
   antigravity?: boolean
 }
 export type Services = {
   usageFile?: string
+  // 中心为各工作机保存的 Codex 会话的归属。
+  threadsFile?: string
   readAccounts?: AccountReader
   profiles?: Partial<Record<ProfileAgent, ProfileReader>>
   prepare?: PrepareRuntime
@@ -95,6 +101,8 @@ export class Controller {
   private accessTicket = 0
   private syncError = ''
   private installed?: Installed
+  private chats?: ChatFiles
+  private forgetChats = false
   private closed = false
   private auto = false
   private seq = 0
@@ -118,6 +126,7 @@ export class Controller {
     this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
     this.usage = cfg.usage ??= new Usage(svc.usageFile, () => this.update())
+    cfg.threads ??= new Threads(svc.threadsFile)
     if (svc.readAccounts) {
       cfg.codexPool = new CodexPool(
         svc.readAccounts,
@@ -145,6 +154,7 @@ export class Controller {
     // 旧版本的执行授权按窗口区分，合并到 Pi Chat 后不再沿用，需要重新确认。
     this.trust = restoreTrust(old.trust)
     this.legacyAgy = old.antigravity === true
+    this.forgetChats = old.forgetChats === true
     this.cfg.codexPool?.configure(old.codexPool)
     for (const id of profileAgents) this.cfg.profilePools?.[id]?.configure(old.profilePools?.[id])
     this.s.host.autoUpdate = old.autoUpdate !== false
@@ -213,7 +223,7 @@ export class Controller {
     this.s.version = info.version
     if (old.nativeInstalled === true) {
       try {
-        const { command } = (this.installed = installNative(this.cfg.binary, this.svc.nativeInstall))
+        const { command } = this.install()
         // 旧版本接管过的其他智能体窗口恢复为本机使用，不必等中心上线。
         const before = this.s.nativeCommands
         if (before && this.svc.commandSettings && Object.keys(before).some((id) => id !== 'pi'))
@@ -249,6 +259,12 @@ export class Controller {
     }
     this.update()
   }
+  private install() {
+    this.installed = installNative(this.cfg.binary, this.svc.nativeInstall)
+    this.chats = new ChatFiles(this.installed.directory)
+    this.s.client.chats = this.chats.count()
+    return this.installed
+  }
   private save(autoUpdate?: boolean, change?: { agent: 'codex' | ProfileAgent; choice: PoolChoice }) {
     const { name, host, client } = this.s
     const prefs = {
@@ -259,7 +275,8 @@ export class Controller {
       auto: this.auto,
       host: client.host,
       autoStart: host.autoStart,
-      ...(this.installed ? { nativeInstalled: true } : {})
+      ...(this.installed ? { nativeInstalled: true } : {}),
+      ...(this.forgetChats ? { forgetChats: true } : {})
     }
     // 与其他偏好串行保存。只有落盘成功才把新策略发给在线设备。
     const write = this.saveQueue.then(async () => {
@@ -375,7 +392,7 @@ export class Controller {
         }
         if (!offered.length) this.lease?.close()
         if (!this.installed && (offered.length || this.commands.pending)) {
-          this.installed = installNative(this.cfg.binary, this.svc.nativeInstall)
+          this.install()
           await this.save()
         }
         const installed = this.installed
@@ -532,7 +549,9 @@ export class Controller {
           updates: this.updater,
           changed: () => this.update(),
           permissionsChanged: () => {
-            if (this.client === link) this.sync()
+            if (this.client !== link) return
+            this.sync()
+            if (this.forgetChats) void this.forgetAtCenter()
           }
         }))
         this.sessions = new Sessions({
@@ -605,8 +624,10 @@ export class Controller {
       if (forget) {
         await this.svc.secrets.delete('pair')
         this.trust = emptyTrust()
+        // 重新配对后是另一台设备，不能再请中心删除以前的会话。
+        this.forgetChats = false
         this.s.updates = { ...initialState().updates, current: this.s.updates.current }
-        this.s.client = initialState().client
+        this.s.client = { ...initialState().client, chats: this.s.client.chats }
       }
       await this.save()
     } finally {
@@ -628,6 +649,27 @@ export class Controller {
   private active() {
     if (!this.sessions || !this.client) throw Error('请先连接中心。')
     return this.sessions
+  }
+  // 删除本机的聊天记录和中心保存的 Codex 会话。中心不在线时，下次连接再删。
+  private async clearHistory() {
+    if (this.sessions?.working) throw Error('有任务正在进行，请等它结束或先停止。')
+    this.sessions?.reset('')
+    this.lease?.forget()
+    const left = this.chats?.clear() ?? 0
+    this.s.client.chats = left
+    this.forgetChats = this.s.client.saved
+    await this.save()
+    const done = await this.forgetAtCenter()
+    if (left) throw Error('有 ' + left + ' 份聊天记录正被占用，没有删除，请稍后再试。')
+    if (!done && this.forgetChats)
+      throw Error('本机的聊天记录已清除。中心保存的部分会在下次连接后删除。')
+  }
+  private async forgetAtCenter() {
+    const { center } = this
+    if (!center || !(await center.forget())) return false
+    this.forgetChats = false
+    await this.save().catch(() => {})
+    return true
   }
   // 停用或手动断开时，未能还原的入口保留备份，由用户决定以现值为准。
   private async keepCommand(target: NativeCommand) {
@@ -661,6 +703,12 @@ export class Controller {
     else {
       const lease: NativeLease = new NativeLease(installed.directory, {
         windows,
+        chat: center.chat,
+        launcher: installed.launcher,
+        saved: (path) => {
+          this.s.client.chats = this.chats?.add(path)
+          this.update()
+        },
         window: (cwd, event) => this.active().window(cwd, event),
         closed: (reason) => {
           if (this.lease !== lease) return
@@ -946,6 +994,9 @@ export class Controller {
         break
       case 'reconnect':
         this.dial(null)
+        break
+      case 'clearHistory':
+        await this.clearHistory()
         break
       case 'disconnect':
       case 'forget':

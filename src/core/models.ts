@@ -5,6 +5,8 @@ export type BridgeModel = {
   isDefault: boolean
   supportedReasoningEfforts: { reasoningEffort: string; description: string }[]
   defaultReasoningEffort?: string
+  // 能否接收图片。旧版中心不提供，按不支持处理。
+  images?: boolean
 }
 export type ModelCatalog = { data: BridgeModel[]; model: string; effort?: string }
 
@@ -39,7 +41,11 @@ export function cleanCatalog(input: unknown): ModelCatalog {
       model,
       displayName: label(raw.displayName, 100) || model,
       isDefault: false,
-      supportedReasoningEfforts: []
+      supportedReasoningEfforts: [],
+      // Codex 用 inputModalities 表示，其余来源已经整理成同一个字段。
+      ...((Array.isArray(raw.inputModalities)
+        ? raw.inputModalities.includes('image')
+        : raw.images === true) && { images: true })
     }
     if (Array.isArray(raw.supportedReasoningEfforts)) {
       for (const option of raw.supportedReasoningEfforts.slice(0, 24)) {

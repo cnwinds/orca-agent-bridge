@@ -1,4 +1,5 @@
 import type { ModelCatalog } from '../core/models.ts'
+import type { Image } from '../core/input.ts'
 import type { Counts } from '../core/meter.ts'
 
 // 只在中心持有。标识绑定本机配置，适配器同时负责目录查询和会话执行。
@@ -12,6 +13,7 @@ export type WorkChat = {
     model: string
     effort?: string
     text: string
+    images?: readonly Image[]
     signal: AbortSignal
     delta: (text: string) => void
     usage?: (counts: Counts) => void

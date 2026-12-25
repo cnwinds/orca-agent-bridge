@@ -18,8 +18,11 @@ import type { AccountRow } from '../native/orca-accounts.ts'
 import type { ProfilePool, ProfileLease } from './profile-pool.ts'
 import type { AccountLease, CodexPool } from './codex-pool.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
+import { contextLimit, fits, isImage, textLimit, type Extra, type Image } from './input.ts'
+import { Threads, type SavedThread } from './threads.ts'
 
 export type Runtime = {
+  threads?: Threads
   usage?: Usage
   codexPool?: CodexPool
   profilePools?: Partial<Record<ProfileAgent, ProfilePool>>
@@ -106,6 +109,27 @@ function login(config: Runtime, row?: Pick<AccountRow, 'home' | 'email'>) {
     testEndpoint: config.lab?.endpoint
   }
 }
+// 删除为这台工作机保存的全部 Codex 会话。返回是否已全部删除。
+export async function forgetThreads(config: Runtime, device: string) {
+  const { threads } = config
+  if (!threads) return true
+  const homes = new Map<string, string[]>()
+  for (const { id, home } of threads.ofDevice(device))
+    if (await threads.claim(id)) homes.set(home, [...(homes.get(home) ?? []), id])
+  for (const [home, ids] of homes) {
+    const dir = mkdtempSync(join(tmpdir(), 'device-forget-'))
+    const { env } = login(config, home ? { home, email: '' } : undefined)
+    const codex = new CodexSession({ catalogOnly: true, binary: config.binary, cwd: dir, env })
+    try {
+      threads.remove(await codex.forget(ids))
+    } catch {
+      /* 保留归属记录，下次再删。 */
+    } finally {
+      void rm(dir, { recursive: true, force: true, maxRetries: 12, retryDelay: 150 }).catch(() => {})
+    }
+  }
+  return !threads.ofDevice(device).length
+}
 export async function codexCatalog(config: Runtime, signal: AbortSignal, row?: AccountRow) {
   signal.throwIfAborted()
   const dir = mkdtempSync(join(tmpdir(), 'device-models-'))
@@ -138,7 +162,8 @@ function service(packet: Record<string, unknown>): Provider {
 export function serveConnection(link: Link, runtime: Runtime) {
   // Claude 等适配器保留目录中已解析的模型 ID。目录和对话必须共用连接级实例，
   // 其他设备刷新目录不应使当前连接的模型失效。
-  const config: Runtime = { ...runtime, adapters: { ...runtime.adapters } }
+  const threads = (runtime.threads ??= new Threads())
+  const config: Runtime = { ...runtime, threads, adapters: { ...runtime.adapters } }
   let lookup: { id: Provider; controller: AbortController } | undefined
   const cache = new Map<Provider, { at: number; value: ModelCatalog; revision?: number }>()
   function cached(id: Provider) {
@@ -163,6 +188,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
       ...(policyOnly && { policyOnly: true }),
       deviceUpdates: 1,
       sessions: sessionLimit,
+      // 图片、长文本、恢复会话和子任务状态。
+      chat: 1,
       ...(allowed('antigravity') ? { agy: true } : {}),
       agents: providers.filter(allowed)
     })
@@ -240,6 +267,16 @@ export function serveConnection(link: Link, runtime: Runtime) {
         void list(sid, service(packet)).catch(() => link.close())
         return
       }
+      if (packet.kind === 'forget') {
+        // 正在使用的会话不会被删除，工作机稍后会再次请求。
+        void forgetThreads(config, link.id).then(
+          (done) => {
+            if (!closed) link.send({ kind: 'forgotten', sid, done })
+          },
+          () => link.close()
+        )
+        return
+      }
       if (packet.kind === 'start') {
         if (sessions.has(sid) || !validPath(packet.workspace) || !safeModel(packet.model)) throw Error()
         const id = service(packet)
@@ -268,14 +305,15 @@ export function serveConnection(link: Link, runtime: Runtime) {
         const central = new Central(link, sid, id, () => stop(sid))
         sessions.set(sid, central)
         central
-          .start(
-            config,
-            packet.workspace,
+          .start(config, {
+            workspace: packet.workspace,
             model,
-            packet.fullAccess === true,
-            packet.nativeControls === true,
+            fullAccess: packet.fullAccess === true,
+            nativeControls: packet.nativeControls === true,
+            chat: packet.chat === 1,
+            thread: typeof packet.thread === 'string' ? packet.thread : undefined,
             catalog
-          )
+          })
           .catch((e) =>
             central.fail(
               e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) && !('code' in e)
@@ -301,6 +339,17 @@ export function serveConnection(link: Link, runtime: Runtime) {
   })
 }
 
+type CentralOptions = {
+  workspace: string
+  model: string
+  fullAccess: boolean
+  nativeControls: boolean
+  // 工作机支持恢复会话和子任务状态。
+  chat: boolean
+  // 要恢复的 Codex 会话。
+  thread?: string
+  catalog?: ModelCatalog
+}
 class Central {
   readonly sid: string
   private link: Link
@@ -322,6 +371,9 @@ class Central {
   private ticket?: number
   private steps = 0
   private defaultEffort = ''
+  private catalog?: ModelCatalog
+  // 随下一条消息发送的图片。每张单独传送，避免一帧过大。
+  private images: Image[] = []
   private meter(): Meter {
     return {
       beforeStep: () => this.usage?.beforeStep(this.ticket, this.link.id, ++this.steps),
@@ -360,6 +412,7 @@ class Central {
     text: string,
     effort: string | undefined,
     model: string | undefined,
+    extra: Extra,
     turn?: string
   ) {
     const checking = (this.checking = new AbortController())
@@ -401,8 +454,8 @@ class Central {
       }
       if (!allowed()) return this.fail(denied)
       this.checking = undefined
-      if (this.work) await this.work.send(text, effort, model, turn)
-      else await agent.send(text, effort, model)
+      if (this.work) await this.work.send(text, effort, model, extra, turn)
+      else await agent.send(text, effort, model, extra)
     } catch {
       if (!checking.signal.aborted && !this.ended)
         this.fail(
@@ -448,16 +501,12 @@ class Central {
   fail(reason: string) {
     this.emit({ type: 'closed', text: reason })
   }
-  async start(
-    config: Runtime,
-    workspace: string,
-    model: string,
-    fullAccess: boolean,
-    nativeControls: boolean,
-    catalog?: ModelCatalog
-  ) {
+  async start(config: Runtime, options: CentralOptions) {
+    const { workspace, fullAccess, nativeControls, chat, thread } = options
+    let { model, catalog } = options
     this.usage = config.usage
     this.selected = model
+    this.catalog = catalog
     const id = this.provider
     if (id !== 'codex') {
       if (!nativeControls || !catalog) throw Error(denied)
@@ -473,7 +522,7 @@ class Central {
         }
         this.account = lease
         selected = lease.adapter
-        catalog = restrict(lease.catalog, this.link.access?.[id])
+        catalog = this.catalog = restrict(lease.catalog, this.link.access?.[id])
       }
       const options = {
         fullAccess,
@@ -499,21 +548,37 @@ class Central {
       return
     }
     this.timer = setTimeout(() => this.fail('中心准备超时，请检查 Codex 的版本和登录。'), 45000)
+    const { threads } = config
+    const owner = { device: this.link.id, workspace, full: fullAccess }
+    let saved = chat && thread ? threads?.find(thread, owner) : undefined
+    if (saved && !(await threads!.claim(saved.id))) saved = undefined
+    if (this.ended) return
     const pool = config.codexPool
     const revision = pool?.revision
     if (pool?.enabled) {
-      const account = await pool.acquire(
-        model,
-        this.abort.signal,
-        (row) => this.usage?.eligible(row.email) ?? true
-      )
+      const eligible = (row: AccountRow) => this.usage?.eligible(row.email) ?? true
+      const acquire = (home?: string) =>
+        pool.acquire(
+          model,
+          this.abort.signal,
+          (row) => eligible(row) && (home === undefined || (row.home ?? '') === home)
+        )
+      // 会话只能用原来的账号恢复。该账号暂不可用时换用其他账号，从最近的对话接着做。
+      let account: AccountLease | undefined
+      if (saved) account = await acquire(saved.home).catch(() => undefined)
+      if (!account) {
+        saved = undefined
+        account = await acquire()
+      }
       if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model)) {
         account.release()
         throw Error(denied)
       }
       this.account = account
+      this.catalog = account.catalog
       model ||= account.catalog.model
-    }
+    } else if (saved?.home) saved = undefined
+    const home = (this.account && 'home' in this.account && this.account.home) || ''
     // 此临时端口只绑定回环，鉴权材料仅供中心的原生 Codex 进程使用。
     const token = randomBytes(32).toString('base64url')
     const server = new WebSocketServer({
@@ -555,7 +620,7 @@ class Central {
     const address = server.address()
     if (!address || typeof address === 'string') throw Error()
     this.dir = mkdtempSync(join(tmpdir(), 'device-session-'))
-    this.agent = new CodexSession({
+    const codex = (this.agent = new CodexSession({
       binary: config.binary,
       endpoint: 'ws://127.0.0.1:' + address.port,
       token,
@@ -564,6 +629,8 @@ class Central {
       workspace,
       nativeControls,
       fullAccess,
+      persist: chat,
+      resume: saved?.id,
       model,
       ...login(config, this.account && 'email' in this.account ? this.account : undefined),
       meter: this.meter(),
@@ -572,9 +639,17 @@ class Central {
         if (this.quotaSnapshot) this.gotQuota({ ...this.quotaSnapshot, at: Date.now(), denied: true })
         this.quotaSnapshot = undefined
       },
-      emit: (e) => this.emit(e)
-    })
-    await this.agent.start()
+      emit: (e) => {
+        // 先登记归属再告知工作机，工作机记下的会话一定能在这里找到。
+        if (e.type === 'ready' && e.thread) {
+          threads?.put({ ...owner, id: e.thread, home, at: Date.now() } satisfies SavedThread)
+          threads?.hold(e.thread, codex.exited)
+        }
+        this.emit(e)
+      }
+    }))
+    if (saved) threads?.hold(saved.id, codex.exited)
+    await codex.start()
   }
   receive(packet: Record<string, unknown>) {
     if (this.ended) return
@@ -605,13 +680,25 @@ class Central {
     }
     const a = this.agent
     if (!a) throw Error()
-    if (
+    if (packet.kind === 'image' && this.state === 'ready') {
+      if (!isImage(packet)) throw Error('图片无效。')
+      this.images.push({ mimeType: packet.mimeType, data: packet.data })
+      if (!fits(this.images)) throw Error('图片过大。')
+    } else if (
       packet.kind === 'prompt' &&
       this.state === 'ready' &&
       typeof packet.text === 'string' &&
       packet.text.trim() &&
-      packet.text.length <= 24000
+      packet.text.length <= textLimit
     ) {
+      const { context } = packet
+      if (
+        context !== undefined &&
+        (typeof context !== 'string' || Buffer.byteLength(context) > contextLimit)
+      )
+        throw Error('早先的对话无效。')
+      const images = this.images.splice(0)
+      if ((packet.images ?? 0) !== images.length) throw Error('图片数量不一致。')
       if (packet.model !== undefined && (!safeModel(packet.model) || !packet.model))
         throw Error('模型名无效。')
       if (packet.effort !== undefined && !safeEffort(packet.effort)) throw Error('推理强度无效。')
@@ -620,6 +707,9 @@ class Central {
       if (!allows(rule, selected)) return this.fail(denied)
       if (this.account && !this.account.catalog.data.some((r) => r.model === selected))
         return this.fail('本次会话的账号不支持该模型，请新建会话。')
+      const row = this.catalog?.data.find((r) => r.model === selected)
+      if (images.length && row && !row.images)
+        return this.emit({ type: 'failure', text: '所选模型不支持图片，请换一个模型。' })
       this.selected = selected
       this.state = 'busy'
       const model = this.work || rule !== '*' ? selected : packet.model
@@ -629,6 +719,7 @@ class Central {
         packet.text,
         packet.effort,
         model,
+        { images, context },
         this.work ? (packet.turn as string) : undefined
       )
     } else if (
@@ -651,11 +742,13 @@ class Central {
       }
       this.timer = setTimeout(() => this.fail('取消超时，已关闭会话。'), 12000)
       a.cancel()
-    } else if (packet.kind !== 'cancel' && packet.kind !== 'approve') throw Error()
+    } else if (packet.kind === 'cancel') this.images = []
+    else if (packet.kind !== 'approve') throw Error()
   }
   stop() {
     if (this.ended) return
     this.ended = true
+    this.images = []
     this.checking?.abort()
     this.settle('interrupted')
     this.abort.abort()

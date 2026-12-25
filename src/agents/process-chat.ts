@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkMcp } from '../antigravity/mcp.ts'
+import { lineReader } from '../core/lines.ts'
 import type { TextAgent, WorkChat } from './types.ts'
 
 export type Host = Parameters<NonNullable<TextAgent['open']>>[0]
@@ -64,21 +65,16 @@ export abstract class ProcessChat implements WorkChat {
     child.on('error', () => this.kill())
     child.stdin.on('error', () => this.kill())
     child.stderr.resume()
-    let partial = ''
+    const read = lineReader(maxLine, (line) => {
+      if (!line.trim()) return
+      const value: unknown = JSON.parse(line)
+      if (!record(value)) throw Error()
+      this.handle(value)
+    })
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
-      partial += chunk
-      if (partial.length > maxLine) return this.kill()
-      let i
       try {
-        while ((i = partial.indexOf('\n')) >= 0) {
-          const line = partial.slice(0, i).trim()
-          partial = partial.slice(i + 1)
-          if (!line) continue
-          const value = JSON.parse(line)
-          if (!record(value)) throw Error()
-          this.handle(value)
-        }
+        read(chunk)
       } catch {
         this.kill()
       }

@@ -19,6 +19,8 @@ export type Link = {
   id: string
   name: string
   send(data: unknown): void
+  // 尚未送出的字节数。连续发送大块数据前据此等待，避免连接拥堵。
+  backlog?(): number
   close(): void
   onMessage(callback: (data: unknown) => void): void
   onClose(callback: () => void): void
@@ -215,6 +217,8 @@ class Channel implements Link {
   }
 
   private consume(data: Buffer) {
+    // 慢速网络传一张图片可能超过心跳时限，收到任何数据都说明对方仍在线。
+    if (this.active) this.deadline?.refresh()
     let pos = 0
     while (pos < data.length && !this.ended) {
       const target = this.body ?? this.header
@@ -237,13 +241,16 @@ class Channel implements Link {
         this.handshake(packet)
         continue
       }
-      this.deadline?.refresh()
       if (packet.kind === 'pulse') continue
       if (packet.kind !== 'data') return this.close()
       if (this.receiver) this.receiver(packet.data)
       else if (this.early.length < 4) this.early.push(packet.data)
       else return this.close()
     }
+  }
+
+  backlog() {
+    return this.socket.writableLength
   }
 
   send(data: unknown) {

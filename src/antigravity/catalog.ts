@@ -65,6 +65,7 @@ export function modelCatalog(rows: Raw[], selected = ''): ModelCatalog {
         model,
         displayName: effort ? name.replace(/\s*\([^()]*\)$/, '') : name,
         isDefault: false,
+        images: true,
         supportedReasoningEfforts: []
       }
       models.set(model, row)

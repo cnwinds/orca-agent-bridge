@@ -21,11 +21,14 @@ type ClientOptions = {
 export class CenterClient {
   // 中心允许同时进行的会话数。旧版中心不公布，只能逐个使用。
   limit = 1
+  // 中心支持图片、长文本、恢复会话和子任务状态。
+  chat = false
   private readonly options: ClientOptions
   private readonly sessions = new Map<string, Conversation>()
   private hasAgy = false
   private controls = false
   private featuresReady?: () => void
+  private forgetting?: { id: string; finish: (done: boolean) => void }
   private probe?: { id: string; finish: (data?: unknown, packet?: Record<string, unknown>) => void }
   private stopped = false
 
@@ -122,6 +125,7 @@ export class CenterClient {
       if (!this.controls || packet.policyOnly !== true) {
         this.controls = true
         this.hasAgy = packet.agy === true
+        this.chat = packet.chat === 1
         const { sessions } = packet
         this.limit =
           typeof sessions === 'number' && Number.isInteger(sessions)
@@ -150,10 +154,33 @@ export class CenterClient {
     if (packet.kind === 'releasePart') return updates?.receive(packet)
     if (packet.kind === 'nativeModels' && this.probe && packet.sid === this.probe.id)
       return this.probe.finish(packet.catalog, packet)
+    if (packet.kind === 'forgotten' && this.forgetting && packet.sid === this.forgetting.id)
+      return this.forgetting.finish(packet.done === true)
     // 已结束的会话可能还有迟到的消息，忽略即可。
     if (typeof packet.sid === 'string') this.sessions.get(packet.sid)?.receive(packet)
   }
-  open(options: ConversationOptions): Conversation {
+  // 请中心删除为这台电脑保存的 Codex 会话。返回是否已全部删除。
+  forget(): Promise<boolean> {
+    if (this.stopped || this.forgetting) return Promise.resolve(false)
+    // 旧版中心不保存会话。
+    if (!this.chat) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      const id = randomUUID()
+      const finish = (done: boolean) => {
+        clearTimeout(timer)
+        this.forgetting = undefined
+        resolve(done)
+      }
+      const timer = setTimeout(() => finish(false), 60000)
+      this.forgetting = { id, finish }
+      try {
+        this.options.link.send({ kind: 'forget', sid: id })
+      } catch {
+        finish(false)
+      }
+    })
+  }
+  open(options: Omit<ConversationOptions, 'chat'>): Conversation {
     if (this.stopped) throw Error('与中心的连接已断开。')
     if (this.sessions.size >= this.limit) throw Error('请先结束现有会话。')
     if (!safeModel(options.model)) throw Error('请选择有效的模型。')
@@ -162,6 +189,7 @@ export class CenterClient {
     const session: Conversation = new Conversation(
       {
         ...options,
+        chat: this.chat,
         ended: (reason) => {
           state.error = reason
           options.ended(reason)
@@ -171,6 +199,7 @@ export class CenterClient {
         binary,
         changed,
         send: (packet) => link.send(packet),
+        backlog: () => link.backlog?.() ?? 0,
         closed: () => {
           this.sessions.delete(session.view.id)
           state.sessions = state.sessions.filter((view) => view !== session.view)
@@ -188,6 +217,7 @@ export class CenterClient {
     this.stopped = true
     this.featuresReady?.()
     this.probe?.finish()
+    this.forgetting?.finish(false)
     for (const session of [...this.sessions.values()]) session.stop()
   }
 }

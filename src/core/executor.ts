@@ -85,11 +85,11 @@ export class LocalExecutor {
   private child: ChildProcessWithoutNullStreams
   private opts: ExecutorOptions
   private ended = false
-  private approved?: Ask
+  // 已核对、尚未执行的命令。并行的子任务可能同时各有一条。
+  private approved: Ask[] = []
   private running = false
   private init = false
   private carry = ''
-  private blocked = false
   private awaitingConfig = new Set<number | string>()
   private batchMasks = new Map<number | string, boolean[]>()
   private turnId = 0
@@ -160,12 +160,11 @@ export class LocalExecutor {
   }
   turn(active: boolean) {
     this.turnId++
-    this.blocked = false
     this.running = active
-    this.approved = undefined
+    this.approved = []
   }
   allowOnce(a: Ask) {
-    this.approved = a
+    this.approved.push(a)
   }
   private fail(reason: string) {
     if (!this.ended) {
@@ -289,8 +288,6 @@ export class LocalExecutor {
       sandbox?.windowsSandboxLevel !== 'elevated'
     )
       return reject('未启用 Windows 沙箱')
-    const previous = this.approved
-    this.approved = undefined
     const turn = this.turnId
     const execute = () => {
       if (this.running && !this.ended && turn === this.turnId) {
@@ -315,15 +312,17 @@ export class LocalExecutor {
       return execute()
     }
     // 只有实际命令、目录都与本机已核对的审批相符时，才能复用一次决定。
-    if (previous && previous.command === command && resolve(previous.cwd) === cwd) return execute()
-    if (this.blocked) return reject('请先处理上一个本机审批')
-    this.blocked = true
+    const match = this.approved.findIndex((a) => a.command === command && resolve(a.cwd) === cwd)
+    if (match >= 0) {
+      this.approved.splice(match, 1)
+      return execute()
+    }
+    // 子任务会同时执行命令，由会话依次显示，每条都单独确认。
     this.opts.request(
       { id: randomUUID(), command, cwd, reason: '请核对执行器收到的完整命令。' },
       (ok) => {
         if (this.ended) return
         if (turn !== this.turnId) return reject('本轮审批已失效')
-        this.blocked = false
         if (ok && this.running) execute()
         else reject('本机拒绝执行')
       }

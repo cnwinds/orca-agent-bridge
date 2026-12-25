@@ -198,8 +198,13 @@ class PiChat extends ProcessChat {
     this.effort = effort
   }
 
-  protected submit({ text }: Input) {
-    return this.rpc('prompt', { message: text })
+  protected submit({ text, images = [] }: Input) {
+    return this.rpc('prompt', {
+      message: text,
+      ...(images.length && {
+        images: images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
+      })
+    })
   }
 
   protected interrupt() {

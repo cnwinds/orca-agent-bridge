@@ -4,7 +4,7 @@ import { initialState, type Device, type Session, type State } from './protocol'
 const fresh = initialState()
 fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-fresh.updates.current = '0.14.1'
+fresh.updates.current = '0.14.2'
 fresh.host.addresses = ['127.0.0.1', '192.168.10.2']
 
 const downloading: State = {
@@ -32,7 +32,8 @@ const ready: State = {
     status: 'online',
     host: '工作室主机',
     saved: true,
-    agents: ['codex', 'claude', 'pi', 'gemini']
+    agents: ['codex', 'claude', 'pi', 'gemini'],
+    chats: 12
   },
   native: {
     ...fresh.native,
@@ -58,15 +59,15 @@ const session: Session = {
   fullAccess: false,
   approval: null
 }
+const { effort: _, ...plain } = session
 const other: Session = {
-  ...session,
+  ...plain,
   id: 'two',
   project: '文档站',
   path: 'D:\\projects\\docs',
   agent: 'claude',
   model: 'opus-5.6',
   label: 'Opus 5.6',
-  effort: undefined,
   fullAccess: true
 }
 const busy: State = { ...ready, sessions: [session] }
@@ -97,7 +98,7 @@ const offline: State = {
 }
 
 // 中心
-const update = { version: '0.14.1', target: '0.14.1', percent: 0, canUpdate: false }
+const update = { version: '0.14.2', target: '0.14.2', percent: 0, canUpdate: false }
 const day = {
   turns: 53,
   reported: 53,

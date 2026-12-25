@@ -56,7 +56,9 @@ export async function probeNativeHost({
   catalogOnly = false,
   timeout,
   beforeClose,
-  followup
+  followup,
+  // 退出并重新启动宿主后，在同一个聊天里继续。
+  reopen
 }) {
   assert.equal(process.platform, 'win32', '该实验使用 Windows 桌面版 Orca')
   assert.ok(['full-access', 'ask'].includes(mode))
@@ -144,48 +146,53 @@ export async function probeNativeHost({
       return r.result
     }
     assert.equal((await cli('status')).runtime?.reachable, false, '隔离目录已存在活动宿主')
-    const port = await privatePort()
-    server = spawn(
-      orca,
-      [
-        'serve',
-        '--port',
-        String(port),
-        '--bind',
-        '127.0.0.1',
-        '--no-pairing',
-        '--refuse-public',
-        '--json'
-      ],
-      { ...opts, stdio: ['ignore', 'pipe', 'pipe'] }
-    )
-    server.stderr.resume()
-    let output = ''
-    server.stdout.setEncoding('utf8')
-    server.stdout.on('data', (s) => {
-      if (output.length < 65536) output += s
-    })
-    await once(server, 'spawn')
-    for (let i = 0; i < 200; i++) {
-      assert.equal(server.exitCode, null, '隔离宿主提前退出')
-      if (output.includes('"orca_server_ready"')) {
-        const ready = output
-          .trim()
-          .split(/\r?\n/)
-          .find((line) => line.includes('"orca_server_ready"') && line.endsWith('}'))
-        if (ready) {
-          const frame = JSON.parse(ready)
-          assert.equal(frame.boundEndpoint, 'ws://127.0.0.1:' + port)
-          runtime = frame.runtimeId
-          break
+    async function serve() {
+      const port = await privatePort()
+      runtime = undefined
+      server = spawn(
+        orca,
+        [
+          'serve',
+          '--port',
+          String(port),
+          '--bind',
+          '127.0.0.1',
+          '--no-pairing',
+          '--refuse-public',
+          '--json'
+        ],
+        { ...opts, stdio: ['ignore', 'pipe', 'pipe'] }
+      )
+      server.stderr.resume()
+      let output = ''
+      server.stdout.setEncoding('utf8')
+      server.stdout.on('data', (s) => {
+        if (output.length < 65536) output += s
+      })
+      await once(server, 'spawn')
+      for (let i = 0; i < 200; i++) {
+        assert.equal(server.exitCode, null, '隔离宿主提前退出')
+        if (output.includes('"orca_server_ready"')) {
+          const ready = output
+            .trim()
+            .split(/\r?\n/)
+            .find((line) => line.includes('"orca_server_ready"') && line.endsWith('}'))
+          if (ready) {
+            const frame = JSON.parse(ready)
+            assert.equal(frame.boundEndpoint, 'ws://127.0.0.1:' + port)
+            runtime = frame.runtimeId
+            break
+          }
         }
+        await wait(200)
       }
-      await wait(200)
+      assert.ok(runtime, '未收到隔离宿主的就绪信号')
+      const status = await cli('status')
+      assert.equal(status.runtime?.reachable, true)
+      assert.equal(status.runtime?.runtimeId, runtime)
+      return status.runtime
     }
-    assert.ok(runtime, '未收到隔离宿主的就绪信号')
-    const status = await cli('status')
-    assert.equal(status.runtime?.reachable, true)
-    assert.equal(status.runtime?.runtimeId, runtime)
+    const { appVersion } = await serve()
     const { repo } = await cli('repo', 'add', '--kind', 'folder', '--path', workspace)
     assert.equal(realpathSync.native(repo.path), workspace)
     if (configureHost) {
@@ -253,8 +260,15 @@ export async function probeNativeHost({
       assert.equal(result.status, 'accepted')
       history = await read(followup.prompt, followup.expected)
     }
-    await beforeClose?.(history, { cli, read, id })
-    return { version: status.runtime.appVersion, history }
+    if (reopen) {
+      await stopHost(server)
+      await serve()
+      const result = await cli('agent', 'send', id, reopen.prompt)
+      assert.equal(result.status, 'accepted')
+      history = await read(reopen.prompt, reopen.expected)
+    }
+    await beforeClose?.(history, { cli, read, id, profile, home })
+    return { version: appVersion, history }
   } finally {
     await stopHost(server)
     const target = await realpath(root)

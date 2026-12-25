@@ -154,11 +154,20 @@ class ClaudeChat extends ProcessChat {
     }
   }
 
-  protected submit({ text }: Input) {
+  protected submit({ text, images = [] }: Input) {
     const accepted = new Promise<void>((resolve) => {
       this.accept = resolve
     })
-    this.write({ type: 'user', message: { role: 'user', content: text } })
+    const content = images.length
+      ? [
+          { type: 'text', text },
+          ...images.map(({ mimeType, data }) => ({
+            type: 'image',
+            source: { type: 'base64', media_type: mimeType, data }
+          }))
+        ]
+      : text
+    this.write({ type: 'user', message: { role: 'user', content } })
     return accepted
   }
 

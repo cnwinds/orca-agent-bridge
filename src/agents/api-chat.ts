@@ -1,4 +1,5 @@
 import { nativePrompt, toolSchemas } from '../antigravity/mcp.ts'
+import { dataUrl, imageLimit, type Image } from '../core/input.ts'
 import { record, type Host, type Input, type Packet } from './process-chat.ts'
 import type { WorkChat } from './types.ts'
 
@@ -10,12 +11,13 @@ type Options = {
   failure: () => Error
 }
 const historyLimit = 600000
+type Turn = { messages: Packet[]; images: number }
 
 // Gemini 与 Kimi 的函数调用。模型返回的消息原样留在上下文里，签名和思考字段不能丢。
 class ApiChat implements WorkChat {
   private readonly host: Host
   private readonly options: Options
-  private turns: Packet[][] = []
+  private turns: Turn[] = []
   private settled: Promise<unknown> = Promise.resolve()
   private readonly abort = new AbortController()
 
@@ -51,10 +53,29 @@ class ApiChat implements WorkChat {
         }
   }
 
-  private say(role: 'user' | 'assistant', text: string): Packet {
-    return this.options.gemini
-      ? { role: role === 'user' ? 'user' : 'model', parts: [{ text }] }
-      : { role, content: text }
+  private say(role: 'user' | 'assistant', text: string, images: readonly Image[] = []): Packet {
+    if (this.options.gemini)
+      return {
+        role: role === 'user' ? 'user' : 'model',
+        parts: [{ text }, ...images.map(({ mimeType, data }) => ({ inlineData: { mimeType, data } }))]
+      }
+    if (!images.length) return { role, content: text }
+    return {
+      role,
+      content: [
+        { type: 'text', text },
+        ...images.map((image) => ({ type: 'image_url', image_url: { url: dataUrl(image) } }))
+      ]
+    }
+  }
+
+  // 请求每次都带全部上下文。图片单独计算大小，超出后先丢掉最早的几轮。
+  private keep(messages: Packet[], images: number) {
+    this.turns.push({ messages, images })
+    const total = () => this.turns.reduce((sum, turn) => sum + turn.images, 0)
+    const text = () => JSON.stringify(this.turns.map((turn) => turn.messages)).length - total()
+    while (this.turns.length > 1 && (total() > imageLimit.total || text() > historyLimit))
+      this.turns.shift()
   }
 
   private parse(response: Packet): { message: Packet; text: string; calls: Call[] } {
@@ -133,15 +154,16 @@ class ApiChat implements WorkChat {
     await done
   }
 
-  private async turn({ model, text, delta, usage, signal: parent }: Input) {
+  private async turn({ model, text, images = [], delta, usage, signal: parent }: Input) {
     const signal = AbortSignal.any([parent, this.abort.signal])
-    const turn = [this.say('user', text)]
+    const turn = [this.say('user', text, images)]
+    const size = images.reduce((sum, { data }) => sum + data.length, 0)
     try {
       while (true) {
         signal.throwIfAborted()
         const response = await this.options.ask(
           model,
-          this.body([...this.turns.flat(), ...turn]),
+          this.body([...this.turns.flatMap(({ messages }) => messages), ...turn]),
           signal
         )
         this.options.usage(response, usage)
@@ -158,12 +180,11 @@ class ApiChat implements WorkChat {
       // 已经执行过的操作要留在上下文里，否则下一轮模型会当作没有发生。
       if (turn.length > 1) {
         turn.push(this.say('assistant', '(This turn was interrupted.)'))
-        this.turns.push(turn)
+        this.keep(turn, size)
       }
       throw e
     }
-    this.turns.push(turn)
-    while (this.turns.length > 1 && JSON.stringify(this.turns).length > historyLimit) this.turns.shift()
+    this.keep(turn, size)
   }
 
   close() {

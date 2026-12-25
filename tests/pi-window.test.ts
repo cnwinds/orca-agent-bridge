@@ -27,6 +27,7 @@ function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}, win
   const calls: unknown[][] = []
   const frames: Record<string, unknown>[] = []
   const target: NativeTarget = {
+    extended: false,
     catalog,
     find: (name) => catalog.data.find((row) => row.model === name)?.model,
     route: (model) => (model.startsWith('bridge-') ? undefined : { agent: 'pi', model }),

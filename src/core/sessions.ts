@@ -1,7 +1,8 @@
-import type { NativeEvent, NativeWindow } from '../native/types.ts'
+import type { NativeEvent, NativeWindow, Opened } from '../native/types.ts'
 import type { Provider, State } from '../protocol.ts'
 import type { CenterClient } from './client.ts'
-import type { Conversation, Ready } from './conversation.ts'
+import type { Conversation } from './conversation.ts'
+import type { Extra } from './input.ts'
 import { usableRoot } from './platform.ts'
 
 export type Workspace = NonNullable<State['workspace']>
@@ -26,6 +27,8 @@ type Slot = {
   project?: Workspace
   conversation?: Conversation
   sending: boolean
+  // 发送前的核对或传图期间，用户已经点了停止。
+  cancelled?: boolean
   used: number
 }
 
@@ -44,17 +47,24 @@ export class Sessions {
 
   window(cwd: string, emit: Slot['emit']): NativeWindow {
     let slot: Slot | undefined
+    const { client } = this.host
     return {
-      open: async (model, agent) => {
+      get extended() {
+        return client.chat
+      },
+      open: async (model, agent, thread) => {
         // 同一窗口换用另一个服务时先结束原来的会话。
         this.end(slot)
         slot = undefined
         if (!this.host.offers(agent, model)) throw Error('中心未授权使用该模型。')
         const next = (slot = this.reserve(emit))
-        return this.start(next, cwd, model, agent)
+        return this.start(next, cwd, model, agent, thread)
       },
-      send: (text, effort, model) => this.send(slot, text, effort, model),
-      cancel: () => slot?.conversation?.cancel(),
+      send: (text, effort, model, extra) => this.send(slot, text, effort, model, extra),
+      cancel: () => {
+        if (slot?.sending) slot.cancelled = true
+        slot?.conversation?.cancel()
+      },
       stop: () => this.end(slot)
     }
   }
@@ -79,7 +89,13 @@ export class Sessions {
     return slot
   }
 
-  private async start(slot: Slot, cwd: string, model: string, agent: Provider): Promise<Ready> {
+  private async start(
+    slot: Slot,
+    cwd: string,
+    model: string,
+    agent: Provider,
+    thread?: string
+  ): Promise<Opened> {
     const { client, offers, label, fullAccess, settled, started } = this.host
     try {
       if (!client.concurrent) await settled()
@@ -94,6 +110,7 @@ export class Sessions {
         label: label(agent, model),
         agent,
         fullAccess: fullAccess(project),
+        thread,
         event: slot.emit,
         ended: (reason) => this.lost(slot, reason)
       })
@@ -104,12 +121,19 @@ export class Sessions {
     }
   }
 
-  private async send(slot: Slot | undefined, text: string, effort?: string, model?: string) {
+  private async send(
+    slot: Slot | undefined,
+    text: string,
+    effort?: string,
+    model?: string,
+    extra?: Extra
+  ) {
     const { conversation, project } = slot ?? {}
     if (!slot || !conversation || !project || !this.slots.has(slot))
       throw Error('会话已结束，请重新发送。')
     // 核对项目期间状态仍是空闲，此时不能把会话让给新窗口。
     slot.sending = true
+    slot.cancelled = false
     slot.used = ++this.clock
     try {
       const { agent } = conversation.view
@@ -120,7 +144,9 @@ export class Sessions {
         this.lost(slot, accessChanged)
         throw Error(accessChanged)
       }
-      conversation.send(text, effort, model, model && this.host.label(agent, model))
+      if (extra?.images?.length && !slot.cancelled) await conversation.attach(extra.images)
+      if (slot.cancelled) throw Error('已取消发送。')
+      conversation.send(text, effort, model, model && this.host.label(agent, model), extra)
     } finally {
       slot.sending = false
     }
@@ -140,6 +166,13 @@ export class Sessions {
   }
   close() {
     for (const slot of [...this.slots]) this.end(slot)
+  }
+  get working() {
+    return [...this.slots].some((s) => s.sending || s.conversation?.view.status !== 'ready')
+  }
+  // 结束全部会话，窗口保留，下一条消息重新接入。
+  reset(reason: string) {
+    for (const slot of [...this.slots]) this.lost(slot, reason)
   }
 
   private check(slot: Slot) {

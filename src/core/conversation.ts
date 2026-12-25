@@ -1,23 +1,28 @@
 import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
 import { WorkTools } from '../antigravity/work.ts'
 import { isWorkTool } from '../antigravity/mcp.ts'
-import type { NativeEvent } from '../native/types.ts'
+import type { NativeEvent, Opened } from '../native/types.ts'
 import type { Provider, Session } from '../protocol.ts'
-import type { CodexEvent } from './api.ts'
+import type { AgentsEvent, CodexEvent } from './api.ts'
 import { record, safeId } from './center.ts'
 import { commandEvent } from './commands.ts'
 import { prepareEdit } from './edit.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
+import { legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
 import { within } from './platform.ts'
 
-export type Ready = { model: string; effort?: string }
 export type ConversationOptions = {
   project: { name: string; path: string }
   model: string
   label?: string
   agent: Provider
   fullAccess: boolean
+  // 中心支持图片、长文本、恢复会话和子任务状态。
+  chat: boolean
+  // 要恢复的 Codex 会话。
+  thread?: string
   event: (event: NativeEvent) => void
   // 会话结束，且不是由 stop() 的调用方主动结束的。
   ended: (reason: string) => void
@@ -25,28 +30,59 @@ export type ConversationOptions = {
 type Channel = {
   binary: string
   send: (packet: Record<string, unknown>) => void
+  backlog: () => number
   changed: () => void
   closed: () => void
 }
+
+// 连接最多积压 16 MiB，每张图片不超过一帧。
+const maxBacklog = 4 * 1024 * 1024
+const maxAsks = 32
 
 // 沿用旧版中心能识别的标记。没有标记代表 Codex。
 export const serviceFlag = (id: Provider) =>
   id === 'codex' ? {} : id === 'antigravity' ? { agy: true } : { agent: id }
 
+// 子任务的名称由模型给出，只保留显示需要的字段。
+function roster({ running, ended }: AgentsEvent): AgentsEvent {
+  if (!Array.isArray(running) || !record(ended)) throw Error()
+  const id = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value)
+  return {
+    type: 'agents',
+    running: running.slice(0, 64).map((row) => {
+      if (!record(row) || !id(row.id)) throw Error()
+      return {
+        id: row.id,
+        name: String(row.name)
+          .replace(/[\x00-\x1f\x7f]/g, ' ')
+          .slice(0, 80),
+        startedAt: Number(row.startedAt) || 0
+      }
+    }),
+    ended: Object.fromEntries(
+      Object.entries(ended).filter(
+        ([key, value]) => id(key) && ['completed', 'failed', 'aborted'].includes(value)
+      )
+    )
+  }
+}
+
 // 一个窗口在中心的会话，以及它在本机的执行器和审批。权限和项目在启动时固定。
 export class Conversation {
   readonly view: Session
-  readonly ready: Promise<Ready>
+  readonly ready: Promise<Opened>
   private readonly options: ConversationOptions
   private readonly channel: Channel
-  private resolve!: (ready: Ready) => void
+  private resolve!: (ready: Opened) => void
   private reject!: (error: Error) => void
   private executor?: LocalExecutor
   private work?: WorkTools
   private turn = ''
   private timer?: NodeJS.Timeout
-  private decision?: (ok: boolean) => void
+  // 依次交给用户确认，只有第一项显示在侧栏。
+  private asks: { ask: Ask; answer: (ok: boolean) => void }[] = []
   private approvalTimer?: NodeJS.Timeout
+  private attaching = false
   private cancelling = false
   private ended = false
 
@@ -74,7 +110,7 @@ export class Conversation {
   }
 
   start() {
-    const { project, model, agent, fullAccess } = this.options
+    const { project, model, agent, fullAccess, chat, thread } = this.options
     const workspace = project.path
     const active = () => !this.ended && !this.cancelling && this.view.status === 'busy'
     const { binary } = this.channel
@@ -114,6 +150,7 @@ export class Conversation {
         model,
         fullAccess,
         nativeControls: true,
+        ...(chat && { chat: 1, ...(thread && { thread }) }),
         ...serviceFlag(agent)
       })
     } catch {
@@ -191,7 +228,12 @@ export class Conversation {
       clearTimeout(this.timer)
       view.status = 'ready'
       view.model = String(e.model).slice(0, 120)
-      this.resolve({ model: view.model, effort: e.effort })
+      this.resolve({
+        model: view.model,
+        effort: e.effort,
+        ...(typeof e.thread === 'string' &&
+          /^[A-Za-z0-9_-]{1,64}$/.test(e.thread) && { thread: e.thread, resumed: e.resumed === true })
+      })
       this.channel.changed()
       return
     }
@@ -204,6 +246,7 @@ export class Conversation {
       return this.fail('权限协议不一致，已停止完全访问。')
     if (e.type === 'edit') return this.edit(e)
     if (e.type === 'approval') return this.command(e)
+    if (e.type === 'agents') return this.options.event(roster(e))
     if (!('text' in e) || typeof e.text !== 'string') throw Error()
     if (e.type === 'command') {
       const event = commandEvent(e)
@@ -278,17 +321,26 @@ export class Conversation {
     )
   }
 
-  private ask(a: Ask, answer: (ok: boolean) => void) {
-    if (this.view.status !== 'busy' || this.cancelling || this.decision) return answer(false)
-    this.view.approval = a
+  private ask(ask: Ask, answer: (ok: boolean) => void) {
+    if (this.view.status !== 'busy' || this.cancelling || this.asks.length >= maxAsks)
+      return answer(false)
+    this.asks.push({ ask, answer })
+    if (this.asks.length === 1) this.show()
+  }
+
+  private show() {
+    const next = this.asks[0]
+    if (!next) return
+    const { ask } = next
+    this.view.approval = ask
     this.options.event({
       type: 'tool',
-      text: '等待工作机确认，请打开「个人设备桥」侧栏核对并批准或拒绝。'
+      text: '等待工作机确认，请打开「个人设备桥」侧栏核对并批准或拒绝。',
+      notice: true
     })
-    this.decision = answer
     this.approvalTimer = setTimeout(() => {
       try {
-        this.approve(a.id, false)
+        this.approve(ask.id, false)
       } catch {
         this.fail('审批过期。')
       }
@@ -297,12 +349,13 @@ export class Conversation {
   }
 
   approve(id: string, accept: boolean) {
-    if (this.view.approval?.id !== id || !this.decision) throw Error('该审批已经失效。')
+    const [current] = this.asks
+    if (!current || this.view.approval?.id !== id) throw Error('该审批已经失效。')
     clearTimeout(this.approvalTimer)
-    const answer = this.decision
-    this.decision = undefined
+    this.asks.shift()
     this.view.approval = null
-    answer(accept === true)
+    current.answer(accept === true)
+    this.show()
     this.channel.changed()
   }
 
@@ -312,19 +365,38 @@ export class Conversation {
     this.cancelling = false
     this.executor?.turn(false)
     clearTimeout(this.approvalTimer)
-    this.decision = undefined
+    this.asks = []
     delete this.view.waitSeconds
     this.view.status = 'ready'
     this.view.approval = null
   }
 
-  send(text: string, effort?: string, model?: string, label?: string) {
+  // 图片先于消息逐张发送。等积压降下来再发下一张，慢速网络也不会断开。
+  async attach(images: readonly Image[]) {
+    this.attaching = true
+    try {
+      for (const { mimeType, data } of images) {
+        while (this.attaching && !this.ended && this.channel.backlog() > maxBacklog) await wait(25)
+        if (!this.attaching) throw Error('已取消发送。')
+        this.transmit({ kind: 'image', mimeType, data })
+      }
+    } finally {
+      this.attaching = false
+    }
+  }
+
+  send(text: string, effort?: string, model?: string, label?: string, extra: Extra = {}) {
     const { view } = this
+    const { chat } = this.options
+    const { images = [], context } = extra
+    const limit = chat ? textLimit : legacyTextLimit
     if (this.ended || view.status !== 'ready') throw Error('会话未就绪，请稍后重试。')
-    if (!text.trim() || text.length > 24000) throw Error('消息长度需为 1 到 24000 字符。')
+    if (!text.trim() || text.length > limit) throw Error('消息长度需为 1 到 ' + limit + ' 字符。')
     this.transmit({
       kind: 'prompt',
       text,
+      ...(images.length && { images: images.length }),
+      ...(context && { context }),
       ...(this.work ? { turn: (this.turn = randomUUID()) } : {}),
       ...(effort ? { effort } : {}),
       ...(model ? { model } : {})
@@ -341,12 +413,18 @@ export class Conversation {
   }
 
   cancel() {
+    if (this.attaching) {
+      // 图片还没有发完，中心尚未开始处理，丢弃已经收到的部分即可。
+      this.attaching = false
+      return this.transmit({ kind: 'cancel' })
+    }
     if (this.view.status !== 'busy' || this.cancelling) return
     this.cancelling = true
     this.work?.cancel()
     this.executor?.turn(false)
-    const a = this.view.approval
-    if (a) this.approve(a.id, false)
+    clearTimeout(this.approvalTimer)
+    this.view.approval = null
+    for (const { answer } of this.asks.splice(0)) answer(false)
     this.transmit({ kind: 'cancel' })
   }
 
@@ -367,7 +445,7 @@ export class Conversation {
     this.ended = true
     clearTimeout(this.timer)
     clearTimeout(this.approvalTimer)
-    this.decision = undefined
+    this.asks = []
     this.view.approval = null
     this.turn = ''
     this.work?.close()

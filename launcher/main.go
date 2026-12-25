@@ -80,13 +80,26 @@ func remote(r route, prefix string) error {
 
 // 工作机按启动目录确认窗口属于哪个项目。
 type launch struct {
-	Args []string `json:"args"`
-	Cwd  string   `json:"cwd"`
+	Args     []string `json:"args"`
+	Cwd      string   `json:"cwd"`
+	AgentDir string   `json:"agentDir,omitempty"`
+}
+
+// Pi 的数据目录。Orca 按账号设置它，聊天记录存到这里才会出现在历史会话中。
+func agentDir() string {
+	if dir := os.Getenv("PI_CODING_AGENT_DIR"); filepath.IsAbs(dir) {
+		return filepath.Clean(dir)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".pi", "agent")
 }
 
 // 只允许原生 RPC。宿主附带的说明和扩展路径不读取、不执行，也不放入握手数据。
 func piArgs(args []string) ([]string, error) {
-	invalid := errors.New("设备桥仅支持新建 Pi Chat，请勿恢复本机历史或传入自定义工具")
+	invalid := errors.New("设备桥不支持自定义工具或这种启动方式，请新建 Pi Chat")
 	if len(args) < 2 || args[0] != "--mode" || args[1] != "rpc" {
 		return nil, errors.New("中心模型只能在 Pi Chat 中使用。请在 Orca 设置的“以聊天或 CLI 打开”中把 Pi 改为聊天，再重新启动")
 	}
@@ -99,7 +112,7 @@ func piArgs(args []string) ([]string, error) {
 				return nil, invalid
 			}
 			out = append(out, key)
-		case "--provider", "--model", "-m", "--thinking", "--extension", "--skill", "--append-system-prompt":
+		case "--provider", "--model", "-m", "--thinking", "--session", "--fork", "--extension", "--skill", "--append-system-prompt":
 			if !hasValue {
 				i++
 				if i >= len(args) {
@@ -137,7 +150,7 @@ func piChat(dir string, args []string) error {
 	if err != nil {
 		return errors.New("无法读取 Pi Chat 的启动目录，请在项目中新建会话")
 	}
-	data, err := json.Marshal(launch{clean, cwd})
+	data, err := json.Marshal(launch{clean, cwd, agentDir()})
 	if err != nil || len(data) > 16000 {
 		return errors.New("Pi Chat 启动参数无效")
 	}
@@ -154,6 +167,8 @@ func run() error {
 		switch args[0] {
 		case "--orca-pi":
 			return piChat(dir, args[1:])
+		case "--orca-image":
+			return shrinkImage(args[1:])
 		case "--orca-cursor", "--orca-antigravity":
 			return errors.New("中心模型已移到 Pi Chat。请在 Orca 设置中恢复此智能体的 Command")
 		case "--orca-workspace":

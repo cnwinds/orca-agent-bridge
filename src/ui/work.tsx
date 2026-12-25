@@ -261,11 +261,24 @@ function options(s: State) {
     <Collapsible title="更多" open={opened} onChange={(v) => set(more, v)}>
       {opened && (
         <Stack gap="xs">
+          {!!s.client.chats && (
+            <Stack gap="xs">
+              {note('保存了 ' + s.client.chats + ' 份聊天记录，可在 Pi 的历史会话里继续。')}
+              {guarded(
+                'clearHistory',
+                '清除聊天记录',
+                '删除这台电脑上的聊天记录，以及中心为它保存的 Codex 会话。清除后不能恢复。',
+                { type: 'clearHistory' }
+              )}
+            </Stack>
+          )}
           {note('断开或停用插件后，Pi 恢复本机设置。')}
           {guarded(
             'forget',
             '移除中心',
-            '再次使用需要重新配对。',
+            s.client.chats
+              ? '再次使用需要重新配对。聊天记录仍留在这台电脑上，不需要的话请先清除。'
+              : '再次使用需要重新配对。',
             { type: 'forget' },
             {
               beside: online && (

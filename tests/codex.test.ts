@@ -76,20 +76,24 @@ test('完全访问必须由 Codex 确认策略，不自动接受上游额外授�
   assert.match((await next('tool')).text, /额外权限/)
 })
 
-test('命令审批仅生效一次，过期和并行审批均拒绝', async (t) => {
+test('命令审批仅生效一次，同时提出的审批依次显示', async (t) => {
   const { agent, events, next } = fixture(t)
   await agent.start()
   for (const approve of [true, false]) {
     events.length = 0
     await agent.send('double')
     const prompt = await next('approval')
-    assert.match((await next('tool')).text, /并行请求/)
+    await sleep(50)
+    assert.equal(events.filter((e) => e.type === 'approval').length, 1)
     assert.equal(prompt.command, 'Get-Content notes.txt')
     assert.equal(prompt.cwd, 'D:\\company\\repo')
     assert.throws(() => agent.approve('past', true), /失效/)
     agent.approve(prompt.id, approve)
     assert.throws(() => agent.approve(prompt.id, approve), /失效/)
-    assert.equal((await next('complete')).text, approve ? 'accept' : 'decline')
+    const second = events.filter((e) => e.type === 'approval')[1]
+    assert.equal(second.command, 'Get-Content second.txt')
+    agent.approve(second.id, !approve)
+    assert.equal((await next('complete')).text, approve ? 'accept, decline' : 'decline, accept')
   }
 })
 
@@ -141,22 +145,26 @@ test('关闭和格式错误都应停止当前会话', async (t) => {
   }
 })
 
-test('显式接受或拒绝单次受控编辑，第二项同时请求不会覆盖第一项', async (t) => {
+test('显式接受或拒绝单次受控编辑，同时提出的第二项随后单独确认', async (t) => {
   const { agent, events, next } = fixture(t)
   await agent.start()
   for (const mode of ['edit', 'edit-create', 'edit-reject']) {
     events.length = 0
     await agent.send(mode)
     const prompt = await next('edit')
-    // 等模拟服务收到第二个请求的拒绝回执，再处理第一个，避免依赖进程管道的拆包时序。
-    assert.equal((await next('delta')).text, '并行编辑已拒绝')
+    await sleep(50)
     assert.equal(prompt.path, 'src/main.ts')
     assert.equal(prompt.before, mode === 'edit-create' ? '' : 'old')
     assert.equal(prompt.after, 'new')
     assert.throws(() => agent.approve('wrong-id', true), /失效/)
-    agent.approve(prompt.id, mode !== 'edit-reject')
-    assert.equal((await next('complete')).text, mode === 'edit-reject' ? 'not applied' : 'applied')
     assert.equal(events.filter((e) => e.type === 'edit').length, 1)
+    agent.approve(prompt.id, mode !== 'edit-reject')
+    const second = events.filter((e) => e.type === 'edit')[1]
+    agent.approve(second.id, false)
+    assert.equal(
+      (await next('complete')).text,
+      (mode === 'edit-reject' ? 'not applied' : 'applied') + ', not applied'
+    )
     assert.throws(() => agent.approve(prompt.id, true), /失效/)
   }
 })
@@ -199,4 +207,91 @@ test('单次审批超时自动取消回合并丢弃迟到的写入答复', async
   t.mock.timers.tick(180_001)
   assert.throws(() => agent.approve(edit.id, true), /失效/)
   assert.match((await next('failure')).text, /取消/)
+})
+
+test('子任务仍在执行时本轮不算完成，它的命令也要在工作机确认', async (t) => {
+  const { agent, events, next } = fixture(t, 'persist', { persist: true })
+  await agent.start()
+  const ready = await next('ready')
+  assert.deepEqual([ready.thread, ready.resumed], ['thread-main', false])
+  await agent.send('agents')
+  const prompt = await next('approval')
+  const [started] = events.filter((e) => e.type === 'agents')
+  assert.deepEqual(
+    started.running.map(({ id, name }) => [id, name]),
+    [['thread-child', 'scout']]
+  )
+  assert.ok(!events.some((e) => e.type === 'complete'))
+  await assert.rejects(agent.send('again'), /进行/)
+  agent.approve(prompt.id, true)
+  assert.equal((await next('complete')).text, '主任务已答复')
+  assert.equal(events.filter((e) => e.type === 'approval').length, 1)
+  const settled = events.filter((e) => e.type === 'agents').at(-1)!
+  assert.deepEqual(settled, { type: 'agents', running: [], ended: { 'thread-child': 'completed' } })
+  assert.doesNotMatch(JSON.stringify(events), /子任务的内容/)
+})
+
+test('停止时一并停下子任务，旧版工作机只收到文字说明', async (t) => {
+  const { agent, events, next } = fixture(t)
+  await agent.start()
+  await agent.send('agents')
+  const prompt = await next('approval')
+  agent.cancel()
+  assert.match((await next('failure')).text, /取消/)
+  assert.throws(() => agent.approve(prompt.id, true), /失效/)
+  assert.ok(!events.some((e) => e.type === 'agents'))
+  assert.deepEqual(
+    events
+      .filter((e) => e.type === 'tool' && e.text.includes('scout'))
+      .map((e) => 'text' in e && e.text),
+    ['子任务 scout 已开始。', '子任务 scout 已停止。']
+  )
+  events.length = 0
+  await agent.send('later')
+  await next('complete')
+})
+
+test('恢复会话时重新核对权限并绑定工作机，无法恢复时新建', async (t) => {
+  const options = { persist: true, resume: 'thread-saved' }
+  const { agent, next } = fixture(t, 'resume', options)
+  await agent.start()
+  const ready = await next('ready')
+  assert.deepEqual([ready.thread, ready.resumed], ['thread-saved', true])
+  await agent.send('继续')
+  await next('complete')
+  await agent.send('再继续')
+  for (const mode of ['resume-missing', 'resume-unsafe']) {
+    const other = fixture(t, mode, options)
+    await other.agent.start()
+    const ready = await other.next('ready')
+    assert.deepEqual([ready.thread, ready.resumed], ['thread-main', false])
+  }
+  for (const patch of [{ resume: 'thread-saved' }, { persist: true, resume: '../x' }])
+    await assert.rejects(fixture(t, 'resume', patch).agent.start(), /无效/)
+})
+
+test('图片和补充的早先对话随消息一起发送', async (t) => {
+  const { agent, next } = fixture(t)
+  await agent.start()
+  await agent.send('看图', undefined, undefined, {
+    images: [{ mimeType: 'image/png', data: 'iVBORw0KGgo=' }],
+    context: '早先的对话'
+  })
+  assert.equal((await next('complete')).text, '早先的对话\n\nCurrent message:\n看图')
+})
+
+test('清除中心的会话时，已不存在的也算清除，失败的保留', async (t) => {
+  const agent = new CodexSession({
+    catalogOnly: true,
+    binary: process.execPath,
+    cwd: fileURLToPath(new URL('./fixtures/', import.meta.url)),
+    env: { SCENARIO: 'test' }
+  })
+  t.after(() => agent.close())
+  assert.deepEqual(await agent.forget(['thread-a', 'thread-gone', 'thread-locked']), [
+    'thread-a',
+    'thread-gone'
+  ])
+  await agent.exited
+  await assert.rejects(fixture(t).agent.forget(['thread-a']), /不能删除/)
 })

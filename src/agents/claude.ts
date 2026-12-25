@@ -273,6 +273,7 @@ function parseDirectory(raw: unknown): Directory {
       model: row.id,
       displayName: row.label,
       isDefault: row.isDefault,
+      images: true,
       supportedReasoningEfforts: row.efforts.map((level) => ({
         reasoningEffort: level,
         description: level

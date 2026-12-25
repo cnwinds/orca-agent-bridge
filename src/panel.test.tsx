@@ -386,6 +386,26 @@ test('断开和移除中心收在更多里，移除需要确认', async () => {
   await clean(view)
 })
 
+test('有聊天记录时才显示清除，确认后执行，移除中心时提示记录仍会保留', async () => {
+  const s = ready()
+  const { view, actions, post } = await render(s)
+  await view.toggle(more)
+  assert.ok(!view.find({ text: '清除聊天记录' }))
+  s.client.chats = 3
+  await post()
+  assert.ok(view.find({ text: /^保存了 3 份聊天记录/ }))
+  await view.press({ text: '移除中心' })
+  assert.ok(view.find({ text: /聊天记录仍留在这台电脑上/ }))
+  await view.press({ text: '取消' })
+  await view.press({ text: '清除聊天记录' })
+  assert.deepEqual(actions, [])
+  s.client.chats = 0
+  await view.press({ text: '确认清除聊天记录' })
+  assert.deepEqual(actions, [{ type: 'clearHistory' }])
+  assert.ok(!view.find({ text: '清除聊天记录' }))
+  await clean(view)
+})
+
 test('离线时可以重新连接，不显示权限和会话', async () => {
   const s = online()
   s.client.status = 'offline'

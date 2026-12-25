@@ -6,6 +6,7 @@ import { ToolRefused, type TextAgent } from '../src/agents/types.ts'
 import { TextSession } from '../src/agents/session.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
+import { textLimit } from '../src/core/input.ts'
 import type { Meter, Counts } from '../src/core/meter.ts'
 
 const catalog: ModelCatalog = {
@@ -81,12 +82,12 @@ test('首次和工具后的请求都检查限额，超额不重发、不关闭�
     }
   )
   await session.start()
-  await session.send('a', undefined, undefined, 'first')
+  await session.send('a', undefined, undefined, undefined, 'first')
   assert.equal(inputs.length, 1)
   assert.equal(events.at(-1)?.type, 'failure')
   assert.match(JSON.stringify(events), /用量限制/)
   assert.doesNotMatch(JSON.stringify(events), /DO_NOT_FORWARD/)
-  await session.send('b', undefined, undefined, 'second')
+  await session.send('b', undefined, undefined, undefined, 'second')
   assert.deepEqual(stats, [{ total: 17 }, { total: 18 }])
   assert.equal(events.at(-1)?.type, 'complete')
   assert.equal(checks, 3)
@@ -130,7 +131,7 @@ test('四项工具只发送到工作机，每次 CLI 使用独立空目录和新
   )
   await session.start()
   assert.deepEqual(events[0], { type: 'ready', model: 'test/one', effort: 'high', fullAccess: false })
-  await session.send('/原始用户问题', 'low', 'test/one', 'first')
+  await session.send('/原始用户问题', 'low', 'test/one', undefined, 'first')
   assert.deepEqual(
     calls.map((c) => [c.tool, c.args]),
     actions
@@ -144,7 +145,7 @@ test('四项工具只发送到工作机，每次 CLI 使用独立空目录和新
   assert.ok(inputs.every((e) => e.model === 'test/one' && e.effort === 'low'))
   assert.match(inputs[4].prompt, /work-result-run_command/)
   assert.doesNotMatch(inputs[4].prompt, /duplicate|stale/)
-  await session.send('继续', undefined, 'two', 'second')
+  await session.send('继续', undefined, 'two', undefined, 'second')
   assert.equal(inputs[5].model, 'two')
   assert.equal(inputs[5].effort, undefined)
   assert.match(inputs[5].prompt, /原始用户问题.*完成第一轮/)
@@ -158,16 +159,16 @@ test('四项工具只发送到工作机，每次 CLI 使用独立空目录和新
 test('无效模型、推理强度及会话状态均在运行前拒绝', async () => {
   await assert.rejects(fixture(() => '', undefined, 'bad').session.start(), /模型/)
   const { session, inputs } = fixture(() => 'answer')
-  await assert.rejects(session.send('before', undefined, undefined, 't'))
+  await assert.rejects(session.send('before', undefined, undefined, undefined, 't'))
   await session.start()
-  await assert.rejects(session.send('x', 'low', 'two', 't'), /推理强度/)
-  await assert.rejects(session.send('x', 'max', 'test/one', 't'), /推理强度/)
-  await assert.rejects(session.send('x', undefined, 'absent', 't'), /模型/)
+  await assert.rejects(session.send('x', 'low', 'two', undefined, 't'), /推理强度/)
+  await assert.rejects(session.send('x', 'max', 'test/one', undefined, 't'), /推理强度/)
+  await assert.rejects(session.send('x', undefined, 'absent', undefined, 't'), /模型/)
   await assert.rejects(session.send('x'))
-  await assert.rejects(session.send('x'.repeat(24001), undefined, undefined, 't'))
+  await assert.rejects(session.send('x'.repeat(textLimit + 1), undefined, undefined, undefined, 't'))
   assert.throws(() => session.approve())
   session.close()
-  await assert.rejects(session.send('x', undefined, undefined, 't'))
+  await assert.rejects(session.send('x', undefined, undefined, undefined, 't'))
   assert.equal(inputs.length, 0)
 })
 
@@ -190,11 +191,11 @@ test('引用的 JSON、重名字段、混排文本、额外参数及越界路径
   let current: (input: Input) => string = () => example
   const { session, events, calls } = fixture((input) => current(input))
   await session.start()
-  await session.send('请复述 ' + example, undefined, undefined, 'first')
+  await session.send('请复述 ' + example, undefined, undefined, undefined, 'first')
   assert.deepEqual(events.at(-1), { type: 'complete', text: example })
   for (let i = 0; i < bad.length; i++) {
     current = bad[i]
-    await session.send('example', undefined, undefined, 't' + i)
+    await session.send('example', undefined, undefined, undefined, 't' + i)
     assert.equal(events.at(-1)?.type, 'failure')
   }
   assert.equal(calls.length, 0)
@@ -211,7 +212,7 @@ test('模型误用自带工具时在同一轮内改正，连续三次才结束�
     (data) => good.session.result({ ...data, output: 'work-result' })
   )
   await good.session.start()
-  await good.session.send('看下项目', undefined, undefined, 'first')
+  await good.session.send('看下项目', undefined, undefined, undefined, 'first')
   assert.equal(good.inputs.length, 6)
   assert.equal(good.calls.length, 1)
   assert.match(good.inputs[1].prompt, /built-in tool/)
@@ -222,7 +223,7 @@ test('模型误用自带工具时在同一轮内改正，连续三次才结束�
 
   const bad = fixture(refuse)
   await bad.session.start()
-  await bad.session.send('看下项目', undefined, undefined, 'first')
+  await bad.session.send('看下项目', undefined, undefined, undefined, 'first')
   assert.equal(bad.inputs.length, 3)
   assert.equal(bad.calls.length, 0)
   assert.match(JSON.stringify(bad.events.at(-1)), /没有正确调用工具/)
@@ -233,7 +234,7 @@ test('模型误用自带工具时在同一轮内改正，连续三次才结束�
     throw Error('provider')
   })
   await other.session.start()
-  await other.session.send('看下项目', undefined, undefined, 'first')
+  await other.session.send('看下项目', undefined, undefined, undefined, 'first')
   assert.equal(other.inputs.length, 1)
   assert.match(JSON.stringify(other.events.at(-1)), /中心模型请求失败/)
   other.session.close()
@@ -253,20 +254,20 @@ test('取消等待中的工具，丢弃过期响应，关闭时终止待处理�
     (data) => (data.turn === 'first' ? first : second).resolve(data)
   )
   await session.start()
-  const old = session.send('old', undefined, undefined, 'first')
+  const old = session.send('old', undefined, undefined, undefined, 'first')
   const stale = await first.promise
-  await assert.rejects(session.send('overlap', undefined, undefined, 'second'))
+  await assert.rejects(session.send('overlap', undefined, undefined, undefined, 'second'))
   session.cancel()
   await old
   assert.deepEqual(events.at(-1), { type: 'complete', text: '' })
-  const next = session.send('next', undefined, undefined, 'second')
+  const next = session.send('next', undefined, undefined, undefined, 'second')
   const current = await second.promise
   session.result({ ...stale, output: 'STALE' })
   session.result({ ...current, output: 'FRESH' })
   await next
   assert.match(inputs[2].prompt, /FRESH/)
   assert.doesNotMatch(inputs[2].prompt, /STALE|"old"/)
-  const last = session.send('last', undefined, undefined, 'third')
+  const last = session.send('last', undefined, undefined, undefined, 'third')
   const signal = await running.promise
   session.close()
   await last
@@ -292,7 +293,8 @@ test('错误脱敏，拒绝超长响应，限制历史与单轮工具次数', as
       })
   )
   await session.start()
-  for (let i = 0; i <= 12; i++) await session.send('question-' + i, undefined, undefined, String(i))
+  for (let i = 0; i <= 12; i++)
+    await session.send('question-' + i, undefined, undefined, undefined, String(i))
   assert.equal(events[1].type, 'failure')
   assert.equal(events[2].type, 'failure')
   assert.equal(events.at(-1)?.type, 'failure')
@@ -311,11 +313,11 @@ test('适配器迟退时，取消后的旧轮次工具请求不会执行或污�
     i === 0 ? late.promise : next.promise
   )
   await session.start()
-  const old = session.send('old', undefined, undefined, 'first')
+  const old = session.send('old', undefined, undefined, undefined, 'first')
   session.cancel()
   await old
   assert.ok(inputs[0].signal.aborted)
-  const current = session.send('current', undefined, undefined, 'second')
+  const current = session.send('current', undefined, undefined, undefined, 'second')
   late.resolve(action(inputs[0], 'run_command', { command: 'echo late' }))
   next.resolve('new reply')
   await current
@@ -333,9 +335,9 @@ test('工作机回复超限后不再传回模型，下一轮仍能答复', async
     (data) => session.result({ ...data, output: 'a'.repeat(2000000) })
   )
   await session.start()
-  await session.send('oversized', undefined, undefined, 'one')
+  await session.send('oversized', undefined, undefined, undefined, 'one')
   assert.equal(events.at(-1)?.type, 'failure')
-  await session.send('next', undefined, undefined, 'two')
+  await session.send('next', undefined, undefined, undefined, 'two')
   assert.equal(inputs.length, 2)
   assert.deepEqual(events.at(-1), { type: 'complete', text: 'ok' })
 })
@@ -345,12 +347,12 @@ test('工作机超时结束会话，迟到回复无法重启', async (t) => {
   const pending = deferred<Tool>()
   const { session, inputs, fatal } = fixture((input) => action(input), pending.resolve)
   await session.start()
-  const running = session.send('x', undefined, undefined, 'id')
+  const running = session.send('x', undefined, undefined, undefined, 'id')
   const tool = await pending.promise
   t.mock.timers.tick(185001)
   await running
   session.result({ ...tool, output: 'late' })
   assert.equal(fatal.length, 1)
   assert.equal(inputs.length, 1)
-  await assert.rejects(session.send('next', undefined, undefined, 'next'))
+  await assert.rejects(session.send('next', undefined, undefined, undefined, 'next'))
 })

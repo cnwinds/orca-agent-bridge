@@ -115,7 +115,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
     async models(parent) {
       const timeout = AbortSignal.timeout(10000)
       const signal = parent ? AbortSignal.any([timeout, parent]) : timeout
-      const data: { model: string; displayName: string }[] = []
+      const data: { model: string; displayName: string; images: boolean }[] = []
       let token = ''
       for (let page = 0; page < 10; page++) {
         const result = await query(
@@ -148,7 +148,8 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
             continue
           data.push({
             model,
-            displayName: typeof item.displayName === 'string' ? item.displayName : model
+            displayName: typeof item.displayName === 'string' ? item.displayName : model,
+            images: gemini || item.supports_image_in === true || /vision/i.test(model)
           })
         }
         if (

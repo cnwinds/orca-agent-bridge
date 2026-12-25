@@ -254,7 +254,7 @@ for (const kind of ['claude', 'opencode'] as const) {
       })
       if (!f) return
       const { session, requests, calls, events, counts, fatal, temporary } = f
-      await session.send('检查项目', 'high', f.model, 'first')
+      await session.send('检查项目', 'high', f.model, undefined, 'first')
       assert.deepEqual(
         calls.map((c) => [c.turn, c.tool, c.args]),
         [
@@ -265,7 +265,7 @@ for (const kind of ['claude', 'opencode'] as const) {
       assert.deepEqual(events.at(-1), { type: 'complete', text: '先看文件。\n\n第一轮完成' })
       assert.ok(counts.length >= 1)
       for (const body of requests) assert.deepEqual(toolNames(body), names)
-      await session.send('继续', 'high', f.model, 'second')
+      await session.send('继续', 'high', f.model, undefined, 'second')
       assert.deepEqual(events.at(-1), { type: 'complete', text: '第二轮完成' })
       assert.match(flat(requests.at(-1)!), /检查项目.*第一轮完成.*继续/)
       assert.doesNotMatch(JSON.stringify(requests), new RegExp(secret))
@@ -298,18 +298,18 @@ for (const kind of ['claude', 'opencode'] as const) {
         if (data.turn === 'first') return { output: '已拒绝执行。', error: true }
         waiting = data
       })
-      await session.send('写文件', undefined, f.model, 'first')
+      await session.send('写文件', undefined, f.model, undefined, 'first')
       assert.deepEqual(events.at(-1), { type: 'complete', text: '已停止' })
-      const running = session.send('等待操作', undefined, f.model, 'second')
+      const running = session.send('等待操作', undefined, f.model, undefined, 'second')
       for (let i = 0; i < 1000 && !waiting; i++) await wait(20)
       assert.ok(waiting)
       session.cancel()
       await running
       assert.equal(events.at(-1)?.type, 'complete')
       session.result({ ...waiting, output: 'STALE' })
-      await session.send('上游错误', undefined, f.model, 'third')
+      await session.send('上游错误', undefined, f.model, undefined, 'third')
       assert.equal(events.at(-1)?.type, 'failure')
-      await session.send('最后一问', undefined, f.model, 'fourth')
+      await session.send('最后一问', undefined, f.model, undefined, 'fourth')
       assert.deepEqual(events.at(-1), { type: 'complete', text: '正常' })
       assert.equal(calls.length, 2)
       assert.doesNotMatch(flat(requests.at(-1)!), /STALE/)
@@ -391,7 +391,7 @@ for (const id of ['gemini', 'kimi'] as const) {
     const f = converse(t, adapter, catalog, 'example')
     const { session, events, calls, counts } = f
     await session.start()
-    await session.send('看文件', undefined, undefined, 'first')
+    await session.send('看文件', undefined, undefined, undefined, 'first')
     assert.deepEqual(events.at(-1), { type: 'complete', text: '先看。\n\n完成' })
     assert.deepEqual(counts, Array(2).fill({ total: 7, input: 5, output: 2 }))
     const wire = JSON.stringify(bodies[1])
@@ -400,18 +400,18 @@ for (const id of ['gemini', 'kimi'] as const) {
     assert.doesNotMatch(JSON.stringify(events), /内部思考/)
     assert.doesNotMatch(JSON.stringify(bodies), /maxLength|fixture-key/)
     // 越界路径不会到达工作机，错误交给模型处理。
-    await session.send('越界', undefined, undefined, 'second')
+    await session.send('越界', undefined, undefined, undefined, 'second')
     assert.equal(calls.length, 1)
     assert.match(JSON.stringify(bodies[3]), /project-relative path/)
     let waiting: Tool | undefined
     f.reply((data) => void (waiting = data))
-    const running = session.send('等待', undefined, undefined, 'third')
+    const running = session.send('等待', undefined, undefined, undefined, 'third')
     for (let i = 0; i < 100 && !waiting; i++) await wait(5)
     assert.ok(waiting)
     session.cancel()
     await running
     // 泄漏的标记只触发一次重试，不会被执行。
-    await session.send('继续', undefined, undefined, 'fourth')
+    await session.send('继续', undefined, undefined, undefined, 'fourth')
     assert.deepEqual(events.at(-1), { type: 'complete', text: '正常' })
     assert.equal(calls.length, 2)
     const history = (gemini ? bodies[6].contents : bodies[6].messages) as Args[]
@@ -482,10 +482,10 @@ test('文本协议每轮只要求改正一次，不执行其他格式的调用',
   }
   const { session, events, calls } = converse(t, adapter, catalog, 'example')
   await session.start()
-  await session.send('一', undefined, undefined, 'first')
+  await session.send('一', undefined, undefined, undefined, 'first')
   assert.deepEqual(events.at(-1), { type: 'complete', text: '改正后的回复' })
   assert.match(prompts[1], /previous reply was rejected/)
-  await session.send('二', undefined, undefined, 'second')
+  await session.send('二', undefined, undefined, undefined, 'second')
   assert.equal(events.at(-1)?.type, 'failure')
   assert.match(JSON.stringify(events.at(-1)), /没有正确调用工具/)
   assert.equal(prompts.length, 4)

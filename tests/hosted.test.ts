@@ -44,6 +44,7 @@ test('共享服务的同名模型可区分，原始 Pi 供应商无法占用保�
   const replies: unknown[] = []
   const rpc = createPiServer(
     {
+      extended: false,
       catalog: directory.catalog,
       find: directory.find,
       route: directory.resolve,

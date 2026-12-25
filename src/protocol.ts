@@ -174,6 +174,8 @@ export type State = {
     code: string
     host: string
     saved: boolean
+    // 保存在这台电脑上的聊天记录数。
+    chats?: number
   }
   // fullAccess 和 grantId 只针对侧栏的当前项目，没有打开项目时不提供 grantId。
   native: {
@@ -201,7 +203,15 @@ export type Action =
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | {
-      type: 'stopHost' | 'invite' | 'refresh' | 'disconnect' | 'forget' | 'reconnect' | 'clearError'
+      type:
+        | 'stopHost'
+        | 'invite'
+        | 'refresh'
+        | 'disconnect'
+        | 'forget'
+        | 'reconnect'
+        | 'clearError'
+        | 'clearHistory'
     }
   | { type: 'cancel'; id: string }
   | { type: 'decide'; id: string; accept: boolean }

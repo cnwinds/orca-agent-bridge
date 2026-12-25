@@ -51,7 +51,16 @@ for (const os of platforms)
     const dest = join(plugin, 'launchers', name)
     execFileSync(
       'go',
-      ['build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w', '-o', dest, './launcher/main.go'],
+      [
+        'build',
+        '-trimpath',
+        '-buildvcs=false',
+        '-ldflags=-s -w',
+        '-o',
+        dest,
+        './launcher/main.go',
+        './launcher/image.go'
+      ],
       {
         cwd: root,
         windowsHide: true,

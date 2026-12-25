@@ -497,15 +497,37 @@ test('命令、目录必须精确一致才能用一次性授权，子进程不�
   assert.deepEqual(params?.env, {})
   assert.doesNotMatch(JSON.stringify(params?.envPolicy), /SYNTHETIC/)
   assert.equal(asks.length, 0)
-  for (const patch of [{}, { cwd: uri(sub) }, { argv: [...argv, 'extra'] }]) {
-    if (Object.keys(patch).length) allow()
+  const refused = async (patch: Record<string, unknown> = {}) => {
     const id = run(patch)
     const prompt = asks.shift()
     assert.ok(prompt)
-    assert.ok((await reply(run())).error)
     prompt.answer(false)
     assert.ok((await reply(id)).error)
   }
+  await refused()
+  for (const patch of [{ cwd: uri(sub) }, { argv: [...argv, 'extra'] }]) {
+    allow()
+    // 不相符的命令要另行确认，也不会用掉已有的授权。授权只够执行一次。
+    await refused(patch)
+    assert.ok((await reply(run())).result)
+    await refused()
+  }
+  allow()
+  agent.turn(true)
+  await refused()
+})
+
+test('子任务同时执行的命令各自确认，互不影响', async (t) => {
+  const { agent, argv, run, reply, asks } = harness(t)
+  agent.turn(true)
+  const first = run()
+  const second = run({ argv: [...argv, 'second'] })
+  assert.equal(asks.length, 2)
+  assert.notEqual(asks[0].request.command, asks[1].request.command)
+  asks[1].answer(true)
+  asks[0].answer(false)
+  assert.ok((await reply(second)).result)
+  assert.ok((await reply(first)).error)
 })
 
 test('审批期间结束回合，旧答复不能代替下一轮的审批或阻塞它', async (t) => {
@@ -520,9 +542,6 @@ test('审批期间结束回合，旧答复不能代替下一轮的审批或阻�
   const active = asks.shift()
   assert.ok(active)
   prior.answer(true)
-  const third = run()
-  assert.equal(asks.length, 0)
-  assert.ok((await reply(third)).error)
   active.answer(true)
   assert.ok((await reply(next)).result)
   assert.ok(!replies.get(first)?.result)

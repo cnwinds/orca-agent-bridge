@@ -108,6 +108,7 @@ test('空授权仅能获得版本信息，不能探测模型、通过旧版报�
       version: 1,
       deviceUpdates: 1,
       sessions: 8,
+      chat: 1,
       autoUpdate: true,
       release: '',
       agents: [],

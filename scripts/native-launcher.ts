@@ -43,15 +43,15 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
     return wait((e) => e.type === 'response' && e.id === id)
   }
   // 发出消息并等这一轮结算。
-  function prompt(message: string) {
-    const reply = exchange(message)
+  function prompt(message: string, images?: Packet[]) {
+    const reply = exchange(message, images)
     // 先断言审批再等答复时，不让这里的拒绝盖住真正的失败原因。
     reply.catch(() => {})
     return reply
   }
-  async function exchange(message: string): Promise<Reply> {
+  async function exchange(message: string, images?: Packet[]): Promise<Reply> {
     const from = frames.length
-    const accepted = await rpc('prompt', { message })
+    const accepted = await rpc('prompt', { message, images })
     assert.equal(accepted.success, true, accepted.error)
     await wait((e) => e.type === 'agent_settled', from)
     const events = frames.slice(from)
@@ -117,7 +117,13 @@ export async function checkLauncher(
   const terminal = run(wd, '--orca-pi', '--model', 'dsh/model')
   assert.equal(terminal.status, 1)
   assert.match(terminal.stderr, /以聊天或 CLI 打开/)
-  assert.match(run(wd, '--orca-pi', '--mode', 'rpc', '--session', 'old').stderr, /仅支持新建/)
+  assert.match(run(wd, '--orca-pi', '--mode', 'rpc', '--tools', 'bash').stderr, /不支持自定义工具/)
+  const missing = piChat(exe, wd, env, ['--session', 'old.jsonl'])
+  try {
+    assert.match((await missing.rpc('get_state')).error, /无法读取这份聊天记录/)
+  } finally {
+    await missing.close()
+  }
   const outside = piChat(exe, other, env)
   try {
     assert.match((await outside.prompt('不应执行')).error, /不是本机 Orca 中的项目/)
