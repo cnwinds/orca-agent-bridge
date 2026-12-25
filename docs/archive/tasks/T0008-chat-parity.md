@@ -1,6 +1,6 @@
 # T0008 推理强度、图片、附件与恢复
 
-状态　待发布
+状态　已随 0.14.2 发布
 
 1. 目标　Pi Chat 使用中心模型时，体验尽量与本机一致。可以选用 Ultra 和 Persistent，发送图片和附件，并恢复历史会话。
 2. 输入　用户提出的四项限制、0.14.1 的实现、已安装的 Orca 1.4.322、Codex CLI 0.177.4 和 Pi 1.8.0。
@@ -36,6 +36,8 @@
 | `scripts/direct-host-probe.mjs`、`scripts/worker-host-probe.mjs` | 通过 |
 | `scripts/update-host-probe.mjs` | 通过，一次性密钥签名 |
 | `scripts/smoke.ts` 与 0.14.1 源码混用 | 通过。新工作机配旧中心、旧工作机配新中心各一次 |
+
+发布后，两端文件夹安装已更新到 0.14.2，插件状态为运行中。
 
 联调中发现并修正两处问题。
 
