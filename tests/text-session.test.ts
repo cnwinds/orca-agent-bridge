@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import type { TextAgent } from '../src/agents/types.ts'
+import { ToolRefused, type TextAgent } from '../src/agents/types.ts'
 import { TextSession } from '../src/agents/session.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
@@ -198,6 +198,45 @@ test('引用的 JSON、重名字段、混排文本、额外参数及越界路径
     assert.equal(events.at(-1)?.type, 'failure')
   }
   assert.equal(calls.length, 0)
+})
+
+test('模型误用自带工具时在同一轮内改正，连续三次才结束，其他错误不重试', async () => {
+  const refuse = () => {
+    throw new ToolRefused('DO_NOT_FORWARD')
+  }
+  // 两步各误用两次，成功的一步会重新计数。
+  const plan = [refuse, refuse, action, refuse, refuse, () => '完成']
+  const good = fixture(
+    (input, i) => plan[i](input),
+    (data) => good.session.result({ ...data, output: 'work-result' })
+  )
+  await good.session.start()
+  await good.session.send('看下项目', undefined, undefined, 'first')
+  assert.equal(good.inputs.length, 6)
+  assert.equal(good.calls.length, 1)
+  assert.match(good.inputs[1].prompt, /built-in tool/)
+  assert.doesNotMatch(good.inputs[3].prompt, /called a built-in tool/)
+  assert.match(good.inputs[5].prompt, /work-result/)
+  assert.deepEqual(good.events.at(-1), { type: 'complete', text: '完成' })
+  good.session.close()
+
+  const bad = fixture(refuse)
+  await bad.session.start()
+  await bad.session.send('看下项目', undefined, undefined, 'first')
+  assert.equal(bad.inputs.length, 3)
+  assert.equal(bad.calls.length, 0)
+  assert.match(JSON.stringify(bad.events.at(-1)), /没有正确调用工具/)
+  assert.doesNotMatch(JSON.stringify(bad.events), /DO_NOT_FORWARD/)
+  bad.session.close()
+
+  const other = fixture(() => {
+    throw Error('provider')
+  })
+  await other.session.start()
+  await other.session.send('看下项目', undefined, undefined, 'first')
+  assert.equal(other.inputs.length, 1)
+  assert.match(JSON.stringify(other.events.at(-1)), /中心模型请求失败/)
+  other.session.close()
 })
 
 test('取消等待中的工具，丢弃过期响应，关闭时终止待处理的 CLI 请求', async () => {

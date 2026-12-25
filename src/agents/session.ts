@@ -9,7 +9,7 @@ import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { LeakGuard, leaked } from './leak.ts'
-import type { TextAgent, WorkChat } from './types.ts'
+import { ToolRefused, type TextAgent, type WorkChat } from './types.ts'
 
 type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
@@ -44,6 +44,8 @@ type Active = {
 const toolLimit = 12
 // 原生工具不必每步重启智能体，上限只用来拦住失控的循环。
 const nativeLimit = 80
+// 自带工具的误用是随机的，每一步都可能出现，按连续次数限制。
+const strayLimit = 3
 const outputLimit = 48000
 const timeout = Symbol('timeout')
 const invalid = Symbol('invalid')
@@ -337,13 +339,25 @@ export class TextSession implements AgentSession {
     const steps: string[] = []
     let repaired = false
     let note = ''
+    let strays = 0
     for (let count = 0; ;) {
       const nonce = randomBytes(16).toString('hex')
-      const reply = await this.run({
-        ...selection,
-        prompt: prompt(nonce, this.opts.windows, this.history, text, steps, count) + note,
-        signal
-      })
+      let reply: string
+      try {
+        reply = await this.run({
+          ...selection,
+          prompt: prompt(nonce, this.opts.windows, this.history, text, steps, count) + note,
+          signal
+        })
+      } catch (e) {
+        if (signal.aborted || !(e instanceof ToolRefused)) throw e
+        // 自带工具在执行前已被拦下，没有副作用，可以让模型改用约定格式重答这一步。
+        if (++strays >= strayLimit) throw markup
+        note =
+          '\nYour previous reply was rejected and nothing ran: it called a built-in tool. Built-in tools are disabled. Write the JSON object above as your plain text reply, or answer in plain text.'
+        continue
+      }
+      strays = 0
       signal.throwIfAborted()
       let call: Request | undefined
       try {

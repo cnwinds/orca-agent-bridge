@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createCursor } from '../src/agents/cursor.ts'
+import { ToolRefused } from '../src/agents/types.ts'
 import type { Counts } from '../src/core/meter.ts'
 
 const windows = { skip: process.platform !== 'win32', timeout: 30000 }
@@ -249,7 +250,10 @@ test('Cursor 出现工具或重试即停止，后续成功帧无效', windows, a
     f.mode(mode)
     const count = f.runs().length
     const started = Date.now()
-    await assert.rejects(f.agent.run(f.input()), mode)
+    await assert.rejects(
+      f.agent.run(f.input()),
+      (e) => e instanceof ToolRefused === (mode === 'tool_call')
+    )
     assert.ok(Date.now() - started < 10000)
     assert.equal(f.runs().length, count + 1)
     await stopped(f.runs()[count].pid)

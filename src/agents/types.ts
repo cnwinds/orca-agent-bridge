@@ -19,6 +19,9 @@ export type WorkChat = {
   close: () => void
 }
 
+// 模型想用智能体自带的工具，请求已在执行前拦下。会话可以要求模型改用约定格式。
+export class ToolRefused extends Error {}
+
 export type TextAgent = {
   id: string
   name: string

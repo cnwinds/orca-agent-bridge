@@ -14,7 +14,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, isAbsolute, join, relative } from 'node:path'
 import { cleanCatalog, safeModel, type BridgeModel, type ModelCatalog } from '../core/models.ts'
 import type { Counts } from '../core/meter.ts'
-import type { TextAgent } from './types.ts'
+import { ToolRefused, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
@@ -39,6 +39,7 @@ const needEmpty = 'DSH 需要独立的空临时目录。'
 const maxOutput = 32 * 1024 * 1024
 const maxText = 1024 * 1024
 const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
+const failure = (why: string) => (why === toolBlocked ? new ToolRefused(why) : Error(why))
 const count = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
 
 function localPath(path: string) {
@@ -449,10 +450,10 @@ function invoke(
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
       if (signal?.aborted) return reject(Error(cancelled))
-      if (error) return reject(Error(error))
+      if (error) return reject(failure(error))
       if (code !== 0) return reject(Error(failed))
       if (mode === 'run' && partial && !stopping) handleLine(partial)
-      if (stopping) return reject(Error(error || failed))
+      if (stopping) return reject(failure(error || failed))
       try {
         finish()
       } catch {

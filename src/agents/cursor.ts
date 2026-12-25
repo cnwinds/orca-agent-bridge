@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { join, isAbsolute, relative } from 'node:path'
 import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
-import type { TextAgent } from './types.ts'
+import { ToolRefused, type TextAgent } from './types.ts'
 
 const version = '2026.12.04-3564be9'
 const missing =
@@ -28,6 +28,7 @@ const missing =
 const mismatch = 'Cursor 的会话或模型与本次请求不一致，已停止。'
 const failed = '中心自建 Cursor 命令返回异常，请检查代理、登录和模型。'
 const interrupted = '已取消中心 Cursor 请求。'
+const toolBlocked = 'Cursor 请求了中心工具，已停止。'
 const changed = 'Cursor 命令已变更或不可用，请在中心重新确认。'
 const defaultCommand = 'agent-orca.cmd'
 const commandName = /^agent-orca(?:-[a-z0-9][a-z0-9_-]{0,31})?\.cmd$/i
@@ -322,7 +323,7 @@ function invoke(
           summary = textUsage(p.usage, 'cursor')
           return
         }
-        if (p.type === 'tool_call') return stop('Cursor 请求了中心工具，已停止。')
+        if (p.type === 'tool_call') return stop(toolBlocked)
         if (p.type === 'retry' || p.type === 'connection') return stop('Cursor 连接中断，已停止重试。')
         stop(mismatch)
       } catch {
@@ -358,6 +359,7 @@ function invoke(
           return reject(Error(failed))
         }
       }
+      if (error === toolBlocked && !signal?.aborted) return reject(new ToolRefused(error))
       if (error || code !== 0 || signal?.aborted || (query && !result))
         return reject(Error(error || failed))
       resolve(query ? result : partial)

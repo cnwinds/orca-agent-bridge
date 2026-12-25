@@ -7,6 +7,7 @@ import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createDsh } from '../src/agents/dsh.ts'
+import { ToolRefused } from '../src/agents/types.ts'
 import type { Counts } from '../src/core/meter.ts'
 
 const model = 'deepseek-v4.1-flash_fixture000000000000000000000000'
@@ -263,8 +264,8 @@ test(
     const f = await setup(t)
     if (!f) return
     const { run, executes, cwd } = f
-    await assert.rejects(run({ prompt: 'unsolicited-tool' }), /不允许的工具调用|中心 DSH 未完成/)
-    await assert.rejects(run({ prompt: 'unsolicited-command' }), /不允许的工具调用|中心 DSH 未完成/)
+    await assert.rejects(run({ prompt: 'unsolicited-tool' }), ToolRefused)
+    await assert.rejects(run({ prompt: 'unsolicited-command' }), ToolRefused)
     assert.ok(executes.some((x) => x.query === 'unsolicited-tool'))
     assert.ok(executes.some((x) => x.query === 'unsolicited-command'))
     for (const request of executes) assert.doesNotMatch(request.body, new RegExp(secret))

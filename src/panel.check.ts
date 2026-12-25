@@ -4,7 +4,7 @@ import { initialState, type Device, type Session, type State } from './protocol'
 const fresh = initialState()
 fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-fresh.updates.current = '0.14.0'
+fresh.updates.current = '0.14.1'
 fresh.host.addresses = ['127.0.0.1', '192.168.10.2']
 
 const downloading: State = {
@@ -97,7 +97,7 @@ const offline: State = {
 }
 
 // 中心
-const update = { version: '0.14.0', target: '0.14.0', percent: 0, canUpdate: false }
+const update = { version: '0.14.1', target: '0.14.1', percent: 0, canUpdate: false }
 const day = {
   turns: 53,
   reported: 53,
