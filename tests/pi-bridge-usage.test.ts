@@ -29,6 +29,7 @@ function services(): Services {
     },
     getPrefs: async () => ({}),
     save: async () => {},
+    projects: async () => [],
     focus: async () => null,
     notify: () => {}
   }
@@ -60,6 +61,7 @@ test(
     const directory = join(root, 'native')
     const usageFile = join(root, 'usage', 'usage.sqlite')
     mkdirSync(cwd)
+    const project = { id: 'project', name: '项目', path: cwd }
     writeFileSync(source, 'fixture')
     const model = 'example/glm-5.3-flash'
     let calls = 0
@@ -90,7 +92,8 @@ test(
       { binary: process.execPath },
       {
         ...services(),
-        focus: async () => ({ id: 'project', name: '项目', path: cwd }),
+        focus: async () => project,
+        projects: async () => [project],
         commandSettings: () => ({
           read: async () => ({ ...commands }),
           write: async (agent, value) => {
@@ -127,7 +130,7 @@ test(
     await act(host, { type: 'decide', id, accept: true })
     await act(host, { type: 'setAccess', id, agent: 'pi', models: '*' })
     await until(work, (s) => s.native.status === 'armed' && !s.client.configuring)
-    chat = await openPi(JSON.parse(readFileSync(join(directory, 'route.json'), 'utf8')))
+    chat = await openPi(JSON.parse(readFileSync(join(directory, 'route.json'), 'utf8')), undefined, cwd)
     const [row] = await chat.models()
     assert.equal(row.name, '🔗 GLM 5.3 Flash')
     assert.equal(host.snapshot().host.usage.settings.mode, 'off')
@@ -141,7 +144,7 @@ test(
     assert.equal(today().turns, 0)
     for (let i = 1; i <= 2; i++) {
       assert.equal((await chat.prompt('第 ' + i + ' 轮')).content, '模拟回复')
-      assert.equal(work.snapshot().native.agent, 'pi')
+      assert.equal(work.snapshot().sessions[0].agent, 'pi')
       assert.equal(calls, i)
       const expected = { turns: i, tokens: 17, reported: 1 }
       assert.deepEqual(today(), {

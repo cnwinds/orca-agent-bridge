@@ -19,7 +19,7 @@ import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { prepareEdit } from '../src/core/edit.ts'
-import { Conversation } from '../src/core/client.ts'
+import { CenterClient } from '../src/core/client.ts'
 import { initialState } from '../src/protocol.ts'
 import type { Link } from '../src/core/transport.ts'
 import { allowedFile, commandText, LocalExecutor, type Ask } from '../src/core/executor.ts'
@@ -316,38 +316,49 @@ test('旧中心不确认权限、中心自行要求提权或会话断开时都�
       sid = (packet as { sid: string }).sid
     }
   }
-  const chat = new Conversation(link, state, process.execPath, () => {})
-  teardown.push(() => chat.dispose())
-  assert.throws(() => chat.start(root, '', false, 'codex'), /设备权限/)
+  const center = new CenterClient({ link, state, binary: process.execPath, changed: () => {} })
+  teardown.push(() => center.dispose())
+  const reasons: string[] = []
+  const start = (fullAccess: boolean) =>
+    center.open({
+      project: { name: '测试', path: root },
+      model: '',
+      agent: 'codex',
+      fullAccess,
+      event: () => {},
+      ended: (reason) => reasons.push(reason)
+    })
+  assert.throws(() => start(false), /设备权限/)
   incoming({ kind: 'nativeFeatures', version: 1, agy: true })
-  assert.throws(() => chat.start(root, '', false, 'codex'), /设备权限/)
+  assert.throws(() => start(false), /设备权限/)
   incoming({ kind: 'nativeFeatures', version: 1, agents: ['pi'], agy: true })
-  assert.throws(() => chat.start(root, '', false, 'codex'), /未授权/)
-  assert.throws(() => chat.start(root, '', false, 'antigravity'), /未授权/)
-  assert.equal(sid, '')
+  assert.throws(() => start(false), /未授权/)
+  assert.deepEqual(state.sessions, [])
   incoming({ kind: 'nativeFeatures', version: 1, agents: ['codex'] })
   for (const full of [true, false]) {
-    chat.start(root, '', full, 'codex')
+    start(full)
     const ready = full ? {} : { fullAccess: true }
     incoming({ sid, kind: 'event', event: { type: 'ready', model: 'test', ...ready } })
-    assert.equal(state.chat.status, 'idle')
-    assert.equal(state.chat.fullAccess, false)
+    assert.deepEqual(state.sessions, [])
     assert.match(state.error, /未确认/)
+    assert.match(reasons.pop()!, /未确认/)
   }
-  chat.start(root, '', true, 'codex')
+  const chat = start(true)
+  const status = () => state.sessions.map((s) => s.status)
   const previous = sid
   incoming({ sid, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
-  assert.equal(state.chat.status, 'ready')
+  assert.deepEqual(status(), ['ready'])
+  assert.throws(() => start(true), /请先结束/, '旧版中心只能有一个会话')
   chat.send('运行')
   incoming({ sid, kind: 'event', event: { type: 'approval', id: 'bad' } })
-  assert.equal(state.chat.fullAccess, false)
-  assert.equal(state.chat.approval, null)
-  chat.start(root, '', true, 'codex')
+  assert.deepEqual(state.sessions, [])
+  start(true)
   incoming({ sid: previous, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
-  assert.equal(state.chat.status, 'starting')
-  chat.dispose()
-  assert.equal(state.chat.fullAccess, false)
-  assert.equal(state.chat.status, 'idle')
+  assert.deepEqual(status(), ['starting'])
+  reasons.length = 0
+  center.dispose()
+  assert.deepEqual(state.sessions, [])
+  assert.deepEqual(reasons, [], '主动断开不再通知窗口')
 })
 
 test('完全访问需要有效的本机授权和活动回合，远端不能自行提权', async (t) => {

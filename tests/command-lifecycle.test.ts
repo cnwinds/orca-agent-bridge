@@ -281,6 +281,7 @@ async function workClient(t: TestContext, auto = false) {
         savedAuto.push(prefs.auto)
         assert.ok(!JSON.stringify(prefs).includes(marker))
       },
+      projects: async () => [],
       focus: async () => null,
       notify: () => {}
     }

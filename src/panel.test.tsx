@@ -1,5 +1,5 @@
 import { assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { initialState, type Action, type State } from './protocol'
+import { initialState, type Action, type Session, type State } from './protocol'
 import * as panel from './panel'
 
 function sample() {
@@ -23,16 +23,24 @@ function ready(fullAccess = false) {
     status: 'armed',
     grantId: 'first',
     path: s.workspace!.path,
-    model: '',
     providers: ['codex', 'pi'],
     fullAccess
   }
   return s
 }
-function active(fullAccess = false) {
+function active(fullAccess = false, ...others: Partial<Session>[]) {
   const s = ready(fullAccess)
-  Object.assign(s.native, { status: 'active', agent: 'codex', model: 'gpt-6.3-astra' })
-  s.chat = { ...s.chat, path: s.workspace!.path, status: 'ready', fullAccess }
+  const session: Session = {
+    id: 's1',
+    project: '项目一',
+    path: s.workspace!.path,
+    agent: 'codex',
+    model: 'gpt-6.3-astra',
+    status: 'ready',
+    fullAccess,
+    approval: null
+  }
+  s.sessions = [session, ...others.map((other) => ({ ...session, ...other }))]
   return s
 }
 function running() {
@@ -172,18 +180,18 @@ test('就绪后只说明在 Pi Chat 选择中心模型，缺少的服务单独�
   await post()
   assert.ok(view.find({ text: '已就绪' }))
   assert.ok(view.find({ text: '新建 Pi Chat，选择带 🔗 的模型。' }))
-  assert.ok(view.find({ text: '项目一 · Codex、Pi' }))
+  assert.ok(view.find({ text: 'Codex、Pi' }))
   assert.ok(view.find({ text: /^Claude 暂不可用/ }))
   assert.ok(!view.find({ text: /Codex Chat|Antigravity Chat|Command|一键配置|授权/ }))
   assert.ok(!view.find({ type: 'Textarea' }))
   // 后台重新同步时不清空已经可用的内容。
   s.client.configuring = true
   await post()
-  assert.ok(view.find({ text: '项目一 · Codex、Pi' }))
+  assert.ok(view.find({ text: 'Codex、Pi' }))
   await clean(view)
 })
 
-test('等待权限、没有开放模型、没有项目和目录不可用时各说明一次', async () => {
+test('等待权限、没有开放模型和目录不可用时各说明一次，没有打开项目时不能修改权限', async () => {
   const s = online()
   delete s.client.agents
   const { view, post } = await render(s)
@@ -192,44 +200,71 @@ test('等待权限、没有开放模型、没有项目和目录不可用时各�
   await post()
   assert.ok(view.find({ text: /^中心还没有为这台电脑开放模型/ }))
   s.client.agents = ['pi']
-  const workspace = s.workspace
-  s.workspace = null
-  await post()
-  assert.ok(view.find({ text: '打开一个本机项目后自动接入。' }))
-  s.workspace = workspace
   await post()
   assert.ok(view.find({ text: '中心模型暂不可用，会自动重试。' }))
   assert.ok(view.find({ text: '未接入' }))
+  assert.ok(!view.find(full))
+  // 其他项目仍可新建会话，权限开关要等打开项目后才显示。
+  s.workspace = null
+  s.native = { status: 'armed', path: '', providers: ['pi'], fullAccess: false }
+  await post()
+  assert.ok(view.find({ text: '已就绪' }))
+  assert.ok(view.find({ text: '新建 Pi Chat，选择带 🔗 的模型。' }))
   assert.ok(!view.find(full))
   await clean(view)
 })
 
 test('使用中显示服务和模型，可停止，排队时显示倒计时并可取消', async () => {
   const s = active()
-  s.native.modelLabel = 'GPT-6.3 Astra'
-  s.native.effort = 'high'
-  s.chat.status = 'starting'
+  const [session] = s.sessions
+  Object.assign(session, { label: 'GPT-6.3 Astra', effort: 'high', status: 'starting' })
   const { view, actions, post } = await render(s)
   assert.ok(view.find({ text: '使用中' }))
   assert.ok(view.find({ text: 'Codex · GPT-6.3 Astra · high' }))
   assert.ok(view.find({ label: '正在接入' }))
   assert.ok(!view.find({ text: '停止' }))
-  s.chat.status = 'busy'
-  s.chat.waitSeconds = 8
+  session.status = 'busy'
+  session.waitSeconds = 8
   await post()
   assert.ok(view.find({ label: '排队中 · 8 秒' }))
   await view.press({ text: '取消排队' })
-  delete s.chat.waitSeconds
+  delete session.waitSeconds
   await post()
   assert.ok(view.find({ label: '正在处理' }))
-  s.chat.status = 'ready'
+  session.status = 'ready'
   await view.press({ text: '停止' })
-  assert.deepEqual(actions, [{ type: 'cancel' }, { type: 'cancel' }])
+  assert.deepEqual(actions, [
+    { type: 'cancel', id: 's1' },
+    { type: 'cancel', id: 's1' }
+  ])
   assert.ok(!view.find({ text: '停止' }))
-  s.workspace = { id: 'w2', name: '项目二', path: 'D:\\next' }
+  await clean(view)
+})
+
+test('多个会话分别显示所属项目和进度，切换项目后仍能单独停止', async () => {
+  const s = active(
+    false,
+    { id: 's2', project: '项目二', path: 'D:\\next', agent: 'pi', model: 'team/a', fullAccess: true },
+    { id: 's3', model: 'gpt-next', status: 'busy' }
+  )
+  s.sessions[1].status = 'busy'
+  s.workspace = { id: 'w3', name: '项目三', path: 'D:\\third' }
+  s.native.path = s.workspace.path
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra' }))
+  assert.ok(view.find({ text: 'Pi · team/a' }))
+  assert.ok(view.find({ text: '项目二 · 完全访问' }))
+  assert.equal(view.findAll({ label: '正在处理' }).length, 2)
+  assert.ok(view.find({ text: '新建 Pi Chat，选择带 🔗 的模型。' }), '有会话时仍可新建')
+  assert.ok(!view.find({ text: /切回/ }))
+  s.sessions[2].status = 'ready'
   await post()
-  assert.ok(view.find({ text: /请切回原项目/ }))
-  assert.equal(view.find(full)?.disabled, true)
+  await view.press({ text: '停止' })
+  assert.deepEqual(actions, [{ type: 'cancel', id: 's2' }])
+  // 开关只针对当前项目，这个项目没有任务时不提示会停止。
+  await view.toggle(full)
+  assert.ok(view.find({ text: /^在「项目三」中/ }))
+  assert.ok(!view.find({ text: /任务会停止/ }))
   await clean(view)
 })
 
@@ -240,17 +275,17 @@ test('开启完全访问需要确认，授权变化后旧确认失效，关闭�
   await view.toggle(full)
   assert.deepEqual(actions, [])
   assert.ok(view.find({ text: /全部中心模型.*执行命令.*项目外.*联网/ }))
-  assert.ok(!view.find({ text: /当前任务会停止/ }))
+  assert.ok(!view.find({ text: /任务会停止/ }))
   await view.press({ text: '取消' })
   assert.equal(view.valueOf(full), false)
   await view.toggle(full)
   s.native.grantId = 'second'
   await post()
   assert.ok(!view.find(allowFull))
-  Object.assign(s, { native: { ...active().native, grantId: 'second' }, chat: active().chat })
+  s.sessions = active().sessions
   await post()
   await view.toggle(full)
-  assert.ok(view.find({ text: /当前任务会停止，需要重新发送/ }))
+  assert.ok(view.find({ text: /这个项目里正在运行的任务会停止，需要重新发送/ }))
   s.native.fullAccess = true
   s.native.grantId = 'third'
   await view.press(allowFull)
@@ -265,7 +300,7 @@ test('开启完全访问需要确认，授权变化后旧确认失效，关闭�
 
 test('停止请求尚未返回时仍可收回完全访问，迟到的状态不能恢复', async () => {
   const s = active(true)
-  s.chat.status = 'busy'
+  s.sessions[0].status = 'busy'
   const actions: Action[] = []
   let release!: () => void
   let sent!: () => void
@@ -363,12 +398,13 @@ test('离线时可以重新连接，不显示权限和会话', async () => {
   await clean(view)
 })
 
-test('单次审批在任意页签都可处理，旧状态、切换项目和不可见字符都不能批准', async () => {
-  const s = active()
+test('各会话的审批在任意页签和项目都可处理，旧状态和不可见字符不能批准', async () => {
+  const s = active(false, { id: 's2', project: '项目二', path: 'D:\\next', status: 'busy' })
+  const [session, other] = s.sessions
   s.host.running = true
   const { view, actions, post } = await render(s)
-  s.chat.status = 'busy'
-  s.chat.approval = { id: 'req1', command: 'Get-Content demo.txt', cwd: s.chat.path, reason: '只读' }
+  session.status = 'busy'
+  session.approval = { id: 'req1', command: 'Get-Content demo.txt', cwd: session.path, reason: '只读' }
   await post()
   assert.ok(view.find({ text: '等你确认' }))
   await view.post('bridge.changed', online())
@@ -376,21 +412,21 @@ test('单次审批在任意页签都可处理，旧状态、切换项目和不�
   await view.select(tabs, 'center')
   assert.equal(view.find({ type: 'CodeView' })?.props.code, 'Get-Content demo.txt')
   const once = { text: '仅允许这一次' }
-  const workspace = s.workspace
   s.workspace = null
+  other.approval = { id: 'req0', command: 'git status', cwd: other.path, reason: '' }
   await post()
-  assert.equal(view.find(once)?.disabled, true)
-  assert.ok(view.find({ text: '请切回本次会话的项目后再批准。' }))
-  s.workspace = workspace
+  assert.equal(view.findAll(once).length, 2)
+  assert.ok(view.find({ text: /^项目二 · 目录/ }))
+  other.approval = null
   await post()
   await view.press(once)
   for (const command of ['echo \u202eread', '  ', 'echo \u0007']) {
-    s.chat.approval = { id: 'req2', command, cwd: s.chat.path, reason: '' }
+    session.approval = { id: 'req2', command, cwd: session.path, reason: '' }
     await post()
     assert.equal(view.find(once)?.disabled, true)
     assert.ok(view.find({ text: /只能拒绝/ }))
   }
-  s.chat.approval = null
+  session.approval = null
   await view.press({ text: '拒绝' })
   assert.deepEqual(actions, [
     { type: 'approve', id: 'req1', accept: true },
@@ -402,9 +438,16 @@ test('单次审批在任意页签都可处理，旧状态、切换项目和不�
 
 test('修改审批完整显示 6500 个字符，不截断也不折叠', async () => {
   const s = active()
-  s.chat.status = 'busy'
+  const [session] = s.sessions
+  session.status = 'busy'
   const preview = '+ '.padEnd(6499, '字') + '尾'
-  s.chat.approval = { kind: 'edit', id: 'edit1', command: preview, cwd: s.chat.path, reason: '审阅修改' }
+  session.approval = {
+    kind: 'edit',
+    id: 'edit1',
+    command: preview,
+    cwd: session.path,
+    reason: '审阅修改'
+  }
   const { view } = await render(s)
   assert.ok(view.find({ label: '允许修改本机文件？' }))
   const blocks = view.findAll({ type: 'CodeView' })

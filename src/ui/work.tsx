@@ -17,7 +17,7 @@ import {
   Text,
   type Tone
 } from 'orca'
-import { agentNames, type NativeCommand, type State } from '../protocol'
+import { agentNames, type NativeCommand, type Session, type State } from '../protocol'
 import { confirming, guarded, localName, nameInput, note, refreshButton } from './parts'
 import { act, busy, confirm, installing, invitation, locked } from './store'
 
@@ -63,7 +63,7 @@ function status(s: State): [string, Tone] {
       return ['已断开', 'neutral']
   }
   if (s.nativeCommands?.pi === 'changed') return ['未接入', 'warning']
-  if (s.native.status === 'active') return ['使用中', 'success']
+  if (s.sessions.length) return ['使用中', 'success']
   if (s.client.configuring || !s.client.agents) return ['同步中', 'neutral']
   return s.native.status === 'armed' ? ['已就绪', 'success'] : ['未接入', 'warning']
 }
@@ -139,9 +139,10 @@ function commands(s: State) {
 }
 
 function permission(s: State) {
-  const { grantId, fullAccess, path, status } = s.native
+  const { grantId, fullAccess, path } = s.native
   if (!grantId) return null
   const key = 'full/' + grantId
+  const project = '「' + s.workspace?.name + '」'
   const here = s.client.status === 'online' && s.workspace?.path === path && !installing(s)
   const change = (full: boolean) => act({ type: 'setFullAccess', grantId, fullAccess: full })
   return (
@@ -160,30 +161,33 @@ function permission(s: State) {
       {confirming(
         key,
         '开启完全访问',
-        '在这个项目中，全部中心模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。' +
-          (status === 'active' ? '当前任务会停止，需要重新发送。' : ''),
+        '在' +
+          project +
+          '中，全部中心模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。' +
+          (s.sessions.some((session) => session.path === path)
+            ? '这个项目里正在运行的任务会停止，需要重新发送。'
+            : ''),
         () => change(true)
       ) ??
         note(
-          fullAccess ? '仅限这个项目。命令和文件修改不再询问。' : '执行命令和修改文件前先问你。',
+          fullAccess
+            ? '仅限' + project + '。命令和文件修改不再询问。'
+            : project + '执行命令和修改文件前先问你。',
           fullAccess ? 'warning' : undefined
         )}
     </Stack>
   )
 }
 
-function activity(s: State) {
-  const { agent, model, modelLabel, effort } = s.native
-  const { status, approval, waitSeconds } = s.chat
+function activity({ id, agent, model, label, effort, project, ...session }: Session) {
+  const { status, approval, waitSeconds, fullAccess } = session
   const running = status === 'busy'
   return (
-    <Stack gap="xs">
+    <Stack key={id} gap="xs">
       <Text size="sm" weight="medium">
-        {[agent && agentNames[agent], modelLabel || model, effort].filter(Boolean).join(' · ')}
+        {[agentNames[agent], label || model, effort].filter(Boolean).join(' · ')}
       </Text>
-      {s.workspace?.path !== s.native.path
-        ? note('当前项目已切换，请切回原项目继续。', 'warning')
-        : note(s.workspace?.name)}
+      {note(project + (fullAccess ? ' · 完全访问' : ''))}
       {(running || status === 'starting') && (
         <Row justify="between" gap="xs">
           {approval ? (
@@ -203,7 +207,7 @@ function activity(s: State) {
               variant="outline"
               size="sm"
               disabled={locked()}
-              onPress={() => act({ type: 'cancel' })}
+              onPress={() => act({ type: 'cancel', id })}
             >
               {waitSeconds && !approval ? '取消排队' : '停止'}
             </Button>
@@ -221,7 +225,7 @@ function ready(s: State) {
   return (
     <Stack gap="xs">
       <Text size="sm">新建 Pi Chat，选择带 🔗 的模型。</Text>
-      {note(s.workspace?.name + ' · ' + names(available))}
+      {note(names(available))}
       {missing.length > 0 && note(names(missing) + ' 暂不可用，请检查中心的登录。', 'warning')}
     </Stack>
   )
@@ -229,10 +233,8 @@ function ready(s: State) {
 
 function session(s: State) {
   if (s.nativeCommands?.pi === 'changed') return null
-  if (s.native.status === 'active') return activity(s)
   if (!s.client.agents) return <Spinner label="正在读取设备权限" />
   if (!s.client.agents.length) return note('中心还没有为这台电脑开放模型，请在中心的设备页里选择。')
-  if (!s.workspace) return note('打开一个本机项目后自动接入。')
   if (s.native.status === 'armed') return ready(s)
   return s.client.configuring ? (
     <Spinner label="正在同步中心模型" />
@@ -311,6 +313,8 @@ export function work(s: State) {
         </Button>
       )}
       {commands(s)}
+      {online && s.sessions.map(activity)}
+      {online && s.sessions.length > 0 && <Separator />}
       {online && session(s)}
       {online && s.nativeCommands?.pi !== 'changed' && permission(s)}
       {updating(s)}

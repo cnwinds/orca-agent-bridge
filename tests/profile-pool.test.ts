@@ -45,6 +45,7 @@ test('从旧版迁移保留 Codex 选择，按智能体保存，仅明确选择�
         if (failSave) throw Error('保存失败')
         saved = structuredClone(p)
       },
+      projects: async () => [],
       focus: async () => null,
       notify: () => {}
     })

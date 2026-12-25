@@ -36,8 +36,8 @@ export function gate() {
   return { promise, resolve }
 }
 
-// 使用与启动器相同的握手。不传参数时等同于 Orca 新建一个 Pi Chat。
-export async function openPi(route: Route, launch: string[] = ['--mode', 'rpc']) {
+// 使用与启动器相同的握手。不传参数时等同于 Orca 在 cwd 新建一个 Pi Chat。
+export async function openPi(route: Route, args: string[] = ['--mode', 'rpc'], cwd = process.cwd()) {
   const socket = connect({
     host: '127.0.0.1',
     port: route.port,
@@ -69,7 +69,7 @@ export async function openPi(route: Route, launch: string[] = ['--mode', 'rpc'])
       waiting.add(check)
       check()
     })
-  socket.write('pi ' + JSON.stringify(launch) + ' ' + route.token + '\n')
+  socket.write('pi ' + JSON.stringify({ args, cwd }) + ' ' + route.token + '\n')
   await until(() => accepted)
   let id = 0
   async function rpc(type: string, fields: Packet = {}): Promise<Packet> {
@@ -101,6 +101,8 @@ export async function openPi(route: Route, launch: string[] = ['--mode', 'rpc'])
 
 type Options = {
   agents: Provider[]
+  // 中心公布的会话上限。不填时等同于只支持一个会话的旧版中心。
+  sessions?: number
   // 返回 false 时由测试自行回复这条消息。
   onPrompt?: (packet: Packet, link: Link) => boolean
 }
@@ -122,6 +124,7 @@ export async function workstation(t: TestContext, options: Options) {
   const received: Packet[] = []
   const failing = new Set<Provider>()
   let agents = options.agents
+  const { sessions } = options
   let pause: ((reply: () => void) => void) | undefined
   let pending = 0
   let maxPending = 0
@@ -135,6 +138,7 @@ export async function workstation(t: TestContext, options: Options) {
         peer.send({
           kind: 'nativeFeatures',
           version: 1,
+          sessions,
           agents,
           agy: agents.includes('antigravity')
         })
@@ -183,6 +187,7 @@ export async function workstation(t: TestContext, options: Options) {
   const commands: Overrides = { ...original }
   let stored: Parameters<Services['save']>[0] | undefined
   let focus: State['workspace'] = first
+  let listed = [first, second]
   const secrets = memory()
   const services: Services = {
     secrets,
@@ -191,6 +196,7 @@ export async function workstation(t: TestContext, options: Options) {
       stored = structuredClone(prefs)
     },
     focus: async () => focus,
+    projects: async () => listed,
     notify: () => {},
     commandSettings: () => ({
       read: async () => ({ ...commands }),
@@ -261,15 +267,25 @@ export async function workstation(t: TestContext, options: Options) {
     },
     of: (kind: string) => received.filter((p) => p.kind === kind),
     serial: () => assert.equal(maxPending, 1, '同一连接只能有一个目录请求'),
-    async pi(launch?: string[]) {
-      const chat = await openPi(route(), launch)
+    // 改变 Orca 中的项目列表。
+    list: (...next: typeof listed) => {
+      listed = next
+    },
+    async pi({ launch, cwd = first.path }: { launch?: string[]; cwd?: string } = {}) {
+      const chat = await openPi(route(), launch, cwd)
       sockets.push(chat.socket)
       return chat
     },
     // 权限改变时中心会重新公告，工作机据此重新同步。
     offer(...next: Provider[]) {
       agents = next
-      link.send({ kind: 'nativeFeatures', version: 1, agents, agy: agents.includes('antigravity') })
+      link.send({
+        kind: 'nativeFeatures',
+        version: 1,
+        sessions,
+        agents,
+        agy: agents.includes('antigravity')
+      })
     },
     hold: () =>
       new Promise<() => void>((resolve) => {

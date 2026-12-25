@@ -1,10 +1,10 @@
 import { defineCheck } from 'orca/testing'
-import { initialState, type Device, type State } from './protocol'
+import { initialState, type Device, type Session, type State } from './protocol'
 
 const fresh = initialState()
 fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-fresh.updates.current = '0.13.0'
+fresh.updates.current = '0.14.0'
 fresh.host.addresses = ['127.0.0.1', '192.168.10.2']
 
 const downloading: State = {
@@ -46,29 +46,48 @@ const partial: State = {
   ...ready,
   native: { ...ready.native, fullAccess: true, providers: ['codex', 'pi'] }
 }
-const busy: State = {
+const session: Session = {
+  id: 'one',
+  project: '示例工作区',
+  path,
+  agent: 'codex',
+  model: 'gpt-6.3-astra',
+  label: 'GPT-6.3 Astra',
+  effort: 'high',
+  status: 'busy',
+  fullAccess: false,
+  approval: null
+}
+const other: Session = {
+  ...session,
+  id: 'two',
+  project: '文档站',
+  path: 'D:\\projects\\docs',
+  agent: 'claude',
+  model: 'opus-5.6',
+  label: 'Opus 5.6',
+  effort: undefined,
+  fullAccess: true
+}
+const busy: State = { ...ready, sessions: [session] }
+const several: State = {
   ...ready,
-  native: {
-    ...ready.native,
-    status: 'active',
-    agent: 'codex',
-    model: 'gpt-6.3-astra',
-    modelLabel: 'GPT-6.3 Astra',
-    effort: 'high'
-  },
-  chat: { ...fresh.chat, status: 'busy', path }
+  sessions: [session, { ...other, waitSeconds: 6 }, { ...other, id: 'three', status: 'ready' }]
 }
 const approval: State = {
-  ...busy,
-  chat: {
-    ...busy.chat,
-    approval: {
-      id: 'a',
-      cwd: path,
-      command: 'Get-ChildItem src -Recurse | Select-String "TODO"',
-      reason: '查找还没有完成的内容'
-    }
-  }
+  ...ready,
+  sessions: [
+    {
+      ...session,
+      approval: {
+        id: 'a',
+        cwd: path,
+        command: 'Get-ChildItem src -Recurse | Select-String "TODO"',
+        reason: '查找还没有完成的内容'
+      }
+    },
+    other
+  ]
 }
 const local: State = { ...ready, nativeCommands: { pi: 'changed', codex: 'changed' } }
 const offline: State = {
@@ -78,7 +97,7 @@ const offline: State = {
 }
 
 // 中心
-const update = { version: '0.13.0', target: '0.13.0', percent: 0, canUpdate: false }
+const update = { version: '0.14.0', target: '0.14.0', percent: 0, canUpdate: false }
 const day = {
   turns: 53,
   reported: 53,
@@ -185,6 +204,7 @@ export default defineCheck({
   ready: at(ready),
   partial: { theme: 'light', ...at(partial) },
   busy: at(busy),
+  several: at(several),
   approval: { theme: 'light', ...at(approval) },
   local: at(local),
   offline: at(offline),

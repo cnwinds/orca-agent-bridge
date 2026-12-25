@@ -360,6 +360,18 @@ test('Claude 拒绝 CLI 回报的其他模型，并只回报真实用量', { tim
     'ok'
   )
   assert.deepEqual(counts, [{ total: 3, input: 1, output: 2, cached: 0 }])
+  // 另一个窗口刷新目录时，进行中的会话仍按原目录工作。
+  const refresh = agent.models()
+  assert.equal(
+    await agent.run({
+      cwd: realpathSync.native(mkdtempSync(join(root, 'session-'))),
+      model: 'test',
+      prompt: 'ok',
+      signal: new AbortController().signal
+    }),
+    'ok'
+  )
+  assert.deepEqual(await refresh, catalog)
   const cwd2 = realpathSync.native(mkdtempSync(join(root, 'session-')))
   await assert.rejects(
     agent.run({

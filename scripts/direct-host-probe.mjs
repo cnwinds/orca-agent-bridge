@@ -3,22 +3,17 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer as httpServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { once } from 'node:events'
-import { createServer } from 'node:net'
 import { setTimeout as wait } from 'node:timers/promises'
-import { createPi } from '../src/agents/pi.ts'
 import { Controller } from '../src/core/controller.ts'
-import { cleanCatalog } from '../src/core/models.ts'
 import { probeCodex } from '../src/core/platform.ts'
 import { hostedId } from '../src/native/hosted.ts'
 import { localCommands } from '../src/native/orca-commands.ts'
 import { defaultUsage } from '../src/protocol.ts'
 import { probeNativeHost } from './native-host-probe.mjs'
+import { act, freePort, piFixture, piModel, services, textFixture, until } from './probe-fixture.mjs'
 
-const piModel = 'local-probe/glm-5.3-flash'
 const cursorModel = 'grok-4.7'
 const command = 'Get-Content -Raw marker.txt'
 // 部分模型会把自己的工具标记当正文输出。中心应要求重新调用，窗口里不能出现这段原文。
@@ -27,164 +22,6 @@ const leaked =
   command +
   '</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>'
 
-function services() {
-  const data = new Map()
-  return {
-    secrets: {
-      get: async (k) => data.get(k) ?? null,
-      set: async (k, v) => {
-        data.set(k, v)
-      },
-      delete: async (k) => {
-        data.delete(k)
-      }
-    },
-    getPrefs: async () => ({}),
-    save: async () => {},
-    focus: async () => null,
-    notify: () => {}
-  }
-}
-async function act(c, type, fields = {}) {
-  const state = await c.act({ type, ...fields })
-  assert.equal(state.error, '', type + ' ' + state.error)
-  return state
-}
-async function until(c, check) {
-  for (let i = 0; i < 750; i++) {
-    const s = c.snapshot()
-    assert.equal(s.error, '')
-    if (check(s)) return s
-    await wait(20)
-  }
-  throw Error('等待工作机就绪超时')
-}
-async function freePort() {
-  const s = createServer().listen(0, '127.0.0.1')
-  await once(s, 'listening')
-  const { port } = s.address()
-  await new Promise((r) => s.close(r))
-  return port
-}
-
-// 真实 Pi CLI 连接的假模型。只有工具结果带回标记后才给出标记。
-async function piFixture(root, marker) {
-  const home = join(root, 'center-home')
-  const agent = join(home, '.pi', 'agent')
-  mkdirSync(agent, { recursive: true })
-  const requests = []
-  const server = httpServer(async (req, res) => {
-    let body = ''
-    for await (const chunk of req) body += chunk
-    const packet = JSON.parse(body)
-    requests.push(packet)
-    const reply =
-      requests.length === 1
-        ? { content: leaked }
-        : body.includes(marker)
-          ? { content: marker }
-          : {
-              tool_calls: [
-                {
-                  index: 0,
-                  id: 'call-' + requests.length,
-                  type: 'function',
-                  function: { name: 'run_command', arguments: JSON.stringify({ command }) }
-                }
-              ]
-            }
-    res.writeHead(200, { 'content-type': 'text/event-stream' })
-    for (const end of [false, true])
-      res.write(
-        'data: ' +
-          JSON.stringify({
-            id: 'probe',
-            object: 'chat.completion.chunk',
-            created: 1,
-            model: packet.model,
-            ...(end && { usage: { prompt_tokens: 15, completion_tokens: 7, total_tokens: 22 } }),
-            choices: [
-              {
-                index: 0,
-                delta: end ? {} : { role: 'assistant', ...reply },
-                finish_reason: end ? (reply.tool_calls ? 'tool_calls' : 'stop') : null
-              }
-            ]
-          }) +
-          '\n\n'
-      )
-    res.end('data: [DONE]\n\n')
-  }).listen(0, '127.0.0.1')
-  await once(server, 'listening')
-  writeFileSync(
-    join(agent, 'models.json'),
-    JSON.stringify({
-      providers: {
-        'local-probe': {
-          baseUrl: 'http://127.0.0.1:' + server.address().port + '/v1',
-          api: 'openai-completions',
-          apiKey: 'NOT_A_REAL_KEY',
-          models: [
-            { id: 'glm-5.3-flash', name: 'GLM 5.3 Flash', reasoning: true },
-            { id: 'hidden', name: 'Hidden' }
-          ]
-        }
-      }
-    })
-  )
-  writeFileSync(
-    join(agent, 'settings.json'),
-    JSON.stringify({ defaultProvider: 'local-probe', defaultModel: 'glm-5.3-flash' })
-  )
-  const env = {
-    HOME: home,
-    USERPROFILE: home,
-    APPDATA: home,
-    LOCALAPPDATA: home,
-    TMP: home,
-    TEMP: home,
-    TMPDIR: home,
-    SystemRoot: process.env.SystemRoot,
-    windir: process.env.windir,
-    PATH: ''
-  }
-  return {
-    adapter: createPi(env),
-    requests,
-    close() {
-      server.closeAllConnections()
-      server.close()
-    }
-  }
-}
-
-// 尚未接入原生工具的服务仍走文本协议，在同一个 Pi Chat 里使用。
-function cursorFixture(marker) {
-  return {
-    id: 'cursor',
-    name: 'Cursor',
-    models: async () =>
-      cleanCatalog({
-        data: [
-          {
-            model: cursorModel,
-            displayName: 'Grok 4.7',
-            supportedReasoningEfforts: [{ reasoningEffort: 'high' }],
-            defaultReasoningEffort: 'high'
-          },
-          { model: 'hidden' }
-        ]
-      }),
-    async run({ prompt, model, usage }) {
-      assert.equal(model, cursorModel)
-      usage({ total: 22, input: 15, output: 7 })
-      if (prompt.includes(marker)) return marker
-      const bridge = /"bridge":"([0-9a-f]{32})"/.exec(prompt)?.[1]
-      return JSON.stringify({ bridge, tool: 'run_command', args: { command } })
-    }
-  }
-}
-
 const source = resolve(process.argv[2] || 'dist/device-bridge/launchers/win32-x64.exe')
 const digest = createHash('sha256').update(readFileSync(source)).digest('hex')
 const { binary } = await probeCodex()
@@ -192,6 +29,7 @@ for (const agent of ['pi', 'cursor']) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-direct-host-')))
   const cwd = join(root, 'project')
   mkdirSync(cwd)
+  const project = { id: 'workspace', name: 'test', path: cwd }
   const marker = randomUUID()
   writeFileSync(join(cwd, 'marker.txt'), marker)
   const model = agent === 'pi' ? piModel : cursorModel
@@ -199,9 +37,20 @@ for (const agent of ['pi', 'cursor']) {
     [piModel]: '🔗 GLM 5.3 Flash',
     [hostedId('cursor', cursorModel)]: '🔗 Cursor · Grok 4.7'
   }
-  const pi = await piFixture(root, marker)
+  // 只有工具结果带回标记后才给出标记。
+  const pi = await piFixture(root, (packet, count) =>
+    count === 1
+      ? { content: leaked }
+      : JSON.stringify(packet).includes(marker)
+        ? { content: marker }
+        : { command }
+  )
+  const cursor = textFixture(
+    { id: 'cursor', name: 'Cursor', model: cursorModel, displayName: 'Grok 4.7' },
+    (prompt) => (prompt.includes(marker) ? { content: marker } : { command })
+  )
   const host = new Controller(
-    { binary, adapters: { pi: pi.adapter, cursor: cursorFixture(marker) } },
+    { binary, adapters: { pi: pi.adapter, cursor } },
     { ...services(), usageFile: join(root, 'ledger', 'usage.sqlite') }
   )
   let work, approvals
@@ -231,7 +80,8 @@ for (const agent of ['pi', 'cursor']) {
             ...services(),
             commandSettings: commands,
             nativeInstall: { source, digest, directory: join(root, 'native') },
-            focus: async () => ({ id: 'workspace', name: 'test', path: cwd })
+            focus: async () => project,
+            projects: async () => [project]
           }
         )
         await work.init('test')
@@ -256,7 +106,7 @@ for (const agent of ['pi', 'cursor']) {
         assert.deepEqual({ pi: '', ...others }, initial, '只能接管 Pi 入口')
         assert.equal(work.snapshot().native.fullAccess, false)
         approvals = setInterval(() => {
-          const { approval } = work.snapshot().chat
+          const approval = work.snapshot().sessions.find((s) => s.approval)?.approval
           if (!approval) return
           assert.ok(approval.command.includes(command))
           approved++
@@ -286,10 +136,10 @@ for (const agent of ['pi', 'cursor']) {
           assert.equal(pi.requests.length, 4)
           assert.ok(pi.requests.every((r) => r.tools.length === 4 && r.reasoning_effort === 'high'))
         }
-        const s = work.snapshot()
-        assert.equal(s.chat.fullAccess, false)
-        assert.equal(s.native.agent, agent)
-        assert.equal(s.native.modelLabel, agent === 'pi' ? 'GLM 5.3 Flash' : 'Grok 4.7')
+        const [session] = work.snapshot().sessions
+        assert.equal(session.fullAccess, false)
+        assert.equal(session.agent, agent)
+        assert.equal(session.label, agent === 'pi' ? 'GLM 5.3 Flash' : 'Grok 4.7')
         await act(work, 'disconnect')
         assert.deepEqual(work.snapshot().nativeCommands, {})
       }

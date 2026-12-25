@@ -103,6 +103,8 @@ export async function probeNativeHost({
     await writeFile(
       join(profile, 'orca-data.json'),
       JSON.stringify({
+        // 缺少此项时 Orca 会按旧版配置迁移，清掉下面的聊天方式。
+        chatUiLaunchTipAudience: { version: 1, membership: 'excluded', basis: 'unreadable-record' },
         settings: {
           agentCmdOverrides: command ? { [agent]: command } : {},
           ...(nativeModel
@@ -119,16 +121,26 @@ export async function probeNativeHost({
     const opts = { cwd: home, env, windowsHide: true }
     let runtime
     async function cli(...args) {
-      const { stdout } = await run(orca, [...args, '--json'], { ...opts, timeout: 20000 }).catch(
-        (error) => {
-          if (args[1] !== 'models') throw error
-          const detail = JSON.parse(error.stdout).error
-          throw new Error('模型目录查询失败 ' + detail.code + ' ' + String(detail.message).slice(0, 170))
-        }
-      )
+      // 启动 worker 和等待消息由 Orca 自己计时。
+      const slow = args[0] === 'orchestration'
+      const { stdout } = await run(orca, [...args, '--json'], {
+        ...opts,
+        timeout: slow ? 120000 : 20000
+      }).catch((error) => {
+        if (slow) return error
+        if (args[1] !== 'models') throw error
+        const detail = JSON.parse(error.stdout).error
+        throw new Error('模型目录查询失败 ' + detail.code + ' ' + String(detail.message).slice(0, 170))
+      })
       const r = JSON.parse(stdout)
-      assert.equal(r.ok, true)
-      if (runtime) assert.equal(r._meta?.runtimeId, runtime, 'Orca 配置已切换，停止测试')
+      assert.equal(
+        r.ok,
+        true,
+        args.slice(0, 2).join(' ') + ' ' + JSON.stringify(r.error ?? r.result ?? r).slice(0, 4000)
+      )
+      // check 的返回不带宿主标识。
+      if (runtime && args[1] !== 'check')
+        assert.equal(r._meta?.runtimeId, runtime, 'Orca 配置已切换，停止测试')
       return r.result
     }
     assert.equal((await cli('status')).runtime?.reachable, false, '隔离目录已存在活动宿主')
@@ -241,7 +253,7 @@ export async function probeNativeHost({
       assert.equal(result.status, 'accepted')
       history = await read(followup.prompt, followup.expected)
     }
-    await beforeClose?.(history)
+    await beforeClose?.(history, { cli, read, id })
     return { version: status.runtime.appVersion, history }
   } finally {
     await stopHost(server)

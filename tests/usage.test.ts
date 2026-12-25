@@ -223,16 +223,23 @@ test('周五目标12，中午只余3，短窗同时50%不重复减速，共享�
     /保留线/
   )
 })
-test('同设备活动轮与可控模型步骤同时受限，未知用量不冒充回报', async (t) => {
+test('同设备可同时执行多轮并逐轮计入每日上限，可控模型步骤分别受限', async (t) => {
   const f = fixture(t)
   f.gate.configure({ ...f.settings, steps: 2 })
+  f.gate.setLimit('a', { ...defaultLimit(), daily: 2 })
   const x = await f.gate.admit(f.request())
   assert.ok(x.id)
-  assert.match((await f.send()).error!, /已有/)
+  const y = await f.gate.admit(f.request())
+  assert.ok(y.id, '另一个会话可以同时执行')
+  assert.notEqual(x.id, y.id)
+  assert.match((await f.send()).error!, /额度已用完/)
+  f.gate.beforeStep(y.id, 'a', 1)
   f.gate.beforeStep(x.id, 'a', 1)
   f.gate.beforeStep(x.id, 'a', 2)
   assert.throws(() => f.gate.beforeStep(x.id, 'a', 3))
   f.gate.finish(x.id, 'a', 'interrupted')
+  f.gate.beforeStep(y.id, 'a', 2)
+  f.gate.finish(y.id, 'a', 'interrupted')
   assert.equal(f.view().today.reported, 0)
 })
 test('跨月与跨周只累计对应时间范围，保留九十个自然日', async (t) => {

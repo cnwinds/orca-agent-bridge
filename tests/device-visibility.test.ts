@@ -72,6 +72,7 @@ test(
       const secrets = new Map<string, string>()
       const commands: Overrides = { codex: '', antigravity: '', pi: '', cursor: '' }
       if (path) mkdirSync(path)
+      const project = path ? { id: name, name, path } : null
       return new Controller(
         { binary: process.execPath, adapters },
         {
@@ -86,7 +87,8 @@ test(
           },
           getPrefs: async () => ({ name }),
           save: async () => {},
-          focus: async () => (path ? { id: name, name, path } : null),
+          focus: async () => project,
+          projects: async () => (project ? [project] : []),
           commandSettings: () => ({
             read: async () => ({ ...commands }),
             write: async (agent, value) => {
@@ -138,12 +140,13 @@ test(
 
     // 与原生启动器使用相同的回环 TLS 握手，直接检查 Chat 实际能读到的模型和会话。
     async function open(work: Controller, count: number) {
-      const { name } = work.snapshot()
+      const { name, workspace } = work.snapshot()
       await until(name + '同步模型', () => {
         const { client, native } = work.snapshot()
         return native.status === 'armed' && !client.configuring && native.providers?.length === count
       })
-      const chat = await openPi(JSON.parse(readFileSync(join(directory(name), 'route.json'), 'utf8')))
+      const route = JSON.parse(readFileSync(join(directory(name), 'route.json'), 'utf8'))
+      const chat = await openPi(route, undefined, workspace!.path)
       sockets.push(chat.socket)
       const models = async () => (await chat.models()).map((m) => m.name)
       return { ...chat, models }
@@ -175,10 +178,12 @@ test(
     assert.equal((await first.prompt('测试')).stopReason, 'error')
     assert.equal((await second.prompt('测试')).stopReason, 'error')
     assert.equal(runs, 2)
-    await until('两台工作机会话就绪', () => [a, b].every((m) => m.snapshot().chat.status === 'ready'))
+    await until('两台工作机会话就绪', () =>
+      [a, b].every((m) => m.snapshot().sessions[0]?.status === 'ready')
+    )
 
     // 甲当前会话及缓存都包含将被撤销的模型。乙不应丢失现有会话或目录。
-    assert.equal(a.snapshot().native.model, 'team/b')
+    assert.equal(a.snapshot().sessions[0].model, 'team/b')
     const before = b.snapshot()
     await perform(center, { type: 'setAccess', id: aId, agent: 'pi', models: ['team/a'] })
     await until('甲断开连接', () => a.snapshot().client.status === 'offline')
@@ -186,20 +191,20 @@ test(
     assert.equal(offline.native.status, 'idle')
     await until('原授权窗口断开', () => first.socket.destroyed)
     assert.equal(offline.client.agents, undefined)
-    assert.equal(offline.chat.status, 'idle')
+    assert.equal(offline.sessions.length, 0)
     await until('甲自动重连', () => a.snapshot().client.agents !== undefined)
     assert.equal(a.snapshot().client.status, 'online')
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
     const renewed = await open(a, 1)
     assert.deepEqual(await renewed.models(), ['🔗 a'])
     assert.equal((await renewed.rpc('set_model', { provider: 'team', modelId: 'b' })).success, false)
-    assert.equal(a.snapshot().chat.status, 'idle')
+    assert.equal(a.snapshot().sessions.length, 0)
     await renewed.prompt('测试')
-    await until('甲以保留的模型重新建立会话', () => a.snapshot().chat.status === 'ready')
-    assert.equal(a.snapshot().chat.model, 'team/a')
+    await until('甲以保留的模型重新建立会话', () => a.snapshot().sessions[0]?.status === 'ready')
+    assert.equal(a.snapshot().sessions[0].model, 'team/a')
     assert.deepEqual(await second.models(), bModels)
     assert.deepEqual(b.snapshot().native, before.native)
-    assert.deepEqual(b.snapshot().chat, before.chat)
+    assert.deepEqual(b.snapshot().sessions, before.sessions)
     assert.deepEqual(b.snapshot().client, before.client)
     const devices = center.snapshot().host.devices
     assert.equal(devices.length, 2)

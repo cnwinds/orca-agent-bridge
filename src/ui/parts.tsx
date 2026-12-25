@@ -17,7 +17,7 @@ import {
   Text,
   type OrcaNode
 } from 'orca'
-import type { Action, State } from '../protocol'
+import type { Action, Session, State } from '../protocol'
 import { act, busy, confirm, deviceName, go, locked, refresh, type View } from './store'
 
 export function note(text: OrcaNode, tone?: 'warning' | 'danger') {
@@ -190,8 +190,9 @@ function parts(text: string): string[] {
 }
 
 // 审批始终显示在最上方，不受当前所在页面影响。
-export function approval(s: State) {
-  const a = s.chat.approval
+export const approvals = (s: State) => s.sessions.map((session) => approval(s, session))
+
+function approval(s: State, { approval: a, project }: Session) {
   if (!a) return null
   const edit = a.kind === 'edit'
   const safe =
@@ -200,10 +201,11 @@ export function approval(s: State) {
     !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(
       a.command.replace(/\r\n/g, '\n') + a.cwd
     )
-  const here = s.workspace?.path === s.chat.path && s.client.status === 'online'
+  const online = s.client.status === 'online'
   const answer = (accept: boolean) => act({ type: 'approve', id: a.id, accept })
   return (
     <Callout
+      key={a.id}
       tone="warning"
       title={edit ? '允许修改本机文件？' : '允许在本机执行此命令？'}
       icon={edit ? 'edit' : 'terminal'}
@@ -213,20 +215,18 @@ export function approval(s: State) {
           <CodeView key={i} code={code} wrap maxHeight="none" />
         ))}
         <Text size="xs">
-          目录 <Code>{a.cwd}</Code>
+          {project} · 目录 <Code>{a.cwd}</Code>
         </Text>
         {a.reason && <Text size="sm">{a.reason.slice(0, 2000)}</Text>}
         {!safe
           ? note('内容或路径为空，或包含不可见字符，只能拒绝。', 'danger')
-          : !here
-            ? note('请切回本次会话的项目后再批准。', 'warning')
-            : note(edit ? '超时自动拒绝。' : '输出会发往中心。超时自动拒绝。')}
+          : note(edit ? '超时自动拒绝。' : '输出会发往中心。超时自动拒绝。')}
         <Row gap="xs">
           <Button
             variant="solid"
             tone="accent"
             size="sm"
-            disabled={!safe || !here || busy()}
+            disabled={!safe || !online || busy()}
             onPress={() => answer(true)}
           >
             仅允许这一次

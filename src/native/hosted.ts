@@ -16,6 +16,8 @@ const plain = (name: string) => name.replace(/^(?:🔗\s*)+/u, '')
 // 绝不根据工作机传来的前缀推断应当使用哪个中心服务。
 export function piDirectory(windows: Windows) {
   const routes = new Map<string, Route>()
+  // 命令行可以写「服务/模型 ID」，不必先查出目录中的摘要标识。只收录本次已授权的模型。
+  const names = new Map<string, string>()
   const labels = new Map<string, string>()
   const data: BridgeModel[] = []
   const order: Provider[] = ['pi', ...providerIds.filter((id) => id !== 'pi')]
@@ -38,6 +40,7 @@ export function piDirectory(windows: Windows) {
         agent === 'pi' && !row.model.startsWith('bridge-') ? row.model : hostedId(agent, row.model)
       if (routes.has(model)) throw Error('共享模型标识重复。')
       routes.set(model, { agent, model: row.model })
+      names.set(agent + '/' + row.model, model)
       const label = plain(row.displayName)
       labels.set(agent + '\n' + row.model, label)
       data.push({
@@ -52,6 +55,8 @@ export function piDirectory(windows: Windows) {
   const catalog: ModelCatalog = { data, model: data[0]?.model ?? '' }
   return {
     catalog,
+    // 目录中的标识优先，避免与同名的 Pi 供应商混淆。
+    find: (name: string) => (routes.has(name) ? name : names.get(name)),
     resolve: (alias: string) => routes.get(alias),
     label: (agent: Provider, model: string) => labels.get(agent + '\n' + model)
   }

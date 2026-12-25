@@ -13,14 +13,23 @@ import { discoverPiProfiles } from './agents/pi-profiles.ts'
 import { readOrcaAccounts } from './native/orca-accounts.ts'
 import type { State } from './protocol.ts'
 
+const waiting = (s: State) => s.sessions.some((session) => session.approval)
+const unrestricted = (s: State) =>
+  s.sessions.length ? s.sessions.some((session) => session.fullAccess) : s.native.fullAccess
+
 function statusText(s: State) {
-  if (s.chat.approval) return '等待审批'
+  const { sessions, native } = s
+  if (waiting(s)) return '等待审批'
+  const suffix = unrestricted(s) ? ' · 完全访问' : ''
+  if (sessions.length)
+    return (
+      '中心 · ' +
+      (sessions.length === 1 ? agentNames[sessions[0].agent] : sessions.length + ' 个会话') +
+      suffix
+    )
   if (s.client.configuring) return '同步中心模型'
-  const { status, agent, fullAccess } = s.native
   if (s.nativeCommands?.pi === 'changed') return '中心未接入'
-  if (status === 'armed') return fullAccess ? '中心就绪 · 完全访问' : '中心就绪'
-  if (status === 'active' && agent)
-    return '中心 · ' + agentNames[agent] + (fullAccess ? ' · 完全访问' : '')
+  if (native.status === 'armed') return '中心就绪' + suffix
   if (s.host.pending.length) return '配对待确认'
   if (s.client.status === 'online') return '中心未接入'
   if (s.host.running) return '设备中心在线'
@@ -35,6 +44,13 @@ let current: Controller | undefined
 export default async function activate(orca: OrcaWorkerApi) {
   let previous = ''
   const pluginDir = dirname(fileURLToPath(import.meta.url))
+  // 执行器只能在本机目录工作，不列出远程主机和网络路径上的项目。
+  const projects = async () => {
+    const { workspaces } = await orca.host.call('workspace.list')
+    return workspaces
+      .filter((w) => (!w.hostId || w.hostId === 'local') && !/^[\\/]{2}/.test(w.path))
+      .map(({ id, path, name }) => ({ id, path, name }))
+  }
   const services: Services = {
     usageFile: usageFile(pluginDir),
     prepare: prepareRuntime,
@@ -52,11 +68,9 @@ export default async function activate(orca: OrcaWorkerApi) {
     focus: async () => {
       const context = await orca.host.call('workspace.readContext')
       if (!context?.workspaceId) return null
-      const { workspaces } = await orca.host.call('workspace.list')
-      const w = workspaces.find((item) => item.id === context.workspaceId)
-      if (!w || (w.hostId && w.hostId !== 'local') || /^[\\/]{2}/.test(w.path)) return null
-      return { id: w.id, path: w.path, name: w.name }
+      return (await projects()).find((w) => w.id === context.workspaceId) ?? null
     },
+    projects,
     notify: (s: State) => {
       orca.panels.post('bridge.changed', s)
       const text = statusText(s)
@@ -67,9 +81,9 @@ export default async function activate(orca: OrcaWorkerApi) {
           id: 'bridge',
           text,
           tone:
-            s.native.fullAccess ||
+            unrestricted(s) ||
             text === '中心未接入' ||
-            s.chat.approval ||
+            waiting(s) ||
             s.host.pending.length ||
             s.runtime.status === 'error'
               ? 'warning'

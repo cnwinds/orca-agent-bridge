@@ -9,6 +9,8 @@ import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 type Packet = Record<string, unknown>
 const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const unavailable = '请在 Pi Chat 中重新选择中心已授权的模型和推理强度。'
+const unknownModel =
+  '中心没有向这台电脑开放所选模型。请运行 orca agent models --agent pi 查看可用的模型 ID。'
 const invalidLaunch = '设备桥只支持新建 Pi Chat，不支持恢复会话或自定义工具。'
 
 // 各服务的档位名称不完全相同，在 Pi 的七档里取含义一致的一项。
@@ -105,17 +107,23 @@ export function createPiServer(
 ): NativeServer {
   // Orca 对 Pi 原生界面仅支持 Full Access。实际工具权限始终由工作机授权决定。
   const opts = options(launch)
-  const { catalog, route } = target
+  const { catalog, find, route } = target
   const rows = catalog.data
   const models = rows.map(modelInfo)
-  const selected = opts?.model ?? catalog.model
+  const selected = opts?.model === undefined ? catalog.model : find(opts.model)
   const defaultEffort = (row: BridgeModel) =>
     row.model === catalog.model
       ? (catalog.effort ?? row.defaultReasoningEffort)
       : row.defaultReasoningEffort
   let row = rows.find((row) => row.model === selected)
   let effort = row && (opts?.effort ? effortFor(row, opts.effort) : defaultEffort(row))
-  const invalid = !opts ? invalidLaunch : !row || (opts.effort && !effort) ? unavailable : ''
+  const invalid = !opts
+    ? invalidLaunch
+    : !row && opts.model
+      ? unknownModel
+      : !row || (opts.effort && !effort)
+        ? unavailable
+        : ''
   const sessionId = randomUUID()
   // Orca 需要绝对路径来标识此次连接。会话是临时的，不创建或修改任何 Pi 历史文件。
   const sessionFile = join(tmpdir(), 'orca-device-bridge', sessionId + '.jsonl')
@@ -249,7 +257,7 @@ export function createPiServer(
       if (t.cancelling) target.cancel()
     } catch (e) {
       if (t !== turn) return
-      // 其他窗口正忙时 open 会拒绝接管。保留 RPC，供 Orca 结算后在此窗口重试。
+      // 会话数已达上限等原因会使 open 失败。保留 RPC，供 Orca 结算后在此窗口重试。
       if (opening) {
         owned = false
         owner = undefined
@@ -294,7 +302,8 @@ export function createPiServer(
     }
     if (turn) return reply(p, {}, '请等当前 Pi 请求完成后再操作。')
     if (p.type === 'set_model') {
-      const index = models.findIndex((m) => m.provider === p.provider && m.id === p.modelId)
+      const model = find(p.provider + '/' + p.modelId)
+      const index = rows.findIndex((row) => row.model === model)
       if (index < 0) return reply(p, {}, unavailable)
       if (row !== rows[index]) {
         row = rows[index]

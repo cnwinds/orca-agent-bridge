@@ -315,6 +315,7 @@ async function temporaryCenter(root, pluginDir, key) {
       getPrefs: async () => ({}),
       save: async () => {},
       focus: async () => null,
+      projects: async () => [],
       notify: () => {}
     }
   )

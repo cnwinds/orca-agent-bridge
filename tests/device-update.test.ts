@@ -107,6 +107,7 @@ async function setup(t: TestContext) {
       },
       getPrefs: async () => ({}),
       save: async () => {},
+      projects: async () => [],
       focus: async () => null,
       notify: () => {},
       installUpdate: async (bytes, dir, idle) => {

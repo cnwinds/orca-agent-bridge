@@ -22,14 +22,16 @@ import { ProfilePool, type ProfileReader } from './profile-pool.ts'
 import { nativeCatalogs } from './native-catalog.ts'
 import { NativeLease } from '../native/lease.ts'
 import { installNative, type NativeInstall, type Installed } from '../native/install.ts'
-import { Conversation } from './client.ts'
+import { CenterClient } from './client.ts'
+import { accessChanged, Sessions, type Workspace } from './sessions.ts'
 import type { CommandSettings } from '../native/orca-commands.ts'
 import { CommandBackups, keepCommand, syncCommands } from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 
 const profileAgents = ['cursor', 'pi'] as const
 type LocalWorkspace = State['workspace']
-type Workspace = NonNullable<LocalWorkspace>
+// 目录较新时，切换项目不必重新读取。
+const freshCatalog = 60000
 type Prefs = {
   name: string
   address: string
@@ -57,6 +59,8 @@ export type Services = {
   getPrefs: () => Promise<Partial<Prefs>>
   save: (prefs: Prefs) => Promise<void>
   focus: () => Promise<LocalWorkspace>
+  // 本机 Orca 中的全部项目，用于确认 Pi Chat 窗口所在的项目。
+  projects: () => Promise<Workspace[]>
   notify: (state: State) => void
 }
 function friendly(e: unknown) {
@@ -79,12 +83,15 @@ export class Controller {
   private attempt?: AbortController
   private retry?: NodeJS.Timeout
   private delay = 3000
-  private conversation?: Conversation
+  private center?: CenterClient
+  private sessions?: Sessions
   private lease?: NativeLease
-  private armed?: State['native']
-  // 正在读取中心目录。期间同一连接不能启动会话。
+  private providers?: Provider[]
+  // 正在读取中心目录。旧版中心在此期间不能启动会话。
   private syncing: Promise<void> = Promise.resolve()
-  private changingAccess = false
+  private synced = 0
+  // 正在保存完全访问的项目，保存完成前仍按逐次审批处理。
+  private changing = new Set<string>()
   private accessTicket = 0
   private syncError = ''
   private installed?: Installed
@@ -323,10 +330,9 @@ export class Controller {
       !this.closed &&
       !this.s.client.configuring &&
       !this.configuring &&
-      !this.changingAccess &&
+      !this.changing.size &&
       !!this.client &&
-      this.s.chat.status === 'idle' &&
-      !this.lease?.claimed &&
+      !this.sessions?.size &&
       !this.s.host.pending.length &&
       !this.s.host.devices.some((d) => d.online) &&
       !this.s.host.invitation
@@ -338,21 +344,24 @@ export class Controller {
     this.syncRetry = setTimeout(() => this.sync(), 30000)
     this.syncRetry.unref()
   }
-  // 把中心已授权的全部模型接到当前项目的 Pi Chat。会话进行中不打断，结束后再同步。
+  // 旧版中心有会话时不能读取目录。
+  private get blocked() {
+    return !!this.sessions?.size && !this.center?.concurrent
+  }
+  // 把中心已授权的全部模型接到本机的 Pi Chat，不影响正在进行的会话。
   private sync() {
-    const session = this.conversation
-    const workspace = this.s.workspace
+    const { center } = this
     const offered = this.s.client.agents
     const settings = this.svc.commandSettings
-    if (this.closed || !session || !offered || !settings || this.client?.id !== this.trust.pin) return
+    if (this.closed || !center || !offered || !settings || this.client?.id !== this.trust.pin) return
     clearTimeout(this.syncRetry)
-    if (this.lease?.claimed) {
+    if (this.blocked) {
       this.refreshAfterSession = true
       return
     }
     this.refreshAfterSession = false
     const ticket = ++this.syncTicket
-    const current = () => !this.closed && this.conversation === session && this.syncTicket === ticket
+    const current = () => !this.closed && this.center === center && this.syncTicket === ticket
     this.s.client.configuring = true
     this.update()
     // 读取目录可能很慢，不占用面板操作的队列。
@@ -360,7 +369,7 @@ export class Controller {
       if (!current()) return
       try {
         if (this.s.updates.status === 'installing') return
-        if (this.lease?.claimed) {
+        if (this.blocked) {
           this.refreshAfterSession = true
           return
         }
@@ -373,12 +382,14 @@ export class Controller {
         if (!current() || !installed) return
         // 先发布临时路由，再更新宿主命令，保证 Orca 首次探测就能读取中心目录。
         let failure: unknown
-        if (workspace && offered.length) {
+        let complete = false
+        if (offered.length) {
           try {
-            await this.arm(installed, session, workspace, offered, current)
+            complete = await this.arm(installed, center, offered, current)
           } catch (e) {
             failure = e
-            if (current()) this.lease?.close()
+            // 目录暂时读不到时，不中断正在进行的会话。
+            if (current() && !this.sessions?.size) this.lease?.close()
           }
         }
         if (!current()) return
@@ -401,7 +412,7 @@ export class Controller {
         // 只收回同步自己的提示，不清除其他操作的错误。
         if (this.syncError && this.s.error === this.syncError) this.s.error = ''
         this.syncError = ''
-        if (this.lease && this.s.native.providers?.length !== offered.length) this.retrySync()
+        if (this.lease && !complete) this.retrySync()
       } catch (e) {
         if (current()) {
           this.s.error = this.syncError = friendly(e)
@@ -416,15 +427,13 @@ export class Controller {
     })
     this.syncing = run.catch(() => {})
   }
+  // 侧栏的当前项目只决定显示和权限设置，不影响其他项目中的会话。
   workspaceChanged(id: string | undefined) {
-    if (!id || id !== this.s.workspace?.id) {
-      this.syncTicket++
-      delete this.s.client.configuring
-    }
     // 先处理事件中的工作区变化，不能等异步查询结束后才撤销。终端改名也会触发同一事件。
-    if (!id || id !== this.s.workspace?.id) this.lease?.close()
-    if (this.s.chat.fullAccess && (!id || id !== this.s.workspace?.id))
-      this.conversation?.stop('工作区变更，本次会话已停止。')
+    if (id !== this.s.workspace?.id) {
+      this.s.workspace = null
+      this.regrant(true)
+    }
     return this.focus()
   }
   async focus(requireCurrent = false) {
@@ -434,35 +443,22 @@ export class Controller {
       const current = await this.svc.focus()
       if (current) w = { ...current, path: usableRoot(current.path) }
     } catch {
-      /* 无法确定执行目录时不允许启动或审批。 */
+      /* 无法确定当前项目时不允许修改权限。 */
     }
     if (this.closed || this.seq !== seq) {
       if (requireCurrent) throw Error('工作区正在变化，请核对目录后重试。')
       return
     }
-    const changed =
-      this.s.chat.path !== w?.path || (this.s.chat.fullAccess && this.s.workspace?.id !== w?.id)
     const moved = this.s.workspace?.id !== w?.id || this.s.workspace?.path !== w?.path
-    if (moved) {
-      this.syncTicket++
-      this.lease?.close()
-    }
     this.s.workspace = w
-    if (
-      changed &&
-      (this.s.chat.fullAccess || this.s.chat.status === 'busy' || this.s.chat.status === 'starting')
-    ) {
-      this.conversation?.stop('工作区变更，本次会话已停止。')
-    }
+    if (moved) this.regrant(true)
     this.update()
     if (
-      moved ||
-      (!requireCurrent &&
-        !this.lease &&
-        !this.s.client.configuring &&
-        w &&
-        this.s.client.agents?.length &&
-        !this.s.error)
+      !requireCurrent &&
+      !this.s.client.configuring &&
+      this.s.client.agents?.length &&
+      !this.s.error &&
+      (!this.lease || (moved && Date.now() - this.synced > freshCatalog))
     )
       this.sync()
   }
@@ -529,31 +525,39 @@ export class Controller {
             () => this.update()
           )
         }
-        this.conversation = new Conversation(
+        const center = (this.center = new CenterClient({
           link,
-          this.s,
-          this.cfg.binary,
-          () => this.update(),
-          (e) => {
-            const lease = this.lease
-            if (!lease?.claimed || this.client !== link) return
-            if (e.type === 'ready') lease.ready(e.model, e.effort)
-            else if (e.type === 'closed') lease.end(e.text)
-            else lease.event(e)
-          },
-          this.updater,
-          () => {
+          state: this.s,
+          binary: this.cfg.binary,
+          updates: this.updater,
+          changed: () => this.update(),
+          permissionsChanged: () => {
             if (this.client === link) this.sync()
           }
-        )
+        }))
+        this.sessions = new Sessions({
+          client: center,
+          projects: () => this.svc.projects(),
+          offers: (agent, model) => this.lease?.offers(agent, model) === true,
+          label: (agent, model) => this.lease?.label(agent, model),
+          fullAccess: (project) => this.fullAccess(project),
+          settled: () => this.syncing,
+          installing: () => this.s.updates.status === 'installing',
+          started: () => {
+            this.s.error = ''
+          },
+          released: () => {
+            if (this.refreshAfterSession) queueMicrotask(() => this.sync())
+            this.update()
+          }
+        })
         link.onClose(() => {
           if (this.client !== link) return
           this.syncTicket++
           this.updater = undefined
           this.lease?.close('设备已断开。')
           this.client = undefined
-          this.conversation?.dispose()
-          this.conversation = undefined
+          this.release()
           this.s.error = '与中心的连接已断开。本机会话已结束。'
           this.offline()
         })
@@ -584,9 +588,14 @@ export class Controller {
     const link = this.client
     this.client = undefined
     link?.close()
-    this.conversation?.dispose()
-    this.conversation = undefined
+    this.release()
     this.offline()
+  }
+  private release() {
+    this.sessions?.close()
+    this.sessions = undefined
+    this.center?.dispose()
+    this.center = undefined
   }
   private async disconnectManually(forget: boolean) {
     this.restore.auto = false
@@ -617,8 +626,8 @@ export class Controller {
   }
 
   private active() {
-    if (!this.conversation || !this.client) throw Error('请先连接中心。')
-    return this.conversation
+    if (!this.sessions || !this.client) throw Error('请先连接中心。')
+    return this.sessions
   }
   // 停用或手动断开时，未能还原的入口保留备份，由用户决定以现值为准。
   private async keepCommand(target: NativeCommand) {
@@ -637,140 +646,107 @@ export class Controller {
     this.sync()
   }
 
-  // 读取全部已授权服务的目录并发布到当前项目。已有授权时只更换目录，不影响打开的窗口。
+  // 读取全部已授权服务的目录并发布给本机的 Pi Chat。已有授权时只更换目录，不影响打开的窗口。
+  // 返回是否读到了全部服务的目录。
   private async arm(
     installed: Installed,
-    session: Conversation,
-    w: Workspace,
+    center: CenterClient,
     offered: Provider[],
     current: () => boolean
-  ) {
-    const windows = await nativeCatalogs(session, offered, current)
-    if (!current()) return
-    // 升权还在保存时按逐次审批处理，由升权流程自己生效。
-    const fullAccess = !this.changingAccess && trusted(this.trust, w, offered)
-    const grant: State['native'] = {
-      status: 'armed',
-      providers: Object.keys(windows) as Provider[],
-      fullAccess,
-      path: w.path,
-      model: ''
-    }
-    if (this.lease) {
-      if (this.lease.fullAccess !== fullAccess) this.lease.changeAccess(fullAccess)
-      this.lease.update(windows)
-      this.armed = grant
-      const { grantId = randomUUID() } = this.s.native
-      this.s.native = {
-        ...grant,
-        grantId: this.s.native.fullAccess === fullAccess ? grantId : randomUUID()
+  ): Promise<boolean> {
+    const windows = await nativeCatalogs(center, offered, current)
+    if (!current()) return false
+    const complete = Object.keys(windows).length === offered.length
+    if (this.lease) this.lease.update(windows, this.sessions?.size ? offered : [])
+    else {
+      const lease: NativeLease = new NativeLease(installed.directory, {
+        windows,
+        window: (cwd, event) => this.active().window(cwd, event),
+        closed: (reason) => {
+          if (this.lease !== lease) return
+          this.lease = undefined
+          this.providers = undefined
+          this.sessions?.close()
+          this.regrant()
+          if (reason) {
+            this.s.error = reason
+            this.retrySync()
+          }
+          this.update()
+        }
+      })
+      this.lease = lease
+      try {
+        await lease.listen()
+        if (this.lease !== lease || !current()) {
+          lease.close()
+          return false
+        }
+      } catch (e) {
+        lease.close()
+        throw e
       }
+    }
+    this.synced = Date.now()
+    // 本机端口和启动器路由均已就绪，此时才能提示用户新建 Pi Chat。
+    this.providers = this.lease.providers
+    this.regrant()
+    return complete
+  }
+  private fullAccess(w: Workspace) {
+    return !this.changing.has(w.id) && trusted(this.trust, w, this.s.client.agents ?? [])
+  }
+  // 重新计算当前项目的接入状态。项目或权限变化后，面板上旧的权限确认不再有效。
+  private regrant(renew = false) {
+    const { workspace: w, native } = this.s
+    if (!this.lease || !this.providers) {
+      this.s.native = initialState().native
       return
     }
-    // 每次操作前核对宿主的当前项目，防止切换项目后仍在旧目录执行。
-    const ensureCurrent = async (isCurrent: () => boolean) => {
-      try {
-        const focus = await this.svc.focus()
-        if (
-          this.closed ||
-          this.lease !== lease ||
-          session !== this.conversation ||
-          !focus ||
-          focus.id !== w.id ||
-          usableRoot(focus.path) !== w.path ||
-          this.s.workspace?.path !== w.path ||
-          this.s.workspace.id !== w.id
-        )
-          throw Error()
-      } catch {
-        if (isCurrent()) lease.close()
-        throw Error('当前项目已变化，请切回原项目后新建 Pi Chat。')
-      }
-      if (!isCurrent() || this.s.updates.status === 'installing') throw Error('Pi Chat 已断开。')
-    }
-    const show = (agent: Provider, model: string) => {
-      const native = this.s.native
-      native.agent = agent
-      native.model = model
-      const label = lease.label(agent, model)
-      if (label) native.modelLabel = label
-      else delete native.modelLabel
-      delete native.effort
-    }
-    const lease: NativeLease = new NativeLease(installed.directory, {
-      windows,
-      workspace: w.path,
+    const path = w?.path ?? ''
+    const fullAccess = !!w && this.fullAccess(w)
+    const keep = !renew && native.path === path && native.fullAccess === fullAccess && native.grantId
+    this.s.native = {
+      status: 'armed',
+      providers: this.providers,
       fullAccess,
-      canReplace: () => this.s.chat.status === 'ready' && !this.s.chat.approval,
-      rejected: (reason) => {
-        if (this.lease !== lease) return
-        this.s.error = reason
-        this.update()
-      },
-      start: async (model, agent, isCurrent) => {
-        // 中心同一连接不能同时读取目录和启动会话。
-        await this.syncing
-        await ensureCurrent(isCurrent)
-        if (!lease.offers(agent, model)) throw Error('中心已不再提供该模型，请重新选择。')
-        this.s.error = ''
-        this.s.native.status = 'active'
-        this.s.native.grantId = randomUUID()
-        show(agent, model)
-        session.start(w.path, model, lease.fullAccess, agent)
-      },
-      send: async (text, effort, model, isCurrent) => {
-        await ensureCurrent(isCurrent)
-        session.send(text, effort, model)
-        const { native } = this.s
-        if (model && native.agent && native.model !== model) show(native.agent, model)
-        if (effort) native.effort = effort
-      },
-      cancel: () => {
-        if (this.lease === lease) session.cancel()
-      },
-      release: () => {
-        if (this.lease !== lease || !this.armed) return
-        session.stop()
-        this.s.native = { ...this.armed, grantId: randomUUID(), fullAccess: lease.fullAccess }
-        if (this.refreshAfterSession)
-          queueMicrotask(() => {
-            if (this.lease === lease && !lease.claimed) this.sync()
-          })
-        this.update()
-      },
-      closed: (reason) => {
-        if (this.lease !== lease) return
-        this.lease = undefined
-        this.armed = undefined
-        this.s.native = initialState().native
-        if (this.s.chat.status !== 'idle' && session === this.conversation) session.stop()
-        if (reason) {
-          this.s.error = reason
-          this.retrySync()
-        }
-        this.update()
-      }
-    })
-    this.lease = lease
-    try {
-      await lease.listen()
-      if (this.lease !== lease || !current()) return lease.close()
-      // 本机端口和启动器路由均已就绪，此时才能提示用户新建 Pi Chat。
-      this.armed = grant
-      this.s.native = { ...grant, grantId: randomUUID() }
-    } catch (e) {
-      lease.close()
-      throw e
+      path,
+      ...(w && { grantId: keep || randomUUID() })
     }
   }
-  private async changeAccess({ fullAccess, grantId }: Extract<Action, { type: 'setFullAccess' }>) {
-    // 升权仍在核对或保存时撤回，迟到的结果不会生效。
-    if (this.changingAccess && fullAccess === false) {
-      this.accessTicket++
-      return
+  // 执行器和沙箱权限在会话启动时固定，切换后结束这个项目的会话，窗口保留。
+  private applyAccess(w: Workspace) {
+    this.sessions?.endProject(w, accessChanged)
+    this.regrant(true)
+    this.update()
+  }
+  // 降权不等待宿主查询或偏好写入。
+  private async revokeAccess(grantId?: string) {
+    this.active()
+    // 撤回仍在核对或保存的升权，迟到的结果不会生效。
+    this.accessTicket++
+    const { native, workspace: w, updates } = this.s
+    if (
+      !w ||
+      !grantId ||
+      native.grantId !== grantId ||
+      !native.fullAccess ||
+      updates.status === 'installing'
+    ) {
+      if (this.changing.size) return
+      throw Error('授权已变化，请核对后重试。')
     }
-    const session = this.active()
-    const lease = this.lease
+    this.trust = withTrust(this.trust, w)
+    this.applyAccess(w)
+    try {
+      await this.save()
+    } catch {
+      throw Error('本次已关闭完全访问，但保存失败。重启前请重新切换一次。')
+    }
+  }
+  private async grantAccess(grantId?: string) {
+    this.active()
+    const { lease } = this
     const w = this.s.workspace
     const ticket = ++this.accessTicket
     const current = () => {
@@ -779,66 +755,37 @@ export class Controller {
         ticket === this.accessTicket &&
         !!grantId &&
         native.grantId === grantId &&
-        native.fullAccess !== fullAccess &&
-        session === this.conversation &&
+        !native.fullAccess &&
         lease === this.lease &&
         !this.closed &&
-        !!w &&
-        workspace?.id === w.id &&
-        workspace.path === w.path &&
-        native.path === w.path
+        workspace?.id === w?.id &&
+        workspace?.path === w?.path
       )
     }
-    if (
-      typeof fullAccess !== 'boolean' ||
-      !lease ||
-      !w ||
-      !current() ||
-      this.changingAccess ||
-      this.s.updates.status === 'installing'
-    )
+    if (!lease || !w || !current() || this.changing.size || this.s.updates.status === 'installing')
       throw Error('授权已变化，请核对后重试。')
-    this.changingAccess = true
+    this.changing.add(w.id)
     this.updater?.idleChanged()
-    const apply = () => {
-      lease.changeAccess(fullAccess)
-      this.s.native = { ...this.armed!, fullAccess, grantId: randomUUID() }
-      this.armed = { ...this.armed!, fullAccess }
-      this.update()
-    }
     try {
-      // 降权不能等待宿主查询或偏好写入。
-      if (!fullAccess) {
-        this.trust = withTrust(this.trust, w)
-        try {
-          apply()
-        } finally {
-          try {
-            await this.save()
-          } catch {
-            throw Error('本次已关闭完全访问，但保存失败。重启前请重新切换一次。')
-          }
-        }
-        return
-      }
       await this.focus(true)
       if (!current()) throw Error('授权或项目已变化，请核对后重试。')
-      const previous = this.trust
-      const next = (this.trust = withTrust(previous, w, this.s.client.agents))
+      this.trust = withTrust(this.trust, w, this.s.client.agents)
+      const { pin } = this.trust
       try {
         await this.save()
-        if (!current() || this.trust !== next) throw Error('授权或连接已变化，未开启完全访问。')
-        apply()
+        if (!current()) throw Error('授权或连接已变化，未开启完全访问。')
       } catch (error) {
-        // 保存期间切换项目、重新配对或撤销时，不能让迟到的操作恢复旧授权。
-        if (this.trust === next) {
-          this.trust = previous
+        // 保存期间切换项目、重新配对或撤销时，不能让迟到的操作留下授权。
+        if (this.trust.pin === pin) {
+          this.trust = withTrust(this.trust, w)
           await this.save()
         }
         throw error
       }
+      this.changing.delete(w.id)
+      this.applyAccess(w)
     } finally {
-      this.changingAccess = false
+      this.changing.delete(w.id)
       this.updater?.idleChanged()
     }
   }
@@ -850,7 +797,7 @@ export class Controller {
     if (action.type === 'setFullAccess' && action.fullAccess === false) {
       this.s.error = ''
       try {
-        await this.changeAccess(action)
+        await this.revokeAccess(action.grantId)
       } catch (e) {
         this.s.error = friendly(e)
       }
@@ -1008,14 +955,14 @@ export class Controller {
         await this.keepCommand(a.target)
         break
       case 'setFullAccess':
-        await this.changeAccess(a)
+        if (a.fullAccess !== true) throw Error('请选择项目的执行权限。')
+        await this.grantAccess(a.grantId)
         break
       case 'approve':
-        if (a.accept) await this.focus(true)
-        this.active().approve(a.id, a.accept === true)
+        await this.active().approve(a.id, a.accept === true)
         break
       case 'cancel':
-        this.active().cancel()
+        this.active().cancel(a.id)
         break
       default:
         throw Error('不支持此操作。')

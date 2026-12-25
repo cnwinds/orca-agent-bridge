@@ -107,6 +107,7 @@ test('空授权仅能获得版本信息，不能探测模型、通过旧版报�
       kind: 'nativeFeatures',
       version: 1,
       deviceUpdates: 1,
+      sessions: 8,
       autoUpdate: true,
       release: '',
       agents: [],
@@ -254,6 +255,53 @@ test('已就绪后授权被收回，首轮省略模型时也要重新检查当�
   device.packet('prompt', { text: 'denied', turn: randomUUID() })
   assert.equal(device.out.at(-1).event.type, 'closed')
   assert.deepEqual(device.calls, ['catalog cursor'])
+})
+
+test('同一工作机可同时进行多个会话，超限、出错或目录读取只影响对应的请求', async (t) => {
+  const center = mockCenter()
+  const running = new Map<string, () => void>()
+  const sids = Array.from({ length: 8 }, () => randomUUID())
+  center.runtime.adapters.pi.run = ({ prompt }) =>
+    new Promise((resolve) => {
+      const sid = sids.find((id) => prompt.includes(id))!
+      running.set(sid, () => resolve('答 ' + sid))
+    })
+  const device = setup({ pi: '*' }, center)
+  t.after(() => device.link.close())
+  await device.models('pi')
+  const flags = { agent: 'pi', nativeControls: true, model: 'team/default' }
+  const events = (sid: string) => device.out.filter((p) => p.sid === sid).map((p) => p.event?.type)
+  for (const sid of sids) {
+    device.start({ ...flags, sid })
+    device.packet('prompt', { sid, text: sid, turn: randomUUID() })
+  }
+  for (let i = 0; i < 100 && running.size < 8; i++) await sleep(5)
+  assert.equal(running.size, 8)
+  const extra = randomUUID()
+  device.start({ ...flags, sid: extra })
+  assert.equal(device.out.at(-1).event.type, 'closed')
+  assert.match(device.out.at(-1).event.text, /已达 8 个/)
+  // 会话进行中也能读取目录。
+  assert.equal((await device.models('pi')).length, 3)
+  const [bad, stopped, ...rest] = sids
+  device.packet('prompt', { sid: bad, text: 5, turn: 'bad' })
+  assert.equal(events(bad).at(-1), 'closed')
+  device.packet('stop', { sid: stopped })
+  // 腾出的位置可以立即使用。
+  device.start({ ...flags, sid: extra })
+  assert.equal(device.out.at(-1).event.type, 'ready')
+  for (const sid of rest.reverse()) running.get(sid)!()
+  await sleep(20)
+  for (const sid of rest) {
+    const last = device.out.filter((p) => p.sid === sid).at(-1)
+    assert.deepEqual([last.event.type, last.event.text], ['complete', '答 ' + sid])
+  }
+  running.get(stopped)!()
+  await flush()
+  assert.ok(!events(stopped).includes('complete'))
+  assert.equal(device.closed(), false)
+  device.start({ ...flags, sid: extra })
+  assert.ok(device.closed(), '重复的会话编号按协议错误处理')
 })
 
 test('未知或冲突的服务不能回落到 Codex', () => {

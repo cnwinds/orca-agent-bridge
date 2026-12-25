@@ -127,6 +127,21 @@ export type PoolState = {
   }[]
   error?: string
 }
+export type Approval = { kind?: 'edit'; id: string; command: string; cwd: string; reason: string }
+// 一个 Pi Chat 窗口对应一个会话。会话绑定窗口所在的项目，与侧栏当前项目无关。
+export type Session = {
+  id: string
+  project: string
+  path: string
+  agent: Provider
+  model: string
+  label?: string
+  effort?: string
+  status: 'starting' | 'ready' | 'busy'
+  fullAccess: boolean
+  waitSeconds?: number
+  approval: Approval | null
+}
 export type State = {
   nativeCommands?: NativeCommands
   updates: UpdateState
@@ -160,25 +175,15 @@ export type State = {
     host: string
     saved: boolean
   }
+  // fullAccess 和 grantId 只针对侧栏的当前项目，没有打开项目时不提供 grantId。
   native: {
-    status: 'idle' | 'armed' | 'active'
+    status: 'idle' | 'armed'
     grantId?: string
     providers?: Provider[]
-    agent?: Provider
-    effort?: string
-    modelLabel?: string
     fullAccess: boolean
-    model: string
     path: string
   }
-  chat: {
-    waitSeconds?: number
-    fullAccess: boolean
-    status: 'idle' | 'starting' | 'ready' | 'busy'
-    path: string
-    model: string
-    approval: null | { kind?: 'edit'; id: string; command: string; cwd: string; reason: string }
-  }
+  sessions: Session[]
 }
 export type Action =
   | { type: 'setUsage'; settings: UsageSettings }
@@ -196,16 +201,9 @@ export type Action =
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | {
-      type:
-        | 'stopHost'
-        | 'invite'
-        | 'refresh'
-        | 'disconnect'
-        | 'forget'
-        | 'reconnect'
-        | 'cancel'
-        | 'clearError'
+      type: 'stopHost' | 'invite' | 'refresh' | 'disconnect' | 'forget' | 'reconnect' | 'clearError'
     }
+  | { type: 'cancel'; id: string }
   | { type: 'decide'; id: string; accept: boolean }
   | { type: 'revoke'; id: string }
   | { type: 'pair'; invitation: string; name: string }
@@ -242,8 +240,8 @@ export function initialState(): State {
       devices: []
     },
     client: { status: 'idle', code: '', host: '', saved: false },
-    native: { status: 'idle', fullAccess: false, model: '', path: '' },
-    chat: { fullAccess: false, status: 'idle', path: '', model: '', approval: null }
+    native: { status: 'idle', fullAccess: false, path: '' },
+    sessions: []
   }
 }
 declare module 'orca' {

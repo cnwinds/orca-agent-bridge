@@ -73,6 +73,7 @@ async function fixture(t: TestContext, options: { wait?: Promise<void>; fail?: A
     save: async () => {
       writes.push('preferences')
     },
+    projects: async () => [],
     focus: async () => null,
     notify: () => {}
   }

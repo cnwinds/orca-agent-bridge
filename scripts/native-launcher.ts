@@ -113,10 +113,17 @@ export async function checkLauncher(
     assert.equal(result.status, 1)
     assert.match(result.stderr, /已移到 Pi Chat/)
   }
-  const outside = run(other, '--orca-pi', '--mode', 'rpc')
-  assert.equal(outside.status, 1)
-  assert.match(outside.stderr, /不在当前项目/)
+  // 终端方式不能接入中心，提示改用 Chat。
+  const terminal = run(wd, '--orca-pi', '--model', 'dsh/model')
+  assert.equal(terminal.status, 1)
+  assert.match(terminal.stderr, /以聊天或 CLI 打开/)
   assert.match(run(wd, '--orca-pi', '--mode', 'rpc', '--session', 'old').stderr, /仅支持新建/)
+  const outside = piChat(exe, other, env)
+  try {
+    assert.match((await outside.prompt('不应执行')).error, /不是本机 Orca 中的项目/)
+  } finally {
+    await outside.close()
+  }
   // Orca 在临时目录探测模型，只能读取目录。
   const probe = piChat(exe, other, env, ['--no-session', '--no-tools'])
   try {
@@ -126,4 +133,5 @@ export async function checkLauncher(
     await probe.close()
   }
   assert.equal(work.snapshot().native.status, 'armed')
+  assert.deepEqual(work.snapshot().sessions, [])
 }

@@ -320,9 +320,8 @@ export class Usage {
         }
         if (this.enforce) {
           if (limit.paused) return block(stopped)
-          const device = db.device(r.device, now)
-          if (device.running) return block('这台工作机已有一轮在执行。')
-          if (limit.daily && device.count >= limit.daily) return block(dailyStop)
+          // 同一工作机可以同时执行多轮，每轮开始时即计入每日上限和发送频率。
+          if (limit.daily && db.turns(r.device, now) >= limit.daily) return block(dailyStop)
           if (smart && !account) return block(quotaMissing)
           const rate = smart ? account!.view.rate : this.settings.hourly
           if (!rate) {

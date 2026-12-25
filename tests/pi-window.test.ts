@@ -28,6 +28,7 @@ function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}, win
   const frames: Record<string, unknown>[] = []
   const target: NativeTarget = {
     catalog,
+    find: (name) => catalog.data.find((row) => row.model === name)?.model,
     route: (model) => (model.startsWith('bridge-') ? undefined : { agent: 'pi', model }),
     async open(model, agent) {
       calls.push(['open', model, agent])
@@ -45,8 +46,8 @@ function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}, win
     ...overrides
   }
   if (windows) {
-    const { catalog, resolve } = piDirectory(windows)
-    Object.assign(target, { catalog, route: resolve })
+    const { catalog, find, resolve } = piDirectory(windows)
+    Object.assign(target, { catalog, find, route: resolve })
   }
   const server = createPiServer(target, (frame) => frames.push(frame), launch)
   function rpc(type: string, fields: Record<string, unknown> = {}, success = true) {

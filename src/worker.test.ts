@@ -20,7 +20,7 @@ test('打包后的插件识别本地项目，拒绝远程工作区并通知面�
     assert.deepEqual(s.workspace, { id: 'a', name: '项目', path })
     assert.equal(s.client.saved, false)
     assert.equal(s.host.running, false)
-    assert.equal(s.chat.status, 'idle')
+    assert.deepEqual(s.sessions, [])
     host.respond('workspace.list', {
       workspaces: [{ ...project, hostId: 'ssh:remote' }],
       truncated: false
@@ -60,7 +60,7 @@ test('插件不向面板泄露配对密钥，移除中心后清理本机记录',
       accept: false
     })
     assert.ok(rejected.error)
-    assert.ok(!('messages' in rejected.chat))
+    assert.deepEqual(rejected.sessions, [])
     const cleared = await worker.request('bridge.act', { type: 'forget' })
     assert.equal(cleared.error, '')
     assert.equal(cleared.client.saved, false)

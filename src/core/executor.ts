@@ -5,10 +5,10 @@ import { tmpdir } from 'node:os'
 import { basename, isAbsolute, join, normalize, resolve, relative, sep } from 'node:path'
 import { ordinaryPart } from './edit.ts'
 import { fileURLToPath } from 'node:url'
-import { cleanEnv, within } from './platform.ts'
-import type { State } from '../protocol.ts'
+import { toolEnv, within } from './platform.ts'
+import type { Approval } from '../protocol.ts'
 
-export type Ask = NonNullable<State['chat']['approval']>
+export type Ask = Approval
 type Payload = Record<string, unknown>
 const frameLimit = 4 * 1024 * 1024
 const readOnly = new Set(['fs/getMetadata', 'fs/canonicalize', 'fs/readFile', 'fs/readDirectory'])
@@ -96,7 +96,7 @@ export class LocalExecutor {
   constructor(opts: ExecutorOptions) {
     this.opts = opts
     const scratch = mkdtempSync(join(tmpdir(), 'device-exec-'))
-    const env = { ...cleanEnv(process.env, true), CODEX_HOME: scratch }
+    const env = { ...toolEnv(), CODEX_HOME: scratch }
     const clear = () => {
       try {
         rmSync(scratch, { force: true, recursive: true, maxRetries: 2 })

@@ -20,7 +20,6 @@ import (
 )
 
 type route struct {
-	Workspace   string
 	Port        int
 	Certificate string
 	Token       string
@@ -79,53 +78,46 @@ func remote(r route, prefix string) error {
 	return nil
 }
 
-func sameProject(workspace string) bool {
-	if !filepath.IsAbs(workspace) {
-		return false
-	}
-	project, e1 := os.Stat(workspace)
-	cwd, e2 := os.Stat(".")
-	return e1 == nil && e2 == nil && os.SameFile(project, cwd)
+// 工作机按启动目录确认窗口属于哪个项目。
+type launch struct {
+	Args []string `json:"args"`
+	Cwd  string   `json:"cwd"`
 }
 
 // 只允许原生 RPC。宿主附带的说明和扩展路径不读取、不执行，也不放入握手数据。
-func piArgs(args []string) ([]string, bool, error) {
+func piArgs(args []string) ([]string, error) {
 	invalid := errors.New("设备桥仅支持新建 Pi Chat，请勿恢复本机历史或传入自定义工具")
 	if len(args) < 2 || args[0] != "--mode" || args[1] != "rpc" {
-		return nil, false, invalid
+		return nil, errors.New("中心模型只能在 Pi Chat 中使用。请在 Orca 设置的“以聊天或 CLI 打开”中把 Pi 改为聊天，再重新启动")
 	}
-	probe := false
 	out := []string{"--mode", "rpc"}
 	for i := 2; i < len(args); i++ {
 		key, value, hasValue := strings.Cut(args[i], "=")
 		switch key {
 		case "--no-session", "--no-mcp", "--no-tools":
 			if hasValue {
-				return nil, false, invalid
-			}
-			if key == "--no-session" {
-				probe = true
+				return nil, invalid
 			}
 			out = append(out, key)
 		case "--provider", "--model", "-m", "--thinking", "--extension", "--skill", "--append-system-prompt":
 			if !hasValue {
 				i++
 				if i >= len(args) {
-					return nil, false, invalid
+					return nil, invalid
 				}
 				value = args[i]
 			}
 			if value == "" || strings.HasPrefix(value, "-") {
-				return nil, false, invalid
+				return nil, invalid
 			}
 			if key != "--extension" && key != "--skill" && key != "--append-system-prompt" {
 				out = append(out, key, value)
 			}
 		default:
-			return nil, false, invalid
+			return nil, invalid
 		}
 	}
-	return out, probe, nil
+	return out, nil
 }
 
 func piChat(dir string, args []string) error {
@@ -137,15 +129,15 @@ func piChat(dir string, args []string) error {
 	if read(filepath.Join(dir, "route.json"), &r) != nil || !slices.Contains(r.Windows, "pi") {
 		return errors.New("中心模型尚未就绪，请检查设备桥连接和设备权限")
 	}
-	clean, probe, err := piArgs(args)
+	clean, err := piArgs(args)
 	if err != nil {
 		return err
 	}
-	// 目录探测在临时目录运行，不会启动会话。
-	if !probe && !sameProject(r.Workspace) {
-		return errors.New("Pi Chat 不在当前项目，请切回对应项目新建会话")
+	cwd, err := os.Getwd()
+	if err != nil {
+		return errors.New("无法读取 Pi Chat 的启动目录，请在项目中新建会话")
 	}
-	data, err := json.Marshal(clean)
+	data, err := json.Marshal(launch{clean, cwd})
 	if err != nil || len(data) > 16000 {
 		return errors.New("Pi Chat 启动参数无效")
 	}

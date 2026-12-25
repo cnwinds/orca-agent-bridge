@@ -57,6 +57,26 @@ export function cleanEnv(input: NodeJS.ProcessEnv = process.env, executor = fals
   return env
 }
 
+// 项目命令使用的环境。任务可能要求用 orca 命令上报结果，需要找到同一个 Orca 实例。
+export function toolEnv(input: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = cleanEnv(input, true)
+  const profile = input.ORCA_USER_DATA_PATH
+  if (!profile) return env
+  env.ORCA_USER_DATA_PATH = profile
+  const { resourcesPath } = process as NodeJS.Process & { resourcesPath?: string }
+  const bin = join(
+    input.ORCA_APP_RESOURCES_PATH ||
+      resourcesPath ||
+      join(dirname(process.execPath), process.platform === 'darwin' ? '../Resources' : 'resources'),
+    'bin'
+  )
+  const dirs = (env.PATH ?? '').split(delimiter)
+  // 放在末尾，不改变项目原有命令的优先级。
+  if (isAbsolute(bin) && existsSync(bin) && !dirs.some((dir) => resolve(dir) === resolve(bin)))
+    env.PATH = [...dirs.filter(Boolean), bin].join(delimiter)
+  return env
+}
+
 export type NativeRuntime = { binary: string; version: string }
 const win = process.platform === 'win32'
 const executable = win ? 'codex.exe' : 'codex'

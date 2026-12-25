@@ -175,6 +175,7 @@ test('只有中心确认并保存成功后启用，重启保留，读取失败�
       saved = value
     },
     notify: () => {},
+    projects: async () => [],
     focus: async () => null
   }
   const boot = async () => {

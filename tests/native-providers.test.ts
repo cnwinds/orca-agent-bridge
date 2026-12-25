@@ -61,14 +61,17 @@ test('同一窗口空闲时可换到另一个中心服务，最近问答随首�
   const chat = await f.pi()
   assert.equal(f.of('start').length, 0, '打开窗口和选择模型不占用中心会话')
   assert.equal((await chat.prompt('第一问')).content, '合成响应')
-  assert.equal(f.work.snapshot().native.agent, 'pi')
+  assert.equal(f.work.snapshot().sessions[0].agent, 'pi')
   await chat.select('🔗 next')
   await chat.prompt('第二问')
   assert.equal(f.of('start').length, 1, '同一服务换模型沿用会话')
   await chat.select('🔗 Cursor · same')
   await chat.prompt('第三问')
-  const { native } = f.work.snapshot()
-  assert.deepEqual([native.agent, native.model, native.modelLabel], ['cursor', 'same', 'same'])
+  const { sessions } = f.work.snapshot()
+  assert.deepEqual(
+    sessions.map((s) => [s.agent, s.model, s.label]),
+    [['cursor', 'same', 'same']]
+  )
   assert.deepEqual(
     f.of('start').map((p) => [p.agent, p.model]),
     [
@@ -82,7 +85,7 @@ test('同一窗口空闲时可换到另一个中心服务，最近问答随首�
   assert.equal(second.model, 'team/next')
   assert.match(third.text, /第一问[\s\S]*第二问[\s\S]*合成响应[\s\S]*Current message:\n第三问$/)
   chat.socket.destroy()
-  await f.until((s) => s.native.status === 'armed')
+  await f.until((s) => !s.sessions.length)
 })
 
 test('会话进行中目录有变化，等会话结束再同步，失效的模型不能继续使用', { timeout: 20000 }, async (t) => {
@@ -107,20 +110,24 @@ test('会话进行中目录有变化，等会话结束再同步，失效的模�
   f.serial()
 })
 
-test('等待目录时切换项目，过期结果不能创建授权', { timeout: 15000 }, async (t) => {
+test('读取目录时切换项目不影响接入，执行权限按新项目重新确认', { timeout: 15000 }, async (t) => {
   const f = await workstation(t, { agents: ['pi'] })
-  await f.armed('pi')
-  const before = f.route().token
+  const before = await f.armed('pi')
+  const { token } = f.route()
   const pending = f.hold()
   await f.act({ type: 'refresh' })
   const resume = await pending
   await f.switchTo(f.second)
-  assert.equal(f.work.snapshot().native.status, 'idle')
+  const switched = f.work.snapshot().native
+  assert.equal(switched.status, 'armed')
+  assert.equal(switched.path, f.second.path)
+  assert.notEqual(switched.grantId, before.native.grantId)
+  await f.switchTo(null)
+  assert.equal(f.work.snapshot().native.grantId, undefined, '没有打开项目时不能修改权限')
   resume()
-  const s = await f.armed('pi')
-  assert.equal(s.native.path, f.second.path)
-  assert.equal(f.route().workspace, f.second.path)
-  assert.notEqual(f.route().token, before)
+  await f.armed('pi')
+  assert.equal(f.route().token, token)
+  assert.equal(Object.hasOwn(f.route(), 'workspace'), false)
   assert.deepEqual(f.of('start'), [])
 })
 
@@ -139,7 +146,7 @@ test('完全访问随项目和中心保留，重启后恢复，更换中心后�
   assert.equal((await f.armed()).native.fullAccess, false)
   await f.switchTo(f.first)
   assert.equal((await f.armed()).native.fullAccess, true)
-  assert.notEqual(f.route().token, token)
+  assert.equal(f.route().token, token, '切换项目不会断开已打开的窗口')
   // 直接观察监听前的状态，防止过早提示可以新建 Chat。
   const seen: string[] = []
   const { listen } = NativeLease.prototype

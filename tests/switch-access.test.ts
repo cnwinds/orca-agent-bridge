@@ -53,9 +53,9 @@ test(
     const one = await f.busy('测试')
     assert.equal(f.of('start').at(-1)!.fullAccess, true)
     const active = f.work.snapshot()
-    assert.equal(active.chat.status, 'busy')
+    assert.equal(active.sessions[0].status, 'busy')
     const down = f.work.act(policy(active, false))
-    assert.equal(f.work.snapshot().chat.status, 'idle', '降权不等待保存')
+    assert.equal(f.work.snapshot().sessions.length, 0, '降权不等待保存')
     const waiting = await down
     assert.equal(waiting.error, '')
     assert.equal(waiting.native.status, 'armed')
@@ -69,12 +69,13 @@ test(
     assert.notEqual(one.packet.sid, two.packet.sid)
     f.write(one.packet)
     f.write(two.packet)
-    const pending = await f.until((s) => !!s.chat.approval)
+    const pending = await f.until((s) => !!s.sessions[0]?.approval)
     assert.equal(existsSync(f.file), false)
     const changed = await f.act(policy(pending, true))
     assert.equal(changed.native.fullAccess, true)
-    assert.equal(changed.chat.approval, null)
-    const late = await f.work.act({ type: 'approve', id: pending.chat.approval!.id, accept: true })
+    assert.deepEqual(changed.sessions, [])
+    const { id } = pending.sessions[0].approval!
+    const late = await f.work.act({ type: 'approve', id, accept: true })
     assert.ok(late.error)
     assert.equal(existsSync(f.file), false)
   }
@@ -133,45 +134,60 @@ test('保存失败时不升权，降权仍立即生效，恢复保存后重连�
   assert.ok((await f.work.act(policy(down, true))).error)
 })
 
-test('会话开始或项目变化后，之前的确认不能用来升权', { timeout: 15000 }, async (t) => {
+test('项目变化后，之前的确认不能用来升权', { timeout: 15000 }, async (t) => {
   const f = await fixture(t)
   await f.busy('测试')
-  const active = f.work.snapshot()
-  assert.equal(active.native.status, 'active')
-  assert.ok((await f.work.act(policy(f.ready, true))).error)
   f.focusOn({ ...f.first, id: 'another' })
-  const changed = await f.work.act(policy(active, true))
+  const changed = await f.work.act(policy(f.work.snapshot(), true))
   assert.ok(changed.error)
   assert.equal(changed.native.fullAccess, false)
+  await f.switchTo(f.second)
+  assert.ok((await f.work.act(policy(f.ready, true))).error)
+  assert.equal(f.work.snapshot().sessions[0].status, 'busy', '切换项目不影响正在执行的任务')
   assert.ok(f.of('start').every((p) => p.fullAccess === false))
 })
 
-test('窗口等待核对项目时优先降权，原消息不会误发到新会话', { timeout: 15000 }, async (t) => {
+test('窗口等待核对项目时优先降权，原消息不会误发到旧会话', { timeout: 15000 }, async (t) => {
   const f = await fixture(t)
   await f.act(policy(f.ready, true))
-  const { focus } = f.services
-  const delay = gate()
-  const checking = gate()
-  f.services.focus = async () => {
-    checking.resolve()
-    await delay.promise
-    return focus()
+  const { projects } = f.services
+  const hold = () => {
+    const delay = gate()
+    const checking = gate()
+    f.services.projects = async () => {
+      checking.resolve()
+      await delay.promise
+      return projects()
+    }
+    return { delay, checking }
   }
-  const chat = await f.pi()
-  const old = chat.prompt('旧任务')
-  await checking.promise
+  const one = await f.busy('第一条')
+  const event = { type: 'complete', text: '完成' }
+  f.link().send({ kind: 'event', sid: one.packet.sid, event })
+  await one.result
+  // 会话已按完全访问启动，核对项目期间降权。
+  const sending = hold()
+  const old = one.chat.prompt('旧任务')
+  await sending.checking.promise
   const after = await f.act(policy(f.work.snapshot(), false))
-  assert.equal(after.native.status, 'armed')
   assert.equal(after.native.fullAccess, false)
-  f.services.focus = focus
-  delay.resolve()
-  assert.equal((await old).stopReason, 'error')
-  await f.busy('测试', chat)
+  assert.deepEqual(after.sessions, [])
+  sending.delay.resolve()
+  assert.match((await old).errorMessage, /执行权限已切换/)
+  // 会话尚未启动时降权，启动后按新权限执行。
+  await f.act(policy(f.work.snapshot(), true))
+  const starting = hold()
+  const next = f.busy('新任务', one.chat)
+  await starting.checking.promise
+  await f.act(policy(f.work.snapshot(), false))
+  starting.delay.resolve()
+  await next
   assert.deepEqual(
-    f.of('prompt').map((p) => p.text),
-    ['测试']
+    f.of('start').map((p) => p.fullAccess),
+    [true, false]
   )
-  assert.ok(f.of('start').every((p) => p.fullAccess === false))
+  assert.equal(f.of('prompt').length, 2)
+  assert.ok(f.of('prompt').every((p) => !p.text.endsWith('旧任务')))
 })
 
 test('旧版侧栏请求不能授权、启动会话或向窗口注入消息', { timeout: 15000 }, async (t) => {
@@ -197,7 +213,7 @@ test('旧版侧栏请求不能授权、启动会话或向窗口注入消息', { 
     const after = await f.work.act(payload as unknown as Action)
     assert.match(after.error, /不支持此操作/)
     assert.deepEqual(after.native, before.native)
-    assert.deepEqual(after.chat, before.chat)
+    assert.deepEqual(after.sessions, before.sessions)
   }
   assert.deepEqual(
     f.of('prompt').map((p) => p.text),

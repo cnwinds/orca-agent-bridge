@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join, relative } from 'node:path'
 import { CODEX_VERSION } from '../src/core/releases.ts'
-import { probeBinary, probeCodex, cleanEnv } from '../src/core/platform.ts'
+import { probeBinary, probeCodex, cleanEnv, toolEnv } from '../src/core/platform.ts'
 
 const win = process.platform === 'win32'
 const exe = win ? 'codex.exe' : 'codex'
@@ -196,6 +196,27 @@ test('运行环境剥离凭证和相对搜索目录', () => {
     CODEX_HOME: 'test'
   })
   assert.deepEqual(env, { PATH: process.cwd() })
+})
+
+test('项目命令能找到同一个 Orca 实例，不带会话凭据，也不改变原有命令的优先级', (t) => {
+  const { root } = fixture(t)
+  const profile = join(root, 'profile')
+  const resources = join(root, 'resources')
+  const bin = join(resources, 'bin')
+  const input = {
+    PATH: process.cwd(),
+    ORCA_USER_DATA_PATH: profile,
+    ORCA_APP_RESOURCES_PATH: resources,
+    ORCA_TERMINAL_HANDLE: 'test',
+    OPENAI_API_KEY: 'test'
+  }
+  // 安装目录里没有命令时不加入 PATH。
+  assert.deepEqual(toolEnv(input), { PATH: process.cwd(), ORCA_USER_DATA_PATH: profile })
+  mkdirSync(bin, { recursive: true })
+  const both = [process.cwd(), bin].join(delimiter)
+  assert.deepEqual(toolEnv(input), { PATH: both, ORCA_USER_DATA_PATH: profile })
+  assert.equal(toolEnv({ ...input, PATH: both }).PATH, both)
+  assert.deepEqual(toolEnv({ ...input, ORCA_USER_DATA_PATH: undefined }), { PATH: process.cwd() })
 })
 
 test('检查过程中取消会立即停止后续帮助命令和其他 PATH 候选', async (t) => {

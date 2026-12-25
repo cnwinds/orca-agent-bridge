@@ -32,6 +32,7 @@ function memory(): Services {
     save: async (prefs) => {
       saved = structuredClone(prefs)
     },
+    projects: async () => [],
     focus: async () => null,
     notify: () => {}
   }
@@ -84,6 +85,7 @@ async function fixture(t: TestContext) {
     {
       ...services,
       nativeInstall: { directory, source, digest: createHash('sha256').update('fixture').digest('hex') },
+      projects: async () => [focus],
       focus: async () => focus,
       commandSettings: () => ({
         read: async () => ({ ...commands }),
@@ -203,7 +205,7 @@ test('命令同步期间快速切到其他项目后返回，当前项目仍可�
   }
   const settled = await f.synced('pi')
   assert.equal(settled.native.fullAccess, false)
-  assert.equal(f.route().workspace, f.first.path)
+  assert.equal(settled.native.path, f.first.path)
   assert.deepEqual(f.writes, ['pi'])
 })
 
@@ -250,7 +252,7 @@ test(
     await f.switchTo(f.second)
     const second = await f.synced('pi')
     assert.equal(second.native.fullAccess, false)
-    assert.equal(f.route().workspace, f.second.path)
+    assert.equal(second.native.path, f.second.path)
     const stale = await f.work.act({
       type: 'setFullAccess',
       fullAccess: true,

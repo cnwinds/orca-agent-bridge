@@ -202,6 +202,7 @@ function controller(prepare: PrepareRuntime) {
       secrets: { get: async () => null, set: async () => {}, delete: async () => {} },
       getPrefs: async () => ({}),
       save: async () => {},
+      projects: async () => [],
       focus: async () => null,
       notify: noop
     }

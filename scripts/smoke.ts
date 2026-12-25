@@ -24,10 +24,11 @@ async function listen(server: Server) {
   if (!addr || typeof addr === 'string') throw Error('没有可用回环端口')
   return addr.port
 }
-function services(focus: Services['focus']): Services {
+function services(focus: Services['focus'], projects: Services['projects']): Services {
   const store = new Map<string, string>()
   return {
     focus,
+    projects,
     getPrefs: async () => ({}),
     save: async () => {},
     notify: () => {},
@@ -50,7 +51,7 @@ async function action(c: Controller, a: Action) {
 }
 
 test(
-  '真实 Codex 双进程 + 回环模拟模型：工作区读文件、拒绝与批准修改、切换目录、撤销',
+  '真实 Codex 双进程 + 回环模拟模型：工作区读文件、拒绝与批准修改、多窗口、撤销',
   { timeout: 180000 },
   async (t) => {
     const { binary, version } = process.env.ORCA_TEST_EXPECT_BIN
@@ -62,9 +63,9 @@ test(
     t.diagnostic(version)
     const temp = realpathSync.native(mkdtempSync(join(process.cwd(), 'tmp-selftest-')))
     const wd = join(temp, 'local-project'),
+      elsewhere = join(temp, 'other-project'),
       home = join(temp, 'codex-home')
-    mkdirSync(home)
-    mkdirSync(wd)
+    for (const path of [home, wd, elsewhere]) mkdirSync(path)
     const marker = randomUUID()
     const projectRules = randomUUID(),
       outsideRules = randomUUID()
@@ -338,10 +339,18 @@ test(
     if (centerVersion) t.diagnostic(`兼容性测试使用 ${centerVersion} 中心控制器`)
     const host = new Center(
       { binary, lab: { env, endpoint } },
-      services(async () => null)
+      services(
+        async () => null,
+        async () => []
+      )
     )
-    let dir = wd
-    const backend = services(async () => ({ id: 'project', name: '本机目录', path: dir }))
+    const project = { id: 'project', name: '本机目录', path: wd }
+    const other = { id: 'other', name: '其他目录', path: elsewhere }
+    let current = project
+    const backend = services(
+      async () => current,
+      async () => [project, other]
+    )
     const built = join(import.meta.dirname, '../dist/device-bridge/launchers', platformLauncher)
     const launcherDir = join(temp, '私有 启动器')
     const commands: Overrides = { codex: 'my-codex', antigravity: '', cursor: '', pi: '' }
@@ -370,7 +379,7 @@ test(
             [
               what,
               s.client.status,
-              s.chat.status,
+              JSON.stringify(s.sessions.map((x) => x.status)),
               s.error,
               host.snapshot().error,
               s.native.status,
@@ -423,7 +432,10 @@ test(
       )
       const exe = commands.pi.split('"')[1]
       await checkLauncher(exe, temp, env, work)
-      t.diagnostic('真实启动器已验证目录探测、项目限制、旧入口提示和本机 Codex 分流')
+      t.diagnostic('真实启动器已验证目录探测、终端方式提示、旧入口提示和本机 Codex 分流')
+      const session = () => work.snapshot().sessions[0]
+      const asked = async (what: string) =>
+        (await wait(what, (s) => !!s.sessions[0]?.approval)).sessions[0].approval!
 
       const alias = (model: string) => hostedId('codex', model)
       const setFull = async (fullAccess: boolean) => {
@@ -447,16 +459,16 @@ test(
         const result = await reply
         assert.equal(result.error, '')
         assert.equal(result.text, '模拟回复' + i)
-        assert.equal(work.snapshot().chat.approval, null)
+        assert.ok(work.snapshot().sessions.every((s) => !s.approval))
         return result
       }
 
       const ask = await open()
       try {
         const denied = ask.prompt('先拒绝一次读取')
-        const first = (await wait('等待命令审批', (s) => !!s.chat.approval)).chat.approval!
-        assert.equal(work.snapshot().chat.fullAccess, false)
-        assert.equal(work.snapshot().native.agent, 'codex')
+        const first = await asked('等待命令审批')
+        assert.equal(session().fullAccess, false)
+        assert.equal(session().agent, 'codex')
         await action(work, { type: 'approve', id: first.id, accept: false })
         await finished(denied)
         assert.equal(markerSeen, false)
@@ -467,7 +479,8 @@ test(
         let answered = false
         void allowed.finally(() => (answered = true)).catch(() => {})
         for (;;) {
-          const pending = (await wait('命令审批', (s) => !!s.chat.approval || answered)).chat.approval
+          const s = await wait('命令审批', (s) => !!s.sessions[0]?.approval || answered)
+          const pending = s.sessions[0]?.approval
           if (!pending) break
           assert.equal(pending.cwd, wd)
           assert.match(pending.command, /probe-local\.txt/)
@@ -488,25 +501,25 @@ test(
         // 等待审批时在 Pi Chat 停止，旧审批随之失效，窗口可以继续使用。
         nextTool = true
         const stopped = ask.prompt('等待审批时停止')
-        await wait('等待停止前的审批', (s) => !!s.chat.approval)
+        await asked('等待停止前的审批')
         assert.equal((await ask.rpc('abort')).success, true)
         assert.equal((await stopped).aborted, true)
-        await wait('停止后空闲', (s) => s.chat.status === 'ready' && !s.chat.approval)
+        await wait('停止后空闲', (s) => s.sessions[0]?.status === 'ready' && !s.sessions[0].approval)
 
         for (op of ['reject', 'accept', 'switch']) {
           nextTool = true
           const reply = ask.prompt('修改文本 ' + op)
-          const edit = (await wait('等待文件审批', (s) => !!s.chat.approval)).chat.approval!
+          const edit = await asked('等待文件审批')
           assert.equal(edit.kind, 'edit')
           assert.match(edit.command, /note\.txt/)
           if (op === 'switch') {
-            // 宿主已切换项目但事件未到，批准时也必须拒绝。
-            dir = temp
+            // 会话所在的项目已改指别的目录，批准时也必须拒绝。
+            project.path = elsewhere
             const stale = await work.act({ type: 'approve', id: edit.id, accept: true })
             assert.ok(stale.error)
-            assert.equal(stale.chat.status, 'idle')
-            assert.notEqual(stale.native.status, 'active')
-            assert.ok((await reply).error)
+            assert.deepEqual(stale.sessions, [])
+            assert.match((await reply).error, /目录已变化/)
+            project.path = wd
           } else {
             assert.equal(readFileSync(note, 'utf8'), '一段原文。\n')
             await action(work, { type: 'approve', id: edit.id, accept: op === 'accept' })
@@ -519,7 +532,7 @@ test(
       }
 
       const back = async () => {
-        dir = wd
+        current = project
         await action(work, { type: 'clearError' })
         await work.workspaceChanged('project')
         await wait('回到原项目', (s) => s.workspace?.path === wd && s.native.path === wd)
@@ -538,7 +551,7 @@ test(
         ]) {
           nextTool = true
           const { events } = await finished(full.prompt('测试 ' + op))
-          assert.equal(work.snapshot().chat.fullAccess, true)
+          assert.equal(session().fullAccess, true)
           if (op === 'net') assert.ok(networkHits === 1 && netSeen)
           if (op === 'write')
             assert.equal(readFileSync(join(wd, 'trusted-write.txt'), 'utf8').trim(), 'test-write')
@@ -557,12 +570,12 @@ test(
         )
         // 收回权限会结束会话。窗口保留，下一条消息按逐次审批重新接入。
         await setFull(false)
-        assert.equal(work.snapshot().chat.fullAccess, false)
+        assert.deepEqual(work.snapshot().sessions, [])
         assert.equal(work.snapshot().native.status, 'armed')
         op = 'read'
         nextTool = true
         const reviewed = full.prompt('收回后再次读取')
-        const approval = (await wait('收回后恢复审批', (s) => !!s.chat.approval)).chat.approval!
+        const approval = await asked('收回后恢复审批')
         await action(work, { type: 'approve', id: approval.id, accept: false })
         await finished(reviewed)
       } finally {
@@ -590,8 +603,8 @@ test(
           assert.equal(result.error, '')
           assert.equal(failed, '')
           assert.match(result.text, new RegExp('原生回传 ' + marker))
-          assert.equal(work.snapshot().chat.model, model)
-          assert.equal(work.snapshot().native.effort, effort)
+          assert.equal(session().model, model)
+          assert.equal(session().effort, effort)
           events.push(...result.events)
         }
         assert.ok(markerSeen)
@@ -603,20 +616,31 @@ test(
         assert.ok(JSON.stringify(done?.result).includes(marker))
         t.diagnostic('同一窗口跨模型、跨强度三轮，已在模拟服务逐条验证。命令卡片包含完整输出。')
 
-        // 新窗口接替空闲窗口，旧窗口的连接随之关闭。
+        // 第二个窗口与原窗口同时执行，切换侧栏项目不影响它们。
         expectedModel = 'orca-probe'
         expectedEffort = ''
         const next = await open()
         try {
-          assert.equal((await next.prompt('第二个窗口')).error, '')
-          assert.equal(work.snapshot().native.status, 'active')
-          // 切换到其他项目时会话结束，完全访问也不带到新项目。
-          dir = temp
-          await work.workspaceChanged('other')
-          const s = work.snapshot()
-          assert.equal(s.chat.status, 'idle')
-          assert.equal(s.chat.fullAccess, false)
+          await chat.select(alias('orca-probe'))
+          for (const name of ['同时执行', '切换项目后继续']) {
+            const replies = await Promise.all([chat.prompt(name), next.prompt(name)])
+            assert.deepEqual(
+              replies.map((r) => r.error),
+              ['', '']
+            )
+            assert.equal(new Set(replies.map((r) => r.text)).size, 2)
+            assert.deepEqual(
+              work.snapshot().sessions.map((s) => [s.status, s.fullAccess]),
+              [
+                ['ready', true],
+                ['ready', true]
+              ]
+            )
+            current = other
+            await work.workspaceChanged('other')
+          }
           await armed()
+          // 完全访问不带到新项目。
           assert.equal(work.snapshot().native.fullAccess, false)
         } finally {
           await next.close()
@@ -624,7 +648,7 @@ test(
         await back()
         // 完全访问按项目记住，回到原项目后恢复。
         assert.equal(work.snapshot().native.fullAccess, true)
-        t.diagnostic('新窗口接替空闲窗口，切换项目结束会话，完全访问只在确认过的项目生效。')
+        t.diagnostic('两个窗口同时执行，切换项目不影响它们，完全访问只在确认过的项目生效。')
       } finally {
         await chat.close()
       }
@@ -662,11 +686,10 @@ test(
                 [prompt, second]
               )
               assert.ok(markerSeen)
-              const s = work.snapshot()
-              assert.equal(s.native.status, 'active')
-              assert.equal(s.chat.model, expectedModel)
-              assert.equal(s.chat.fullAccess, true)
-              assert.equal(s.chat.approval, null)
+              const s = work.snapshot().sessions.at(-1)!
+              assert.equal(s.model, expectedModel)
+              assert.equal(s.fullAccess, true)
+              assert.equal(s.approval, null)
             }
           })
           t.diagnostic(
@@ -688,11 +711,11 @@ test(
       try {
         nextTool = true
         const reply = revoked.prompt('提出修改后撤销本机')
-        const edit = (await wait('等待撤销时的审批', (s) => !!s.chat.approval)).chat.approval!
+        const edit = await asked('等待撤销时的审批')
         assert.equal(edit.kind, 'edit')
         await action(host, { type: 'revoke', id: host.snapshot().host.devices[0].id })
         await wait('撤销设备', (s) => s.client.status === 'offline')
-        assert.equal(work.snapshot().chat.status, 'idle')
+        assert.deepEqual(work.snapshot().sessions, [])
         assert.equal(work.snapshot().native.status, 'idle')
         assert.ok((await reply).error)
         assert.ok((await work.act({ type: 'approve', id: edit.id, accept: true })).error)
@@ -703,7 +726,7 @@ test(
       }
       await action(work, { type: 'disconnect' })
       assert.equal(commands.pi, '')
-      t.diagnostic('项目说明、拒绝与批准、切换项目和中心撤销时使旧审批失效、断开后恢复 Pi 命令均已验证')
+      t.diagnostic('项目说明、拒绝与批准、中心撤销使旧审批失效、断开后恢复 Pi 命令均已验证')
     } finally {
       await Promise.all([work.shutdown(), host.shutdown()])
       api.closeAllConnections()

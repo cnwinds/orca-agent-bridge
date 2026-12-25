@@ -160,14 +160,11 @@ export class Ledger {
   finish(id: number, status: 'complete' | 'failure' | 'interrupted') {
     this.db.prepare("UPDATE turns SET status=? WHERE id=? AND status='running'").run(status, id)
   }
-  device(id: string, now: number) {
+  turns(device: string, now: number) {
     const row = this.db
       .prepare("SELECT count(*) AS n FROM turns WHERE device=? AND ts>=? AND status!='blocked'")
-      .get(id, midnight(now))!
-    const running = !!this.db
-      .prepare("SELECT 1 FROM turns WHERE status='running' AND device=? LIMIT 1")
-      .get(id)
-    return { count: Number(row.n), running }
+      .get(device, midnight(now))!
+    return Number(row.n)
   }
   recent(owner: string, agent: Provider, now: number) {
     // 固定限额与智能控制互切时，之前没有确定归属的轮次仍受每小时上限约束。

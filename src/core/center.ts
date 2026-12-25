@@ -28,6 +28,8 @@ export type Runtime = {
   binary: string
   lab?: { env: NodeJS.ProcessEnv; endpoint: string }
 }
+// 一台工作机同时进行的会话上限。旧版工作机不看这个值，仍只使用一个会话。
+export const sessionLimit = 8
 export const safeId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)
 export { safeModel } from './models.ts'
 export function validPath(path: unknown): path is string {
@@ -143,7 +145,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
     const entry = cache.get(id)
     return entry?.revision !== poolFor(config, id)?.revision ? undefined : entry
   }
-  let current: Central | undefined
+  const sessions = new Map<string, Central>()
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
   const allowed = (id: Provider) => !!link.access?.[id]?.length
@@ -160,6 +162,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
       autoUpdate,
       ...(policyOnly && { policyOnly: true }),
       deviceUpdates: 1,
+      sessions: sessionLimit,
       ...(allowed('antigravity') ? { agy: true } : {}),
       agents: providers.filter(allowed)
     })
@@ -186,7 +189,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
       })
     }
     if (!allowed(id)) return reply({ error: denied })
-    if (current || lookup) return reply({ error: '中心正在处理其他请求。' })
+    if (lookup) return reply({ error: '中心正在处理其他请求。' })
     const controller = new AbortController()
     lookup = { id, controller }
     try {
@@ -214,15 +217,18 @@ export function serveConnection(link: Link, runtime: Runtime) {
       lookup = undefined
     }
   }
-  function stop() {
-    const c = current
-    current = undefined
-    c?.stop()
+  function stop(sid: string) {
+    const session = sessions.get(sid)
+    sessions.delete(sid)
+    session?.stop()
+  }
+  function stopAll() {
+    for (const sid of [...sessions.keys()]) stop(sid)
   }
   link.onClose(() => {
     closed = true
     lookup?.controller.abort()
-    stop()
+    stopAll()
   })
   link.onMessage((packet) => {
     try {
@@ -235,11 +241,14 @@ export function serveConnection(link: Link, runtime: Runtime) {
         return
       }
       if (packet.kind === 'start') {
-        if (current || lookup || !validPath(packet.workspace) || !safeModel(packet.model)) throw Error()
+        if (sessions.has(sid) || !validPath(packet.workspace) || !safeModel(packet.model)) throw Error()
         const id = service(packet)
         const rule = link.access?.[id]
-        const refuse = () => link.send({ kind: 'event', sid, event: { type: 'closed', text: denied } })
+        const refuse = (text = denied) =>
+          link.send({ kind: 'event', sid, event: { type: 'closed', text } })
         if (!rule || !allowed(id)) return refuse()
+        if (sessions.size >= sessionLimit)
+          return refuse('这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。')
         const entry = cached(id)
         if (id !== 'codex' && (!entry || packet.nativeControls !== true)) return refuse()
         let catalog: ModelCatalog | undefined
@@ -256,10 +265,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
           (id === 'codex' && rule === '*' ? '' : catalog?.model || (rule === '*' ? '' : rule[0]))
         if (!allows(rule, model) || (id !== 'codex' && !catalog?.data.some((r) => r.model === model)))
           return refuse()
-        const central = new Central(link, sid, id, () => {
-          if (current === central) stop()
-        })
-        current = central
+        const central = new Central(link, sid, id, () => stop(sid))
+        sessions.set(sid, central)
         central
           .start(
             config,
@@ -278,11 +285,17 @@ export function serveConnection(link: Link, runtime: Runtime) {
           )
         return
       }
-      if (!current || current.sid !== sid) return
-      if (packet.kind === 'stop') return stop()
-      current.receive(packet)
+      const session = sessions.get(sid)
+      if (!session) return
+      if (packet.kind === 'stop') return stop(sid)
+      try {
+        session.receive(packet)
+      } catch {
+        // 只停止出错的会话，不影响同一连接上的其他会话。
+        session.fail('收到无法核对的会话信息，已停止本次会话。')
+      }
     } catch {
-      stop()
+      stopAll()
       link.close()
     }
   })

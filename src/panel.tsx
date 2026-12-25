@@ -12,7 +12,7 @@ import {
   type PanelContext
 } from 'orca'
 import { center } from './ui/center'
-import { approval, preparation } from './ui/parts'
+import { approvals, preparation } from './ui/parts'
 import { act, busy, current, discover, failure, open, page, receive, report } from './ui/store'
 import { work } from './ui/work'
 
@@ -38,7 +38,7 @@ export default function Panel() {
   const shown = !!error && !(s?.runtime.status === 'error' && error === s.runtime.message)
   return (
     <Stack gap="sm">
-      {s && approval(s)}
+      {s && approvals(s)}
       {shown && (
         <Callout tone="danger" icon="error">
           <Stack gap="xs">

@@ -612,7 +612,7 @@ export function createClaude(
     name: 'Claude',
     async models(signal) {
       if (signal?.aborted) throw Error(cancelled)
-      current = undefined
+      // 目录可以在会话进行中刷新。拿到新目录之前沿用旧目录，不影响正在使用的会话。
       const resolved = select()
       const cwd = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), 'bridge-claude-')))
       try {
