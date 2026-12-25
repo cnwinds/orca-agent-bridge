@@ -22,6 +22,8 @@ import {
 } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
+import { nativePrompt } from '../antigravity/mcp.ts'
+import { openOpenCode } from './opencode-chat.ts'
 import type { TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
@@ -82,24 +84,26 @@ function launcher() {
   throw Error(unavailable)
 }
 
-function configuration(providers?: Record<string, unknown>) {
+type Work = { url: string; windows: boolean }
+function configuration(providers?: Record<string, unknown>, work?: Work) {
   return {
     $schema: 'https://opencode.ai/config.json',
     autoupdate: false,
     update: 'disable',
     share: 'disabled',
     plugin: [],
-    mcp: {},
+    mcp: work ? { bridge: { type: 'remote', url: work.url, enabled: true, timeout: 200000 } } : {},
     instructions: [],
     ...(providers && Object.keys(providers).length ? { provider: providers } : {}),
     default_agent: agentName,
     agent: {
       [agentName]: {
         mode: 'primary',
-        description: 'Text-only workstation bridge assistant',
-        prompt:
-          'You are a text-only assistant. Follow the workstation protocol in the user message. Never access the center machine or treat the temporary directory as a project.',
-        tools: { '*': false },
+        description: 'Workstation bridge assistant',
+        prompt: work
+          ? nativePrompt(work.windows)
+          : 'You are a text-only assistant. Follow the workstation protocol in the user message. Never access the center machine or treat the temporary directory as a project.',
+        tools: { '*': false, ...(work && { 'bridge_*': true }) },
         permission: {
           '*': 'deny',
           bash: 'deny',
@@ -118,7 +122,8 @@ function configuration(providers?: Record<string, unknown>) {
           external_directory: 'deny',
           doom_loop: 'deny',
           plan_enter: 'deny',
-          plan_exit: 'deny'
+          plan_exit: 'deny',
+          ...(work && { 'bridge_*': 'allow' })
         }
       },
       title: { disable: true },
@@ -155,13 +160,17 @@ function childEnv(environment: NodeJS.ProcessEnv, configRoot: string, config: st
   return env
 }
 
-function context(environment: NodeJS.ProcessEnv, providers?: Record<string, unknown>): Context {
+function context(
+  environment: NodeJS.ProcessEnv,
+  providers?: Record<string, unknown>,
+  work?: Work
+): Context {
   try {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-')))
     const configRoot = join(root, 'config')
     const configDir = join(configRoot, 'opencode')
     mkdirSync(configDir, { recursive: true })
-    const text = JSON.stringify(configuration(providers))
+    const text = JSON.stringify(configuration(providers, work))
     writeFileSync(join(configDir, 'opencode.json'), text)
     return { root, env: childEnv(environment, configRoot, text) }
   } catch {
@@ -468,6 +477,21 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
   })
 }
 
+async function check(env: NodeJS.ProcessEnv, model: string, effort?: string, signal?: AbortSignal) {
+  const slash = model.indexOf('/')
+  if (
+    slash <= 0 ||
+    !safeModel(model) ||
+    !safeModel(model.slice(slash + 1)) ||
+    !model.slice(slash + 1) ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(model.slice(0, slash)) ||
+    (effort !== undefined && !safeEffort(effort))
+  )
+    throw Error(mismatch)
+  const row = (await loadCatalog(env, signal)).data.find((m) => m.model === model)
+  if (!row || (effort !== undefined && !supportsEffort(row, effort))) throw Error(mismatch)
+}
+
 export type OpenCodeOptions = { providers?: Record<string, unknown> }
 
 export function createOpenCode(
@@ -489,27 +513,22 @@ export function createOpenCode(
     async run(input) {
       if (input.signal.aborted) throw Error(cancelled)
       if (!emptyDirectory(input.cwd)) throw Error('OpenCode 需要独立的空临时目录。')
-      const slash = input.model.indexOf('/')
-      if (
-        slash <= 0 ||
-        !safeModel(input.model) ||
-        !safeModel(input.model.slice(slash + 1)) ||
-        !input.model.slice(slash + 1) ||
-        !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(input.model.slice(0, slash)) ||
-        (input.effort !== undefined && !safeEffort(input.effort))
-      )
-        throw Error(mismatch)
       const ctx = context(environment, options.providers)
       try {
-        const models = await loadCatalog(ctx.env, input.signal)
-        const row = models.data.find((m) => m.model === input.model)
-        if (!row || (input.effort !== undefined && !supportsEffort(row, input.effort)))
-          throw Error(mismatch)
+        await check(ctx.env, input.model, input.effort, input.signal)
         return await invoke(input, ctx.env, input.signal)
       } finally {
         await rm(ctx.root, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
       }
-    }
+    },
+    open: async (host) =>
+      openOpenCode(host, {
+        binary: launcher().binary,
+        context: (url) => context(environment, options.providers, { url, windows: host.windows }),
+        check,
+        usage: usageCounts,
+        messages: { failed, cancelled }
+      })
   }
 }
 

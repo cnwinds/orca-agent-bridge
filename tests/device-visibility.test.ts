@@ -5,14 +5,14 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { connect, type TLSSocket } from 'node:tls'
 import type { TextAgent } from '../src/agents/types.ts'
 import { Controller } from '../src/core/controller.ts'
 import { cleanCatalog } from '../src/core/models.ts'
+import type { Overrides } from '../src/native/orca-commands.ts'
 import type { Action, ExtraAgent } from '../src/protocol.ts'
+import { openPi } from './pi-fixture.ts'
 
 const address = '127.0.0.1'
 
@@ -56,7 +56,7 @@ test(
       },
       run: async () => {
         runs++
-        throw Error('目录测试不应发起模型请求')
+        throw Error('模拟模型失败')
       }
     })
     const adapters = {
@@ -66,10 +66,11 @@ test(
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-visibility-')))
     const source = join(root, 'launcher')
     writeFileSync(source, 'fixture')
-    const sockets: TLSSocket[] = []
+    const sockets: { destroy(): void }[] = []
     const directory = (name: string) => join(root, 'native-' + name)
     const machine = (name: string, path?: string) => {
       const secrets = new Map<string, string>()
+      const commands: Overrides = { codex: '', antigravity: '', pi: '', cursor: '' }
       if (path) mkdirSync(path)
       return new Controller(
         { binary: process.execPath, adapters },
@@ -86,6 +87,12 @@ test(
           getPrefs: async () => ({ name }),
           save: async () => {},
           focus: async () => (path ? { id: name, name, path } : null),
+          commandSettings: () => ({
+            read: async () => ({ ...commands }),
+            write: async (agent, value) => {
+              commands[agent] = value
+            }
+          }),
           nativeInstall: {
             directory: directory(name),
             source,
@@ -125,56 +132,22 @@ test(
       await until(name + '收到权限', () => work.snapshot().client.agents !== undefined)
       assert.equal(work.snapshot().client.status, 'online')
       assert.deepEqual(work.snapshot().client.agents, [])
-      await perform(work, { type: 'prepareNative' })
-      const denied = await work.act(arm(work, ['pi']))
-      assert.match(denied.error, /未授权/)
-      assert.equal(denied.native.status, 'idle')
+      assert.equal(work.snapshot().native.status, 'idle')
       return pending.id
-    }
-    function arm(work: Controller, providers: ExtraAgent[]): Action {
-      const { client, workspace } = work.snapshot()
-      assert.ok(workspace)
-      return {
-        type: 'armNative',
-        host: client.host,
-        workspaceId: workspace.id,
-        workspacePath: workspace.path,
-        providers,
-        model: '',
-        fullAccess: false
-      }
     }
 
     // 与原生启动器使用相同的回环 TLS 握手，直接检查 Chat 实际能读到的模型和会话。
-    async function open(work: Controller, providers: ExtraAgent[]) {
-      const { name, workspace } = await perform(work, arm(work, providers))
-      const route = join(directory(name), 'route.json')
-      const { port, token, certificate } = JSON.parse(readFileSync(route, 'utf8'))
-      const socket = connect({ host: address, port, ca: certificate, rejectUnauthorized: true })
-      sockets.push(socket)
-      await once(socket, 'secureConnect')
-      const lines = createInterface({ input: socket })[Symbol.asyncIterator]()
-      socket.write(token + '\n')
-      assert.equal((await lines.next()).value, 'OK')
-      let id = 0
-      async function call(method: string, params: object = {}) {
-        socket.write(JSON.stringify({ id: ++id, method, params }) + '\n')
-        for (;;) {
-          const line = await lines.next()
-          assert.ok(!line.done)
-          const packet = JSON.parse(line.value)
-          if (packet.id === id) return packet
-        }
-      }
-      assert.ok((await call('initialize')).result)
-      return {
-        socket,
-        models: async () =>
-          (await call('model/list')).result.data.map((r: { model: string }) => r.model),
-        start: (model: string) => call('thread/start', { cwd: workspace!.path, model })
-      }
+    async function open(work: Controller, count: number) {
+      const { name } = work.snapshot()
+      await until(name + '同步模型', () => {
+        const { client, native } = work.snapshot()
+        return native.status === 'armed' && !client.configuring && native.providers?.length === count
+      })
+      const chat = await openPi(JSON.parse(readFileSync(join(directory(name), 'route.json'), 'utf8')))
+      sockets.push(chat.socket)
+      const models = async () => (await chat.models()).map((m) => m.name)
+      return { ...chat, models }
     }
-
     const aId = await pair(a),
       bId = await pair(b)
     assert.notEqual(aId, bId)
@@ -192,14 +165,16 @@ test(
     )
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
     assert.deepEqual(b.snapshot().client.agents, ['cursor', 'pi'])
-    assert.match((await a.act(arm(a, ['cursor']))).error, /未授权/)
-    const [first, second] = await Promise.all([open(a, ['pi']), open(b, ['pi', 'cursor'])])
-    const bModels = ['bridge-pi/team/c', 'bridge-cursor/cursor-b']
-    assert.deepEqual(await first.models(), ['bridge-pi/team/a', 'bridge-pi/team/b'])
+    const [first, second] = await Promise.all([open(a, 1), open(b, 2)])
+    const bModels = ['🔗 c', '🔗 Cursor · cursor-b']
+    assert.deepEqual(await first.models(), ['🔗 a', '🔗 b'])
     assert.deepEqual(await second.models(), bModels)
-    assert.ok((await second.start('bridge-pi/team/a')).error)
-    assert.ok((await first.start('bridge-pi/team/b')).result)
-    assert.ok((await second.start('bridge-pi/team/c')).result)
+    const pick = { provider: 'team', modelId: 'a' }
+    assert.equal((await second.rpc('set_model', pick)).success, false)
+    await first.select('🔗 b')
+    assert.equal((await first.prompt('测试')).stopReason, 'error')
+    assert.equal((await second.prompt('测试')).stopReason, 'error')
+    assert.equal(runs, 2)
     await until('两台工作机会话就绪', () => [a, b].every((m) => m.snapshot().chat.status === 'ready'))
 
     // 甲当前会话及缓存都包含将被撤销的模型。乙不应丢失现有会话或目录。
@@ -215,11 +190,11 @@ test(
     await until('甲自动重连', () => a.snapshot().client.agents !== undefined)
     assert.equal(a.snapshot().client.status, 'online')
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
-    const renewed = await open(a, ['pi'])
-    assert.deepEqual(await renewed.models(), ['bridge-pi/team/a'])
-    assert.ok((await renewed.start('bridge-pi/team/b')).error)
+    const renewed = await open(a, 1)
+    assert.deepEqual(await renewed.models(), ['🔗 a'])
+    assert.equal((await renewed.rpc('set_model', { provider: 'team', modelId: 'b' })).success, false)
     assert.equal(a.snapshot().chat.status, 'idle')
-    assert.ok((await renewed.start('bridge-pi/team/a')).result)
+    await renewed.prompt('测试')
     await until('甲以保留的模型重新建立会话', () => a.snapshot().chat.status === 'ready')
     assert.equal(a.snapshot().chat.model, 'team/a')
     assert.deepEqual(await second.models(), bModels)
@@ -229,6 +204,6 @@ test(
     const devices = center.snapshot().host.devices
     assert.equal(devices.length, 2)
     assert.ok(devices.every((d) => d.online))
-    assert.equal(runs, 0)
+    assert.equal(runs, 3)
   }
 )

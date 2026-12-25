@@ -1,4 +1,4 @@
-import { agentNames, windowFor } from './protocol.ts'
+import { agentNames } from './protocol.ts'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installUpdate } from './update/installer.ts'
@@ -16,17 +16,11 @@ import type { State } from './protocol.ts'
 function statusText(s: State) {
   if (s.chat.approval) return '等待审批'
   if (s.client.configuring) return '同步中心模型'
-  if (
-    s.native.status === 'armed' &&
-    s.native.providers?.length &&
-    s.native.providers.every((id) => s.nativeCommands?.[windowFor(id)] === 'changed')
-  )
-    return '中心未接入'
-  if (s.native.status === 'armed') return s.native.fullAccess ? '中心就绪 · 完全访问' : '中心就绪'
-  if (s.native.status === 'active') {
-    const service = agentNames[s.native.agy ? 'antigravity' : (s.native.agent ?? 'codex')]
-    return '中心 · ' + service + (s.chat.fullAccess ? ' · 完全访问' : '')
-  }
+  const { status, agent, fullAccess } = s.native
+  if (s.nativeCommands?.pi === 'changed') return '中心未接入'
+  if (status === 'armed') return fullAccess ? '中心就绪 · 完全访问' : '中心就绪'
+  if (status === 'active' && agent)
+    return '中心 · ' + agentNames[agent] + (fullAccess ? ' · 完全访问' : '')
   if (s.host.pending.length) return '配对待确认'
   if (s.client.status === 'online') return '中心未接入'
   if (s.host.running) return '设备中心在线'
@@ -42,7 +36,6 @@ export default async function activate(orca: OrcaWorkerApi) {
   let previous = ''
   const pluginDir = dirname(fileURLToPath(import.meta.url))
   const services: Services = {
-    directChat: true,
     usageFile: usageFile(pluginDir),
     prepare: prepareRuntime,
     readAccounts: readOrcaAccounts,
@@ -74,9 +67,8 @@ export default async function activate(orca: OrcaWorkerApi) {
           id: 'bridge',
           text,
           tone:
-            (s.native.status === 'armed' && s.native.fullAccess) ||
+            s.native.fullAccess ||
             text === '中心未接入' ||
-            s.chat.fullAccess ||
             s.chat.approval ||
             s.host.pending.length ||
             s.runtime.status === 'error'

@@ -3,6 +3,8 @@ import { isAbsolute } from 'node:path'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { cleanCatalog } from '../src/core/models.ts'
+import type { Windows } from '../src/core/native-catalog.ts'
+import { piDirectory } from '../src/native/hosted.ts'
 import { createPiServer } from '../src/native/pi-server.ts'
 import type { NativeTarget } from '../src/native/types.ts'
 
@@ -21,14 +23,12 @@ const catalog = cleanCatalog({
     { model: second }
   ]
 })
-function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}) {
+function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}, windows?: Windows) {
   const calls: unknown[][] = []
   const frames: Record<string, unknown>[] = []
   const target: NativeTarget = {
-    workspace: process.cwd(),
     catalog,
-    model: '',
-    fullAccess: false,
+    route: (model) => (model.startsWith('bridge-') ? undefined : { agent: 'pi', model }),
     async open(model, agent) {
       calls.push(['open', model, agent])
       return { model }
@@ -44,7 +44,11 @@ function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}) {
     },
     ...overrides
   }
-  const server = createPiServer(target, (frame) => frames.push(frame), true, launch)
+  if (windows) {
+    const { catalog, resolve } = piDirectory(windows)
+    Object.assign(target, { catalog, route: resolve })
+  }
+  const server = createPiServer(target, (frame) => frames.push(frame), launch)
   function rpc(type: string, fields: Record<string, unknown> = {}, success = true) {
     const id = String(frames.length)
     server.receive({ id, type, ...fields })
@@ -59,7 +63,11 @@ function setup(launch: string[] = [], overrides: Partial<NativeTarget> = {}) {
 }
 
 test('Pi 目录探测只列授权模型，模型档位按 Orca 的 thinkingLevelMap 协议投影', () => {
-  const { server, rpc, calls } = setup(['--mode', 'rpc', '--no-tools', '--no-mcp', '--no-session'])
+  const { server, rpc, calls } = setup(
+    ['--mode', 'rpc', '--no-tools', '--no-mcp', '--no-session'],
+    {},
+    { pi: catalog }
+  )
   const state = rpc('get_state')
   assert.equal(state.thinkingLevel, 'low')
   assert.equal(state.isStreaming, false)
@@ -102,7 +110,7 @@ test('Pi 仅为可见同名模型补供应商，列表、选中状态与实际�
       { model: 'demo/deepseek-v4.1-flash' }
     ]
   })
-  const f = setup([], { catalog })
+  const f = setup([], {}, { pi: catalog })
   const listed = f.rpc('get_available_models').models as { name: string }[]
   assert.deepEqual(
     listed.map((m) => m.name),
@@ -124,12 +132,7 @@ test('Pi 仅为可见同名模型补供应商，列表、选中状态与实际�
     ['send', 'hi', undefined, other]
   ])
   f.server.close()
-  const locked = setup([], { catalog, model })
-  assert.deepEqual(locked.rpc('get_available_models').models, [
-    { ...listed[0], name: '🔗 GLM 5.3 Flash' }
-  ])
   assert.equal(catalog.data[0].displayName, model)
-  locked.server.close()
 })
 
 test('Pi 同一供应商的不同 ID 共用名称时用 ID 区分，不添加重复链接符号', () => {
@@ -139,7 +142,7 @@ test('Pi 同一供应商的不同 ID 共用名称时用 ID 区分，不添加重
       { model: 'p/slow', displayName: 'Sample' }
     ]
   })
-  const f = setup([], { catalog })
+  const f = setup([], {}, { pi: catalog })
   const rows = f.rpc('get_available_models').models as { name: string }[]
   assert.deepEqual(
     rows.map((r) => r.name),
@@ -149,7 +152,7 @@ test('Pi 同一供应商的不同 ID 共用名称时用 ID 区分，不添加重
 })
 
 test('Pi 原生协议先读状态再选择模型，首条消息才接入，工具、回复、结算顺序明确', async () => {
-  const { server, rpc, calls, frames, target } = setup([
+  const { server, rpc, calls, frames } = setup([
     '--mode',
     'rpc',
     '--extension',
@@ -170,7 +173,6 @@ test('Pi 原生协议先读状态再选择模型，首条消息才接入，工�
   frames.length = 0
   server.receive({ type: 'prompt', message: 'hi', images: [], streamingBehavior: 'followUp' })
   await setImmediate()
-  assert.equal(target.fullAccess, false)
   assert.deepEqual(calls, [
     ['open', model, 'pi'],
     ['send', 'hi', 'xhigh', model]
@@ -217,14 +219,17 @@ test('Pi 原生协议先读状态再选择模型，首条消息才接入，工�
   assert.deepEqual(calls.slice(3), [['stop']])
 })
 
-test('Pi 锁定模型、跨供应商同名、未知强度、图片、历史和工具限制均不得绕开中心权限', () => {
-  const { server, rpc, calls } = setup(
-    ['--mode', 'rpc', '--provider', 'demo', '--model', 'glm-5.3-flash'],
-    { model }
-  )
-  assert.equal((rpc('get_available_models').models as unknown[]).length, 1)
+test('跨供应商同名、未知强度、图片、历史和工具限制均不得绕开中心权限', () => {
+  const { server, rpc, calls } = setup([
+    '--mode',
+    'rpc',
+    '--provider',
+    'demo',
+    '--model',
+    'glm-5.3-flash'
+  ])
+  assert.equal((rpc('get_available_models').models as unknown[]).length, 2)
   rpc('set_model', { provider: 'other', modelId: 'glm-5.3-flash' }, false)
-  rpc('set_model', { provider: 'other', modelId: 'vendor/model' }, false)
   rpc('set_thinking_level', { level: 'max' }, false)
   rpc('prompt', { message: 'pic', images: [{ type: 'image', data: 'x' }] }, false)
   rpc('prompt', { message: 'x'.repeat(24001) }, false)
@@ -309,4 +314,69 @@ test('Pi 在其他窗口忙时仍可回读空闲状态，重试必须重新认�
   server.event({ type: 'closed', text: '会话已结束' })
   assert.equal(frames.at(-1)?.type, 'agent_settled')
   assert.deepEqual(calls.at(-1), ['stop'])
+})
+
+test('换到另一个服务时重新接入并带上最近问答，同一服务换模型沿用会话', async () => {
+  const efforts = (...ids: string[]) => ids.map((reasoningEffort) => ({ reasoningEffort }))
+  const f = setup(
+    [],
+    {},
+    {
+      pi: cleanCatalog({ data: [{ model: 'a/one' }, { model: 'a/two' }] }),
+      codex: cleanCatalog({
+        data: [{ model: 'gpt', supportedReasoningEfforts: efforts('none', 'high', 'ultra') }]
+      })
+    }
+  )
+  const listed = f.rpc('get_available_models').models as { provider: string; id: string }[]
+  const ask = async (message: string) => {
+    f.rpc('prompt', { message })
+    await setImmediate()
+    f.server.event({ type: 'complete', text: '答复 ' + message })
+  }
+  await ask('一')
+  f.rpc('set_model', { provider: 'a', modelId: 'two' })
+  await ask('二')
+  f.rpc('set_model', { provider: listed[2].provider, modelId: listed[2].id })
+  // 不同服务对最低和最高档的叫法不同，在 Pi 的档位里取含义一致的一项。
+  f.rpc('set_thinking_level', { level: 'max' })
+  assert.equal(f.rpc('get_state').thinkingLevel, 'max')
+  f.rpc('set_thinking_level', { level: 'low' }, false)
+  await ask('三')
+  f.rpc('set_thinking_level', { level: 'off' })
+  await ask('四')
+  assert.deepEqual(
+    f.calls.map((c) => c[0]),
+    ['open', 'send', 'send', 'open', 'send', 'send']
+  )
+  assert.deepEqual(f.calls[3], ['open', 'gpt', 'codex'])
+  assert.match(String(f.calls[4][1]), /一[^]*答复 一[^]*二[^]*答复 二[^]*Current message:\n三$/)
+  assert.deepEqual(f.calls[4].slice(2), ['ultra', 'gpt'])
+  assert.deepEqual(f.calls[5], ['send', '四', 'none', 'gpt'])
+  f.server.close()
+})
+
+test('会话意外结束后同一窗口可以继续，补充的上下文不超过单条消息上限', async () => {
+  const f = setup()
+  f.rpc('prompt', { message: '第一条' })
+  await setImmediate()
+  f.server.event({ type: 'delta', text: '部分内容' })
+  f.server.event({ type: 'lost', text: '中心会话已超时。' })
+  assert.equal((f.frames.at(-4)?.message as { errorMessage: string }).errorMessage, '中心会话已超时。')
+  assert.equal(f.rpc('get_state').isStreaming, false)
+  f.rpc('prompt', { message: '继续' })
+  await setImmediate()
+  assert.match(String(f.calls.at(-1)![1]), /第一条[^]*部分内容[^]*Current message:\n继续$/)
+  f.server.event({ type: 'complete', text: 'x'.repeat(50000) })
+  f.server.event({ type: 'lost', text: '' })
+  const long = 'y'.repeat(23000)
+  f.rpc('prompt', { message: long })
+  await setImmediate()
+  const sent = String(f.calls.at(-1)![1])
+  assert.ok(sent.length <= 24000 && sent.endsWith(long))
+  f.server.close()
+  assert.deepEqual(
+    f.calls.map((c) => c[0]),
+    ['open', 'send', 'open', 'send', 'open', 'send', 'stop']
+  )
 })

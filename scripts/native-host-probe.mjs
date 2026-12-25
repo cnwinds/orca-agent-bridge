@@ -41,12 +41,14 @@ async function stopHost(server) {
 export async function probeNativeHost({
   command,
   configureHost,
-  agent = 'codex',
+  agent = 'pi',
   cwd,
   prompt,
   expected,
   mode = 'full-access',
   nativeModel = '',
+  // 未指定模型时，目录里必须有的默认项。
+  defaultModel = '',
   effort = 'xhigh',
   expectedModels,
   expectedLabels,
@@ -195,7 +197,7 @@ export async function probeNativeHost({
       }
     if (catalogOnly) return catalog.models
     assert.ok(
-      catalog.models.some((m) => m.id === (nativeModel || 'orca-probe')),
+      catalog.models.some((m) => m.id === (nativeModel || defaultModel)),
       '工作机未返回个人设备桥的默认模型'
     )
     const { outcome } = await cli(

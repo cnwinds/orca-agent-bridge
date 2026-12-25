@@ -1,165 +1,85 @@
 import { defineCheck } from 'orca/testing'
-import { initialState, type State } from './protocol'
+import { initialState, type Device, type State } from './protocol'
 
 const fresh = initialState()
-fresh.version = 'codex-cli 0.177.4'
+fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-const downloading = initialState()
-downloading.runtime = {
-  status: 'downloading',
-  source: 'managed',
-  received: 2097152,
-  total: 8388608,
-  message: ''
-}
-const failed = initialState()
-failed.runtime = { ...failed.runtime, status: 'error', message: '下载连接已中断。请检查网络连接。' }
-const workstation = {
+fresh.updates.current = '0.13.0'
+fresh.host.addresses = ['127.0.0.1', '192.168.10.2']
+
+const downloading: State = {
   ...fresh,
-  runtime: { ...fresh.runtime, source: 'managed' as const },
+  runtime: { status: 'downloading', source: 'managed', received: 2097152, total: 8388608, message: '' }
+}
+const failed: State = {
+  ...fresh,
+  runtime: { ...fresh.runtime, status: 'error', message: '下载连接已中断。请检查网络连接。' }
+}
+
+// 工作机
+const path = 'D:\\projects\\sample'
+const pairing: State = {
+  ...fresh,
+  client: { status: 'pending', code: '456 837', host: '工作室主机', saved: false }
+}
+const ready: State = {
+  ...fresh,
   name: '工作电脑',
-  version: '0.177.4',
-  workspace: { id: 'local-check', name: '示例工作区', path: 'D:\\projects\\sample' },
+  workspace: { id: 'local-check', name: '示例工作区', path },
+  nativeCommands: { pi: 'managed' },
   client: {
     ...fresh.client,
-    status: 'online' as const,
-    host: '我的设备',
+    status: 'online',
+    host: '工作室主机',
     saved: true,
-    agents: ['codex', 'pi', 'cursor', 'antigravity']
-  }
-} satisfies State
-const configured: State = {
-  ...workstation,
-  nativeCommands: { codex: 'managed', antigravity: 'managed' },
-  native: { ...fresh.native, command: '"C:\\Program Files\\Bridge\\launcher.exe" --orca-workspace' }
-}
-const server = {
-  ...fresh,
-  name: '个人中心',
-  host: {
-    ...fresh.host,
-    running: true,
-    address: '127.0.0.1',
-    pending: [{ name: '演示工作机', id: 'p', code: '12 34 56' }]
-  }
-}
-const deviceUpdates: State = {
-  ...server,
-  updates: { ...fresh.updates, current: '0.9.2' },
-  host: {
-    ...server.host,
-    pending: [],
-    devices: [
-      {
-        id: '34190682',
-        name: '工作电脑',
-        access: { codex: '*' },
-        online: true,
-        update: { version: '0.9.1', target: '0.9.2', phase: 'available', canUpdate: true, percent: 0 }
-      },
-      {
-        id: '73820418',
-        name: '笔记本',
-        access: {},
-        online: true,
-        update: {
-          version: '0.9.1',
-          target: '0.9.2',
-          phase: 'downloading',
-          canUpdate: false,
-          percent: 51
-        }
-      },
-      {
-        id: '93741205',
-        name: '家用电脑',
-        access: {},
-        online: false,
-        update: { version: '0.9.2', target: '0.9.2', phase: 'offline', canUpdate: false, percent: 0 }
-      }
-    ]
-  }
-}
-const codexPool: State = {
-  ...deviceUpdates,
-  host: {
-    ...deviceUpdates.host,
-    codexPool: {
-      enabled: true,
-      ids: ['primary', 'weekly'],
-      accounts: [
-        {
-          id: 'primary',
-          label: '系统 · a***@mail.test',
-          plan: 'Plus',
-          session: 68,
-          weekly: 41,
-          busy: 2
-        },
-        { id: 'weekly', label: 'b***@mail.test', weekly: 0, busy: 0 },
-        { id: 'other', label: 'c***@mail.test', busy: 0 },
-        { id: 'limited', label: 'd***@mail.test', busy: 0, limited: true }
-      ]
-    }
-  }
-}
-const nativeApproval = {
-  chat: {
-    ...fresh.chat,
-    path: workstation.workspace.path,
-    status: 'busy' as const,
-    approval: {
-      id: 'a',
-      cwd: workstation.workspace.path,
-      command: 'Get-Content README.md',
-      reason: '只读操作'
-    }
-  }
-}
-const armed: State = {
-  ...workstation,
+    agents: ['codex', 'claude', 'pi', 'gemini']
+  },
   native: {
     ...fresh.native,
-    command: '"C:\\Program Files\\Bridge\\launcher.exe"',
-    path: workstation.workspace.path,
-    expires: Date.now() + 300000,
-    fullAccess: true,
+    status: 'armed',
     grantId: 'primary',
-    providers: ['codex', 'cursor', 'pi'],
-    status: 'armed' as const
+    path,
+    providers: ['codex', 'claude', 'pi', 'gemini']
   }
 }
-const active = {
-  ...armed,
-  ...nativeApproval,
-  native: { ...armed.native, fullAccess: false, expires: 0, status: 'active' as const }
+const partial: State = {
+  ...ready,
+  native: { ...ready.native, fullAccess: true, providers: ['codex', 'pi'] }
 }
-const blocked = {
-  ...workstation,
-  client: { ...workstation.client, status: 'offline' as const },
-  native: { ...fresh.native, command: armed.native.command, blocked: workstation.workspace.path }
+const busy: State = {
+  ...ready,
+  native: {
+    ...ready.native,
+    status: 'active',
+    agent: 'codex',
+    model: 'gpt-6.3-astra',
+    modelLabel: 'GPT-6.3 Astra',
+    effort: 'high'
+  },
+  chat: { ...fresh.chat, status: 'busy', path }
 }
-const connected: State = {
-  ...deviceUpdates,
-  host: {
-    ...deviceUpdates.host,
-    autoStart: true,
-    devices: [
-      {
-        ...deviceUpdates.host.devices[0],
-        access: { codex: '*', cursor: '*', pi: '*' },
-        update: {
-          version: '0.9.2',
-          target: '0.9.2',
-          phase: 'current',
-          canUpdate: false,
-          percent: 0
-        }
-      }
-    ]
+const approval: State = {
+  ...busy,
+  chat: {
+    ...busy.chat,
+    approval: {
+      id: 'a',
+      cwd: path,
+      command: 'Get-ChildItem src -Recurse | Select-String "TODO"',
+      reason: '查找还没有完成的内容'
+    }
   }
 }
-const usageDay = {
+const local: State = { ...ready, nativeCommands: { pi: 'changed', codex: 'changed' } }
+const offline: State = {
+  ...ready,
+  client: { ...fresh.client, status: 'offline', host: '工作室主机', saved: true },
+  native: fresh.native
+}
+
+// 中心
+const update = { version: '0.13.0', target: '0.13.0', percent: 0, canUpdate: false }
+const day = {
   turns: 53,
   reported: 53,
   tokens: 360000,
@@ -167,20 +87,54 @@ const usageDay = {
   models: [
     {
       agent: 'codex' as const,
-      model: '模型 A',
+      model: 'gpt-6.3-astra',
       effort: 'high',
       turns: 37,
       tokens: 240000,
       reported: 37
     },
-    { agent: 'cursor' as const, model: '模型 B', effort: '', turns: 9, tokens: 72000, reported: 9 },
-    { agent: 'pi' as const, model: '模型 C', effort: '', turns: 7, tokens: 48000, reported: 7 }
+    { agent: 'claude' as const, model: 'opus-5.6', effort: '', turns: 16, tokens: 120000, reported: 16 }
   ]
 }
-const smartUsage: State = {
-  ...connected,
+const devices: Device[] = [
+  {
+    id: '34190682',
+    name: '工作电脑',
+    online: true,
+    access: { codex: '*', claude: '*', gemini: ['gemini-4-neon'] },
+    update: { ...update, phase: 'current' },
+    usage: {
+      limit: { daily: 80, paused: false, weight: 2 },
+      today: day,
+      seven: day,
+      month: day,
+      status: ''
+    }
+  },
+  {
+    id: '73820418',
+    name: '笔记本',
+    online: true,
+    access: {},
+    update: { ...update, version: '0.12.0', phase: 'available', canUpdate: true }
+  },
+  {
+    id: '93741205',
+    name: '家用电脑',
+    online: false,
+    access: { pi: '*' },
+    update: { ...update, phase: 'offline' }
+  }
+]
+const center: State = {
+  ...fresh,
+  name: '工作室主机',
   host: {
-    ...connected.host,
+    ...fresh.host,
+    running: true,
+    autoStart: true,
+    address: '192.168.10.2',
+    devices,
     usage: {
       settings: { ...fresh.host.usage.settings, mode: 'smart' },
       groups: [
@@ -197,62 +151,44 @@ const smartUsage: State = {
         }
       ]
     },
-    devices: [
-      {
-        ...connected.host.devices[0],
-        usage: {
-          limit: { daily: 80, paused: false, weight: 2 },
-          today: usageDay,
-          seven: usageDay,
-          month: usageDay,
-          status: ''
-        }
-      }
-    ]
+    codexPool: {
+      enabled: true,
+      ids: ['primary', 'weekly'],
+      accounts: [
+        {
+          id: 'primary',
+          label: '系统 · a***@mail.test',
+          plan: 'Plus',
+          session: 68,
+          weekly: 41,
+          busy: 2
+        },
+        { id: 'weekly', label: 'b***@mail.test', weekly: 0, busy: 0 }
+      ]
+    }
   }
 }
+const stopped: State = { ...fresh, host: { ...fresh.host, autoStart: true } }
+const requested: State = {
+  ...center,
+  host: { ...center.host, pending: [{ name: '演示工作机', id: 'p', code: '12 34 56' }] }
+}
+
+const at = (state: State) => ({
+  requests: { 'bridge.state': state, 'bridge.discoverPools': state, 'bridge.act': state }
+})
 export default defineCheck({
-  smartUsage: {
-    requests: {
-      'bridge.state': smartUsage,
-      'bridge.discoverPools': smartUsage,
-      'bridge.act': smartUsage
-    }
-  },
-  nativeBlocked: { requests: { 'bridge.state': blocked } },
-  nativeArmed: { requests: { 'bridge.state': armed } },
-  automatic: {
-    requests: {
-      'bridge.state': {
-        ...armed,
-        client: { ...armed.client, agents: armed.native.providers },
-        native: { ...armed.native, automatic: true, expires: 0 },
-        remembered: { count: 1, all: true, current: true }
-      }
-    }
-  },
-  nativeApproval: { theme: 'light', requests: { 'bridge.state': active } },
-  downloading: { requests: { 'bridge.state': downloading } },
-  failed: { theme: 'light', requests: { 'bridge.state': failed } },
-  unpaired: { requests: { 'bridge.state': fresh } },
-  workstation: { theme: 'light', requests: { 'bridge.state': workstation } },
-  configured: { requests: { 'bridge.state': configured } },
-  unapproved: {
-    requests: { 'bridge.state': { ...workstation, client: { ...workstation.client, agents: [] } } }
-  },
-  server: { requests: { 'bridge.state': server, 'bridge.discoverPools': server } },
-  deviceUpdates: { requests: { 'bridge.state': deviceUpdates, 'bridge.discoverPools': deviceUpdates } },
-  codexPool: {
-    requests: { 'bridge.state': codexPool, 'bridge.discoverPools': codexPool, 'bridge.act': codexPool }
-  },
-  connected: { requests: { 'bridge.state': connected, 'bridge.discoverPools': connected } },
-  nativeFullAccess: {
-    requests: {
-      'bridge.state': {
-        ...active,
-        native: { ...active.native, fullAccess: true },
-        chat: { ...active.chat, fullAccess: true, approval: null }
-      }
-    }
-  }
+  unpaired: at(fresh),
+  downloading: at(downloading),
+  failed: { theme: 'light', ...at(failed) },
+  pairing: at(pairing),
+  ready: at(ready),
+  partial: { theme: 'light', ...at(partial) },
+  busy: at(busy),
+  approval: { theme: 'light', ...at(approval) },
+  local: at(local),
+  offline: at(offline),
+  stopped: at(stopped),
+  center: at(center),
+  requested: { theme: 'light', ...at(requested) }
 })

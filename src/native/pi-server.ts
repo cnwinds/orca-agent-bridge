@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { supportsEffort, type BridgeModel } from '../core/models.ts'
-import { windowModels } from './model-labels.ts'
+import type { Provider } from '../protocol.ts'
 import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
 
 type Packet = Record<string, unknown>
@@ -11,19 +11,28 @@ const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 const unavailable = '请在 Pi Chat 中重新选择中心已授权的模型和推理强度。'
 const invalidLaunch = '设备桥只支持新建 Pi Chat，不支持恢复会话或自定义工具。'
 
+// 各服务的档位名称不完全相同，在 Pi 的七档里取含义一致的一项。
+const synonyms: Record<string, string[]> = { off: ['off', 'none'], max: ['max', 'ultra'] }
+const effortFor = (row: BridgeModel, level: unknown) =>
+  typeof level === 'string' && levels.includes(level)
+    ? (synonyms[level] ?? [level]).find((effort) => supportsEffort(row, effort))
+    : undefined
+const levelOf = (row: BridgeModel, effort?: string) =>
+  effort ? levels.find((level) => effortFor(row, level) === effort) : undefined
+
 function modelInfo(row: BridgeModel) {
   const i = row.model.indexOf('/')
   const provider = row.model.slice(0, i)
   const id = row.model.slice(i + 1)
   const thinkingLevelMap = Object.fromEntries(
-    levels.map((level) => [level, supportsEffort(row, level) ? level : null])
+    levels.map((level) => [level, effortFor(row, level) ? level : null])
   )
   return {
     provider,
     id,
     name: row.displayName,
     input: ['text'],
-    reasoning: levels.some((level) => supportsEffort(row, level)),
+    reasoning: levels.some((level) => effortFor(row, level)),
     thinkingLevelMap
   }
 }
@@ -59,7 +68,29 @@ function options(args: string[]) {
   return { catalog, model: provider ? provider + '/' + model : model, effort: values.get('--thinking') }
 }
 
+type Exchange = { user: string; assistant: string }
+const promptLimit = 24000
+const clip = (text: string, max: number) =>
+  text.length <= max ? text : text.slice(0, max) + ' [truncated]'
+
+// 换用另一个服务或会话意外结束后，新会话看不到之前的对话，把最近的问答随首条消息带过去。
+function withHistory(history: Exchange[], text: string) {
+  const head =
+    'Earlier conversation in this chat, for context only. Its tool results are not included.\n'
+  const tail = '\nCurrent message:\n' + text
+  let budget = Math.min(12000, promptLimit - head.length - tail.length)
+  const items: string[] = []
+  for (const { user, assistant } of [...history].reverse()) {
+    const item = JSON.stringify({ user: clip(user, 2000), assistant: clip(assistant, 4000) }) + '\n'
+    if (item.length > budget) break
+    budget -= item.length
+    items.unshift(item)
+  }
+  return items.length ? head + items.join('') + tail : text
+}
+
 type Turn = {
+  prompt: string
   cancelling: boolean
   sent: boolean
   text: string
@@ -70,34 +101,27 @@ type Turn = {
 export function createPiServer(
   target: NativeTarget,
   write: (packet: Packet) => void,
-  _launchFull = false,
   launch: string[] = []
 ): NativeServer {
   // Orca 对 Pi 原生界面仅支持 Full Access。实际工具权限始终由工作机授权决定。
   const opts = options(launch)
-  const catalog = target.catalog
-  const rows = target.piRoute ? (catalog?.data ?? []) : windowModels('pi', catalog, target.model)
+  const { catalog, route } = target
+  const rows = catalog.data
   const models = rows.map(modelInfo)
-  const selected = opts?.model ?? (target.model || catalog?.model)
-  const initial = rows.find((row) => row.model === selected)
-  const defaultLevel = (row: BridgeModel) =>
-    row.model === catalog?.model
+  const selected = opts?.model ?? catalog.model
+  const defaultEffort = (row: BridgeModel) =>
+    row.model === catalog.model
       ? (catalog.effort ?? row.defaultReasoningEffort)
       : row.defaultReasoningEffort
-  let row = initial
-  let effort = opts?.effort ?? (row && defaultLevel(row))
-  const invalid = !opts
-    ? invalidLaunch
-    : !row || (effort && !supportsEffort(row, effort))
-      ? unavailable
-      : ''
+  let row = rows.find((row) => row.model === selected)
+  let effort = row && (opts?.effort ? effortFor(row, opts.effort) : defaultEffort(row))
+  const invalid = !opts ? invalidLaunch : !row || (opts.effort && !effort) ? unavailable : ''
   const sessionId = randomUUID()
   // Orca 需要绝对路径来标识此次连接。会话是临时的，不创建或修改任何 Pi 历史文件。
   const sessionFile = join(tmpdir(), 'orca-device-bridge', sessionId + '.jsonl')
   let turn: Turn | undefined
-  const route = (model: string) =>
-    target.piRoute ? target.piRoute(model) : { agent: 'pi' as const, model }
-  let owner: string | undefined
+  const history: Exchange[] = []
+  let owner: Provider | undefined
   let owned = false
   let closed = false
 
@@ -113,6 +137,8 @@ export function createPiServer(
 
   function finish(t: Turn, result: string, error = '') {
     turn = undefined
+    if (t.text || result) history.push({ user: t.prompt, assistant: result || t.text })
+    if (history.length > 12) history.shift()
     const stopReason = t.cancelling ? 'aborted' : error ? 'error' : 'stop'
     write({
       type: 'message_end',
@@ -143,9 +169,15 @@ export function createPiServer(
       if (t) finish(t, '', e.text || '设备桥会话已关闭。')
       return close()
     }
+    if (e.type === 'lost') {
+      owned = false
+      owner = undefined
+      if (t) finish(t, '', e.text || '中心会话已结束，请重新发送。')
+      return
+    }
     if (!t) return
     if (e.type === 'complete') return finish(t, e.text)
-    if (e.type === 'failure') return finish(t, '', e.text || '中心 Pi 请求失败。')
+    if (e.type === 'failure') return finish(t, '', e.text || '中心模型请求失败。')
     if (t.cancelling) return
     if (e.type === 'delta' && e.text) {
       if (t.text.length + e.text.length > 1024 * 1024) {
@@ -192,35 +224,40 @@ export function createPiServer(
     }
   }
 
-  async function run(t: Turn, text: string, model: string, level?: string) {
-    let opening = !owned
+  async function run(t: Turn, model: string, level?: string) {
+    let opening = false
     try {
       const actual = route(model)
-      if (!actual || (owner && actual.agent !== owner)) throw Error(unavailable)
-      if (opening) {
-        owned = true
+      if (!actual) throw Error(unavailable)
+      let text = t.prompt
+      if (!owned || owner !== actual.agent) {
+        opening = owned = true
         const ready = await target.open(actual.model, actual.agent)
-        owner = actual.agent
         if (t !== turn) return
         opening = false
+        owner = actual.agent
         if (ready.model !== actual.model) {
           finish(t, '', unavailable)
           return close()
         }
         if (t.cancelling) return finish(t, '')
+        text = withHistory(history, text)
       }
       await target.send(text, level, actual.model)
       if (t !== turn) return
       t.sent = true
       if (t.cancelling) target.cancel()
-    } catch {
+    } catch (e) {
       if (t !== turn) return
       // 其他窗口正忙时 open 会拒绝接管。保留 RPC，供 Orca 结算后在此窗口重试。
-      if (opening) owned = false
-      finish(t, '', '设备桥未能发送，请检查中心连接和项目授权。')
+      if (opening) {
+        owned = false
+        owner = undefined
+      }
+      const known = e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+      finish(t, '', known ? e.message : '设备桥未能发送，请检查中心连接和项目授权。')
     }
   }
-
   function receive(input: unknown) {
     if (closed || !input || typeof input !== 'object' || Array.isArray(input)) return
     const p = input as Packet
@@ -232,7 +269,7 @@ export function createPiServer(
           sessionId,
           sessionFile,
           model: models[rows.indexOf(row)],
-          thinkingLevel: effort,
+          thinkingLevel: levelOf(row, effort),
           isStreaming: !!turn,
           isCompacting: false,
           autoCompactionEnabled: false,
@@ -259,36 +296,42 @@ export function createPiServer(
     if (p.type === 'set_model') {
       const index = models.findIndex((m) => m.provider === p.provider && m.id === p.modelId)
       if (index < 0) return reply(p, {}, unavailable)
-      if (owner && route(rows[index].model)?.agent !== owner)
-        return reply(p, {}, '切换中心智能体请新建 Pi Chat。')
       if (row !== rows[index]) {
         row = rows[index]
-        effort = defaultLevel(row)
+        effort = defaultEffort(row)
       }
       return reply(p, models[index])
     }
     if (p.type === 'set_thinking_level') {
-      if (!supportsEffort(row, p.level)) return reply(p, {}, unavailable)
-      effort = p.level
+      const next = effortFor(row, p.level)
+      if (!next) return reply(p, {}, unavailable)
+      effort = next
       return reply(p)
     }
     if (p.type !== 'prompt') return reply(p, {}, '设备桥不支持此 Pi 操作。')
     if (
       typeof p.message !== 'string' ||
       !p.message.trim() ||
-      p.message.length > 24000 ||
+      p.message.length > promptLimit ||
       (p.images !== undefined && (!Array.isArray(p.images) || p.images.length !== 0))
     ) {
       return reply(p, {}, '设备桥仅支持 1 至 24000 字符的纯文本。')
     }
     // Pi 无 id 的 prompt 依靠 agent_start 和用户回显确认接收。先确认，再接收中心的同步事件。
     const stamp = Date.now()
-    const t: Turn = { stamp, sent: false, cancelling: false, text: '', tools: new Map() }
+    const t: Turn = {
+      prompt: p.message,
+      stamp,
+      sent: false,
+      cancelling: false,
+      text: '',
+      tools: new Map()
+    }
     turn = t
     write({ type: 'agent_start' })
     write({ type: 'message_end', message: { role: 'user', content: p.message, timestamp: stamp } })
     reply(p, { disposition: 'started' })
-    void run(t, p.message, row.model, effort)
+    void run(t, row.model, effort)
   }
   return { receive, event, close }
 }

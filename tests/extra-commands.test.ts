@@ -10,7 +10,6 @@ import { test } from 'node:test'
 import type { SecretStore } from '../src/core/transport.ts'
 import {
   CommandBackups,
-  configureCommands,
   restoreCommand,
   savedCommands,
   syncCommands
@@ -52,22 +51,6 @@ function fixture() {
   const sync = (agents: NativeCommand[]) => syncCommands(settings, backups, applied.codex, agents)
   return { current, data, secrets, writes, settings, backups, sync }
 }
-
-test('指定列表只配置获准的入口，旧版 both 仍只含 Codex 和 Antigravity', async () => {
-  const { current, writes, settings, backups } = fixture()
-  const two = { pi: 'managed', cursor: 'managed' }
-  assert.deepEqual(await configureCommands(settings, backups, applied.codex, ['pi', 'cursor']), two)
-  assert.deepEqual(current, { ...original, pi: applied.pi, cursor: applied.cursor })
-  assert.deepEqual(await configureCommands(settings, backups, applied.codex, 'cursor'), {
-    cursor: 'managed'
-  })
-  assert.deepEqual(writes, ['pi', 'cursor'])
-  await restoreCommand(settings, backups, 'cursor')
-  await restoreCommand(settings, backups, 'pi')
-  assert.deepEqual(current, original)
-  await configureCommands(settings, backups, applied.codex, 'both')
-  assert.deepEqual(current, { ...original, codex: applied.codex, antigravity: applied.antigravity })
-})
 
 test('自动同步可替换授权集合，恢复被撤销入口，尊重原来就匹配且没有备份的命令', async () => {
   const { current, writes, sync, backups, data } = fixture()

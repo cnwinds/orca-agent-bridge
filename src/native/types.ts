@@ -1,24 +1,15 @@
-// 原生适配器仅能操作当前工作机明确授予的会话。
+// 原生窗口仅能操作当前工作机明确授予的会话。
 import type { CommandEvent } from '../core/api.ts'
-import type { ChatProvider, combineModels } from './combined.ts'
 import type { ModelCatalog } from '../core/models.ts'
+import type { Provider } from '../protocol.ts'
+
+// lost 表示中心会话已结束而窗口仍可使用，下一条消息会重新接入。closed 表示授权已撤回。
 export type NativeEvent =
-  CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'closed'; text: string }
+  CommandEvent | { type: 'delta' | 'complete' | 'failure' | 'tool' | 'lost' | 'closed'; text: string }
 export type NativeTarget = {
-  piRoute?: (alias: string) => { agent: ChatProvider; model: string } | undefined
-  direct?: boolean
-  agyVersion?: string
-  workspace: string
-  model: string
-  fullAccess: boolean
-  catalog?: ModelCatalog
-  combined?: ReturnType<typeof combineModels>
-  open: (
-    model: string,
-    provider?: ChatProvider,
-    reviewOnly?: boolean
-  ) => Promise<{ model: string; effort?: string }>
-  rejected?: (reason: string) => void
+  catalog: ModelCatalog
+  route: (alias: string) => { agent: Provider; model: string } | undefined
+  open: (model: string, provider: Provider) => Promise<{ model: string; effort?: string }>
   send: (text: string, effort?: string, model?: string) => Promise<void>
   cancel: () => void
   stop: () => void

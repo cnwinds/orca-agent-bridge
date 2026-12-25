@@ -100,40 +100,15 @@ async function undo(settings: CommandSettings, store: SecretStore, plans: Plan[]
   }
   return complete
 }
-export async function configureCommands(
-  settings: CommandSettings,
-  store: SecretStore,
-  command: string,
-  target: NativeCommand | 'both' | NativeCommand[]
-): Promise<NativeCommands> {
-  // 旧版 both 只代表 Codex 和 Antigravity，不能因为新增智能体就扩大修改范围。
-  const agents: NativeCommand[] = Array.isArray(target)
-    ? target
-    : target === 'both'
-      ? ['codex', 'antigravity']
-      : [target]
-  return applyCommands(settings, store, command, agents, false)
-}
-
+// 只接管名单内的入口，名单外且有备份的入口还原为用户原来的命令。
 export async function syncCommands(
   settings: CommandSettings,
   store: SecretStore,
   command: string,
   agents: NativeCommand[]
 ): Promise<NativeCommands> {
-  return applyCommands(settings, store, command, agents, true)
-}
-
-async function applyCommands(
-  settings: CommandSettings,
-  store: SecretStore,
-  command: string,
-  agents: NativeCommand[],
-  sync: boolean
-): Promise<NativeCommands> {
   if (
     !Array.isArray(agents) ||
-    (!sync && !agents.length) ||
     agents.length > names.length ||
     new Set(agents).size !== agents.length ||
     !Array.from(agents).every((agent) => names.includes(agent)) ||
@@ -144,27 +119,25 @@ async function applyCommands(
   const result: NativeCommands = {}
   const plans: Plan[] = []
   // 先还原已撤销的入口。新增入口写失败时也不能重新接管已经撤销的项。
-  if (sync) {
-    let failed = false
-    for (const agent of names) {
-      if (selected.has(agent)) continue
-      try {
-        const saved = await backup(store, agent)
-        if (!saved) continue
-        const current = valueOf(await read(settings), agent)
-        if (current !== saved.applied && current !== saved.original) {
-          result[agent] = 'changed'
-          continue
-        }
-        await restoreValue(settings, saved)
-        await save(store, agent, null)
-      } catch {
-        failed = true
+  let failed = false
+  for (const agent of names) {
+    if (selected.has(agent)) continue
+    try {
+      const saved = await backup(store, agent)
+      if (!saved) continue
+      const current = valueOf(await read(settings), agent)
+      if (current !== saved.applied && current !== saved.original) {
+        result[agent] = 'changed'
+        continue
       }
+      await restoreValue(settings, saved)
+      await save(store, agent, null)
+    } catch {
+      failed = true
     }
-    if (failed) throw Error('部分已撤销的启动设置未能恢复。请检查 Orca 设置和本机密钥存储。')
-    if (!selected.size) return result
   }
+  if (failed) throw Error('部分已撤销的启动设置未能恢复。请检查 Orca 设置和本机密钥存储。')
+  if (!selected.size) return result
   const current = await read(settings)
   for (const agent of names) {
     if (!selected.has(agent)) continue
@@ -172,7 +145,6 @@ async function applyCommands(
     const original = valueOf(current, agent)
     const applied = command.slice(0, -flags.codex.length) + flags[agent]
     if (saved && original !== saved.applied) {
-      if (!sync) throw conflict()
       result[agent] = 'changed'
       continue
     }
@@ -223,6 +195,19 @@ export async function restoreCommand(
   const saved = await backup(store, agent)
   if (!saved) throw Error('没有该命令的原值备份，未修改设置。')
   await restoreValue(settings, saved)
+  await save(store, agent, null)
+}
+
+// 用户手改过的命令以现值为准，丢弃原来的备份。
+export async function keepCommand(
+  settings: CommandSettings,
+  store: SecretStore,
+  agent: NativeCommand
+): Promise<void> {
+  if (!names.includes(agent)) throw Error('未知的本机命令。')
+  const saved = await backup(store, agent)
+  if (!saved || valueOf(await read(settings), agent) === saved.applied)
+    throw Error('该命令没有手动修改，未做变更。')
   await save(store, agent, null)
 }
 

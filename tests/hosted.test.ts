@@ -8,7 +8,8 @@ import { createTextApi } from '../src/agents/text-api.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { piDirectory, hostedId } from '../src/native/hosted.ts'
 import { createPiServer } from '../src/native/pi-server.ts'
-import { hosted, providerIds } from '../src/protocol.ts'
+
+const extras = ['dsh', 'opencode', 'claude', 'gemini', 'kimi', 'kiro'] as const
 
 const input = {
   model: 'example',
@@ -27,7 +28,7 @@ test('共享服务的同名模型可区分，原始 Pi 供应商无法占用保�
   const pi = cleanCatalog({ data: [{ model: alias }, { model: 'vendor/value' }] })
   const directory = piDirectory({
     pi,
-    ...Object.fromEntries(providerIds.filter(hosted).map((agent) => [agent, same]))
+    ...Object.fromEntries(extras.map((agent) => [agent, same]))
   })
   assert.equal(directory.catalog.data.length, 8)
   assert.equal(
@@ -44,10 +45,7 @@ test('共享服务的同名模型可区分，原始 Pi 供应商无法占用保�
   const rpc = createPiServer(
     {
       catalog: directory.catalog,
-      piRoute: directory.resolve,
-      workspace: input.cwd,
-      model: '',
-      fullAccess: false,
+      route: directory.resolve,
       open: async (model, agent) => {
         calls.push([agent, model])
         return { model }
@@ -58,7 +56,8 @@ test('共享服务的同名模型可区分，原始 Pi 供应商无法占用保�
       cancel() {},
       stop() {}
     },
-    (packet) => replies.push(packet)
+    (packet) => replies.push(packet),
+    []
   )
   function select(id: string) {
     const [provider, modelId] = id.split('/')
@@ -69,12 +68,17 @@ test('共享服务的同名模型可区分，原始 Pi 供应商无法占用保�
   rpc.receive({ type: 'prompt', message: 'synthetic' })
   await flush()
   rpc.event({ type: 'complete', text: 'reply' })
+  select('bridge-dsh/forged')
+  assert.match(JSON.stringify(replies.at(-1)), /重新选择/)
   select(hostedId('opencode', 'same'))
-  assert.match(JSON.stringify(replies.at(-1)), /新建 Pi Chat/)
-  assert.deepEqual(calls, [
+  rpc.receive({ type: 'prompt', message: 'next' })
+  await flush()
+  assert.deepEqual(calls.slice(0, 3), [
     ['dsh', 'same'],
-    ['synthetic', 'high', 'same']
+    ['synthetic', 'high', 'same'],
+    ['opencode', 'same']
   ])
+  assert.match(JSON.stringify(calls[3]), /reply[^]*Current message[^]*next/)
   rpc.close()
 })
 

@@ -8,10 +8,12 @@ import {
   writeFileSync,
   unlinkSync,
   mkdirSync,
-  renameSync
+  renameSync,
+  rmSync
 } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { runtimeDirectory } from '../core/runtime.ts'
+import { pluginVersion } from '../core/version.ts'
 
 declare const __BRIDGE_LAUNCHER_HASHES__: Record<string, string>
 const suffix = process.platform === 'win32' ? '.exe' : ''
@@ -20,6 +22,7 @@ const hash = (data: Buffer | string) => createHash('sha256').update(data).digest
 
 export type NativeInstall = { directory: string; source: string; digest: string }
 export type Installed = { directory: string; command: string }
+export const routeFile = (directory: string) => join(directory, 'route.json')
 
 export function distribution(): NativeInstall {
   const profile = process.env.ORCA_USER_DATA_PATH || 'default'
@@ -74,39 +77,13 @@ export function atomicWrite(path: string, data: Buffer | string, mode = 0o600) {
   }
 }
 
-export function protectedWorkspace(directory: string, restore = false) {
-  const path = join(directory, 'route.json')
-  if (!existsSync(path)) return undefined
-  if (restore) {
-    unlinkSync(path)
-    return undefined
-  }
-  const info = JSON.parse(readFileSync(path, 'utf8'))
-  if (typeof info.workspace !== 'string' || !isAbsolute(info.workspace))
-    throw Error('启动器授权信息异常，请恢复本地设置。')
-  // Antigravity 启动器无路由本就会拒绝。仅该服务的失效路由不能误挡本机 Codex。
-  if (info.agyVersion && !info.both) {
-    unlinkSync(path)
-    return undefined
-  }
-  // 上次意外退出遗留的授权不可复用，仅保留拒绝路由所需的目录。
-  if (info.token) atomicWrite(path, JSON.stringify({ workspace: info.workspace, expires: 0 }))
-  return info.workspace as string
-}
-
-export function localRouting(directory: string, binary: string, direct: boolean) {
-  atomicWrite(join(directory, 'local.json'), JSON.stringify({ binary, ...(direct && { direct: true }) }))
-}
-
-export function installNative(
-  binary: string,
-  config: NativeInstall = distribution(),
-  direct = false
-): Installed {
+export function installNative(binary: string, config: NativeInstall = distribution()): Installed {
   const { directory, digest, source } = config
   if (!digest || !existsSync(source)) throw Error('发布包没有此平台的原生启动器，请使用对应平台的版本。')
   if (!isAbsolute(binary) || !existsSync(binary)) throw Error('本机 Codex 未就绪。')
-  const launch = join(directory, 'orca-bridge' + suffix)
+  const revision = pluginVersion.replace(/[^A-Za-z0-9._-]/g, '_')
+  if (!revision) throw Error('启动器版本无效。')
+  const launch = join(directory, 'orca-bridge-' + revision + suffix)
   if (/["$\x00-\x1f\x60*?\[\]]/.test(launch) || basename(binary) === basename(launch))
     throw Error('启动器路径无效。')
   privateFolder(directory)
@@ -116,7 +93,9 @@ export function installNative(
   if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1))
     throw Error('启动器位置存在链接。')
   if (!existing || hash(readFileSync(launch)) !== digest) atomicWrite(launch, data, 0o700)
-  localRouting(directory, binary, direct)
+  // 旧版本配置过的 Command 会转到本机执行器。上次意外退出遗留的授权不再使用。
+  atomicWrite(join(directory, 'local.json'), JSON.stringify({ binary }))
+  rmSync(routeFile(directory), { force: true })
   // 配置带前缀参数的命令，Orca 才会在所选工作区中列举模型。
   return { command: '"' + launch + '" --orca-workspace', directory }
 }

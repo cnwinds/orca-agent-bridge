@@ -7,9 +7,9 @@ import { Controller } from '../src/core/controller.ts'
 import type { SecretStore } from '../src/core/transport.ts'
 import {
   CommandBackups,
-  configureCommands,
   disabledByOrca,
-  restoreCommand
+  restoreCommand,
+  syncCommands
 } from '../src/native/command-setup.ts'
 import type { CommandSettings, Overrides } from '../src/native/orca-commands.ts'
 import type { NativeCommand } from '../src/protocol.ts'
@@ -20,6 +20,12 @@ const command = '"' + resolve('临时 目录', 'bridge') + '" --orca-workspace'
 const agyCommand = command.replace(' --orca-workspace', ' --orca-antigravity')
 const managed = { codex: 'managed', antigravity: 'managed' }
 
+const configure = (
+  settings: CommandSettings,
+  store: SecretStore,
+  launcher: string,
+  target: NativeCommand | 'both'
+) => syncCommands(settings, store, launcher, target === 'both' ? ['codex', 'antigravity'] : [target])
 function fixture(initial: Overrides = original) {
   const current = { ...initial }
   const writes: NativeCommand[] = []
@@ -73,8 +79,8 @@ function fixture(initial: Overrides = original) {
 
 test('停用时用缓存恢复自定义和空命令，重新启用时只清理已还原的备份', async () => {
   const { backups, settings, current, disable, data, writes, reload, open } = fixture()
-  await configureCommands(settings, backups, command, 'both')
-  await configureCommands(settings, backups, command.replace('临时', '新'), 'both')
+  await configure(settings, backups, command, 'both')
+  await configure(settings, backups, command.replace('临时', '新'), 'both')
   await disable()
   assert.deepEqual(current, original)
   assert.equal(writes.length, 2)
@@ -86,7 +92,7 @@ test('停用时用缓存恢复自定义和空命令，重新启用时只清理�
 
 test('重载插件保留已配置的入口，新的工作线程也能在停用时还原', async () => {
   const { backups, settings, current, disable, writes, reload, open } = fixture()
-  await configureCommands(settings, backups, command, 'both')
+  await configure(settings, backups, command, 'both')
   writes.length = 0
   const next = reload()
   assert.deepEqual(await next.load(open), managed)
@@ -98,7 +104,7 @@ test('重载插件保留已配置的入口，新的工作线程也能在停用�
 
 test('手改一个入口后只恢复另一个，状态不包含私有命令，冲突备份仍能手动恢复', async () => {
   const { backups, settings, current, disable, writes, reload, open, data } = fixture()
-  await configureCommands(settings, backups, command, 'both')
+  await configure(settings, backups, command, 'both')
   const manual = 'manual --private ' + marker
   current.codex = manual
   await disable()
@@ -116,7 +122,7 @@ test('手改一个入口后只恢复另一个，状态不包含私有命令，�
 
 test('从未备份或已经手动恢复的入口，即使再次匹配启动器也不能在停用时覆盖', async () => {
   const { backups, settings, current, disable, writes, data } = fixture({ ...original, codex: command })
-  await configureCommands(settings, backups, command, 'both')
+  await configure(settings, backups, command, 'both')
   await restoreCommand(settings, backups, 'antigravity')
   current.antigravity = agyCommand
   await disable()
@@ -127,7 +133,7 @@ test('从未备份或已经手动恢复的入口，即使再次匹配启动器�
 
 test('停用时首项写入失败仍恢复另一项，出错项可以重载后重试', async () => {
   const { backups, settings, current, disable, writes, reload, open } = fixture()
-  await configureCommands(settings, backups, command, 'both')
+  await configure(settings, backups, command, 'both')
   const write = settings.write
   settings.write = async (agent, value) => {
     if (agent === 'codex') throw Error(marker)
@@ -145,7 +151,7 @@ test('停用时首项写入失败仍恢复另一项，出错项可以重载后�
 
 test('停用时读不到本机设置就跳过写入，保留所有备份且不暴露含私有参数的错误', async () => {
   const { backups, settings, current, disable, writes, data } = fixture()
-  await configureCommands(settings, backups, command, 'both')
+  await configure(settings, backups, command, 'both')
   settings.read = async () => {
     throw Error(marker)
   }
@@ -157,7 +163,7 @@ test('停用时读不到本机设置就跳过写入，保留所有备份且不�
 
 test('一条备份损坏时仍加载另一条，错误和序列化结果不带出原命令', async () => {
   const { backups, settings, current, disable, writes, reload, open, data } = fixture()
-  await configureCommands(settings, backups, command, 'both')
+  await configure(settings, backups, command, 'both')
   const broken = '{' + marker
   data.set('bridge-command-codex', broken)
   const next = reload()
@@ -174,13 +180,13 @@ test('一条备份损坏时仍加载另一条，错误和序列化结果不带�
 
 test('批量更新失败回滚后，停用时使用上一次成功配置的缓存', async () => {
   const { backups, settings, current, disable, writes } = fixture()
-  await configureCommands(settings, backups, command, 'codex')
+  await configure(settings, backups, command, 'codex')
   const write = settings.write
   settings.write = async (agent, value) => {
     if (agent === 'antigravity') throw Error(marker)
     await write(agent, value)
   }
-  await assert.rejects(configureCommands(settings, backups, command.replace('临时', '新'), 'both'))
+  await assert.rejects(configure(settings, backups, command.replace('临时', '新'), 'both'))
   assert.deepEqual(current, { ...original, codex: command })
   settings.write = write
   await disable()
@@ -260,7 +266,7 @@ test('授权查询报错或无响应时及时跳过恢复', { timeout: 1800 }, a
 async function workClient(t: TestContext, auto = false) {
   const memory = fixture()
   const { data, settings, secrets, open, writes } = memory
-  await configureCommands(settings, secrets, command, 'both')
+  await configure(settings, secrets, command, 'both')
   writes.length = 0
   // 合成配对标记不含地址或凭据。开启自动重连时会在本地解析阶段失败，不建立网络连接。
   data.set('pair', marker)

@@ -1,5 +1,6 @@
 // Orca 按版本标签根目录安装。只为已验签的发行包创建本地标签，保留源码分支和工作区。
 import { buildVersion } from './release-version.mjs'
+import { bundlePanel } from './panel-bundle.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
@@ -26,8 +27,11 @@ for (const name of ['package.json', 'orca-plugin.json'])
     version,
     name + ' 版本不符'
   )
-for (const name of ['src/panel.tsx', 'src/protocol.ts'])
-  assert.ok(readFileSync(join(root, name)).equals(data.get(name)), name + ' 与发布包不符')
+assert.ok((await bundlePanel(root)).equals(data.get('src/panel.tsx')), 'src/panel.tsx 与发布包不符')
+assert.ok(
+  readFileSync(join(root, 'src/protocol.ts')).equals(data.get('src/protocol.ts')),
+  'src/protocol.ts 与发布包不符'
+)
 assert.equal(text(['status', '--porcelain']), '', '请先提交源码')
 assert.equal(text(['tag', '--list', tag]), '', '本地标签已存在，请勿覆盖正式版本')
 const source = text(['rev-parse', 'HEAD'])

@@ -14,14 +14,8 @@ export type Provider = keyof typeof agentNames
 export const providerIds = Object.keys(agentNames) as Provider[]
 export type ProfileAgent = 'cursor' | 'pi'
 export type ExtraAgent = Exclude<Provider, 'codex' | 'antigravity'>
+// 中心模型只接入 Pi Chat。其余三项仅用来还原旧版本改过的 Command。
 export type NativeCommand = 'codex' | 'antigravity' | ProfileAgent
-export type HostedAgent = Exclude<Provider, NativeCommand>
-export function hosted(id: Provider): id is HostedAgent {
-  return id !== 'codex' && id !== 'antigravity' && id !== 'pi' && id !== 'cursor'
-}
-export function windowFor(id: Provider): NativeCommand {
-  return hosted(id) ? 'pi' : id
-}
 export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
 export type DeviceUpdate = {
@@ -108,7 +102,6 @@ export type RuntimeStatus = {
   total: number
   message: string
 }
-export type Remember = 'once' | 'project' | 'all'
 export type UpdateMode = 'off' | 'auto' | 'center'
 export type UpdateState = {
   mode: UpdateMode
@@ -137,8 +130,6 @@ export type PoolState = {
 export type State = {
   nativeCommands?: NativeCommands
   updates: UpdateState
-  remembered: { count: number; all: boolean; current: boolean }
-
   runtime: RuntimeStatus
   rev: number
   name: string
@@ -162,7 +153,6 @@ export type State = {
     catalog?: { agent: Provider; models: { model: string; displayName: string }[] }
   }
   client: {
-    direct?: boolean
     configuring?: boolean
     agents?: Provider[]
     status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
@@ -171,25 +161,18 @@ export type State = {
     saved: boolean
   }
   native: {
+    status: 'idle' | 'armed' | 'active'
     grantId?: string
     providers?: Provider[]
-    agent?: ExtraAgent
-    agy?: boolean
-    both?: boolean
-    blocked?: string
-    automatic?: boolean
+    agent?: Provider
     effort?: string
     modelLabel?: string
-    command: string
-    status: 'idle' | 'armed' | 'active'
-    expires: number
     fullAccess: boolean
     model: string
     path: string
   }
   chat: {
     waitSeconds?: number
-    agent?: ExtraAgent
     fullAccess: boolean
     status: 'idle' | 'starting' | 'ready' | 'busy'
     path: string
@@ -210,24 +193,7 @@ export type Action =
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
-  | { type: 'clearRemembered' }
-  | { type: 'prepareNative' }
-  | { type: 'configureCommands'; target: NativeCommand | 'both' }
-  | { type: 'restoreCommand'; target: NativeCommand }
-  | { type: 'restoreNativeLocal' }
-  | {
-      type: 'armNative'
-      providers?: Provider[]
-      agent?: ExtraAgent
-      agy?: boolean
-      both?: boolean
-      remember?: Remember
-      host: string
-      workspaceId: string
-      workspacePath: string
-      model: string
-      fullAccess: boolean
-    }
+  | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | {
       type:
@@ -237,7 +203,6 @@ export type Action =
         | 'disconnect'
         | 'forget'
         | 'reconnect'
-        | 'stopChat'
         | 'cancel'
         | 'clearError'
     }
@@ -255,7 +220,6 @@ export function initialState(): State {
       message: '',
       percent: 0
     },
-    remembered: { count: 0, all: false, current: false },
     runtime: { status: 'checking', source: '', received: 0, total: 0, message: '' },
     rev: 0,
     name: '',
@@ -278,7 +242,7 @@ export function initialState(): State {
       devices: []
     },
     client: { status: 'idle', code: '', host: '', saved: false },
-    native: { command: '', status: 'idle', expires: 0, fullAccess: false, model: '', path: '' },
+    native: { status: 'idle', fullAccess: false, model: '', path: '' },
     chat: { fullAccess: false, status: 'idle', path: '', model: '', approval: null }
   }
 }

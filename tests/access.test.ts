@@ -1,4 +1,3 @@
-import { providerIds, hosted } from '../src/protocol.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -8,8 +7,9 @@ import type { Access, ExtraAgent } from '../src/protocol.ts'
 import { serveConnection } from '../src/core/center.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { restrict } from '../src/core/access.ts'
-import { restoreAutomation } from '../src/core/automatic.ts'
 import type { TextAgent } from '../src/agents/types.ts'
+
+const extras = ['dsh', 'opencode', 'claude', 'gemini', 'kimi', 'kiro'] as const
 
 const catalog = cleanCatalog({
   data: [{ model: 'team/default', isDefault: true }, { model: 'team/allowed' }, { model: 'team/other' }]
@@ -33,7 +33,7 @@ function mockCenter() {
     runtime: {
       binary: 'unused',
       adapters: {
-        ...Object.fromEntries(providerIds.filter(hosted).map((id) => [id, fixture(id)])),
+        ...Object.fromEntries(extras.map((id) => [id, fixture(id)])),
         pi: fixture('pi'),
         cursor: fixture('cursor')
       }
@@ -316,18 +316,8 @@ for (const agent of ['cursor', 'pi'] as const)
       link.close()
     }
   })
-test('记住的授权还原正确的服务，丢弃冲突与未知组合', () => {
-  const r = { id: '', path: '', model: '', fullAccess: true, agent: 'pi' as const }
-  const clean = restoreAutomation({
-    pin: '1'.repeat(64),
-    updates: 'off',
-    rules: [r, { ...r, agy: true }, { ...r, agent: 'invalid' as 'pi' }]
-  })
-  assert.deepEqual(clean.rules, [r])
-})
-
 test('新增服务默认关闭，白名单与会话按设备和智能体隔离', async () => {
-  for (const agent of providerIds.filter(hosted)) {
+  for (const agent of extras) {
     const off = setup({ pi: '*' })
     off.packet('nativeModels', { agent })
     deniedCatalog(off.out.at(-1))

@@ -83,7 +83,6 @@ async function fixture(t: TestContext) {
     { binary: process.execPath },
     {
       ...services,
-      directChat: true,
       nativeInstall: { directory, source, digest: createHash('sha256').update('fixture').digest('hex') },
       focus: async () => focus,
       commandSettings: () => ({
@@ -139,7 +138,6 @@ async function fixture(t: TestContext) {
   assert.equal(pending.client.code, code)
   await act(host, { type: 'decide', id, accept: true })
   const online = await synced()
-  assert.equal(online.client.direct, true)
   assert.equal(online.error, '')
   assert.deepEqual(writes, [], '没有智能体权限时不得接管本机命令')
   return {
@@ -203,49 +201,37 @@ test('命令同步期间快速切到其他项目后返回，当前项目仍可�
   } finally {
     resume()
   }
-  const settled = await act(f.work, { type: 'clearError' })
-  assert.ok(!settled.client.configuring, '已返回当前项目，自动配置不应卡住')
-  assert.equal(settled.native.status, 'armed')
+  const settled = await f.synced('pi')
   assert.equal(settled.native.fullAccess, false)
   assert.equal(f.route().workspace, f.first.path)
   assert.deepEqual(f.writes, ['pi'])
 })
 
-test(
-  '配对后按新增权限接管对应命令，收紧后自动重连并只还原被撤销的入口',
-  { timeout: 25000 },
-  async (t) => {
-    const f = await fixture(t)
-    await f.grant('pi')
-    const pi = await f.synced('pi')
-    assert.equal(pi.error, '')
-    assert.equal(pi.native.fullAccess, false)
-    assert.equal(pi.native.automatic, true)
-    assert.deepEqual(pi.nativeCommands, { pi: 'managed' })
-    assert.deepEqual(f.route().windows, ['pi'])
-    assert.match(f.commands.pi, / --orca-pi$/)
-    assert.deepEqual(f.writes, ['pi'])
-    await f.grant('cursor')
-    const both = await f.synced('pi', 'cursor')
-    assert.equal(both.error, '')
-    assert.equal(both.native.fullAccess, false)
-    assert.deepEqual(both.nativeCommands, { pi: 'managed', cursor: 'managed' })
-    assert.deepEqual(f.route().windows.sort(), ['cursor', 'pi'])
-    assert.match(f.commands.cursor, / --orca-cursor$/)
-    const cursor = f.commands.cursor
-    await f.grant('pi', false)
-    const resumed = await f.synced('cursor')
-    assert.equal(resumed.error, '')
-    assert.deepEqual(resumed.nativeCommands, { cursor: 'managed' })
-    assert.deepEqual(f.commands, { ...original, cursor })
-    assert.deepEqual(f.writes, ['pi', 'cursor', 'pi'])
-    assert.deepEqual(f.route().windows, ['cursor'])
-    await f.grant('cursor', false)
-    await f.synced()
-    assert.deepEqual(f.commands, original)
-    assert.equal(await f.services.secrets.get('bridge-command-cursor'), null)
-  }
-)
+test('配对后只接管 Pi，任一服务仍获授权就保留，全部撤回后还原', { timeout: 25000 }, async (t) => {
+  const f = await fixture(t)
+  await f.grant('pi')
+  const pi = await f.synced('pi')
+  assert.equal(pi.error, '')
+  assert.equal(pi.native.fullAccess, false)
+  assert.deepEqual(pi.nativeCommands, { pi: 'managed' })
+  assert.deepEqual(f.route().windows, ['pi'])
+  assert.match(f.commands.pi, / --orca-pi$/)
+  const { pi: applied } = f.commands
+  await f.grant('cursor')
+  const both = await f.synced('pi', 'cursor')
+  assert.equal(both.error, '')
+  assert.deepEqual(both.nativeCommands, { pi: 'managed' })
+  await f.grant('pi', false)
+  const resumed = await f.synced('cursor')
+  assert.equal(resumed.error, '')
+  assert.deepEqual(resumed.nativeCommands, { pi: 'managed' })
+  assert.deepEqual(f.commands, { ...original, pi: applied }, '其他窗口始终使用本机命令')
+  assert.deepEqual(f.writes, ['pi'])
+  await f.grant('cursor', false)
+  await f.synced()
+  assert.deepEqual(f.commands, original)
+  assert.equal(await f.services.secrets.get('bridge-command-pi'), null)
+})
 
 test(
   '项目切换和中心新增智能体均不继承更大的执行权限，过期授权不能升权',
@@ -277,8 +263,8 @@ test(
     await f.grant('cursor')
     const expanded = await f.synced('pi', 'cursor')
     assert.equal(expanded.native.fullAccess, false)
-    assert.deepEqual((await f.services.getPrefs()).automation?.rules[0].providers, ['pi'])
-    assert.deepEqual(f.writes, ['pi', 'cursor'])
+    assert.deepEqual((await f.services.getPrefs()).trust?.projects[0].providers, ['pi'])
+    assert.deepEqual(f.writes, ['pi'])
   }
 )
 
@@ -299,20 +285,19 @@ test(
     await act(f.work, { type: 'reconnect' })
     assert.equal((await f.synced('pi', 'cursor')).native.fullAccess, false)
     assert.deepEqual(f.commands, installed)
-    const manual = 'manual-cursor --private USER'
-    f.commands.cursor = manual
+    const manual = 'manual-pi --private USER'
+    f.commands.pi = manual
     const changed = await f.work.act({ type: 'disconnect' })
     assert.ok(changed.error)
-    assert.deepEqual(changed.nativeCommands, { cursor: 'changed' })
-    assert.deepEqual(f.commands, { ...original, cursor: manual })
-    const backup = await f.services.secrets.get('bridge-command-cursor')
+    assert.deepEqual(changed.nativeCommands, { pi: 'changed' })
+    assert.deepEqual(f.commands, { ...original, pi: manual })
+    const backup = await f.services.secrets.get('bridge-command-pi')
     assert.ok(backup)
     await act(f.work, { type: 'reconnect' })
     const reconnect = await f.synced('pi', 'cursor')
-    assert.ok(reconnect.error)
-    assert.deepEqual(reconnect.nativeCommands, { cursor: 'changed', pi: 'managed' })
-    assert.deepEqual(f.commands, { ...installed, cursor: manual })
-    assert.equal(await f.services.secrets.get('bridge-command-cursor'), backup)
+    assert.deepEqual(reconnect.nativeCommands, { pi: 'changed' })
+    assert.deepEqual(f.commands, { ...original, pi: manual })
+    assert.equal(await f.services.secrets.get('bridge-command-pi'), backup)
     assert.ok(!JSON.stringify([reconnect, await f.services.getPrefs()]).includes('--private'))
   }
 )

@@ -2,11 +2,6 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { modelCatalog, chooseModel, privateEnv } from '../src/antigravity/catalog.ts'
 import { permission } from '../src/antigravity/session.ts'
-import { restoreAutomation } from '../src/core/automatic.ts'
-import { protectedWorkspace } from '../src/native/install.ts'
-import { mkdtempSync, writeFileSync, existsSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 
 test('模型目录按实际档位归组，拒绝未知组合', () => {
   const rows = ['demo-1-high', 'demo-1-xhigh', 'demo-1-high', 'demo-1-low', 'plain', 'invalid?'].map(
@@ -39,38 +34,4 @@ test('只允许正确会话对工作机白名单调用申请单次转发', () =>
   assert.equal(env.USERPROFILE, 'test')
   assert.equal(env.HOME, 'test')
   assert.equal('GEMINI_API_KEY' in env, false)
-})
-test('损坏的服务偏好不能扩大自动授权范围', () => {
-  const rule = { id: '', path: '', model: '', fullAccess: true }
-  for (const other of [
-    { agy: 'true' },
-    { both: true },
-    { agy: true, both: 1 },
-    { agy: true, both: true, model: 'locked' }
-  ]) {
-    assert.equal(
-      restoreAutomation({
-        pin: 'f'.repeat(64),
-        updates: 'off',
-        rules: [{ ...rule, ...other } as typeof rule]
-      }).rules.length,
-      0
-    )
-  }
-})
-test('独占 Antigravity 的过期路由不阻止本机 Codex，双服务保留失效保护', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agy-expired-'))
-  const route = join(dir, 'route.json')
-  try {
-    for (const both of [false, true]) {
-      writeFileSync(
-        route,
-        JSON.stringify({ workspace: dir, token: 'expired', agyVersion: '1.6.3', both })
-      )
-      assert.equal(protectedWorkspace(dir), both ? dir : undefined)
-      assert.equal(existsSync(route), both)
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
 })

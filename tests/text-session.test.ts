@@ -186,11 +186,14 @@ test('引用的 JSON、重名字段、混排文本、额外参数及越界路径
     (input: Input) => action(input, 'unknown'),
     (input: Input) => action(input, 'write_file', { path: 'ok', content: { text: 'a' } })
   ]
-  const { session, events, calls } = fixture((input, i) => (i === 0 ? example : bad[i - 1](input)))
+  // 坏回复会要求重试一次，同一轮始终给出同一种，确保每一种都单独验证。
+  let current: (input: Input) => string = () => example
+  const { session, events, calls } = fixture((input) => current(input))
   await session.start()
   await session.send('请复述 ' + example, undefined, undefined, 'first')
   assert.deepEqual(events.at(-1), { type: 'complete', text: example })
   for (let i = 0; i < bad.length; i++) {
+    current = bad[i]
     await session.send('example', undefined, undefined, 't' + i)
     assert.equal(events.at(-1)?.type, 'failure')
   }

@@ -1,0 +1,172 @@
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WorkMcp } from '../antigravity/mcp.ts'
+import type { Counts } from '../core/meter.ts'
+import { record, type Host, type Input, type Packet } from './process-chat.ts'
+import type { WorkChat } from './types.ts'
+
+type Options = {
+  binary: string
+  // 按 MCP 地址生成受控配置，只放行设备桥的工具。
+  context: (url: string) => { root: string; env: NodeJS.ProcessEnv }
+  check: (env: NodeJS.ProcessEnv, model: string, effort?: string) => Promise<void>
+  usage: (tokens: Packet) => Counts | undefined
+  messages: { failed: string; cancelled: string }
+}
+
+// OpenCode 每轮启动一次命令，对话保存在它自己的会话记录里，结束时删除这条记录。
+class OpenCodeChat implements WorkChat {
+  private readonly options: Options
+  private readonly server: WorkMcp
+  private readonly root: string
+  private readonly cwd: string
+  private context?: ReturnType<Options['context']>
+  private session = ''
+  private readonly checked = new Set<string>()
+  private closed = false
+  private stop?: () => void
+  private settled: Promise<unknown> = Promise.resolve()
+
+  constructor(host: Host, options: Options) {
+    this.options = options
+    this.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-chat-')))
+    this.cwd = join(this.root, 'work')
+    mkdirSync(this.cwd, { mode: 0o700 })
+    this.server = new WorkMcp(host.tool)
+  }
+
+  async start({ model, effort }: Host) {
+    this.context = this.options.context(await this.server.listen())
+    await this.check(model, effort)
+  }
+
+  private async check(model: string, effort?: string) {
+    const key = model + '\n' + (effort ?? '')
+    if (!this.context || this.checked.has(key)) return
+    await this.options.check(this.context.env, model, effort)
+    this.checked.add(key)
+  }
+
+  async send(input: Input) {
+    await this.settled
+    input.signal.throwIfAborted()
+    if (this.closed || !this.context) throw Error(this.options.messages.failed)
+    await this.check(input.model, input.effort)
+    input.signal.throwIfAborted()
+    const done = this.turn(input, this.context.env)
+    this.settled = done.catch(() => {})
+    await done
+  }
+
+  private turn(input: Input, env: NodeJS.ProcessEnv): Promise<void> {
+    const { failed, cancelled } = this.options.messages
+    const args = ['run', '--format', 'json', '--agent', 'bridge', '--model', input.model, '--pure']
+    if (input.effort) args.push('--variant', input.effort)
+    if (this.session) args.push('--session', this.session)
+    return new Promise((resolve, reject) => {
+      const child = spawn(this.options.binary, args, {
+        cwd: this.cwd,
+        env,
+        windowsHide: true,
+        shell: false,
+        stdio: 'pipe'
+      })
+      let error = ''
+      let finished = false
+      let partial = ''
+      const stop = (why: string) => {
+        error ||= why
+        child.kill('SIGKILL')
+      }
+      const abort = () => stop(cancelled)
+      this.stop = abort
+      const handle = (msg: Packet) => {
+        if (typeof msg.sessionID === 'string' && /^ses_[a-zA-Z0-9]+$/.test(msg.sessionID))
+          this.session ||= msg.sessionID
+        const part = record(msg.part) ? msg.part : {}
+        if (msg.type === 'error') return stop(failed)
+        if (msg.type === 'text' && typeof part.text === 'string') input.delta(part.text)
+        // 其他工具均已关闭，出现时说明配置没有生效。
+        else if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_')) stop(failed)
+        else if (msg.type === 'step_finish') {
+          const usage = record(part.tokens) && this.options.usage(part.tokens)
+          if (usage) input.usage?.(usage)
+          finished = part.reason === 'stop' || part.reason === 'length'
+        }
+      }
+      child.on('error', () => stop(failed))
+      child.stdin.on('error', () => stop(failed))
+      child.stderr.resume()
+      child.stdout.setEncoding('utf8')
+      child.stdout.on('data', (chunk: string) => {
+        partial += chunk
+        if (partial.length > 32 * 1024 * 1024) return stop(failed)
+        let i
+        try {
+          while (!error && (i = partial.indexOf('\n')) >= 0) {
+            const line = partial.slice(0, i).trim()
+            partial = partial.slice(i + 1)
+            if (!line) continue
+            const value: unknown = JSON.parse(line)
+            if (!record(value)) throw Error()
+            handle(value)
+          }
+        } catch {
+          stop(failed)
+        }
+      })
+      child.once('close', (code) => {
+        this.stop = undefined
+        input.signal.removeEventListener('abort', abort)
+        if (error || code !== 0 || !finished) reject(Error(error || failed))
+        else resolve()
+      })
+      input.signal.addEventListener('abort', abort, { once: true })
+      child.stdin.end(input.text)
+    })
+  }
+
+  close() {
+    if (this.closed) return
+    this.closed = true
+    this.stop?.()
+    this.server.close()
+    void this.settled.then(async () => {
+      await this.forget()
+      for (const dir of [this.root, this.context?.root])
+        if (dir)
+          await rm(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => {})
+    })
+  }
+
+  private forget() {
+    const { session, context } = this
+    if (!session || !context) return
+    return new Promise<void>((resolve) => {
+      const child = spawn(this.options.binary, ['session', 'delete', session, '--pure'], {
+        cwd: this.cwd,
+        env: context.env,
+        windowsHide: true,
+        shell: false,
+        stdio: 'ignore',
+        timeout: 15000
+      })
+      child.once('error', () => resolve())
+      child.once('close', () => resolve())
+    })
+  }
+}
+
+export async function openOpenCode(host: Host, options: Options) {
+  const chat = new OpenCodeChat(host, options)
+  try {
+    await chat.start(host)
+    return chat
+  } catch (e) {
+    chat.close()
+    throw e
+  }
+}

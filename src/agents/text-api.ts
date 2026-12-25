@@ -1,6 +1,7 @@
 import { request } from 'node:https'
 import { cleanCatalog, safeModel } from '../core/models.ts'
 import { agentNames } from '../protocol.ts'
+import { openApi } from './api-chat.ts'
 import type { TextAgent } from './types.ts'
 
 type Api = 'gemini' | 'kimi'
@@ -54,7 +55,7 @@ const call: Call = async (url, headers, signal, body) => {
   })
 }
 
-// Gemini 的只读模式仍有本地读取能力。这里仅调用厂商文本接口，不注册任何工具。
+// Gemini 的只读模式仍有本地读取能力。这里仅调用厂商接口，对话中只声明工作机的四个工具。
 export function createTextApi(id: Api, env = process.env, send: Call = call): TextAgent {
   const gemini = id === 'gemini'
   const name = agentNames[id]
@@ -84,6 +85,30 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
       )
     }
   }
+  // 只提交厂商返回的计数，缺报时不按零处理。
+  function report(response: Json, usage: Parameters<TextAgent['run']>[0]['usage']) {
+    const stats = gemini ? response.usageMetadata : response.usage
+    if (!object(stats)) return
+    const input = gemini ? stats.promptTokenCount : stats.prompt_tokens
+    const output = gemini ? stats.candidatesTokenCount : stats.completion_tokens
+    const total = gemini ? stats.totalTokenCount : stats.total_tokens
+    if (count(total) && total > 0)
+      usage?.({
+        total,
+        ...(count(input) && count(output) && input + output <= total ? { input, output } : {})
+      })
+  }
+  function check(model: string, effort?: string) {
+    if (!safeModel(model) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model) || effort)
+      throw Error('模型或推理强度不可用。')
+  }
+  const ask = (model: string, body: Json, parent: AbortSignal) => {
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(180000)])
+    return gemini
+      ? query('models/' + model + ':generateContent', signal, body)
+      : query('chat/completions', signal, { model, ...body })
+  }
+  const failure = () => Error(name + ' 未返回完整的纯文本回复。')
   return {
     id,
     name,
@@ -137,31 +162,28 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
       }
       return cleanCatalog({ data })
     },
-    async run({ model, prompt, effort, signal: parent, usage }) {
-      if (!safeModel(model) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model) || effort)
-        throw Error('模型或推理强度不可用。')
-      const signal = AbortSignal.any([parent, AbortSignal.timeout(180000)])
-      const response = gemini
-        ? await query('models/' + model + ':generateContent', signal, {
-            contents: [{ role: 'user', parts: [{ text: prompt }] }]
-          })
-        : await query('chat/completions', signal, {
-            model,
-            messages: [{ role: 'user', content: prompt }],
-            stream: false
-          })
-      const stats = gemini ? response.usageMetadata : response.usage
-      if (object(stats)) {
-        const input = gemini ? stats.promptTokenCount : stats.prompt_tokens
-        const output = gemini ? stats.candidatesTokenCount : stats.completion_tokens
-        const total = gemini ? stats.totalTokenCount : stats.total_tokens
-        if (count(total) && total > 0)
-          usage?.({
-            total,
-            ...(count(input) && count(output) && input + output <= total ? { input, output } : {})
-          })
-      }
-      const failure = Error(name + ' 未返回完整的纯文本回复。')
+    async open(host) {
+      check(host.model, host.effort)
+      return openApi(host, {
+        gemini,
+        usage: report,
+        failure,
+        ask: (model, body, signal) => {
+          check(model)
+          return ask(model, body, signal)
+        }
+      })
+    },
+    async run({ model, prompt, effort, signal, usage }) {
+      check(model, effort)
+      const response = await ask(
+        model,
+        gemini
+          ? { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
+          : { messages: [{ role: 'user', content: prompt }], stream: false },
+        signal
+      )
+      report(response, usage)
       if (gemini) {
         const first = Array.isArray(response.candidates) && response.candidates[0]
         if (
@@ -170,14 +192,15 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
           !object(first.content) ||
           !Array.isArray(first.content.parts)
         )
-          throw failure
+          throw failure()
         const parts = first.content.parts
-        if (parts.some((x) => !object(x) || typeof x.text !== 'string' || x.functionCall)) throw failure
+        if (parts.some((x) => !object(x) || typeof x.text !== 'string' || x.functionCall))
+          throw failure()
         const result = parts
           .filter((x) => !x.thought)
           .map((x) => x.text)
           .join('')
-        if (!result.trim()) throw failure
+        if (!result.trim()) throw failure()
         return result
       }
       const choice = Array.isArray(response.choices) && response.choices[0]
@@ -189,7 +212,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
         typeof choice.message.content !== 'string' ||
         !choice.message.content.trim()
       )
-        throw failure
+        throw failure()
       return choice.message.content
     }
   }

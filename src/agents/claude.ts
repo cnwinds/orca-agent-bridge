@@ -13,6 +13,7 @@ import {
 } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
 import type { Counts } from '../core/meter.ts'
+import { openClaude } from './claude-chat.ts'
 import type { TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
@@ -601,6 +602,11 @@ export function createClaude(
 ): TextAgent {
   let current: Directory | undefined
   const select = () => (launcher ? normalizeLauncher(launcher) : resolveLauncher(environment))
+  function resolve(model: string, effort?: string) {
+    const row = safeModel(model) && current?.catalog.data.find((item) => item.model === model)
+    if (!current || !row || (effort !== undefined && !supportsEffort(row, effort))) throw Error(mismatch)
+    return current.resolved.get(model) ?? model
+  }
   return {
     id: 'claude',
     name: 'Claude',
@@ -620,14 +626,19 @@ export function createClaude(
     },
     async run(input) {
       if (input.signal.aborted) throw Error(cancelled)
-      const directory = current
-      if (!directory || !safeModel(input.model) || !input.prompt.trim()) throw Error(mismatch)
-      const row = directory.catalog.data.find((item) => item.model === input.model)
-      if (!row) throw Error(mismatch)
-      if (input.effort !== undefined && !supportsEffort(row, input.effort)) throw Error(mismatch)
-      const expected = directory.resolved.get(input.model) ?? input.model
-      const resolved = select()
-      return await runClaude(resolved, environment, input, expected)
+      if (!input.prompt.trim()) throw Error(mismatch)
+      const expected = resolve(input.model, input.effort)
+      return await runClaude(select(), environment, input, expected)
+    },
+    async open(host) {
+      return openClaude(host, {
+        ...select(),
+        env: childEnv(environment),
+        messages: { failed, cancelled, mismatch },
+        resolve,
+        same: (a, b) => baseModel(a) === baseModel(b),
+        usage: usageOf
+      })
     }
   }
 }

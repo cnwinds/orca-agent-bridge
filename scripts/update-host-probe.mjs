@@ -55,13 +55,13 @@ async function trialWorker(source, profile) {
       contents: `
         import activate, {deactivate} from 'test:worker'
         import {localCommands} from './src/native/orca-commands.ts'
-        import {configureCommands,restoreCommand,savedCommands} from './src/native/command-setup.ts'
+        import {syncCommands,restoreCommand,savedCommands} from './src/native/command-setup.ts'
         import {dirname, join} from 'node:path'
         import {fileURLToPath} from 'node:url'
         import {realpathSync, existsSync, readFileSync, renameSync, writeFileSync, unlinkSync} from 'node:fs'
 
         export {deactivate}
-        // 只读写测试宿主的两项 Command。断言和出错标记均不暴露命令、设置内容或通信参数。
+        // 只读写测试宿主的四项 Command。断言和出错标记均不暴露命令、设置内容或通信参数。
         async function checkCommands(profile, marker, secrets) {
           let stage = '检查隔离目录'
           try {
@@ -71,46 +71,51 @@ async function trialWorker(source, profile) {
             const commands = localCommands(profile)
             const launcher = '"' + join(profile, '工作机 夹具', 'orca-bridge.exe') + '"'
             const codex = launcher + ' --orca-workspace'
-            const agy = launcher + ' --orca-antigravity'
             const custom = launcher + ' --custom-test'
-            async function verify(c, a) {
-              const current = await commands.read()
-              if (current.codex !== c || current.antigravity !== a) throw Error()
+            const none = {codex: '', antigravity: '', pi: '', cursor: ''}
+            const original = {...none, codex: custom}
+            // 0.12.0 及更早的版本会按服务接管这四项。
+            const applied = {
+              codex, antigravity: launcher + ' --orca-antigravity',
+              pi: launcher + ' --orca-pi', cursor: launcher + ' --orca-cursor'
+            }
+            const names = Object.keys(none)
+            async function verify(expected) {
+              const current = await commands.read(true)
+              if (names.some(name => current[name] !== expected[name])) throw Error()
             }
             stage = '检查初始状态'
-            await verify('', '')
+            await verify(none)
             try {
               stage = '预置自定义命令'
               await commands.write('codex', custom)
-              await verify(custom, '')
-              stage = '写入两项命令'
-              const status=await configureCommands(commands,secrets,codex,'both')
-              if(status.codex!=='managed'||status.antigravity!=='managed') throw Error()
-              await verify(codex, agy)
+              await verify(original)
+              stage = '写入四项命令'
+              const status = await syncCommands(commands, secrets, codex, names)
+              if (names.some(name => status[name] !== 'managed')) throw Error()
+              await verify(applied)
               stage = '恢复单项'
-              await restoreCommand(commands,secrets,'codex')
-              await verify(custom, agy)
-              stage = '恢复双项'
-              await configureCommands(commands,secrets,codex,'both')
-              await verify(codex, agy)
-              await restoreCommand(commands,secrets,'antigravity')
-              await verify(codex, '')
-              await restoreCommand(commands,secrets,'codex')
-              await verify(custom, '')
-              if(Object.keys(await savedCommands(secrets)).length) throw Error()
+              await restoreCommand(commands, secrets, 'codex')
+              await verify({...applied, codex: custom})
+              stage = '只保留 Pi'
+              await syncCommands(commands, secrets, codex, ['pi'])
+              await verify({...original, pi: applied.pi})
+              await syncCommands(commands, secrets, codex, [])
+              await verify(original)
+              if (Object.keys(await savedCommands(secrets)).length) throw Error()
               stage = '清除临时命令'
             } finally {
               // 如果先前的写入超时，回读确认现状，不盲目重放请求。
-              const remaining = await commands.read()
-              if (remaining.antigravity === agy) await commands.write('antigravity', '')
-              if (remaining.codex === custom || remaining.codex === codex)
-                await commands.write('codex', '')
-              await verify('', '')
+              const remaining = await commands.read(true)
+              for (const name of names)
+                if (remaining[name] === applied[name] || remaining[name] === original[name] && remaining[name])
+                  await commands.write(name, '')
+              await verify(none)
             }
-            stage = '为升级前后两个工作线程预置两项备份'
+            stage = '为升级前后两个工作线程预置四项备份'
             await commands.write('codex', custom)
-            await configureCommands(commands, secrets, codex, 'both')
-            await verify(codex, agy)
+            await syncCommands(commands, secrets, codex, names)
+            await verify(applied)
             writeFileSync(marker('commands-ok'), '1', {flag: 'wx'})
           } catch {
             throw Error('隔离 Command 联调失败，阶段为' + stage)
@@ -350,6 +355,7 @@ async function requestUpgrade(center, marker, oldVersion, newVersion) {
   assert.ok(pending.code === readFileSync(marker('code'), 'utf8'), '测试配对码不符')
   const id = pending.id
   await act({ type: 'decide', id, accept: true })
+  await act({ type: 'setAccess', id, agent: 'pi', models: '*' })
   const device = (h) => h.devices.find((d) => d.id === id)
   const request = { type: 'updateDevice', id, current: oldVersion, target: newVersion }
   assert.equal(center.snapshot().host.autoUpdate, true)
@@ -367,7 +373,7 @@ async function requestUpgrade(center, marker, oldVersion, newVersion) {
   assert.equal(ready.update.target, newVersion)
   assert.equal(ready.update.managed, true)
   assert.equal(ready.update.canUpdate, false)
-  assert.deepEqual(ready.access, {})
+  assert.deepEqual(ready.access, { pi: '*' })
   await act({ type: 'setAutoUpdate', enabled: false })
   await until('取消待安装包', (h) => existsSync(marker('paused')) && device(h)?.update?.canUpdate)
   console.log('通过 首次配对默认自动更新，中心关闭策略后工作机取消待安装包。')
@@ -393,7 +399,7 @@ async function requestUpgrade(center, marker, oldVersion, newVersion) {
   assert.ok(existsSync(marker('idle')))
   assert.equal(updated.update.version, newVersion)
   assert.equal(updated.update.canUpdate, false)
-  assert.deepEqual(updated.access, {})
+  assert.deepEqual(updated.access, { pi: '*' })
   console.log('通过 同一配对设备空闲后已安装并重连上报新版，权限未改变。')
 }
 
@@ -572,7 +578,7 @@ async function main() {
     console.log('隔离 Worker 已就绪，宿主资源环境变量', ready.resources, '运行时资源路径', ready.runtime)
     assert.ok(existsSync(marker('commands-ok')), '隔离命令读写测试超时')
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
-    console.log('通过 隔离 Worker 已核对 Codex / Antigravity 命令写入、单项恢复、双项恢复和清理。')
+    console.log('通过 隔离 Worker 已核对四项命令写入、单项恢复、只保留 Pi 和清理。')
     await requestUpgrade(center, marker, oldVersion, newVersion)
     const updated = await running(newVersion)
     assert.notEqual(updated, current)
@@ -588,8 +594,7 @@ async function main() {
     // 新包只换了临时验签公钥，直接走发布版 activate、Controller 和 deactivate。
     const settings = localCommands(profile)
     const launcher = '"' + join(profile, '工作机 夹具', 'orca-bridge.exe') + '"'
-    const original = { codex: launcher + ' --custom-test', antigravity: '' }
-    // 已连接的设备尚未得到任何服务权限，应先恢复旧版留下的两项命令。
+    const original = { codex: launcher + ' --custom-test', antigravity: '', pi: '', cursor: '' }
     const currentSettings = async (check) => {
       for (let i = 0; i < 120; i++) {
         const values = await settings.read(true)
@@ -598,29 +603,19 @@ async function main() {
       }
       throw Error('等待隔离工作机更新启动命令超时。')
     }
-    const local = await currentSettings((v) => v.codex === original.codex && !v.antigravity)
-    assert.deepEqual(local, { ...original, pi: '', cursor: '' })
-    const id = center.snapshot().host.devices[0].id
-    const agents = ['pi', 'cursor', 'antigravity', 'codex']
-    async function grant(models) {
-      for (const agent of agents) {
-        const state = await center.act({ type: 'setAccess', id, agent, models })
-        assert.equal(state.error, '')
-      }
-    }
-    await grant('*')
-    const applied = await currentSettings(
-      (v) => v.codex.endsWith(' --orca-workspace') && v.pi && v.cursor && v.antigravity
+    // 旧版接管过四项。新版只保留 Pi，其余三项还原为用户原来的命令，并换用新版启动器。
+    const { pi, ...others } = await currentSettings(
+      (v) => v.codex === original.codex && !v.antigravity && !v.cursor && v.pi.includes(newVersion)
     )
-    for (const agent of agents) {
-      const suffix = agent === 'codex' ? 'workspace' : agent
-      assert.equal(applied[agent], applied.codex.replace(/ --orca-workspace$/, ' --orca-' + suffix))
-    }
+    assert.deepEqual({ ...others, pi: '' }, original)
+    assert.match(pi, /^"[^"]+orca-bridge-[^"]+" --orca-pi$/)
+    const id = center.snapshot().host.devices[0].id
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     await cli('plugin', 'disable', pluginKey)
     assert.equal((await list()).status, 'disabled')
-    assert.deepEqual(await settings.read(), original)
-    await grant([])
+    assert.deepEqual(await settings.read(true), original)
+    const revoked = await center.act({ type: 'setAccess', id, agent: 'pi', models: [] })
+    assert.equal(revoked.error, '')
     const enable = await cli('plugin', 'enable', pluginKey)
     if (enable.approvalFingerprint) {
       assert.equal(enable.pluginKey, pluginKey)
@@ -629,8 +624,8 @@ async function main() {
       await cli('plugin', 'enable', pluginKey, '--approve', enable.approvalFingerprint)
     }
     await running(newVersion)
-    assert.deepEqual(await settings.read(), original)
-    console.log('通过 新版按权限自动配置四项命令，停用时恢复自定义和空命令，撤权后重新启用未覆盖。')
+    assert.deepEqual(await settings.read(true), original)
+    console.log('通过 升级后只保留 Pi 入口，停用时恢复原命令，撤权后重新启用未覆盖。')
   } finally {
     try {
       await center?.shutdown()

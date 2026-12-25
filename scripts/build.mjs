@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { checkedKey, signDist } from './sign-dist.mjs'
 import { buildVersion } from './release-version.mjs'
+import { bundlePanel } from './panel-bundle.mjs'
 import { copyFile, cp, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -91,9 +92,8 @@ await build({
 manifest.main = 'worker.mjs'
 await writeFile(join(plugin, 'orca-plugin.json'), JSON.stringify(manifest, null, 2) + '\n')
 await mkdir(join(plugin, 'src'), { recursive: true })
-for (const file of ['panel.tsx', 'protocol.ts']) {
-  await copyFile(join(source, file), join(plugin, 'src', file))
-}
+await writeFile(join(plugin, 'src', 'panel.tsx'), await bundlePanel(root))
+await copyFile(join(source, 'protocol.ts'), join(plugin, 'src', 'protocol.ts'))
 
 // Node 依赖已打包进两个发布入口，将相应许可文本一并提供。
 const lock = JSON.parse(await readFile(join(root, 'package-lock.json'), 'utf8'))

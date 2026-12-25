@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { cp, mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
@@ -111,16 +111,6 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     else process.env.HOME = path
     await Promise.all([center.start(), work.start()])
     assert.equal((await center.state()).host.running, false)
-    if (process.platform === 'win32') {
-      process.env.ORCA_USER_DATA_PATH = path
-      process.env.LOCALAPPDATA = path
-      const installed = await work.act('prepareNative')
-      assert.match(installed.native.command, /^"[^"]+" --orca-workspace$/)
-      const target = installed.native.command.split('"')[1]
-      assert.ok(target.startsWith(join(path, 'OrcaDeviceBridge', 'native') + '\\'))
-      assert.ok(target.endsWith('orca-bridge.exe'))
-      t.diagnostic('确认打包后的 Worker 可在独立目录准备并校验启动器')
-    }
     await center.act('startHost', { name: '备用中心', address: '127.0.0.1', port, autoStart: true })
     assert.equal((await center.state()).host.autoUpdate, true)
     if (signed) {
@@ -164,6 +154,18 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     }
     assert.deepEqual((await center.state()).host.devices[0].access, {})
     await center.act('setAccess', { id: pending.id, agent: 'pi', models: '*' })
+    if (process.platform === 'win32') {
+      // 模拟宿主没有命令设置，授权后只会准备启动器，不会接管 Pi。
+      const native = join(path, 'OrcaDeviceBridge', 'native')
+      const launchers = async () =>
+        (await readdir(native, { recursive: true }).catch(() => [])).filter((f) =>
+          /[\\/]orca-bridge-[A-Za-z0-9._-]+[.]exe$/.test(f)
+        )
+      for (let i = 0; i < 100 && !(await launchers()).length; i++) await sleep(50)
+      assert.equal((await launchers()).length, 1)
+      assert.notEqual((await work.state()).nativeCommands?.pi, 'managed')
+      t.diagnostic('确认打包后的 Worker 可在独立目录准备并校验启动器')
+    }
     const original = (await center.state()).host.usage
     assert.equal(original.settings.mode, 'off')
     const report = await center.act('setUsage', { settings: { ...original.settings, mode: 'observe' } })

@@ -1,26 +1,28 @@
 import { createHash } from 'node:crypto'
-import { agentNames, hosted, providerIds, type HostedAgent } from '../protocol.ts'
-import { type BridgeModel, type ModelCatalog } from '../core/models.ts'
-import type { ChatProvider } from './combined.ts'
-import { windowModels } from './model-labels.ts'
+import { agentNames, providerIds, type Provider } from '../protocol.ts'
+import type { BridgeModel, ModelCatalog } from '../core/models.ts'
+import type { Windows } from '../core/native-catalog.ts'
+import { piModels } from './model-labels.ts'
 
-type Windows = Partial<Record<ChatProvider, ModelCatalog>>
-type Route = { agent: HostedAgent | 'pi'; model: string }
+type Route = { agent: Provider; model: string }
 
 // 仅用作工作机 Pi RPC 的模型标识，不将本机目录名、长 ID 或冲突别名带进启动参数。
-export function hostedId(agent: HostedAgent | 'pi', model: string) {
+export function hostedId(agent: Provider, model: string) {
   return 'bridge-' + agent + '/' + createHash('sha256').update(model).digest('hex').slice(0, 32)
 }
+const plain = (name: string) => name.replace(/^(?:🔗\s*)+/u, '')
 
-// Orca 的 DSH、Kiro 原生窗口会忽略 Command 覆盖。由同一个 Pi Chat 承载这些目录，
-// 按本次授权生成反向映射，绝不根据工作机传来的前缀推断应当使用哪个中心服务。
+// 全部中心服务由同一个 Pi Chat 承载。按本次授权生成反向映射，
+// 绝不根据工作机传来的前缀推断应当使用哪个中心服务。
 export function piDirectory(windows: Windows) {
   const routes = new Map<string, Route>()
+  const labels = new Map<string, string>()
   const data: BridgeModel[] = []
-  const sources = (['pi', ...providerIds.filter(hosted)] as const).flatMap((agent) => {
+  const order: Provider[] = ['pi', ...providerIds.filter((id) => id !== 'pi')]
+  const sources = order.flatMap((agent) => {
     const source = windows[agent]
     if (!source) return []
-    const rows = agent === 'pi' ? windowModels(agent, source) : [...source.data]
+    const rows = agent === 'pi' ? piModels(source) : [...source.data]
     rows.sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
     return rows.length ? [{ agent, source, rows }] : []
   })
@@ -36,19 +38,21 @@ export function piDirectory(windows: Windows) {
         agent === 'pi' && !row.model.startsWith('bridge-') ? row.model : hostedId(agent, row.model)
       if (routes.has(model)) throw Error('共享模型标识重复。')
       routes.set(model, { agent, model: row.model })
-      const displayName =
-        agent === 'pi'
-          ? row.displayName
-          : '🔗 ' + agentNames[agent] + ' · ' + row.displayName.replace(/^(?:🔗\s*)+/u, '')
+      const label = plain(row.displayName)
+      labels.set(agent + '\n' + row.model, label)
       data.push({
         ...row,
         model,
-        displayName,
+        displayName: agent === 'pi' ? row.displayName : '🔗 ' + agentNames[agent] + ' · ' + label,
         isDefault: data.length === 0,
         ...(row.isDefault && source.effort && { defaultReasoningEffort: source.effort })
       })
     }
   }
   const catalog: ModelCatalog = { data, model: data[0]?.model ?? '' }
-  return { catalog, resolve: (alias: string) => routes.get(alias) }
+  return {
+    catalog,
+    resolve: (alias: string) => routes.get(alias),
+    label: (agent: Provider, model: string) => labels.get(agent + '\n' + model)
+  }
 }

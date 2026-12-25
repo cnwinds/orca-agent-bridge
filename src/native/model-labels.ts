@@ -1,5 +1,4 @@
 import { safeModel, type BridgeModel, type ModelCatalog } from '../core/models.ts'
-import type { Provider } from '../protocol.ts'
 
 // 只改工作机的显示副本。RPC、权限、用量和缓存始终使用原始模型 ID。
 function linked(name: string) {
@@ -18,12 +17,10 @@ function piName(row: BridgeModel, id: string) {
   return brand + ' ' + family[2].replace(/[-_]/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase())
 }
 
-export function windowModels(agent: Provider, catalog?: ModelCatalog, locked = ''): BridgeModel[] {
-  const rows = catalog?.data.filter((row) => !locked || row.model === locked) ?? []
-  if (agent !== 'pi') return rows.map((row) => ({ ...row, displayName: linked(row.displayName) }))
-
+// 中心 Pi 自己的模型按名称展示，重名时才补上供应商。
+export function piModels(catalog: ModelCatalog): BridgeModel[] {
   // 只比较当前窗口可选的模型，避免从重名标记泄露未授权的供应商。
-  const visible = rows.filter(
+  const visible = catalog.data.filter(
     (row) =>
       safeModel(row.model) &&
       /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9]/.test(row.model) &&

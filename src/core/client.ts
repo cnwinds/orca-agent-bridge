@@ -7,8 +7,8 @@ import { isWorkTool } from '../antigravity/mcp.ts'
 import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
 import type { Link } from './transport.ts'
-import { provider, denied, extraAgent } from './access.ts'
-import type { State, ExtraAgent } from '../protocol.ts'
+import { provider, denied } from './access.ts'
+import type { State, Provider } from '../protocol.ts'
 import type { CodexEvent } from './api.ts'
 import type { NativeEvent } from '../native/types.ts'
 import { initialState } from '../protocol.ts'
@@ -34,7 +34,6 @@ export class Conversation {
   private featuresReady?: () => void
   private permissionsChanged?: () => void
   private updates?: UpdateClient
-  private usingControls = false
   private probe?: { id: string; finish: (data?: unknown, packet?: Record<string, unknown>) => void }
   private native?: (event: NativeEvent | { type: 'ready'; model: string; effort?: string }) => void
   private stopped = false
@@ -59,12 +58,14 @@ export class Conversation {
     this.signal = signal
     link.onMessage((packet) => this.receive(packet))
   }
-  private checkAccess(agy: boolean, agent?: ExtraAgent) {
+  private checkAccess(id: Provider) {
     const offered = this.state.client.agents
     if (!offered) throw Error('中心尚未返回设备权限，请检查连接并将中心升级到 0.8.1。')
-    if (agent !== undefined && (!extraAgent(agent) || agy)) throw Error(denied)
-    if (!offered.includes(agent ?? (agy ? 'antigravity' : 'codex')) || (agy && !this.hasAgy))
-      throw Error(denied)
+    if (!offered.includes(id) || (id === 'antigravity' && !this.hasAgy)) throw Error(denied)
+  }
+  // 沿用旧版中心能识别的标记。没有标记代表 Codex。
+  private service(id: Provider) {
+    return id === 'codex' ? {} : id === 'antigravity' ? { agy: true } : { agent: id }
   }
   async nativeProviders() {
     // 重连后自动接入可能先于权限公告。超时也不能以旧协议绕过授权。
@@ -84,9 +85,11 @@ export class Conversation {
       throw Error('请先连接中心并等待设备授权。')
     return [...this.state.client.agents]
   }
-  async nativeModels(agy = false, agent?: ExtraAgent): Promise<ModelCatalog> {
+  async nativeModels(service: Provider): Promise<ModelCatalog> {
     if (!this.controls) await this.nativeProviders()
-    this.checkAccess(agy, agent)
+    this.checkAccess(service)
+    const agy = service === 'antigravity'
+    const agent = agy || service === 'codex' ? undefined : service
     if (this.stopped || this.sid || this.probe) throw Error('请先结束现有会话。')
     return new Promise((resolve, reject) => {
       const id = randomUUID()
@@ -119,7 +122,7 @@ export class Conversation {
           return
         }
         try {
-          this.checkAccess(agy, agent)
+          this.checkAccess(service)
           resolve(cleanCatalog(data))
         } catch {
           reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
@@ -131,8 +134,7 @@ export class Conversation {
         this.link.send({
           kind: 'nativeModels',
           sid: id,
-          ...(agent ? { agent } : {}),
-          ...(agy ? { agy: true } : {})
+          ...this.service(service)
         })
       } catch {
         finish()
@@ -304,7 +306,7 @@ export class Conversation {
           return
         }
         if (!('text' in e) || typeof e.text !== 'string') throw Error()
-        if (e.type === 'command' && this.usingControls) {
+        if (e.type === 'command') {
           const event = commandEvent(e)
           if (!event || !isAbsolute(event.cwd) || !within(chat.path, event.cwd)) throw Error()
           this.native?.(event)
@@ -368,26 +370,17 @@ export class Conversation {
     this.state.chat.status = 'ready'
     this.state.chat.approval = null
   }
-  start(
-    workspace: string,
-    model: string,
-    fullAccess = false,
-    nativeControls = false,
-    agy = false,
-    agent?: ExtraAgent
-  ) {
+  start(workspace: string, model: string, fullAccess: boolean, service: Provider) {
     if (this.sid || this.stopped) throw Error('请先结束现有会话。')
-    if (!safeModel(model)) throw Error('请输入有效的模型名，或留空使用中心默认模型。')
-    this.checkAccess(agy, agent)
-    this.usingControls = nativeControls && this.controls
+    if (!safeModel(model)) throw Error('请选择有效的模型。')
+    this.checkAccess(service)
     const sid = (this.sid = randomUUID())
     this.state.chat = {
       ...initialState().chat,
       status: 'starting',
       path: workspace,
       model,
-      fullAccess,
-      ...(agent ? { agent } : {})
+      fullAccess
     }
     try {
       const active = () =>
@@ -396,8 +389,8 @@ export class Conversation {
         this.state.workspace?.path === workspace &&
         this.state.chat.status === 'busy' &&
         this.state.chat.fullAccess === fullAccess
-      if (agy || agent) {
-        if ((agy && !this.hasAgy) || !this.usingControls) throw Error()
+      // Codex 自带执行器协议，其余服务只使用设备桥的四项工具。
+      if (service !== 'codex')
         this.work = new WorkTools({
           binary: this.binary,
           workspace,
@@ -409,17 +402,15 @@ export class Conversation {
             this.native?.(e)
           }
         })
-      } else
+      else
         this.executor = new LocalExecutor({
           binary: this.binary,
           workspace,
           fullAccess,
           active,
           trace: (text) => {
-            if (this.sid === sid) {
-              if (!this.usingControls || !text.startsWith('执行命令 · '))
-                this.native?.({ type: 'tool', text })
-            }
+            if (this.sid === sid && !text.startsWith('执行命令 · '))
+              this.native?.({ type: 'tool', text })
           },
           publish: (data) => {
             if (this.sid === sid) this.transmit({ kind: 'result', data })
@@ -434,12 +425,11 @@ export class Conversation {
       }, 50000)
       this.transmit({
         kind: 'start',
-        ...(agent ? { agent } : {}),
         workspace,
         model,
         fullAccess,
-        ...(this.usingControls ? { nativeControls: true } : {}),
-        ...(agy ? { agy: true } : {})
+        nativeControls: true,
+        ...this.service(service)
       })
     } catch {
       this.stop('无法启动本机执行器或连接中心。')
@@ -455,10 +445,10 @@ export class Conversation {
       kind: 'prompt',
       text,
       ...(this.work ? { turn: (this.turn = randomUUID()) } : {}),
-      ...(this.usingControls && effort ? { effort } : {}),
-      ...(this.usingControls && model ? { model } : {})
+      ...(effort ? { effort } : {}),
+      ...(model ? { model } : {})
     })
-    if (this.usingControls && model) c.model = model
+    if (model) c.model = model
     c.status = 'busy'
     this.executor?.turn(true)
     this.signal()

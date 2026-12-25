@@ -1,0 +1,196 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { WorkMcp } from '../antigravity/mcp.ts'
+import type { TextAgent, WorkChat } from './types.ts'
+
+export type Host = Parameters<NonNullable<TextAgent['open']>>[0]
+export type Input = Parameters<WorkChat['send']>[0]
+export type Packet = Record<string, unknown>
+export type Run = {
+  input: Input
+  stop: string
+  mismatched: boolean
+  finish: (error?: string) => void
+}
+export const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
+
+const maxLine = 32 * 1024 * 1024
+
+// 智能体进程随对话存活，逐行收发 JSON。目录为空的工作目录、四个工作机工具和进程一起创建、一起清理。
+export abstract class ProcessChat implements WorkChat {
+  protected readonly host: Host
+  protected readonly root: string
+  protected readonly cwd: string
+  protected readonly server: WorkMcp
+  protected run?: Run
+  protected closed = false
+  protected opened = false
+  private readonly failed: string
+  private readonly cancelled: string
+  private child?: ChildProcessWithoutNullStreams
+  private pending = new Map<string, (reply?: Packet) => void>()
+  private settled: Promise<unknown> = Promise.resolve()
+
+  constructor(host: Host, name: string, messages: { failed: string; cancelled: string }) {
+    this.host = host
+    this.failed = messages.failed
+    this.cancelled = messages.cancelled
+    this.root = realpathSync.native(mkdtempSync(join(tmpdir(), `bridge-${name}-chat-`)))
+    this.cwd = join(this.root, 'work')
+    mkdirSync(this.cwd, { mode: 0o700 })
+    this.server = new WorkMcp(host.tool)
+  }
+
+  protected abstract handle(message: Packet): void
+  // 切换到本轮的模型与强度，并核对结果。
+  protected abstract prepare(input: Input): Promise<void>
+  // 智能体开始处理后完成。更早的中止请求不会起作用。
+  protected abstract submit(input: Input): Promise<unknown>
+  protected abstract interrupt(): Promise<unknown>
+
+  protected launch(binary: string, args: string[], env: NodeJS.ProcessEnv) {
+    if (this.closed) throw Error(this.cancelled)
+    const child = (this.child = spawn(binary, args, {
+      cwd: this.cwd,
+      env,
+      windowsHide: true,
+      shell: false,
+      stdio: 'pipe'
+    }))
+    child.once('close', () => this.exited())
+    child.on('error', () => this.kill())
+    child.stdin.on('error', () => this.kill())
+    child.stderr.resume()
+    let partial = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      partial += chunk
+      if (partial.length > maxLine) return this.kill()
+      let i
+      try {
+        while ((i = partial.indexOf('\n')) >= 0) {
+          const line = partial.slice(0, i).trim()
+          partial = partial.slice(i + 1)
+          if (!line) continue
+          const value = JSON.parse(line)
+          if (!record(value)) throw Error()
+          this.handle(value)
+        }
+      } catch {
+        this.kill()
+      }
+    })
+  }
+
+  protected write(data: Packet) {
+    if (!this.child || this.closed) throw Error(this.failed)
+    this.child.stdin.write(JSON.stringify(data) + '\n')
+  }
+
+  protected request(id: string, data: Packet, timeout = 15000): Promise<Packet> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.kill(), timeout)
+      const finish = (reply?: Packet) => {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        if (reply) resolve(reply)
+        else reject(Error(this.failed))
+      }
+      this.pending.set(id, finish)
+      try {
+        this.write(data)
+      } catch {
+        finish()
+      }
+    })
+  }
+  protected answer(id: unknown, reply?: Packet) {
+    this.pending.get(String(id))?.(reply)
+  }
+
+  // 中止后上下文仍可继续使用，迟迟不停止时只能结束进程。
+  // 应答可能晚于结算到达，只能结束发起中止的那一轮。
+  protected abort(run: Run) {
+    if (this.run !== run) return
+    this.interrupt().then(
+      () => run.finish(this.cancelled),
+      () => {}
+    )
+  }
+
+  async send(input: Input) {
+    await this.settled
+    input.signal.throwIfAborted()
+    if (this.closed) throw Error(this.failed)
+    await this.prepare(input)
+    input.signal.throwIfAborted()
+    let run!: Run
+    const done = new Promise<void>((resolve, reject) => {
+      run = {
+        input,
+        stop: '',
+        mismatched: false,
+        finish: (error) => {
+          if (this.run !== run) return
+          this.run = undefined
+          if (error) reject(Error(error))
+          else resolve()
+        }
+      }
+    })
+    this.run = run
+    this.settled = done.catch(() => {})
+    const accepted = this.submit(input)
+    const abort = () =>
+      void accepted.then(
+        () => this.abort(run),
+        () => {}
+      )
+    input.signal.addEventListener('abort', abort, { once: true })
+    accepted.catch(() => run.finish(this.failed))
+    try {
+      await done
+    } finally {
+      input.signal.removeEventListener('abort', abort)
+    }
+  }
+
+  protected kill() {
+    this.child?.kill('SIGKILL')
+  }
+
+  private exited() {
+    const lost = this.opened && !this.closed
+    this.closed = true
+    this.server.close()
+    for (const finish of [...this.pending.values()]) finish()
+    this.run?.finish(this.failed)
+    void rm(this.root, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => {})
+    if (lost) this.host.lost()
+  }
+
+  close() {
+    if (this.closed) return
+    const child = this.child
+    if (!child) return this.exited()
+    this.closed = true
+    this.server.close()
+    child.stdin.end()
+    const timer = setTimeout(() => this.kill(), 1200)
+    timer.unref()
+    child.once('close', () => clearTimeout(timer))
+  }
+}
+
+export async function opened<T extends WorkChat & { start: () => Promise<void> }>(chat: T): Promise<T> {
+  try {
+    await chat.start()
+    return chat
+  } catch (e) {
+    chat.close()
+    throw e
+  }
+}

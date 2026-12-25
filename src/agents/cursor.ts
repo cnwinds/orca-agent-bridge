@@ -34,7 +34,7 @@ const commandName = /^agent-orca(?:-[a-z0-9][a-z0-9_-]{0,31})?\.cmd$/i
 type Command = Readonly<{ name: string; id: string }>
 const safeID = (v: string) =>
   /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(v) &&
-  !/^(?:auto|default|router|bridge-default)(?:$|[-_.])/i.test(v)
+  !/^(?:default|router|bridge-default)(?:$|[-_.])/i.test(v)
 
 type Choice = { id: string; label: string }
 type Directory = { catalog: ModelCatalog; variants: Map<string, Choice> }

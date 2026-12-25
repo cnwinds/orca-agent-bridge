@@ -5,15 +5,15 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
-import { connect, type TLSSocket } from 'node:tls'
 import type { TextAgent } from '../src/agents/types.ts'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { Usage } from '../src/core/usage.ts'
+import type { Overrides } from '../src/native/orca-commands.ts'
 import { defaultUsage, type Action, type State } from '../src/protocol.ts'
+import { openPi } from './pi-fixture.ts'
 
 function services(): Services {
   const data = new Map<string, string>()
@@ -75,6 +75,7 @@ test(
     }
     // 两端均使用真实控制器与回环 TLS，只替换模型、宿主和原生启动器。
     let notified: State | undefined
+    const commands: Overrides = { codex: '', antigravity: '', pi: '', cursor: '' }
     const host = new Controller(
       { binary: process.execPath, adapters: { pi } },
       {
@@ -90,6 +91,12 @@ test(
       {
         ...services(),
         focus: async () => ({ id: 'project', name: '项目', path: cwd }),
+        commandSettings: () => ({
+          read: async () => ({ ...commands }),
+          write: async (agent, value) => {
+            commands[agent] = value
+          }
+        }),
         nativeInstall: {
           directory,
           source,
@@ -97,9 +104,9 @@ test(
         }
       }
     )
-    let socket: TLSSocket | undefined
+    let chat: Awaited<ReturnType<typeof openPi>> | undefined
     t.after(async () => {
-      socket?.destroy()
+      chat?.socket.destroy()
       await work.shutdown()
       await host.shutdown()
       rmSync(root, { force: true, recursive: true, maxRetries: 3 })
@@ -119,48 +126,10 @@ test(
     assert.equal(pending.client.code, code)
     await act(host, { type: 'decide', id, accept: true })
     await act(host, { type: 'setAccess', id, agent: 'pi', models: '*' })
-    await until(work, (s) => !!s.client.agents?.includes('pi'))
-    await act(work, { type: 'prepareNative' })
-    await act(work, {
-      type: 'armNative',
-      providers: ['pi'],
-      workspaceId: 'project',
-      workspacePath: cwd,
-      host: '中心',
-      model: '',
-      fullAccess: false
-    })
-    const route = JSON.parse(readFileSync(join(directory, 'route.json'), 'utf8'))
-    const peer = (socket = connect({
-      host: address,
-      port: route.port,
-      ca: route.certificate,
-      rejectUnauthorized: true
-    }))
-    await once(peer, 'secureConnect')
-    const lines = createInterface({ input: peer })[Symbol.asyncIterator]()
-    peer.write(route.token + '\n')
-    assert.equal((await lines.next()).value, 'OK')
-    let seq = 0
-    async function receive() {
-      const line = await lines.next()
-      assert.ok(!line.done)
-      return JSON.parse(line.value)
-    }
-    async function rpc(method: string, params: object = {}) {
-      peer.write(JSON.stringify({ id: ++seq, method, params }) + '\n')
-      for (;;) {
-        const p = await receive()
-        if (p.id !== seq) continue
-        assert.ok(!p.error, p.error?.message)
-        return p.result
-      }
-    }
-    await rpc('initialize')
-    const [row] = (await rpc('model/list')).data
-    assert.equal(row.displayName, 'Pi · ' + model)
-    const { thread } = await rpc('thread/start', { cwd, model: row.model })
-    assert.equal(work.snapshot().native.agent, 'pi')
+    await until(work, (s) => s.native.status === 'armed' && !s.client.configuring)
+    chat = await openPi(JSON.parse(readFileSync(join(directory, 'route.json'), 'utf8')))
+    const [row] = await chat.models()
+    assert.equal(row.name, '🔗 GLM 5.3 Flash')
     assert.equal(host.snapshot().host.usage.settings.mode, 'off')
     await act(host, { type: 'setUsage', settings: { ...defaultUsage(), mode: 'observe' } })
     function today() {
@@ -171,18 +140,8 @@ test(
     }
     assert.equal(today().turns, 0)
     for (let i = 1; i <= 2; i++) {
-      const { turn } = await rpc('turn/start', {
-        threadId: thread.id,
-        model: row.model,
-        input: [{ type: 'text', text: '第 ' + i + ' 轮' }]
-      })
-      for (;;) {
-        const p = await receive()
-        if (p.method !== 'turn/completed') continue
-        assert.equal(p.params.turn.id, turn.id)
-        assert.equal(p.params.turn.status, 'completed', p.params.turn.error?.message)
-        break
-      }
+      assert.equal((await chat.prompt('第 ' + i + ' 轮')).content, '模拟回复')
+      assert.equal(work.snapshot().native.agent, 'pi')
       assert.equal(calls, i)
       const expected = { turns: i, tokens: 17, reported: 1 }
       assert.deepEqual(today(), {

@@ -318,23 +318,23 @@ test('旧中心不确认权限、中心自行要求提权或会话断开时都�
   }
   const chat = new Conversation(link, state, process.execPath, () => {})
   teardown.push(() => chat.dispose())
-  assert.throws(() => chat.start(root, ''), /设备权限/)
+  assert.throws(() => chat.start(root, '', false, 'codex'), /设备权限/)
   incoming({ kind: 'nativeFeatures', version: 1, agy: true })
-  assert.throws(() => chat.start(root, ''), /设备权限/)
+  assert.throws(() => chat.start(root, '', false, 'codex'), /设备权限/)
   incoming({ kind: 'nativeFeatures', version: 1, agents: ['pi'], agy: true })
-  assert.throws(() => chat.start(root, ''), /未授权/)
-  assert.throws(() => chat.start(root, '', false, true, true), /未授权/)
+  assert.throws(() => chat.start(root, '', false, 'codex'), /未授权/)
+  assert.throws(() => chat.start(root, '', false, 'antigravity'), /未授权/)
   assert.equal(sid, '')
   incoming({ kind: 'nativeFeatures', version: 1, agents: ['codex'] })
   for (const full of [true, false]) {
-    chat.start(root, '', full)
+    chat.start(root, '', full, 'codex')
     const ready = full ? {} : { fullAccess: true }
     incoming({ sid, kind: 'event', event: { type: 'ready', model: 'test', ...ready } })
     assert.equal(state.chat.status, 'idle')
     assert.equal(state.chat.fullAccess, false)
     assert.match(state.error, /未确认/)
   }
-  chat.start(root, '', true)
+  chat.start(root, '', true, 'codex')
   const previous = sid
   incoming({ sid, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
   assert.equal(state.chat.status, 'ready')
@@ -342,7 +342,7 @@ test('旧中心不确认权限、中心自行要求提权或会话断开时都�
   incoming({ sid, kind: 'event', event: { type: 'approval', id: 'bad' } })
   assert.equal(state.chat.fullAccess, false)
   assert.equal(state.chat.approval, null)
-  chat.start(root, '', true)
+  chat.start(root, '', true, 'codex')
   incoming({ sid: previous, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
   assert.equal(state.chat.status, 'starting')
   chat.dispose()

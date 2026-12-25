@@ -172,7 +172,7 @@ test('Cursor 只把目录列出的推理强度映射到对应命令行模型', w
   const { data } = await f.agent.models()
   assert.deepEqual(
     data.map((row) => row.model),
-    [model, 'test-family']
+    [model, 'test-family', 'auto']
   )
   const family = data[1]
   assert.equal(family.displayName, 'Test Family')

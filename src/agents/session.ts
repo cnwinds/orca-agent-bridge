@@ -3,12 +3,13 @@ import { mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { isWorkTool } from '../antigravity/mcp.ts'
+import { isWorkTool, validate } from '../antigravity/mcp.ts'
 import type { AgentSession, CodexEvent } from '../core/api.ts'
-import type { Meter } from '../core/meter.ts'
+import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
-import type { TextAgent } from './types.ts'
+import { LeakGuard, leaked } from './leak.ts'
+import type { TextAgent, WorkChat } from './types.ts'
 
 type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
@@ -25,12 +26,39 @@ type Options = {
   tool: (data: Request & { id: string; turn: string }) => void
 }
 
+type Turn = {
+  model: string
+  effort?: string
+  text: string
+  turn: string
+  usage?: (counts: Counts) => void
+}
+type Active = {
+  turn: string
+  controller: AbortController
+  calls: number
+  shown: string
+  boundary: () => void
+}
+
 const toolLimit = 12
+// 原生工具不必每步重启智能体，上限只用来拦住失控的循环。
+const nativeLimit = 80
+const outputLimit = 48000
 const timeout = Symbol('timeout')
 const invalid = Symbol('invalid')
 const tooLarge = Symbol('tooLarge')
 const exhausted = Symbol('exhausted')
 const limited = Symbol('limited')
+const markup = Symbol('markup')
+const reasons = new Map<unknown, string>([
+  [limited, '已达到中心用量限制，已停止本轮。'],
+  [invalid, '模型返回了无效的工具请求或空回复，请重试。'],
+  [tooLarge, '消息或响应过长，请缩小范围。'],
+  [markup, '所选模型没有正确调用工具，本轮未继续执行。请重试或换一个模型。']
+])
+const correction =
+  'Your last message printed a tool call as plain text, so nothing ran. Call the tool through the tool interface, or answer in plain text without tool markup.'
 
 function record(v: unknown): v is Obj {
   return !!v && typeof v === 'object' && !Array.isArray(v)
@@ -144,6 +172,9 @@ export class TextSession implements AgentSession {
   private closed = false
   private current?: AbortController
   private pending?: { id: string; turn: string; resolve: (reply: Reply) => void }
+  private chat?: Promise<WorkChat>
+  private active?: Active
+  private serial: Promise<unknown> = Promise.resolve()
 
   constructor(opts: Options) {
     this.opts = opts
@@ -167,17 +198,21 @@ export class TextSession implements AgentSession {
     this.opts.emit({ type: 'ready', ...selection, fullAccess: this.opts.fullAccess })
   }
 
+  private beforeStep() {
+    try {
+      this.opts.meter?.beforeStep()
+    } catch {
+      throw limited
+    }
+  }
+
   private async run(input: Omit<Parameters<TextAgent['run']>[0], 'cwd'>) {
     const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), 'device-text-'))
     try {
       input.signal.throwIfAborted()
-      try {
-        this.opts.meter?.beforeStep()
-      } catch {
-        throw limited
-      }
+      this.beforeStep()
       const text = await waitFor(this.opts.adapter.run({ ...input, cwd }), input.signal)
-      if (typeof text !== 'string' || !text.trim()) throw invalid
+      if (typeof text !== 'string') throw invalid
       if (Buffer.byteLength(text) > 256 * 1024) throw tooLarge
       return text
     } finally {
@@ -197,6 +232,156 @@ export class TextSession implements AgentSession {
     } finally {
       clearTimeout(timer)
       this.pending = undefined
+    }
+  }
+
+  // 一条回复可以带多个调用。逐个交给工作机，审批顺序与模型给出的顺序一致。
+  private call(tool: string, args: Obj): Promise<string> {
+    const active = this.active
+    const run = this.serial.then(async () => {
+      if (!active || this.active !== active || active.controller.signal.aborted)
+        throw Error('This turn has ended.')
+      const { controller, turn } = active
+      const issue = isWorkTool(tool) ? validate(tool, args) : 'Unknown workstation tool.'
+      if (issue) throw Error(issue)
+      active.boundary()
+      if (++active.calls > nativeLimit) {
+        if (active.calls > nativeLimit + 3) controller.abort(exhausted)
+        throw Error('Tool limit reached. Summarize completed and remaining work now.')
+      }
+      try {
+        this.beforeStep()
+      } catch (e) {
+        controller.abort(e)
+        throw Error('Usage limit reached.')
+      }
+      const { output, error } = await this.invoke(turn, { tool, args }, controller)
+      if (error) throw Error(output.slice(0, 1000) || 'Workstation action failed or was denied.')
+      return output.length <= outputLimit
+        ? output
+        : output.slice(0, outputLimit) +
+            `\n[truncated: first ${outputLimit} of ${output.length} characters. Use a narrower command for the rest.]`
+    })
+    this.serial = run.catch(() => {})
+    return run
+  }
+
+  private connect(selection: { model: string; effort?: string }) {
+    return (this.chat ??= this.opts.adapter.open!({
+      ...selection,
+      windows: this.opts.windows,
+      tool: (name, args) => this.call(name, args),
+      lost: () => {
+        if (this.closed) return
+        this.close()
+        this.opts.fatal('中心智能体已退出，本次对话无法继续，请新建 Pi Chat。')
+      }
+    }).catch((e) => {
+      this.chat = undefined
+      throw e
+    }))
+  }
+
+  private async converse(input: Turn, controller: AbortController) {
+    const { signal } = controller
+    const { text, turn, usage, ...selection } = input
+    const chat = await waitFor(this.connect(selection), signal)
+    let guard = new LeakGuard()
+    let gap = false
+    const show = (part: string) => {
+      if (!part || signal.aborted || this.active !== active) return
+      const next = gap && active.shown ? '\n\n' + part.trimStart() : part
+      if (active.shown.length + next.length > 512000) return controller.abort(tooLarge)
+      gap = false
+      active.shown += next
+      this.opts.emit({ type: 'delta', text: next })
+    }
+    // 能走到工具调用，说明前一条消息已经完整结束，其中混入的标记直接丢弃。
+    const boundary = () => {
+      show(guard.end().rest)
+      gap = true
+    }
+    const active: Active = (this.active = { turn, controller, calls: 0, shown: '', boundary })
+    let message = text
+    for (let retried = false; ; retried = true) {
+      this.beforeStep()
+      await waitFor(
+        chat.send({
+          ...selection,
+          text: message,
+          signal,
+          usage,
+          delta: (part) => show(guard.push(part))
+        }),
+        signal
+      )
+      signal.throwIfAborted()
+      const { rest, leaked } = guard.end()
+      show(rest)
+      signal.throwIfAborted()
+      if (!leaked) {
+        if (!active.shown.trim()) throw invalid
+        this.opts.emit({ type: 'complete', text: active.shown })
+        return
+      }
+      if (retried) throw markup
+      message = correction
+      guard = new LeakGuard()
+      gap = true
+    }
+  }
+
+  private async exchange(input: Turn, controller: AbortController) {
+    const { text, turn, ...selection } = input
+    const { signal } = controller
+    const steps: string[] = []
+    let repaired = false
+    let note = ''
+    for (let count = 0; ;) {
+      const nonce = randomBytes(16).toString('hex')
+      const reply = await this.run({
+        ...selection,
+        prompt: prompt(nonce, this.opts.windows, this.history, text, steps, count) + note,
+        signal
+      })
+      signal.throwIfAborted()
+      let call: Request | undefined
+      try {
+        if (!reply.trim()) throw invalid
+        call = request(reply, nonce)
+        if (!call && leaked(reply)) throw markup
+      } catch (reason) {
+        // 每轮只要求改正一次，不从错误格式里猜测要执行的内容。
+        if (repaired) throw reason
+        repaired = true
+        note =
+          '\nYour previous reply was rejected and nothing ran: it was empty, used another tool-call format, or added text around the JSON. Output ONLY the JSON object above, or plain text without tool markup.'
+        continue
+      }
+      note = ''
+      if (!call) {
+        append(this.history, { user: clip(text, 5000), assistant: clip(reply, 8000) }, 48000)
+        this.opts.emit({ type: 'delta', text: reply })
+        if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
+        return
+      }
+      if (count >= toolLimit) throw exhausted
+      const { output, error } = await this.invoke(turn, call, controller)
+      signal.throwIfAborted()
+      count++
+      append(
+        steps,
+        {
+          tool: call.tool,
+          args:
+            typeof call.args.command === 'string'
+              ? { command: clip(call.args.command, 5000) }
+              : { path: call.args.path },
+          error,
+          output: error ? 'Workstation action failed or was denied.' : clip(output, 24000)
+        },
+        96000
+      )
     }
   }
 
@@ -221,78 +406,43 @@ export class TextSession implements AgentSession {
     if (!this.ready || this.closed || this.current || !turn || !text.trim() || text.length > 24000)
       throw Error('请在有效会话内发送一条 1 至 24000 字符的消息。')
     const selection = this.select(model, effort)
+    const native = !!this.opts.adapter.open
     const controller = (this.current = new AbortController())
     const { signal } = controller
-    const timer = setTimeout(() => controller.abort(timeout), 10 * 60 * 1000)
-    const steps: string[] = []
+    const timer = setTimeout(() => controller.abort(timeout), (native ? 30 : 10) * 60 * 1000)
     try {
       // 迟到的回报只能交给发出时绑定的轮次。没有绑定能力的旧计量器忽略过期回包。
       const meter = this.opts.meter
       const usage =
         meter?.bindUsage?.() ??
         (meter
-          ? (counts: Parameters<Meter['usage']>[0]) => {
+          ? (counts: Counts) => {
               if (this.current === controller && !signal.aborted) meter.usage(counts)
             }
           : undefined)
-      for (let count = 0; ; count++) {
-        const nonce = randomBytes(16).toString('hex')
-        const reply = await this.run({
-          ...selection,
-          prompt: prompt(nonce, this.opts.windows, this.history, text, steps, count),
-          signal,
-          usage
-        })
-        signal.throwIfAborted()
-        const call = request(reply, nonce)
-        if (!call) {
-          append(this.history, { user: clip(text, 5000), assistant: clip(reply, 8000) }, 48000)
-          this.opts.emit({ type: 'delta', text: reply })
-          if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
-          return
-        }
-        if (count >= toolLimit) throw exhausted
-        const { output, error } = await this.invoke(turn, call, controller)
-        signal.throwIfAborted()
-        append(
-          steps,
-          {
-            tool: call.tool,
-            args:
-              typeof call.args.command === 'string'
-                ? { command: clip(call.args.command, 5000) }
-                : { path: call.args.path },
-            error,
-            output: error ? 'Workstation action failed or was denied.' : clip(output, 24000)
-          },
-          96000
-        )
-      }
+      const input = { ...selection, text, turn, usage }
+      if (native) await this.converse(input, controller)
+      else await this.exchange(input, controller)
     } catch (e) {
       if (this.closed) return
-      if (signal.reason === timeout) {
+      const reason = signal.aborted ? signal.reason : e
+      if (reason === timeout) {
         this.close()
         this.opts.fatal('中心或工作机响应超时，已结束本次会话。')
-      } else if (signal.aborted && signal.reason !== tooLarge) {
-        this.opts.emit({ type: 'complete', text: '' })
+      } else if (signal.aborted && reason !== exhausted && !reasons.has(reason)) {
+        this.opts.emit({ type: 'complete', text: this.active?.shown ?? '' })
       } else {
-        const reason = signal.reason ?? e
         this.opts.emit({
           type: 'failure',
           text:
-            reason === limited
-              ? '已达到中心用量限制，已停止本轮。'
-              : reason === invalid
-                ? '模型返回了无效的工具请求或空回复，请重试。'
-                : reason === exhausted
-                  ? `本轮已达到 ${toolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`
-                  : reason === tooLarge
-                    ? '消息或响应过长，请缩小范围。'
-                    : '中心模型请求失败，请检查登录、可用模型和网络。'
+            reason === exhausted
+              ? `本轮已达到 ${native ? nativeLimit : toolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`
+              : (reasons.get(reason) ?? '中心模型请求失败，请检查登录、可用模型和网络。')
         })
       }
     } finally {
       clearTimeout(timer)
+      this.active = undefined
       this.current = undefined
     }
   }
@@ -307,5 +457,10 @@ export class TextSession implements AgentSession {
     this.closed = true
     this.history.length = 0
     this.cancel()
+    void this.chat?.then(
+      (chat) => chat.close(),
+      () => {}
+    )
+    this.chat = undefined
   }
 }

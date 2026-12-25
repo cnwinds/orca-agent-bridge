@@ -1,333 +1,266 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
-import { connect, type TLSSocket } from 'node:tls'
+import { connect } from 'node:tls'
 import { once } from 'node:events'
-import { createInterface } from 'node:readline'
 import { mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as wait } from 'node:timers/promises'
 import { NativeLease } from '../src/native/lease.ts'
 import { cleanCatalog } from '../src/core/models.ts'
+import type { Provider } from '../src/protocol.ts'
+import { gate, openPi } from './pi-fixture.ts'
 
-const cwd = process.cwd()
-const start = { cwd, sandbox: 'danger-full-access', approvalPolicy: 'never' }
-const turn = {
-  input: [{ type: 'text', text: '测试' }],
-  sandboxPolicy: { type: 'dangerFullAccess' },
-  approvalPolicy: 'never'
-}
 const fiveMinutes = 300000
 async function until(check: () => boolean) {
   for (let i = 0; i < 500; i++) {
     if (check()) return
     await wait(5)
   }
-  assert.fail('等待原生连接状态变化超时')
+  assert.fail('等待连接状态变化超时')
 }
-const codexCatalog = cleanCatalog({ data: [{ model: 'test-model' }] })
-const agyCatalog = cleanCatalog({ data: [{ model: 'gemini-helium' }] })
-async function fixture(t: TestContext, continuous = true, service?: 'agy' | 'both', fullAccess = true) {
+const catalog = (...ids: string[]) => cleanCatalog({ data: ids.map((model) => ({ model })) })
+
+async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-lease-'))
   const path = join(dir, 'route.json')
   const route = () => JSON.parse(readFileSync(path, 'utf8'))
-  const connections: TLSSocket[] = []
+  const sockets: { destroy(): void }[] = []
   const calls = {
-    started: 0,
-    providers: [] as { model: string; agy: boolean }[],
+    started: [] as [Provider, string][],
     released: 0,
-    closed: 0,
+    closed: [] as string[],
     canReplace: true,
     notices: [] as string[],
-    sent: 0,
-    accepted: 0,
+    sent: [] as string[],
     pending: undefined as Promise<void> | undefined,
-    holdStart: false
+    holdStart: undefined as Promise<void> | undefined,
+    respond: true
   }
   const lease = new NativeLease(dir, {
-    workspace: cwd,
-    ...(service ? { agyVersion: '1.6.3', catalog: service === 'both' ? codexCatalog : agyCatalog } : {}),
-    ...(service === 'both' ? { agyCatalog } : {}),
-    model: '',
-    fullAccess,
-    continuous: continuous
-      ? {
-          canReplace: () => calls.canReplace,
-          release: () => {
-            assert.equal(lease.claimed, false)
-            calls.released++
-            lease.event({ type: 'closed', text: '' })
-          }
-        }
-      : undefined,
-    start: async (model, isCurrent, agy) => {
-      calls.started++
-      calls.providers.push({ model, agy })
-      if (calls.holdStart) await calls.pending
+    windows: { pi: catalog('team/one', 'team/two'), codex: catalog('gpt') },
+    workspace: process.cwd(),
+    fullAccess: false,
+    canReplace: () => calls.canReplace,
+    start: async (model, provider, isCurrent) => {
+      calls.started.push([provider, model])
+      await calls.holdStart
       if (!isCurrent()) throw Error('启动已取消')
-      lease.ready(agy ? agyCatalog.model : codexCatalog.model)
+      lease.ready(model)
     },
-    rejected: (reason) => calls.notices.push(reason),
-    send: async (_text, _effort, _model, isCurrent) => {
-      calls.sent++
+    send: async (text, _effort, _model, isCurrent) => {
       await calls.pending
       if (!isCurrent()) throw Error('发送已取消')
-      calls.accepted++
+      calls.sent.push(text)
+      if (calls.respond) lease.event({ type: 'complete', text: '完成' })
     },
     cancel: () => {},
+    rejected: (reason) => calls.notices.push(reason),
     release: () => {
-      calls.closed++
-    }
+      assert.equal(lease.claimed, false)
+      calls.released++
+    },
+    closed: (reason) => calls.closed.push(reason)
   })
   t.after(() => {
     lease.close()
-    for (const socket of connections) socket.destroy()
+    for (const socket of sockets) socket.destroy()
     rmSync(dir, { recursive: true, force: true })
   })
   await lease.listen()
-  async function channel() {
+  async function open(launch?: string[]) {
+    const chat = await openPi(route(), launch)
+    sockets.push(chat.socket)
+    return chat
+  }
+  async function refused(line: (token: string) => string) {
     const { port, certificate, token } = route()
     const socket = connect({ port, ca: certificate, host: '127.0.0.1', rejectUnauthorized: true })
-    connections.push(socket)
-    await once(socket, 'secureConnect')
-    return { socket, token }
-  }
-  async function refused(prefix: string) {
-    const { socket, token } = await channel()
+    sockets.push(socket)
     let reply = ''
-    socket.on('data', (chunk) => {
-      reply += chunk.toString()
-    })
-    socket.on('error', (e) => {
-      assert.equal((e as NodeJS.ErrnoException).code, 'ECONNRESET')
-    })
-    const closed = new Promise<void>((resolve) => socket.once('close', () => resolve()))
-    socket.write(prefix + token + '\n')
+    socket.on('data', (chunk) => (reply += chunk.toString()))
+    socket.on('error', () => {})
+    await once(socket, 'secureConnect')
+    const closed = once(socket, 'close')
+    socket.write(line(token) + '\n')
     await closed
     assert.equal(reply, '', '未授权的连接不能收到握手确认')
   }
-  async function window(kind: boolean | 'agy' | 'agy-full' = false) {
-    const { socket, token } = await channel()
-    const agy = typeof kind === 'string'
-    const input = createInterface({ input: socket })[Symbol.asyncIterator]()
-    socket.write((agy ? kind + ' ' : kind ? 'catalog ' : '') + token + '\n')
-    assert.equal((await input.next()).value, 'OK')
-    let seq = 0
-    function request(method: string, params: object) {
-      socket.write(
-        JSON.stringify({ ...(agy ? { jsonrpc: '2.0' } : {}), id: ++seq, method, params }) + '\n'
-      )
-      return seq
-    }
-    async function rpc(method: string, params: object = {}) {
-      const id = request(method, params)
-      for (;;) {
-        const line = await input.next()
-        assert.ok(!line.done)
-        const event = JSON.parse(line.value)
-        if (event.id === id) return event
-      }
-    }
-    assert.ok((await rpc('initialize', agy ? { protocolVersion: 1 } : {})).result)
-    return { socket, rpc, request }
-  }
-  return { calls, lease, path, route, window, refused }
+  return { calls, lease, path, route, open, refused }
 }
 
-test(
-  '自动授权续期跨过首个五分钟，空闲窗口可接替，断开和取消订阅后仍能继续使用',
-  { timeout: 10000 },
-  async (t) => {
-    t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
-    const { calls, lease, path, route, window } = await fixture(t)
-    const initial = route()
-    const first = await window()
-    assert.ok((await first.rpc('thread/start', start)).result)
-    t.mock.timers.tick(fiveMinutes + 5000)
-    assert.equal(route().token, initial.token)
-    assert.ok(route().expires > Date.now() && route().expires <= Date.now() + fiveMinutes)
-    const probe = await window(true)
-    assert.ok((await probe.rpc('model/list')).result)
-    assert.ok((await probe.rpc('thread/start', start)).error)
-    const second = await window()
-    assert.ok((await second.rpc('thread/start', { ...start, cwd: join(cwd, 'other') })).error)
-    assert.ok((await second.rpc('thread/start', { ...start, approvalPolicy: 'on-request' })).error)
-    assert.equal(calls.released, 0)
-    const threadId = (await second.rpc('thread/start', start)).result.thread.id
-    assert.ok(threadId)
-    await until(() => first.socket.destroyed)
-    assert.equal(calls.released, 1)
-    assert.equal(lease.claimed, true)
-    assert.ok((await second.rpc('thread/unsubscribe', { threadId })).result)
-    assert.equal(lease.claimed, false)
-    assert.equal(calls.released, 2)
-    const third = await window()
-    assert.ok((await third.rpc('thread/start', start)).result)
-    third.socket.destroy()
-    await until(() => !lease.claimed)
-    assert.equal(calls.released, 3)
-    assert.equal(calls.closed, 0)
-    lease.close()
-    t.mock.timers.tick(fiveMinutes)
-    assert.equal(calls.closed, 1)
-    assert.equal(existsSync(path), false)
-  }
-)
-test('新窗口不能接替启动中、异步核对中、正在执行或等待审批的会话', { timeout: 10000 }, async (t) => {
-  const { calls, lease, window } = await fixture(t)
-  const first = await window()
-  let resume!: () => void
-  calls.pending = new Promise((resolve) => (resume = resolve))
-  calls.holdStart = true
-  const starting = first.rpc('thread/start', start)
-  await until(() => calls.started === 1)
-  assert.ok((await (await window()).rpc('thread/start', start)).error)
-  resume()
-  const threadId = (await starting).result.thread.id
-  calls.pending = new Promise((resolve) => (resume = resolve))
-  const sending = first.rpc('turn/start', { threadId, ...turn })
-  await until(() => calls.sent === 1)
-  assert.ok((await (await window()).rpc('thread/start', start)).error)
-  calls.canReplace = false
-  resume()
-  assert.ok((await sending).result)
-  assert.ok((await (await window()).rpc('thread/start', start)).error)
-  assert.equal(calls.notices.length, 3)
-  assert.match(calls.notices[0], /等待审批/)
-  assert.equal(calls.released, 0)
-  assert.equal(calls.started, 1)
-  lease.event({ type: 'complete', text: '完成' })
-  calls.canReplace = true
-  assert.ok((await (await window()).rpc('thread/start', start)).result)
-  assert.equal(calls.released, 1)
-  assert.equal(calls.started, 2)
-})
-test('旧窗口异步启动返回时不能认领新线程或关闭新会话', { timeout: 10000 }, async (t) => {
-  const { calls, lease, window } = await fixture(t)
-  let resume!: () => void
-  calls.holdStart = true
-  calls.pending = new Promise((resolve) => (resume = resolve))
-  const first = await window()
-  first.request('thread/start', start)
-  await until(() => calls.started === 1)
-  first.socket.destroy()
-  await until(() => !lease.claimed)
-  calls.holdStart = false
-  const second = await window()
-  const threadId = (await second.rpc('thread/start', start)).result.thread.id
-  resume()
-  assert.ok((await second.rpc('turn/start', { threadId, ...turn })).result)
-  assert.equal(calls.closed, 0)
-  assert.equal(lease.claimed, true)
-})
-test('旧实例续期时不覆盖新的路由或删除新令牌', async (t) => {
+test('授权续期跨过首个五分钟，目录探测不占用会话，空闲窗口可接替', { timeout: 10000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
-  const { path, calls, route } = await fixture(t)
-  writeFileSync(path, JSON.stringify({ token: '新的实例' }))
+  const { calls, lease, path, route, open } = await fixture(t)
+  const initial = route()
+  assert.deepEqual(initial.windows, ['pi'])
+  const first = await open()
+  assert.equal((await first.prompt('一')).content, '完成')
+  t.mock.timers.tick(fiveMinutes + 5000)
+  assert.equal(route().token, initial.token)
+  assert.ok(route().expires > Date.now() && route().expires <= Date.now() + fiveMinutes)
+  const probe = await open(['--mode', 'rpc', '--no-session'])
+  assert.equal((await probe.models()).length, 3)
+  assert.equal((await probe.rpc('prompt', { message: '探测' })).success, false)
+  const second = await open()
+  assert.equal(calls.released, 0, '打开窗口和读取列表不影响正在使用的会话')
+  await second.prompt('二')
+  await until(() => first.socket.destroyed)
+  assert.equal(calls.released, 1)
+  assert.equal(lease.claimed, true)
+  second.socket.destroy()
+  await until(() => !lease.claimed)
+  assert.equal(calls.released, 2)
+  const third = await open()
+  await third.prompt('三')
+  assert.deepEqual(calls.closed, [])
+  lease.close()
   t.mock.timers.tick(fiveMinutes)
-  assert.equal(calls.closed, 1)
-  assert.deepEqual(route(), { token: '新的实例' })
-})
-test('手动授权仍只能开始一次，关闭后不自动续期', { timeout: 10000 }, async (t) => {
-  const { path, calls, window } = await fixture(t, false)
-  const first = await window()
-  const threadId = (await first.rpc('thread/start', start)).result.thread.id
-  assert.ok((await (await window()).rpc('thread/start', start)).error)
-  assert.ok((await first.rpc('thread/unsubscribe', { threadId })).result)
-  assert.equal(calls.started, 1)
-  assert.equal(calls.closed, 1)
+  assert.deepEqual(calls.closed, [''])
   assert.equal(existsSync(path), false)
 })
 
-test('连接中断后的旧请求不能再次发送，撤销后保留的保护标记不会续期', { timeout: 10000 }, async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
-  const { calls, lease, window, route } = await fixture(t)
-  const first = await window()
-  const firstId = (await first.rpc('thread/start', start)).result.thread.id
-  let resume!: () => void
-  calls.pending = new Promise((resolve) => (resume = resolve))
-  first.request('turn/start', { threadId: firstId, ...turn })
-  await until(() => calls.sent === 1)
+test('新窗口不能接替启动中、异步核对中、正在执行或等待审批的会话', { timeout: 10000 }, async (t) => {
+  const { calls, lease, open } = await fixture(t)
+  const first = await open()
+  const other = await open()
+  const denied = async () => assert.match((await other.prompt('抢占')).errorMessage, /等待审批/)
+  const starting = gate()
+  calls.holdStart = starting.promise
+  calls.respond = false
+  const sending = gate()
+  calls.pending = sending.promise
+  const result = first.prompt('一')
+  await until(() => calls.started.length === 1)
+  await denied()
+  starting.resolve()
+  await wait(20)
+  await denied()
+  calls.canReplace = false
+  sending.resolve()
+  await until(() => calls.sent.length === 1)
+  await denied()
+  assert.equal(calls.notices.length, 3)
+  assert.equal(calls.released, 0)
+  assert.equal(calls.started.length, 1)
+  lease.event({ type: 'complete', text: '完成' })
+  assert.equal((await result).content, '完成')
+  Object.assign(calls, { canReplace: true, respond: true })
+  // 之前被拒绝的窗口仍然可用，直接重发即可。
+  assert.equal((await other.prompt('重试')).content, '完成')
+  assert.equal(calls.released, 1)
+  assert.equal(calls.started.length, 2)
+})
+
+test('旧窗口异步启动返回时不能认领新会话', { timeout: 10000 }, async (t) => {
+  const { calls, lease, open } = await fixture(t)
+  const starting = gate()
+  calls.holdStart = starting.promise
+  const first = await open()
+  first.prompt('一').catch(() => {})
+  await until(() => calls.started.length === 1)
   first.socket.destroy()
   await until(() => !lease.claimed)
-  const second = await window()
-  const threadId = (await second.rpc('thread/start', start)).result.thread.id
-  resume()
-  assert.ok((await second.rpc('turn/start', { threadId, ...turn })).result)
-  assert.equal(calls.accepted, 1)
+  calls.holdStart = undefined
+  const second = await open()
+  await second.prompt('二')
+  starting.resolve()
+  await wait(20)
+  await second.prompt('三')
+  assert.deepEqual(calls.sent, ['二', '三'])
+  assert.equal(calls.started.length, 2)
+  assert.deepEqual(calls.closed, [])
+})
+
+test('连接中断后的旧请求不能再次发送', { timeout: 10000 }, async (t) => {
+  const { calls, lease, open } = await fixture(t)
+  const sending = gate()
+  calls.pending = sending.promise
+  const first = await open()
+  first.prompt('旧').catch(() => {})
+  await until(() => calls.started.length === 1)
+  await wait(20)
+  first.socket.destroy()
+  await until(() => !lease.claimed)
+  const second = await open()
+  const next = second.prompt('新')
+  await until(() => calls.started.length === 2)
+  sending.resolve()
+  assert.equal((await next).content, '完成')
+  assert.deepEqual(calls.sent, ['新'])
   lease.close('中心已断开。')
   await until(() => second.socket.destroyed)
-  assert.equal(lease.claimed, false)
-  assert.equal(calls.released, 1)
-  assert.equal(calls.closed, 1)
-  t.mock.timers.tick(fiveMinutes * 2)
-  assert.deepEqual(route(), { workspace: cwd, expires: 0 })
+  assert.deepEqual(calls.closed, ['中心已断开。'])
 })
-test(
-  '双服务共享一个授权，按窗口隔离模型，空闲时可在 Codex 和 Antigravity 之间接替',
-  { timeout: 10000 },
-  async (t) => {
-    const { window, calls, lease, route } = await fixture(t, true, 'both')
-    const initial = route()
-    assert.equal(initial.agyVersion, '1.6.3')
-    assert.equal(initial.both, true)
-    const codex = await window()
-    assert.deepEqual(
-      (await codex.rpc('model/list')).result.data.map((r: { model: string }) => r.model),
-      [codexCatalog.model]
-    )
-    assert.ok((await codex.rpc('thread/start', { ...start, model: agyCatalog.model })).error)
-    assert.ok((await codex.rpc('thread/start', { ...start, model: codexCatalog.model })).result)
-    const limited = await window('agy')
-    const probe = (await limited.rpc('session/new', { cwd, mcpServers: [] })).result
-    const prompt = [{ type: 'text', text: '测试' }]
-    assert.ok((await limited.rpc('session/prompt', { sessionId: probe.sessionId, prompt })).error)
-    const agy = await window('agy-full')
-    const { sessionId, models } = (await agy.rpc('session/new', { cwd, mcpServers: [] })).result
-    assert.deepEqual(
-      models.availableModels.map((r: { modelId: string }) => r.modelId),
-      [agyCatalog.model]
-    )
-    assert.ok((await agy.rpc('session/set_model', { sessionId, modelId: codexCatalog.model })).error)
-    assert.deepEqual(calls.providers, [{ model: codexCatalog.model, agy: false }])
-    calls.canReplace = false
-    assert.ok((await agy.rpc('session/prompt', { sessionId, prompt })).error)
-    assert.equal(calls.released, 0)
-    calls.canReplace = true
-    const response = agy.rpc('session/prompt', { sessionId, prompt })
-    await until(() => calls.accepted === 1 && codex.socket.destroyed)
-    assert.equal(calls.released, 1)
-    lease.event({ type: 'complete', text: '完成' })
-    assert.equal((await response).result.stopReason, 'end_turn')
-    const next = await window()
-    assert.ok((await next.rpc('thread/start', { ...start, model: codexCatalog.model })).result)
-    await until(() => agy.socket.destroyed)
-    assert.deepEqual(calls.providers, [
-      { model: codexCatalog.model, agy: false },
-      { model: agyCatalog.model, agy: true },
-      { model: codexCatalog.model, agy: false }
-    ])
-    assert.equal(calls.released, 2)
-    assert.equal(calls.closed, 0)
-    assert.equal(lease.claimed, true)
-    assert.equal(route().token, initial.token)
-  }
-)
-test('单服务即使持有正确令牌也拒绝另一协议握手，不影响本服务', { timeout: 10000 }, async (t) => {
-  const codex = await fixture(t)
-  await codex.refused('agy ')
-  await codex.refused('agy-full ')
-  assert.ok((await (await codex.window()).rpc('thread/start', start)).result)
-  const agy = await fixture(t, true, 'agy', false)
-  assert.equal(agy.route().both, false)
-  await agy.refused('')
-  await agy.refused('catalog ')
-  const chat = await agy.window('agy')
-  const { sessionId, models } = (await chat.rpc('session/new', { cwd, mcpServers: [] })).result
-  assert.equal(models.currentModelId, agyCatalog.model)
-  const response = chat.rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: '测试' }] })
-  await until(() => agy.calls.accepted === 1)
-  agy.lease.event({ type: 'complete', text: '完成' })
-  assert.equal((await response).result.stopReason, 'end_turn')
-  assert.deepEqual(agy.calls.providers, [{ model: agyCatalog.model, agy: true }])
+
+test('同一窗口可换到其他服务，会话意外结束后窗口仍能继续使用', { timeout: 10000 }, async (t) => {
+  const { calls, lease, open } = await fixture(t)
+  const chat = await open()
+  await chat.prompt('一')
+  await chat.select('🔗 Codex · gpt')
+  await chat.prompt('二')
+  assert.equal(chat.socket.destroyed, false)
+  assert.equal(calls.released, 1)
+  lease.end('中心会话已超时。')
+  assert.equal(lease.claimed, false)
+  assert.equal(calls.released, 2)
+  await chat.prompt('三')
+  assert.deepEqual(calls.started, [
+    ['pi', 'team/one'],
+    ['codex', 'gpt'],
+    ['codex', 'gpt']
+  ])
+  calls.respond = false
+  const running = chat.prompt('四')
+  await until(() => calls.sent.length === 4)
+  lease.end('中心会话已超时。')
+  assert.equal((await running).errorMessage, '中心会话已超时。')
+  assert.equal(chat.socket.destroyed, false)
+})
+
+test('更换目录不影响打开的窗口，已撤回的模型不能再使用', { timeout: 10000 }, async (t) => {
+  const { calls, lease, open, route } = await fixture(t)
+  const { token } = route()
+  const chat = await open()
+  lease.update({ codex: catalog('gpt') })
+  assert.match((await chat.prompt('一')).errorMessage, /未授权使用该模型/)
+  assert.deepEqual(calls.started, [])
+  assert.equal(lease.offers('pi', 'team/one'), false)
+  await chat.select('🔗 Codex · gpt')
+  await chat.prompt('二')
+  assert.equal((await (await open()).models()).length, 1)
+  assert.equal(route().token, token)
+})
+
+test('旧实例续期或切换权限时不覆盖新的路由，不删除新令牌', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
+  const next = { token: '新的实例' }
+  const one = await fixture(t)
+  writeFileSync(one.path, JSON.stringify(next))
+  t.mock.timers.tick(fiveMinutes)
+  assert.equal(one.calls.closed.length, 1)
+  assert.deepEqual(one.route(), next)
+  const two = await fixture(t)
+  writeFileSync(two.path, JSON.stringify(next))
+  assert.throws(() => two.lease.changeAccess(true))
+  assert.equal(two.lease.fullAccess, false)
+  assert.equal(two.calls.closed.length, 1)
+  assert.deepEqual(two.route(), next)
+})
+
+test('握手只接受 Pi 参数和正确令牌', { timeout: 10000 }, async (t) => {
+  const { refused, open, calls } = await fixture(t)
+  for (const line of [
+    (token: string) => token,
+    (token: string) => 'agy ' + token,
+    (token: string) => 'catalog ' + token,
+    (token: string) => 'cursor ["acp"] ' + token,
+    (token: string) => 'pi {} ' + token,
+    (token: string) => 'pi [1] ' + token,
+    (token: string) => 'pi []' + token,
+    (token: string) => 'pi [] ' + 'x'.repeat(token.length)
+  ])
+    await refused(line)
+  await (await open()).prompt('一')
+  assert.equal(calls.sent.length, 1)
 })
