@@ -9,7 +9,7 @@
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
-  "main": "src/worker.ts",
+  "main": "worker.mjs",
   "contributes": {
     "panels": [
       {
