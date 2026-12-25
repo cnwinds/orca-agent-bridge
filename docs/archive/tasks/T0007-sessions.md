@@ -1,6 +1,6 @@
 # T0007 多会话与命令行启动的任务
 
-状态　已审核
+状态　已随 0.14.0 发布
 
 1. 目标　一台工作机可以像本机 Pi 一样同时进行多个会话。`orca orchestration worker-start` 等命令启动的 Pi 会话也能使用中心模型。
 2. 输入　用户提出的两项要求和 `worker-start` 示例、0.13.0 的单会话实现、已安装的 Orca 1.4.322。
@@ -32,6 +32,8 @@
 | `scripts/direct-host-probe.mjs` | 通过，Pi 与 Cursor 各两轮 |
 | `scripts/worker-host-probe.mjs` | 通过。一个 Pi Chat 与两个 `worker-start` 任务同时执行，分别使用 Pi 的模型和 `dsh/模型 ID`，主控收到两份 `worker_done` |
 | `scripts/update-host-probe.mjs` | 通过，一次性密钥签名 |
+
+发布后，本机文件夹安装已更新到 0.14.0，插件状态为运行中。
 
 **使用条件**
 
