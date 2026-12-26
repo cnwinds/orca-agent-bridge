@@ -20,8 +20,10 @@ import { codexQuotaKey, type AccountLease, type CodexPool } from './codex-pool.t
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 import { contextLimit, fits, isImage, textLimit, type Extra, type Image } from './input.ts'
 import { Threads, type SavedThread } from './threads.ts'
+import { type Diagnostics, type Trace, type Code, validRef, Fault } from './diagnostics.ts'
 
 export type Runtime = {
+  diagnostics?: Diagnostics
   threads?: Threads
   usage?: Usage
   codexPool?: CodexPool
@@ -195,14 +197,25 @@ export function serveConnection(link: Link, runtime: Runtime) {
     })
   }
   link.announce = announce
-  const updates = deviceUpdates(link, publisher.version, (sid, managed) => {
-    publisher.permit(sid, managed)
-    if (!managed && link.autoUpdate === false) announce(true, true)
-  })
+  const updates = deviceUpdates(
+    link,
+    publisher.version,
+    (sid, managed) => {
+      publisher.permit(sid, managed)
+      if (!managed && link.autoUpdate === false) announce(true, true)
+    },
+    config.diagnostics
+  )
   link.announce()
-  async function list(sid: string, id: Provider) {
+  async function list(sid: string, id: Provider, ref?: unknown) {
+    const trace = config.diagnostics?.begin('center', 'catalog', { agent: id }, link.id, ref)
     const reply = (fields: Record<string, unknown>) => {
-      if (closed) return
+      if (closed) {
+        trace?.fail(link.revoked ? 'ACCESS_REVOKED' : 'CONNECTION_LOST')
+        return
+      }
+      if (!allowed(id)) trace?.fail('ACCESS_DENIED')
+      else if (fields.error) trace?.fail('CATALOG_FAILED')
       if (!allowed(id)) return link.send({ kind: 'nativeModels', sid, error: denied })
       link.send({
         kind: 'nativeModels',
@@ -232,6 +245,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
       }
       reply({ catalog: restrict(entry.value, link.access?.[id]) })
     } catch (e) {
+      if (e instanceof Fault) trace?.fail(e.code, e.details)
       reply({
         error:
           e instanceof Error && e.message === denied
@@ -254,6 +268,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
   }
   link.onClose(() => {
     closed = true
+    for (const session of sessions.values()) session.disconnected()
     lookup?.controller.abort()
     stopAll()
   })
@@ -264,7 +279,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
       if (packet.kind === 'deviceStatus') return updates.report(packet)
       if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
-        void list(sid, service(packet)).catch(() => link.close())
+        void list(sid, service(packet), packet.ref).catch(() => link.close())
         return
       }
       if (packet.kind === 'forget') {
@@ -281,8 +296,22 @@ export function serveConnection(link: Link, runtime: Runtime) {
         if (sessions.has(sid) || !validPath(packet.workspace) || !safeModel(packet.model)) throw Error()
         const id = service(packet)
         const rule = link.access?.[id]
-        const refuse = (text = denied) =>
-          link.send({ kind: 'event', sid, event: { type: 'closed', text } })
+        const trace = config.diagnostics?.begin(
+          'center',
+          'start',
+          { agent: id, model: packet.model },
+          link.id,
+          packet.ref
+        )
+        const refuse = (text = denied) => {
+          const diagnostic = trace?.fail(text === denied ? 'ACCESS_DENIED' : 'SESSION_LIMIT')
+          link.send({
+            kind: 'event',
+            sid,
+            event: { type: 'closed', text },
+            ...(validRef(packet.ref) && diagnostic && { diagnostic })
+          })
+        }
         if (!rule || !allowed(id)) return refuse()
         if (sessions.size >= sessionLimit)
           return refuse('这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。')
@@ -302,7 +331,15 @@ export function serveConnection(link: Link, runtime: Runtime) {
           (id === 'codex' && rule === '*' ? '' : catalog?.model || (rule === '*' ? '' : rule[0]))
         if (!allows(rule, model) || (id !== 'codex' && !catalog?.data.some((r) => r.model === model)))
           return refuse()
-        const central = new Central(link, sid, id, () => stop(sid))
+        const central = new Central(
+          link,
+          sid,
+          id,
+          () => stop(sid),
+          config.diagnostics,
+          trace,
+          validRef(packet.ref)
+        )
         sessions.set(sid, central)
         central
           .start(config, {
@@ -315,13 +352,22 @@ export function serveConnection(link: Link, runtime: Runtime) {
             thread: typeof packet.thread === 'string' ? packet.thread : undefined,
             catalog
           })
-          .catch((e) =>
+          .catch((e) => {
+            trace?.fail(
+              e instanceof Fault
+                ? e.code
+                : e?.message === denied
+                  ? 'ACCESS_DENIED'
+                  : /没有可用/.test(e?.message)
+                    ? 'MODEL_UNAVAILABLE'
+                    : 'SESSION_FAILED'
+            )
             central.fail(
               e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) && !('code' in e)
                 ? e.message
                 : '无法启动中心会话，请检查智能体的登录与版本。'
             )
-          )
+          })
         return
       }
       const session = sessions.get(sid)
@@ -331,9 +377,10 @@ export function serveConnection(link: Link, runtime: Runtime) {
         session.receive(packet)
       } catch {
         // 只停止出错的会话，不影响同一连接上的其他会话。
-        session.fail('收到无法核对的会话信息，已停止本次会话。')
+        session.fail('收到无法核对的会话信息，已停止本次会话。', 'PROTOCOL_INVALID')
       }
     } catch {
+      config.diagnostics?.begin('center', 'connect', {}, link.id).fail('PROTOCOL_INVALID')
       stopAll()
       link.close()
     }
@@ -353,6 +400,9 @@ type CentralOptions = {
   catalog?: ModelCatalog
 }
 class Central {
+  private diagnostics?: Diagnostics
+  private trace?: Trace
+  private shared = false
   readonly sid: string
   private link: Link
   private discard: () => void
@@ -451,14 +501,18 @@ class Central {
           if (!checking.signal.aborted && !this.ended) this.fail(denied)
           return
         }
-        if (result.error) return this.emit({ type: 'failure', text: result.error })
+        if (result.error) {
+          this.trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy', delivered: false, canContinue: true })
+          return this.emit({ type: 'failure', text: result.error })
+        }
         this.ticket = result.id
       }
       if (!allowed()) return this.fail(denied)
       this.checking = undefined
       if (this.work) await this.work.send(text, effort, model, extra, turn)
       else await agent.send(text, effort, model, extra)
-    } catch {
+    } catch (e) {
+      if (e instanceof Fault) this.trace?.fail(e.code, e.details)
       if (!checking.signal.aborted && !this.ended)
         this.fail(
           this.work ? '智能体会话或模型不可用，请检查中心配置。' : '对话启动失败，请检查中心环境。'
@@ -469,7 +523,18 @@ class Central {
   }
   private approval = ''
   private timer?: NodeJS.Timeout
-  constructor(link: Link, sid: string, provider: Provider, discard: () => void) {
+  constructor(
+    link: Link,
+    sid: string,
+    provider: Provider,
+    discard: () => void,
+    diagnostics?: Diagnostics,
+    trace?: Trace,
+    shared = false
+  ) {
+    this.diagnostics = diagnostics
+    this.trace = trace
+    this.shared = shared
     this.provider = provider
     this.link = link
     this.sid = sid
@@ -477,6 +542,29 @@ class Central {
   }
   private emit(event: CodexEvent) {
     if (this.ended) return
+    if (event.type === 'closed' && !this.trace) {
+      this.shared = false
+      this.trace = this.diagnostics?.begin(
+        'center',
+        'close',
+        { agent: this.provider, model: this.selected },
+        this.link.id
+      )
+    }
+    let diagnostic
+    if (event.type === 'failure' || event.type === 'closed') {
+      const code: Code =
+        event.type === 'failure' && event.reason === 'usageLimitExceeded'
+          ? 'USAGE_LIMIT'
+          : event.text === denied
+            ? 'ACCESS_DENIED'
+            : event.text.includes('超时')
+              ? 'TIMEOUT'
+              : event.type === 'closed'
+                ? 'SESSION_FAILED'
+                : 'REQUEST_FAILED'
+      diagnostic = this.trace?.fail(code, { canContinue: event.type === 'failure' })
+    }
     if (event.type === 'ready') {
       if (
         !allows(this.link.access?.[this.provider], event.model) ||
@@ -493,14 +581,28 @@ class Central {
       this.approval = ''
     }
     if (event.type === 'approval' || event.type === 'edit') this.approval = event.id
+    if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure')
+      this.trace = undefined
     try {
-      this.link.send({ kind: 'event', sid: this.sid, event })
+      this.link.send({
+        kind: 'event',
+        sid: this.sid,
+        event,
+        ...(this.shared && diagnostic && { diagnostic })
+      })
     } catch {
       this.link.close()
     }
     if (event.type === 'closed') this.discard()
   }
-  fail(reason: string) {
+  disconnected() {
+    if (this.state !== 'ready')
+      this.trace?.fail(this.link.revoked ? 'ACCESS_REVOKED' : 'CONNECTION_LOST', {
+        stoppedBy: this.link.revoked ? 'policy' : 'peer'
+      })
+  }
+  fail(reason: string, code?: Code) {
+    if (code) this.trace?.fail(code, { canContinue: false })
     this.emit({ type: 'closed', text: reason })
   }
   async start(config: Runtime, options: CentralOptions) {
@@ -532,6 +634,7 @@ class Central {
         windows: win32.isAbsolute(workspace) && !posix.isAbsolute(workspace),
         emit: (e: CodexEvent) => this.emit(e),
         fatal: (reason: string) => this.fail(reason),
+        trace: () => this.trace,
         tool: (data: Record<string, unknown>) => {
           if (this.ended || this.state !== 'busy') throw Error()
           this.link.send({ kind: 'agyTool', sid: this.sid, ...data })
@@ -631,6 +734,7 @@ class Central {
       nativeControls,
       fullAccess,
       persist: chat,
+      trace: () => this.trace,
       resume: saved?.id,
       model,
       ...login(config, this.account && 'email' in this.account ? this.account : undefined),
@@ -700,6 +804,19 @@ class Central {
       packet.text.trim() &&
       packet.text.length <= textLimit
     ) {
+      this.shared = validRef(packet.ref)
+      this.trace = this.diagnostics?.begin(
+        'center',
+        'model',
+        {
+          agent: this.provider,
+          model: typeof packet.model === 'string' ? packet.model : this.selected,
+          effort: typeof packet.effort === 'string' ? packet.effort : this.defaultEffort,
+          delivered: false
+        },
+        this.link.id,
+        packet.ref
+      )
       const { context } = packet
       if (
         context !== undefined &&
@@ -739,8 +856,11 @@ class Central {
       typeof packet.accept === 'boolean'
     ) {
       this.approval = ''
+      if (!packet.accept)
+        this.trace?.warn('TOOL_DENIED', { stage: 'approval', stoppedBy: 'peer', confirmed: false })
       a.approve(packet.id, packet.accept)
     } else if (packet.kind === 'cancel' && this.state === 'busy') {
+      this.trace?.fail('CANCELLED', { stoppedBy: 'user', canContinue: true })
       this.approval = ''
       clearTimeout(this.timer)
       if (this.checking) {
@@ -756,6 +876,7 @@ class Central {
   }
   stop() {
     if (this.ended) return
+    if (this.state !== 'ready') this.trace?.fail('INTERRUPTED')
     this.ended = true
     this.images = []
     this.checking?.abort()

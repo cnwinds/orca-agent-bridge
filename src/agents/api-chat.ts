@@ -161,11 +161,13 @@ class ApiChat implements WorkChat {
     try {
       while (true) {
         signal.throwIfAborted()
+        this.host.trace?.()?.note({ mode: 'api', stage: 'model' })
         const response = await this.options.ask(
           model,
           this.body([...this.turns.flatMap(({ messages }) => messages), ...turn]),
           signal
         )
+        this.host.trace?.()?.note({ delivered: true, last: 'result' })
         this.options.usage(response, usage)
         const { message, text, calls } = this.parse(response)
         if (!text.trim() && !calls.length) throw this.options.failure()

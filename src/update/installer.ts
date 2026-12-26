@@ -1,3 +1,4 @@
+import { fault } from '../core/diagnostics.ts'
 import { createHash } from 'node:crypto'
 import { get } from 'node:https'
 import { execFile } from 'node:child_process'
@@ -371,7 +372,7 @@ async function install(
         }
         await move(backup, source, previous)
       } catch {
-        throw Error('安装目录已改变，请检查原副本 ' + backup)
+        throw fault('UPDATE_ROLLBACK')
       }
     }
     try {

@@ -9,6 +9,7 @@ import { textLimit, withContext, type Extra, type Image } from '../core/input.ts
 import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
 import { paragraphGap } from '../core/paragraph.ts'
+import { Fault, type Trace } from '../core/diagnostics.ts'
 import { isWorkOp } from '../core/work-ops.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { LeakGuard, leaked } from './leak.ts'
@@ -18,6 +19,7 @@ type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
 type Reply = { output: string; error: boolean }
 type Options = {
+  trace?: () => Trace | undefined
   tools?: 2
   workspace?: string
   meter?: Meter
@@ -239,11 +241,16 @@ export class TextSession implements AgentSession {
     // 最长 90 秒审批加 120 秒命令，另留出传输和进程清理时间。
     const timer = setTimeout(() => controller.abort(timeout), call.tool === 'shell' ? 230000 : 185000)
     try {
+      const trace = this.opts.trace?.()
+      trace?.note({ stage: 'tool', last: 'tool', tool: call.tool, confirmed: false, delivered: true })
       const response = new Promise<Reply>((resolve) => {
         this.pending = { id, turn, resolve }
         this.opts.tool({ id, turn, ...call })
       })
-      return await waitFor(response, controller.signal)
+      const answer = await waitFor(response, controller.signal)
+      if (answer.error) trace?.warn('TOOL_FAILED', { stoppedBy: 'peer' })
+      trace?.note({ stage: 'stream', confirmed: true })
+      return answer
     } finally {
       clearTimeout(timer)
       this.pending = undefined
@@ -293,10 +300,16 @@ export class TextSession implements AgentSession {
       windows: this.opts.windows,
       workspace: this.opts.workspace,
       tool: (name, args) => this.call(name, args),
-      lost: () => {
+      trace: this.opts.trace,
+      lost: (reason) => {
         if (this.closed) return
+        if (reason) this.opts.trace?.()?.fail(reason.code, reason.details)
         this.close()
-        this.opts.fatal('中心智能体已退出，本次对话无法继续，请新建 Pi Chat。')
+        this.opts.fatal(
+          reason
+            ? reason.message + ' 本次对话已结束，请新建 Pi Chat。'
+            : '中心智能体已退出，本次对话无法继续，请新建 Pi Chat。'
+        )
       }
     }).catch((e) => {
       this.chat = undefined
@@ -375,12 +388,16 @@ export class TextSession implements AgentSession {
         })
       } catch (e) {
         if (signal.aborted || !(e instanceof ToolRefused)) throw e
+        this.opts
+          .trace?.()
+          ?.warn('TOOL_DENIED', { stage: 'tool', stoppedBy: 'policy', confirmed: false })
         // 自带工具在执行前已被拦下，没有副作用，可以让模型改用约定格式重答这一步。
         if (++strays >= strayLimit) throw markup
         note =
           '\nYour previous reply was rejected and nothing ran: it called a built-in tool. Built-in tools are disabled. Write the JSON object above as your plain text reply, or answer in plain text.'
         continue
       }
+      this.opts.trace?.()?.note({ last: 'result', delivered: true })
       strays = 0
       signal.throwIfAborted()
       let call: Request | undefined
@@ -472,6 +489,11 @@ export class TextSession implements AgentSession {
             }
           : undefined)
       const input = { ...selection, text, turn, usage }
+      this.opts.trace?.()?.note({
+        mode: native ? 'native' : 'text',
+        stage: native ? 'handshake' : 'model',
+        delivered: false
+      })
       if (native) {
         try {
           return await this.converse({ ...input, text: withContext(text, context), images }, controller)
@@ -486,6 +508,8 @@ export class TextSession implements AgentSession {
           )
             throw error
           native = false
+          this.opts.trace?.()?.warn('HOOK_UNAVAILABLE', { stage: 'handshake' })
+          this.opts.trace?.()?.note({ mode: 'text', stage: 'model' })
           clearTimeout(timer)
           timer = setTimeout(() => controller.abort(timeout), 10 * 60 * 1000)
           this.textOnly = true
@@ -503,6 +527,12 @@ export class TextSession implements AgentSession {
     } catch (e) {
       if (this.closed) return
       const reason = signal.aborted ? signal.reason : e
+      const trace = this.opts.trace?.()
+      if (reason instanceof Fault) trace?.fail(reason.code, reason.details)
+      else if (reason === timeout) trace?.fail('TIMEOUT', { stoppedBy: 'timeout' })
+      else if (reason === limited || reason === exhausted)
+        trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })
+      else if (signal.aborted) trace?.fail('CANCELLED', { stoppedBy: 'user' })
       if (reason === timeout) {
         this.close()
         this.opts.fatal('中心或工作机响应超时，已结束本次会话。')
@@ -514,7 +544,9 @@ export class TextSession implements AgentSession {
           text:
             reason === exhausted
               ? `本轮已达到 ${native ? nativeLimit : toolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`
-              : (reasons.get(reason) ?? '中心模型请求失败，请检查登录、可用模型和网络。')
+              : reason instanceof Fault
+                ? reason.message
+                : (reasons.get(reason) ?? '中心模型请求失败，请检查登录、可用模型和网络。')
         })
       }
     } finally {

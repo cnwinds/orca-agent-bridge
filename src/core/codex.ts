@@ -1,3 +1,4 @@
+import type { Code, Details } from './diagnostics.ts'
 import { pluginVersion } from './version.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -133,6 +134,15 @@ function inRoot(root: string, folder: string, exact = false): boolean {
   )
 }
 
+function errorCode(value: unknown): Code {
+  const hint = object(value) ? text(value.message) : ''
+  if (/401|unauthori[sz]ed|sign.?in|login required/i.test(hint)) return 'AUTH_FAILED'
+  if (/403|forbidden/i.test(hint)) return 'ACCESS_DENIED'
+  if (/429|rate.limit|usage.limit|quota/i.test(hint)) return 'RATE_LIMIT'
+  if (/model.*(not found|unsupported|not supported|does not exist)/i.test(hint))
+    return 'MODEL_UNAVAILABLE'
+  return 'REQUEST_FAILED'
+}
 function errorMessage(method: string, value: unknown): string {
   // 不转交错误正文，网关或进程可能在其中回显令牌、路径甚至上游请求。
   const hint = object(value) ? text(value.message) : ''
@@ -235,16 +245,20 @@ export class CodexSession implements AgentSession {
       stdio: 'pipe'
     }))
     proc.stderr.resume()
-    proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。'))
+    proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。', 'PROCESS_INPUT'))
     proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。'))
     proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。'))
     proc.on('error', () => {
       this.exit()
-      this.fatal('无法启动中心端 Codex，请检查命令路径。')
+      this.fatal('无法启动中心端 Codex，请检查命令路径。', 'PROCESS_START')
     })
-    proc.once('exit', () => {
+    proc.once('exit', (exit, signal) => {
       this.exit()
-      this.fatal('中心端 Codex 进程已退出。')
+      this.fatal('中心端 Codex 进程已退出。', 'PROCESS_EXITED', {
+        exit: exit ?? undefined,
+        signal: signal ?? undefined,
+        stoppedBy: 'process'
+      })
     })
     const read = lineReader(MAX_FRAME, (line) => this.read(line))
     proc.stdout.setEncoding('utf8')
@@ -252,11 +266,24 @@ export class CodexSession implements AgentSession {
       if (this.closed) return
       try {
         read(chunk)
-      } catch {
-        this.fatal('中心 Codex 返回了损坏或过大的消息。')
+      } catch (e) {
+        this.fatal(
+          '中心 Codex 返回了损坏或过大的消息。',
+          e instanceof SyntaxError
+            ? 'STREAM_INVALID_JSON'
+            : e instanceof Error && e.message === '单行数据过长。'
+              ? 'STREAM_TOO_LARGE'
+              : 'STREAM_INVALID_EVENT'
+        )
       }
     })
-    proc.stdout.once('end', () => this.fatal('中心端 Codex 已断开。'))
+    proc.stdout.once('end', () => {
+      const grace = setTimeout(
+        () => this.fatal('中心端 Codex 已断开。', 'PROCESS_EXITED', { stoppedBy: 'process' }),
+        100
+      )
+      grace.unref()
+    })
 
     await this.rpc('initialize', {
       clientInfo: { name: 'orca_device_bridge', title: '个人设备桥', version: pluginVersion },
@@ -414,6 +441,7 @@ export class CodexSession implements AgentSession {
     if (!testEndpoint || expectedEmail !== undefined) {
       const current = await this.rpc('account/read', { refreshToken: false })
       if (!object(current.account) || current.account.type !== 'chatgpt') {
+        this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
         throw new Error('请先在中心端用 ChatGPT 登录 Codex。本插件不使用 API Key。')
       }
       if (expectedEmail !== undefined) {
@@ -421,8 +449,10 @@ export class CodexSession implements AgentSession {
         if (
           !/^[^\s@]+@[^\s@]+$/.test(expected) ||
           text(current.account.email).toLowerCase() !== expected
-        )
+        ) {
+          this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
           throw new Error('无法确认中心选定的 Codex 账号，请在中心检查登录。')
+        }
       }
       this.identityValid = this.quota.verify(current)
     }
@@ -484,7 +514,10 @@ export class CodexSession implements AgentSession {
     return new Promise((resolve, reject) => {
       const id = ++this.requestNo
       const timer = setTimeout(() => {
-        if (!softTimeout) return this.fatal('Codex 等待超时（' + method + '），请重新建立会话。')
+        if (!softTimeout)
+          return this.fatal('Codex 等待超时（' + method + '），请重新建立会话。', 'TIMEOUT', {
+            stoppedBy: 'timeout'
+          })
         if (this.pending.delete(id)) reject(new Error('中心额度读取超时。'))
       }, softTimeout ?? RPC_TIMEOUT_MS)
       this.pending.set(id, { method, resolve, reject, timer })
@@ -512,8 +545,18 @@ export class CodexSession implements AgentSession {
       if (!req) return
       clearTimeout(req.timer)
       this.pending.delete(msg.id)
-      if (msg.error || !object(msg.result)) req.reject(new Error(errorMessage(req.method, msg.error)))
-      else {
+      if (msg.error || !object(msg.result)) {
+        if (
+          req.method === 'turn/start' ||
+          req.method === 'thread/start' ||
+          req.method === 'environment/add'
+        )
+          this.trace()?.fail(
+            req.method === 'environment/add' ? 'EXECUTOR_FAILED' : errorCode(msg.error),
+            { stage: 'rpc', mode: 'codex', stoppedBy: 'provider' }
+          )
+        req.reject(new Error(errorMessage(req.method, msg.error)))
+      } else {
         // 通知可能与应答同批到达，不能等到 await 恢复后才登记本轮。
         if (req.method === 'turn/start' && this.turn && !this.turn.id && object(msg.result.turn)) {
           this.bindTurn(this.turn, text(msg.result.turn.id))
@@ -524,6 +567,7 @@ export class CodexSession implements AgentSession {
   }
 
   private bindTurn(turn: Turn, id: string) {
+    this.trace()?.note({ mode: 'codex', stage: 'stream', last: 'turn', delivered: true })
     turn.id = id
     if (!('catalogOnly' in this.opts) && this.opts.meter) this.usage.bind(id, turn.report)
   }
@@ -562,7 +606,7 @@ export class CodexSession implements AgentSession {
       if (this.turn !== current) return
       const id = object(result.turn) ? text(result.turn.id) : ''
       if (!id || (current.id && current.id !== id)) {
-        this.fatal('中心端回合标识不一致。')
+        this.fatal('中心端回合标识不一致。', 'SESSION_MISMATCH')
         return
       }
       if (!current.id) this.bindTurn(current, id)
@@ -576,7 +620,7 @@ export class CodexSession implements AgentSession {
   private watch(): void {
     clearTimeout(this.idle)
     this.idle = setTimeout(
-      () => this.fatal('会话长时间无响应，请重新连接。'),
+      () => this.fatal('会话长时间无响应，请重新连接。', 'TIMEOUT', { stoppedBy: 'timeout' }),
       this.turn?.steps.size ? STEP_TIMEOUT_MS : IDLE_TIMEOUT_MS
     )
   }
@@ -623,7 +667,16 @@ export class CodexSession implements AgentSession {
     if (method === 'error' && p.willRetry === false) return this.recordLimit(turn, p.error)
     if (method === 'turn/completed' && object(p.turn)) {
       const { status } = p.turn
-      if (status === 'failed') this.recordLimit(turn, p.turn.error)
+      if (status === 'failed') {
+        this.recordLimit(turn, p.turn.error)
+        if (!turn.cancelling)
+          this.trace()?.warn(
+            object(p.turn.error) && p.turn.error.codexErrorInfo === 'usageLimitExceeded'
+              ? 'USAGE_LIMIT'
+              : errorCode(p.turn.error),
+            { stage: 'rpc', last: 'child', stoppedBy: 'provider' }
+          )
+      }
       return this.settleChild(
         turn,
         id,
@@ -700,7 +753,7 @@ export class CodexSession implements AgentSession {
       return
     }
     if (method === 'environment/disconnected' && p.environmentId === this.opts.environmentId)
-      return this.fatal('工作机已断开。')
+      return this.fatal('工作机已断开。', 'EXECUTOR_FAILED', { stoppedBy: 'peer' })
     if (!this.threadId || typeof p.threadId !== 'string') return
     if (p.threadId !== this.threadId) {
       if (this.turn) this.childEvent(this.turn, p.threadId, method, p)
@@ -730,6 +783,11 @@ export class CodexSession implements AgentSession {
       } else if (p.turn.status === 'completed') {
         turn.outcome = { type: 'complete', text: turn.lastMessage || turn.text }
       } else {
+        this.trace()?.fail(turn.usageLimited ? 'USAGE_LIMIT' : errorCode(p.turn.error), {
+          stoppedBy: 'provider',
+          last: 'error',
+          canContinue: true
+        })
         turn.outcome = {
           type: 'failure',
           ...(turn.usageLimited && { reason: 'usageLimitExceeded' as const }),
@@ -754,7 +812,9 @@ export class CodexSession implements AgentSession {
         turn.lastItem = item
       }
       turn.text += p.delta
-      if (turn.text.length > 512 * 1024) return this.fatal('消息过长，请缩小处理范围。')
+      this.trace()?.note({ last: 'delta' })
+      if (turn.text.length > 512 * 1024)
+        return this.fatal('消息过长，请缩小处理范围。', 'STREAM_TOO_LARGE')
       this.emit({ type: 'delta', text: gap + p.delta })
     }
     if (method === 'item/completed' && object(p.item)) {
@@ -983,8 +1043,12 @@ export class CodexSession implements AgentSession {
     this.turn = undefined
   }
 
-  private fatal(reason: string): void {
+  private trace() {
+    return 'catalogOnly' in this.opts ? undefined : this.opts.trace?.()
+  }
+  private fatal(reason: string, code: Code = 'SESSION_FAILED', details: Details = {}): void {
     if (this.closed) return
+    this.trace()?.fail(code, { mode: 'codex', canContinue: false, stoppedBy: 'plugin', ...details })
     const started = !!this.threadId
     this.close(reason)
     if (started) {

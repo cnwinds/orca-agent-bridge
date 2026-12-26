@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { Diagnostics } from './diagnostics.ts'
 import { verifiedAgy } from '../antigravity/catalog.ts'
 import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
@@ -9,6 +10,7 @@ import type { State, Provider } from '../protocol.ts'
 import { cleanCatalog, type ModelCatalog } from './models.ts'
 
 type ClientOptions = {
+  diagnostics?: Diagnostics
   link: Link
   state: State
   binary: string
@@ -74,10 +76,12 @@ export class CenterClient {
       throw Error('请先结束现有会话。')
     return new Promise((resolve, reject) => {
       const id = randomUUID()
+      const trace = this.options.diagnostics?.begin('work', 'catalog', { agent: service })
       const finish = (data?: unknown, packet?: Record<string, unknown>) => {
         if (this.probe?.id !== id) return
         this.probe = undefined
         clearTimeout(timer)
+        if (!packet || packet.error || packet.agent !== agent) trace?.fail('CATALOG_FAILED')
         if (packet?.agent !== agent || (packet?.error && !agy)) {
           reject(
             Error(
@@ -89,6 +93,7 @@ export class CenterClient {
           return
         }
         if (agy && (packet?.agy !== true || packet.version !== verifiedAgy || packet.error)) {
+          trace?.fail('CATALOG_FAILED')
           reject(
             Error(
               typeof packet?.error === 'string'
@@ -99,6 +104,7 @@ export class CenterClient {
           return
         }
         if (!agy && packet?.agy === true) {
+          trace?.fail('PROTOCOL_INVALID')
           reject(Error('中心返回了错误的模型来源。'))
           return
         }
@@ -106,13 +112,25 @@ export class CenterClient {
           this.checkAccess(service)
           resolve(cleanCatalog(data))
         } catch {
+          trace?.fail('CATALOG_FAILED')
           reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
         }
       }
-      const timer = setTimeout(() => finish(), agent ? 35000 : agy ? 22000 : 10500)
+      const timer = setTimeout(
+        () => {
+          trace?.fail('TIMEOUT', { stoppedBy: 'timeout' })
+          finish()
+        },
+        agent ? 35000 : agy ? 22000 : 10500
+      )
       this.probe = { id, finish }
       try {
-        this.options.link.send({ kind: 'nativeModels', sid: id, ...serviceFlag(service) })
+        this.options.link.send({
+          kind: 'nativeModels',
+          sid: id,
+          ...serviceFlag(service),
+          ...(trace && { ref: trace.ref })
+        })
       } catch {
         finish()
       }
@@ -190,6 +208,7 @@ export class CenterClient {
       {
         ...options,
         chat: this.chat,
+        diagnostics: this.options.diagnostics,
         ended: (reason) => {
           state.error = reason
           options.ended(reason)
@@ -212,6 +231,10 @@ export class CenterClient {
     session.start()
     changed()
     return session
+  }
+  disconnected() {
+    this.options.diagnostics?.begin('work', 'connect').fail('CONNECTION_LOST', { stoppedBy: 'peer' })
+    for (const s of this.sessions.values()) s.disconnected()
   }
   dispose() {
     this.stopped = true

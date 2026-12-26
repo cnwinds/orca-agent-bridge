@@ -21,6 +21,7 @@ import {
 import { providerIds, type Device, type State } from '../protocol'
 import { tokens } from '../usage-format'
 import { accessPage, devicePage, updatePhase } from './device'
+import { diagnosticsButton } from './diagnostics'
 import { entry, localName, nameInput, note, refreshButton } from './parts'
 import { settingsPage } from './settings'
 import {
@@ -301,6 +302,7 @@ function content(s: State) {
     <Stack gap="md">
       {s.host.running ? running(s) : start(s)}
       {(s.host.running || s.host.devices.length > 0) && devices(s)}
+      {diagnosticsButton()}
     </Stack>
   )
 }

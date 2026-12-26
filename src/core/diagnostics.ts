@@ -1,0 +1,268 @@
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  providerIds,
+  type Diagnostic,
+  type DiagnosticQuery,
+  type DiagnosticPage,
+  type Device
+} from '../protocol.ts'
+import { pluginVersion } from './version.ts'
+import type { DiagnosticStore } from './diagnostic-store.ts'
+
+// 不从异常文字合成摘要。代码和模板是面板、复制及两端协议共用的白名单。
+export const messages = {
+  CURSOR_TOOL_UNSUPPORTED: 'Cursor 请求了当前版本不支持的工具，已停止本轮。',
+  CURSOR_INTERACTION_INVALID: 'Cursor 的交互请求或回执不匹配，已停止本轮。',
+  MODEL_MISMATCH: '中心未确认所选模型或推理档位，请重新读取模型。',
+  SESSION_MISMATCH: '智能体返回的会话与本次请求不符。',
+  ECHO_MISMATCH: '智能体未确认本轮输入，已停止。',
+  TOOL_SEQUENCE: '工具调用顺序或标识异常，已停止本轮。',
+  TOOL_RECEIPT_MISSING: '未收到工作机执行确认，请先核对实际操作结果。',
+  TOOL_DENIED: '工具操作已被拒绝。',
+  WEB_DENIED: 'Cursor 已拒绝网页工具，模型可以继续回答。',
+  TOOL_FAILED: '工作机工具未能完成操作。',
+  APPROVAL_DENIED: '工作机用户拒绝了操作。',
+  APPROVAL_TIMEOUT: '工作机审批超时，操作已拒绝。',
+  STREAM_INVALID_EVENT: '智能体返回了无法识别的事件。',
+  STREAM_INVALID_JSON: '智能体返回的事件不是有效的 JSON。',
+  STREAM_TOO_LARGE: '智能体输出超过限制。',
+  RESULT_MISSING: '智能体结束时没有完整结果，请核对已执行的步骤。',
+  PROCESS_EXITED: '智能体进程意外退出，请核对 CLI 和登录状态。',
+  PROCESS_START: '智能体进程未能启动，请核对安装与权限。',
+  PROCESS_INPUT: '智能体输入通道已关闭。',
+  HANDSHAKE_TIMEOUT: '智能体握手超时。',
+  HOOK_UNAVAILABLE: '原生工具未能启用，已在交付前尝试文本通道。',
+  HOOK_REJECTED: '工具通道校验失败，本轮已停止。',
+  TIMEOUT: '操作超时，请检查连接和智能体状态。',
+  CANCELLED: '本轮已由用户取消。',
+  AUTH_FAILED: '登录不可用，请在中心核对登录状态。',
+  ACCESS_DENIED: '当前设备或模型未获授权。',
+  ACCESS_REVOKED: '设备授权已变更，会话已结束。',
+  SESSION_LIMIT: '同时进行的会话数已达上限。',
+  MODEL_UNAVAILABLE: '当前没有支持所选模型的可用登录。',
+  USAGE_LIMIT: '当前账号用量已达上限。',
+  POLICY_LIMIT: '本轮受到设备用量策略限制。',
+  RATE_LIMIT: '服务暂时限流，请稍后再试。',
+  API_FAILED: '模型服务请求失败。',
+  MCP_FAILED: '智能体工具服务连接失败。',
+  REQUEST_FAILED: '中心模型请求失败。',
+  SESSION_FAILED: '会话未能启动或继续。',
+  CONNECTION_LOST: '与另一端的连接已断开。',
+  CONNECT_FAILED: '未能连接中心，请核对配对和网络。',
+  CATALOG_FAILED: '读取模型失败，请核对服务登录和版本。',
+  EXECUTOR_FAILED: '工作机执行器或执行通道异常。',
+  PROTOCOL_INVALID: '设备桥协议校验失败，已停止操作。',
+  UPDATE_FAILED: '工作机报告更新失败，未提供可识别的阶段。',
+  UPDATE_DOWNLOAD: '更新包下载失败。',
+  UPDATE_TIMEOUT: '更新请求或接收超时。',
+  UPDATE_INVALID: '更新包内容、版本或签名校验失败，已保留原版本。',
+  UPDATE_INSTALL: '插件安装失败，请检查文件占用及安装来源。',
+  UPDATE_ROLLBACK: '插件回滚未能完成，请检查安装目录中的原副本。',
+  UPDATE_RECONNECT: '未确认更新后重连，请检查工作机版本。',
+  RUNTIME_FAILED: '本机执行器准备失败。',
+  SETTINGS_FAILED: '设备桥操作或配置保存失败。',
+  INTERRUPTED: '会话中断，无法确认最终结果。'
+} as const
+export type Code = keyof typeof messages
+export type Details = Partial<
+  Omit<Diagnostic, 'at' | 'ref' | 'code' | 'level' | 'version' | 'device' | 'side'>
+>
+export class Fault extends Error {
+  readonly code: Code
+  readonly details: Details
+  constructor(code: Code, details: Details = {}) {
+    super(messages[code])
+    this.code = code
+    this.details = details
+  }
+}
+export const fault = (code: Code, details?: Details) => new Fault(code, details)
+export const knownCode = (v: unknown): v is Code => typeof v === 'string' && Object.hasOwn(messages, v)
+export const validRef = (v: unknown): v is string =>
+  typeof v === 'string' && /^ERR-[A-F0-9]{16}$/.test(v)
+export function newRef() {
+  return 'ERR-' + randomBytes(8).toString('hex').toUpperCase()
+}
+export function deviceKey(id: string) {
+  return (
+    'dev-' +
+    createHash('sha256')
+      .update('diagnostic-device:' + id)
+      .digest('hex')
+      .slice(0, 16)
+  )
+}
+const enums = {
+  stage:
+    'start catalog connect auth handshake stream model tool approval exec transmit update download verify install rollback reconnect settings runtime close rpc',
+  mode: 'native text mcp api codex',
+  last: 'init user thinking assistant usage tool_call interaction_query result command ready handshake complete turn approval rpc delta error tool child other',
+  tool: 'read write delete ls grep search shell fs.read fs.write fs.delete fs.list webSearch webFetch other mcp edit',
+  stoppedBy: 'plugin user peer process provider policy timeout unknown',
+  signal: 'SIGTERM SIGKILL SIGINT SIGABRT SIGSEGV SIGHUP SIGPIPE',
+  effort: 'default none minimal low medium high xhigh max ultra persistent'
+}
+const isEnum = (k: keyof typeof enums, v: unknown) =>
+  typeof v === 'string' && enums[k].split(' ').includes(v)
+const version = (v: unknown) => typeof v === 'string' && /^\d{1,8}\.\d{1,8}\.\d{1,8}$/.test(v)
+const models = new Set(
+  'grok-4.7 gpt-6.3-astra gpt-6.2-sol gpt-5 gpt-5.1 gpt-5.2 gpt-5.3-codex gpt-5.4 gpt-5.5 gpt-6 composer-2.5 claude-opus-4-6 claude-sonnet-4-6 claude-haiku-4-5 glm-5.3-flash deepseek-v4.1-flash other'.split(
+    ' '
+  )
+)
+export function sanitize(raw: unknown): Diagnostic | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+  const r = raw as Diagnostic
+  if (
+    !knownCode(r.code) ||
+    !validRef(r.ref) ||
+    !Number.isSafeInteger(r.at) ||
+    r.at <= 0 ||
+    r.at > Date.now() + 60000 ||
+    !version(r.version) ||
+    !isEnum('stage', r.stage) ||
+    !['center', 'work'].includes(r.side) ||
+    !['error', 'warning'].includes(r.level)
+  )
+    return
+  const out: Diagnostic = {
+    at: r.at,
+    ref: r.ref,
+    version: r.version,
+    stage: r.stage,
+    level: r.level,
+    side: r.side,
+    code: r.code
+  }
+  if (typeof r.device === 'string' && /^dev-[a-f0-9]{16}$/.test(r.device)) out.device = r.device
+  if (r.agent && providerIds.includes(r.agent)) out.agent = r.agent
+  if (r.model) out.model = models.has(r.model) ? r.model : 'other'
+  if (r.tool) out.tool = 'other'
+  if (r.last) out.last = 'other'
+  for (const key of ['mode', 'last', 'effort', 'stoppedBy', 'signal', 'tool'] as const)
+    if (isEnum(key, r[key])) out[key] = r[key]
+  if (version(r.target)) out.target = r.target
+  if (version(r.cli) || r.cli === '2026.12.04-3564be9') out.cli = r.cli
+  for (const key of ['delivered', 'confirmed', 'canContinue'] as const)
+    if (typeof r[key] === 'boolean') out[key] = r[key]
+  if (typeof r.exit === 'number' && Number.isInteger(r.exit) && Math.abs(r.exit) <= 4294967295)
+    out.exit = r.exit
+  if (typeof r.http === 'number' && Number.isInteger(r.http) && r.http >= 100 && r.http <= 599)
+    out.http = r.http
+  if (
+    typeof r.elapsed === 'number' &&
+    Number.isSafeInteger(r.elapsed) &&
+    r.elapsed >= 0 &&
+    r.elapsed <= 86400000
+  )
+    out.elapsed = r.elapsed
+  return out
+}
+export class Diagnostics {
+  private readonly installs = new Map<string, NodeJS.Timeout>()
+  watchInstall(id: string, trace?: Trace) {
+    clearTimeout(this.installs.get(id))
+    this.installs.delete(id)
+    if (!trace) return
+    const timer = setTimeout(() => {
+      this.installs.delete(id)
+      trace.fail('UPDATE_RECONNECT', { stage: 'reconnect', stoppedBy: 'timeout' })
+    }, 90000)
+    timer.unref()
+    this.installs.set(id, timer)
+  }
+  close() {
+    for (const timer of this.installs.values()) clearTimeout(timer)
+    this.installs.clear()
+    return this.store.close()
+  }
+  readonly store: DiagnosticStore
+  constructor(store: DiagnosticStore) {
+    this.store = store
+  }
+  begin(side: Diagnostic['side'], stage: string, opts: Details = {}, device?: string, ref?: unknown) {
+    return new Trace(this.store, side, { ...opts, stage }, device, ref)
+  }
+  async query(q: DiagnosticQuery, devices: Device[]): Promise<DiagnosticPage> {
+    const rows = (await this.store.read()).map(sanitize).filter((d): d is Diagnostic => !!d)
+    const ref = typeof q.ref === 'string' ? q.ref.trim().slice(0, 24).toUpperCase() : ''
+    const key = q.device ? deviceKey(q.device) : undefined
+    const filtered = rows.filter(
+      (r) =>
+        (!ref || r.ref.includes(ref)) &&
+        (!q.device || r.device === q.device || r.device === key) &&
+        (!q.agent || q.agent === r.agent) &&
+        (!q.code || q.code === r.code) &&
+        (!q.since || r.at >= q.since)
+    )
+    const offset = Number.isSafeInteger(q.offset) ? Math.max(0, q.offset!) : 0
+    return {
+      total: filtered.length,
+      rows: filtered
+        .slice(offset, offset + 20)
+        .map((r) => ({ ...r, message: messages[r.code as Code] })),
+      codes: [...new Set(rows.map((r) => r.code))].sort(),
+      devices: devices.map((d) => ({ name: d.name, id: deviceKey(d.id) })),
+      volatile: this.store.volatile,
+      dropped: this.store.dropped
+    }
+  }
+}
+export class Trace {
+  readonly ref: string
+  readonly data: Details
+  private readonly store: DiagnosticStore
+  private readonly side: Diagnostic['side']
+  private readonly device?: string
+  private readonly start = Date.now()
+  private warned = new Set<Code>()
+  private first?: Code
+  constructor(
+    store: DiagnosticStore,
+    side: Diagnostic['side'],
+    data: Details,
+    device?: string,
+    ref?: unknown
+  ) {
+    this.store = store
+    this.side = side
+    this.data = data
+    this.device = device ? deviceKey(device) : undefined
+    this.ref = validRef(ref) ? ref : newRef()
+  }
+  note(fields: Details) {
+    Object.assign(this.data, fields)
+  }
+  private write(code: Code, level: Diagnostic['level'], details: Details) {
+    try {
+      const at = Date.now()
+      const row = sanitize({
+        ...this.data,
+        ...details,
+        at,
+        ref: this.ref,
+        side: this.side,
+        version: pluginVersion,
+        elapsed: Math.max(0, at - this.start),
+        device: this.device,
+        code,
+        level
+      })
+      if (row) this.store.record(row)
+    } catch {
+      /* 诊断不能改变任务结算。 */
+    }
+  }
+  warn(code: Code, fields: Details = {}) {
+    if (this.first || this.warned.has(code)) return
+    this.warned.add(code)
+    this.write(code, 'warning', fields)
+  }
+  fail(code: Code, fields: Details = {}) {
+    if (!this.first) {
+      this.first = code
+      this.write(code, code === 'CANCELLED' || code === 'APPROVAL_DENIED' ? 'warning' : 'error', fields)
+    }
+    return { ref: this.ref, code: this.first }
+  }
+}

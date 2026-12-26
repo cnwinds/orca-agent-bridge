@@ -26,6 +26,7 @@ import {
 } from '../protocol'
 import { breakdown, estimate, tokenParts, tokens } from '../usage-format'
 import { back, entry, guarded, note } from './parts'
+import { diagnosticsButton } from './diagnostics'
 import {
   access,
   act,
@@ -313,6 +314,7 @@ export function devicePage(s: State, d: Device) {
         )}
         {update(s, d)}
       </Stack>
+      {diagnosticsButton(d.id)}
       {grants(s, d)}
       {usage(s, d)}
       {guarded(

@@ -12,6 +12,7 @@ export type SecretStore = {
 }
 export type Link = {
   access?: Access
+  revoked?: boolean
   autoUpdate?: boolean
   announce?: (policyOnly?: boolean) => void
   updateStatus?: (info: DeviceUpdate) => void
@@ -144,6 +145,7 @@ function peer(socket: tls.TLSSocket): string {
 // 每条消息为 4 字节大端长度与一个 JSON 对象。认证前限制至 4 KiB，避免把未核对的连接当作数据通道。
 class Channel implements Link {
   access?: Access
+  revoked?: boolean
   autoUpdate?: boolean
   announce?: (policyOnly?: boolean) => void
   updateStatus?: (info: DeviceUpdate) => void
@@ -617,8 +619,10 @@ export class Hub {
       if (link) {
         link.access = access
         // 收紧时使已有会话、待处理请求和旧模型目录同时失效。放宽时仅刷新公告。
-        if (next !== '*' && (old === '*' || old?.some((m) => !next.includes(m)))) link.close()
-        else {
+        if (next !== '*' && (old === '*' || old?.some((m) => !next.includes(m)))) {
+          link.revoked = true
+          link.close()
+        } else {
           try {
             link.announce?.()
           } catch {
@@ -633,7 +637,11 @@ export class Hub {
   async revoke(id: string) {
     if (!this.approved.has(id)) throw new Error('设备不存在')
     this.revoked.add(id)
-    this.online.get(id)?.close()
+    const link = this.online.get(id)
+    if (link) {
+      link.revoked = true
+      link.close()
+    }
     await this.update(async () => {
       const remaining = Array.from(this.approved.values()).filter((device) => device.id !== id)
       await this.store.set(KEY_ALLOW, JSON.stringify(remaining))

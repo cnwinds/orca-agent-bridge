@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import type { CodexEvent } from '../src/core/api.ts'
+import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
 import { CodexSession } from '../src/core/codex.ts'
 import type { Counts, Meter, QuotaSnapshot } from '../src/core/meter.ts'
 
@@ -53,7 +55,8 @@ function fixture(
   actual: unknown = account,
   expectedEmail = selected,
   meter?: Meter,
-  limits?: unknown
+  limits?: unknown,
+  diagnostics?: Diagnostics
 ) {
   const cwd = mkdtempSync(join(tmpdir(), 'bridge-identity-'))
   writeFileSync(join(cwd, 'app-server'), server)
@@ -70,7 +73,9 @@ function fixture(
   const events: CodexEvent[] = []
   const done = new EventEmitter()
   const limited = t.mock.fn()
+  const trace = diagnostics?.begin('center', 'start', { agent: 'codex' })
   const session = new CodexSession({
+    trace: () => trace,
     ...common,
     environmentId: 'test-device',
     endpoint: 'ws://127.0.0.1:12345',
@@ -139,6 +144,35 @@ function failure(turnId: string, extra = {}) {
 function end(id: string, error: unknown, status = 'failed') {
   return { method: 'turn/completed', params: { threadId: 'thread', turn: { id, status, error } } }
 }
+
+test('子任务限流保留为警告，主任务可成功完成，不切号、不写原文', async (t) => {
+  const log = new Diagnostics(new DiagnosticStore(undefined, sanitize))
+  const { session, turn, limited } = fixture(t, account, selected, undefined, undefined, log)
+  await session.start()
+  const result = await turn(
+    {
+      method: 'turn/started',
+      params: { threadId: 'child-private', turn: { id: 'child-id', rootTurnId: '1' } }
+    },
+    {
+      method: 'turn/completed',
+      params: {
+        threadId: 'child-private',
+        turn: { id: 'child-id', status: 'failed', error: { message: '429 never-print-private' } }
+      }
+    },
+    end('1', null, 'completed')
+  )
+  assert.equal(result?.type, 'complete')
+  assert.equal(limited.mock.callCount(), 0)
+  const logPage = await log.query({}, [])
+  assert.equal(logPage.total, 1)
+  assert.equal(logPage.rows[0].last, 'child')
+  assert.equal(logPage.rows[0].code, 'RATE_LIMIT')
+  assert.equal(logPage.rows[0].level, 'warning')
+  assert.doesNotMatch(JSON.stringify(logPage), /private/)
+  await log.close()
+})
 
 test('用量耗尽只上报一次，不重发请求，兼容只收到一种错误通知的情形', async (t) => {
   const { session, turn, events, limited, calls } = fixture(t)

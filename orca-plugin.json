@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "device-bridge",
   "name": "个人设备桥",
-  "version": "0.15.1",
+  "version": "0.15.2",
   "description": "在本人的电脑之间配对，用一个 Pi Chat 使用中心的全部模型。按设备开放模型，工具在工作机执行。",
   "engines": {
     "orca": ">=1.4.318"

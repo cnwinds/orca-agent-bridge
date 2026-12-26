@@ -82,6 +82,7 @@ export class Ledger {
   static exists(path: string) {
     return path !== ':memory:' && !!lstatSync(path, { throwIfNoEntry: false })
   }
+  readonly recovered: number
   constructor(path: string) {
     if (path !== ':memory:') folder(path)
     const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
@@ -106,10 +107,12 @@ export class Ledger {
         CREATE INDEX IF NOT EXISTS usage_device ON turns(device,ts);
         CREATE INDEX IF NOT EXISTS usage_owner ON turns(owner,ts);
         CREATE INDEX IF NOT EXISTS usage_status ON turns(status);
-        UPDATE turns SET status='interrupted' WHERE status='running';
       `)
       if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='uncached'").get())
         this.atomic(() => this.upgradeTotals())
+      this.recovered = Number(
+        db.prepare("UPDATE turns SET status='interrupted' WHERE status='running'").run().changes
+      )
     } catch (e) {
       db.close()
       throw e

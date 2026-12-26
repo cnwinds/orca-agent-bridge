@@ -1,3 +1,4 @@
+import { fault, type Fault } from '../core/diagnostics.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -29,6 +30,7 @@ export abstract class ProcessChat implements WorkChat {
   protected run?: Run
   protected closed = false
   protected opened = false
+  private cause?: Fault
   private readonly failed: string
   private readonly cancelled: string
   private child?: ChildProcessWithoutNullStreams
@@ -61,22 +63,31 @@ export abstract class ProcessChat implements WorkChat {
       shell: false,
       stdio: 'pipe'
     }))
-    child.once('close', () => this.exited())
-    child.on('error', () => this.kill())
-    child.stdin.on('error', () => this.kill())
+    child.once('close', (code, signal) => this.exited(code, signal))
+    child.on('error', () => this.kill(fault('PROCESS_START')))
+    child.stdin.on('error', () => this.kill(fault('PROCESS_INPUT')))
     child.stderr.resume()
     const read = lineReader(maxLine, (line) => {
       if (!line.trim()) return
       const value: unknown = JSON.parse(line)
       if (!record(value)) throw Error()
       this.handle(value)
+      this.host.trace?.()?.note({ last: 'rpc' })
     })
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       try {
         read(chunk)
-      } catch {
-        this.kill()
+      } catch (e) {
+        this.kill(
+          fault(
+            e instanceof SyntaxError
+              ? 'STREAM_INVALID_JSON'
+              : e instanceof Error && e.message === '单行数据过长。'
+                ? 'STREAM_TOO_LARGE'
+                : 'STREAM_INVALID_EVENT'
+          )
+        )
       }
     })
   }
@@ -88,7 +99,7 @@ export abstract class ProcessChat implements WorkChat {
 
   protected request(id: string, data: Packet, timeout = 15000): Promise<Packet> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.kill(), timeout)
+      const timer = setTimeout(() => this.kill(fault('TIMEOUT', { stoppedBy: 'timeout' })), timeout)
       const finish = (reply?: Packet) => {
         clearTimeout(timer)
         this.pending.delete(id)
@@ -132,6 +143,8 @@ export abstract class ProcessChat implements WorkChat {
         finish: (error) => {
           if (this.run !== run) return
           this.run = undefined
+          if (error && run.mismatched)
+            this.host.trace?.()?.fail('MODEL_MISMATCH', { stoppedBy: 'plugin' })
           if (error) reject(Error(error))
           else resolve()
         }
@@ -139,7 +152,13 @@ export abstract class ProcessChat implements WorkChat {
     })
     this.run = run
     this.settled = done.catch(() => {})
+    const trace = this.host.trace?.()
+    trace?.note({ mode: 'mcp', stage: 'rpc' })
     const accepted = this.submit(input)
+    accepted.then(
+      () => trace?.note({ delivered: true, stage: 'stream' }),
+      () => {}
+    )
     const abort = () =>
       void accepted.then(
         () => this.abort(run),
@@ -154,18 +173,28 @@ export abstract class ProcessChat implements WorkChat {
     }
   }
 
-  protected kill() {
+  protected kill(reason: Fault = fault('STREAM_INVALID_EVENT')) {
+    this.cause ??= reason
     this.child?.kill('SIGKILL')
   }
 
-  private exited() {
+  private exited(exit?: number | null, signal?: string | null) {
     const lost = this.opened && !this.closed
     this.closed = true
     this.server.close()
     for (const finish of [...this.pending.values()]) finish()
     this.run?.finish(this.failed)
     void rm(this.root, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => {})
-    if (lost) this.host.lost()
+    if (lost)
+      this.host.lost(
+        fault(this.cause?.code ?? 'PROCESS_EXITED', {
+          exit: exit ?? undefined,
+          signal: signal ?? undefined,
+          stoppedBy: this.cause ? 'plugin' : 'process',
+          canContinue: false,
+          ...this.cause?.details
+        })
+      )
   }
 
   close() {

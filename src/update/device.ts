@@ -1,3 +1,4 @@
+import { knownCode, validRef, type Diagnostics, type Trace } from '../core/diagnostics.ts'
 import { randomUUID } from 'node:crypto'
 import type { Link } from '../core/transport.ts'
 import type { DeviceUpdate } from '../protocol.ts'
@@ -9,8 +10,10 @@ export const versionPattern = /^(0|[1-9]\d{0,7})\.(0|[1-9]\d{0,7})\.(0|[1-9]\d{0
 export function deviceUpdates(
   link: Link,
   target: string,
-  permit: (sid: string, managed: boolean) => void
+  permit: (sid: string, managed: boolean) => void,
+  diagnostics?: Diagnostics
 ) {
+  let trace: Trace | undefined
   let last: DeviceUpdate | undefined
   let timeout: NodeJS.Timeout | undefined
   let closed = false
@@ -59,6 +62,8 @@ export function deviceUpdates(
     link.updateStatus?.(info)
   }
   link.onClose(() => {
+    if (last?.phase === 'downloading' || last?.phase === 'requesting')
+      trace?.fail('UPDATE_DOWNLOAD', { stoppedBy: 'peer' })
     closed = true
     cancelMigration()
     clearTimeout(timeout)
@@ -74,10 +79,14 @@ export function deviceUpdates(
       throw Error('设备状态已变化，请刷新后核对版本和更新授权。')
     cancelMigration()
     attempted = true
+    trace = diagnostics?.begin('center', 'update', { target }, link.id)
     const previous = last
     publish({ ...last, phase: 'requesting', canUpdate: false })
     timeout = setTimeout(() => {
-      if (!closed && last?.phase === 'requesting') publish({ ...previous, phase: 'error' })
+      if (!closed && last?.phase === 'requesting') {
+        trace?.fail('UPDATE_TIMEOUT', { stoppedBy: 'timeout' })
+        publish({ ...previous, phase: 'error' })
+      }
     }, 12000)
     timeout.unref()
     try {
@@ -86,6 +95,7 @@ export function deviceUpdates(
       link.send({ kind: 'requestUpdate', sid, current, target })
     } catch {
       clearTimeout(timeout)
+      trace?.fail('UPDATE_DOWNLOAD')
       if (!closed) publish(previous)
       throw Error('无法发送更新请求，请检查工作机连接。')
     }
@@ -117,6 +127,32 @@ export function deviceUpdates(
     else if (status === 'downloading' || status === 'installing' || status === 'error') phase = status
     else phase = 'available'
     clearTimeout(timeout)
+    const details = packet.diagnostic as Record<string, unknown> | undefined
+    const ref = validRef(details?.ref) ? details.ref : undefined
+    if (phase === 'current' || phase === 'newer' || phase === 'error') diagnostics?.watchInstall(link.id)
+    if (phase === 'error' && last?.phase !== 'error') {
+      const code =
+        knownCode(details?.code) && details.code.startsWith('UPDATE_') ? details.code : 'UPDATE_FAILED'
+      if (!trace || (ref && trace.ref !== ref))
+        trace = diagnostics?.begin('center', 'update', { target }, link.id, ref)
+      trace?.fail(code, {
+        stage:
+          code === 'UPDATE_INVALID'
+            ? 'verify'
+            : code === 'UPDATE_ROLLBACK'
+              ? 'rollback'
+              : code === 'UPDATE_INSTALL'
+                ? 'install'
+                : code === 'UPDATE_FAILED'
+                  ? 'update'
+                  : 'download'
+      })
+    } else if (phase === 'installing' && last?.phase !== 'installing') {
+      trace = diagnostics?.begin('center', 'install', { target }, link.id, ref)
+      diagnostics?.watchInstall(link.id, trace)
+    } else if (phase === 'downloading' && last?.phase !== 'downloading') {
+      trace = diagnostics?.begin('center', 'download', { target }, link.id, ref)
+    }
     if (phase !== 'available') cancelMigration()
     if (automatic && enabled && status !== 'idle') attempted = true
     publish({

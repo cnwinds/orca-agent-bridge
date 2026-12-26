@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { knownCode, type Code, type Diagnostics, type Trace } from './diagnostics.ts'
 import { isAbsolute } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { WorkTools } from '../antigravity/work.ts'
@@ -15,6 +16,7 @@ import { legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
 import { within } from './platform.ts'
 
 export type ConversationOptions = {
+  diagnostics?: Diagnostics
   project: { name: string; path: string }
   model: string
   label?: string
@@ -86,6 +88,7 @@ export class Conversation {
   private attaching = false
   private cancelling = false
   private ended = false
+  private trace?: Trace
 
   constructor(options: ConversationOptions, channel: Channel) {
     this.options = options
@@ -112,6 +115,7 @@ export class Conversation {
 
   start() {
     const { project, model, agent, fullAccess, chat, thread } = this.options
+    this.trace = this.options.diagnostics?.begin('work', 'start', { agent, model })
     const workspace = project.path
     const active = () => !this.ended && !this.cancelling && this.view.status === 'busy'
     const { binary } = this.channel
@@ -142,11 +146,12 @@ export class Conversation {
             if (!this.ended) this.transmit({ kind: 'result', data })
           },
           request: (a, answer) => (this.ended ? answer(false) : this.ask(a, answer)),
-          failed: (why) => this.fail(why)
+          failed: (why) => this.fail(why, 'EXECUTOR_FAILED')
         })
-      this.timer = setTimeout(() => this.fail('等待中心启动超时。'), 50000)
+      this.timer = setTimeout(() => this.fail('等待中心启动超时。', 'TIMEOUT'), 50000)
       this.transmit({
         kind: 'start',
+        ...(this.trace && { ref: this.trace.ref }),
         workspace,
         model,
         fullAccess,
@@ -156,13 +161,18 @@ export class Conversation {
         ...serviceFlag(agent)
       })
     } catch {
-      this.fail('无法启动本机执行器或连接中心。')
+      this.fail('无法启动本机执行器或连接中心。', 'EXECUTOR_FAILED')
     }
   }
 
   private transmit(data: Record<string, unknown>) {
     if (this.ended) throw Error('当前会话已结束。')
-    this.channel.send({ ...data, sid: this.view.id })
+    try {
+      this.channel.send({ ...data, sid: this.view.id })
+    } catch (e) {
+      this.trace?.fail('CONNECTION_LOST', { stoppedBy: 'peer' })
+      throw e
+    }
   }
 
   receive(packet: Record<string, unknown>) {
@@ -175,9 +185,21 @@ export class Conversation {
         return
       }
       if (packet.kind !== 'event' || !record(packet.event)) throw Error()
+      if ((packet.event.type === 'closed' || packet.event.type === 'failure') && this.trace) {
+        const d = packet.diagnostic
+        if (record(d) && d.ref === this.trace.ref && knownCode(d.code)) {
+          this.trace.fail(d.code, { canContinue: packet.event.type === 'failure' })
+        } else {
+          // 老中心没有记录这个编号，只在本机记账，保持原有提示。
+          this.trace.fail(packet.event.type === 'closed' ? 'SESSION_FAILED' : 'REQUEST_FAILED', {
+            canContinue: packet.event.type === 'failure'
+          })
+          this.trace = undefined
+        }
+      }
       this.handle(packet.event as CodexEvent | { type: 'usageWait'; seconds: number; text: string })
     } catch {
-      this.fail('收到无法核对的会话信息，已安全断开。')
+      this.fail('收到无法核对的会话信息，已安全断开。', 'PROTOCOL_INVALID')
     }
   }
 
@@ -197,6 +219,8 @@ export class Conversation {
       return
     const reply = (output: string, error: boolean) => {
       if (this.ended || turn !== this.turn || this.cancelling) return
+      this.trace?.note({ stage: 'tool', last: 'tool', tool, confirmed: !error })
+      if (error) this.trace?.warn('TOOL_FAILED', { stage: 'tool', tool })
       try {
         this.transmit({ kind: 'agyResult', turn, id, output, error })
       } catch {
@@ -231,6 +255,7 @@ export class Conversation {
         return this.fail('中心未确认所选访问权限，请将两端升级到同一版本。')
       clearTimeout(this.timer)
       view.status = 'ready'
+      this.trace = undefined
       view.model = String(e.model).slice(0, 120)
       this.resolve({
         model: view.model,
@@ -260,8 +285,12 @@ export class Conversation {
       return
     }
     const settled = e.type === 'complete' || e.type === 'failure'
+    if (e.type === 'failure' && this.trace) e = { ...e, text: this.describe(e.text, 'REQUEST_FAILED') }
     // 先回到空闲再通知窗口，窗口收到结算后可能立即发出下一条消息。
-    if (settled) this.finishTurn()
+    if (settled) {
+      this.finishTurn()
+      this.trace = undefined
+    }
     if (settled || e.type === 'delta' || e.type === 'tool') this.options.event(e)
     if (settled) this.channel.changed()
   }
@@ -345,7 +374,7 @@ export class Conversation {
     })
     this.approvalTimer = setTimeout(() => {
       try {
-        this.approve(ask.id, false)
+        this.approve(ask.id, false, true)
       } catch {
         this.fail('审批过期。')
       }
@@ -353,9 +382,15 @@ export class Conversation {
     this.channel.changed()
   }
 
-  approve(id: string, accept: boolean) {
+  approve(id: string, accept: boolean, expired = false) {
     const [current] = this.asks
     if (!current || this.view.approval?.id !== id) throw Error('该审批已经失效。')
+    if (!accept)
+      this.trace?.warn(expired ? 'APPROVAL_TIMEOUT' : 'APPROVAL_DENIED', {
+        stage: 'approval',
+        stoppedBy: expired ? 'timeout' : 'user',
+        confirmed: false
+      })
     clearTimeout(this.approvalTimer)
     this.asks.shift()
     this.view.approval = null
@@ -397,8 +432,14 @@ export class Conversation {
     const limit = chat ? textLimit : legacyTextLimit
     if (this.ended || view.status !== 'ready') throw Error('会话未就绪，请稍后重试。')
     if (!text.trim() || text.length > limit) throw Error('消息长度需为 1 到 ' + limit + ' 字符。')
+    this.trace = this.options.diagnostics?.begin('work', 'transmit', {
+      agent: view.agent,
+      model: model ?? view.model,
+      effort
+    })
     this.transmit({
       kind: 'prompt',
+      ...(this.trace && { ref: this.trace.ref }),
       text,
       ...(images.length && { images: images.length }),
       ...(context && { context }),
@@ -424,6 +465,7 @@ export class Conversation {
       return this.transmit({ kind: 'cancel' })
     }
     if (this.view.status !== 'busy' || this.cancelling) return
+    this.trace?.fail('CANCELLED', { stoppedBy: 'user' })
     this.cancelling = true
     this.work?.cancel()
     this.executor?.turn(false)
@@ -434,8 +476,16 @@ export class Conversation {
   }
 
   // 会话自行结束，需要告知窗口。
-  private fail(reason: string) {
+  disconnected() {
+    this.trace?.fail('CONNECTION_LOST', { stoppedBy: 'peer' })
+  }
+  private describe(text: string, code: Code) {
+    const diagnostic = this.trace?.fail(code)
+    return diagnostic ? text.slice(0, 390) + ' [' + diagnostic.code + ' · ' + diagnostic.ref + ']' : text
+  }
+  private fail(reason: string, code: Code = 'SESSION_FAILED') {
     if (this.ended) return
+    reason = this.describe(reason, code)
     this.stop(reason)
     this.options.ended(reason)
   }
@@ -447,6 +497,7 @@ export class Conversation {
     } catch {
       /* 连接已断开时中心会自行结束会话。 */
     }
+    this.trace?.fail('INTERRUPTED', { stoppedBy: 'unknown' })
     this.ended = true
     clearTimeout(this.timer)
     clearTimeout(this.approvalTimer)

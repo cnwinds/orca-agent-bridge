@@ -1,5 +1,6 @@
 import type { Extra } from './input.ts'
 import type { Meter } from './meter.ts'
+import type { Trace } from './diagnostics.ts'
 
 // 中心仅允许工作机请求本人在此电脑上的会话，不暴露通用 RPC。
 export type CommandEvent = {
@@ -40,6 +41,7 @@ export type CodexEvent =
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
+  trace?: () => Trace | undefined
   meter?: Meter
   expectedEmail?: string
   onLimited?: () => void
