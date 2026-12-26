@@ -19,8 +19,12 @@ import { join, isAbsolute, relative } from 'node:path'
 import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
 import { ToolRefused, type TextAgent } from './types.ts'
+import { HookedChat } from './hooked/chat.ts'
+import { cursorProfile, verified } from './hooked/profiles.ts'
+import { cursorHook } from './hooked/cursor-hook.ts'
+import { cursorEvents } from './hooked/cursor-events.ts'
 
-const version = '2026.12.04-3564be9'
+const version = cursorProfile.version
 const missing =
   '中心需要 Windows 版自建命令 %LOCALAPPDATA%\\cursor-agent\\agent-orca.cmd 和 Cursor CLI ' +
   version +
@@ -173,25 +177,18 @@ function paths(env: NodeJS.ProcessEnv, selected: Command) {
   }
 }
 type Query = { prompt: string; row: Choice; usage?: (counts: Counts) => void }
-function invoke(
-  env: NodeJS.ProcessEnv,
-  selected: Command,
-  root: string,
-  what: 'version' | 'list' | Query,
-  signal?: AbortSignal
-): Promise<string> {
-  if (signal?.aborted) throw Error(interrupted)
+function prepare(env: NodeJS.ProcessEnv, selected: Command, root: string, script?: string) {
   if (
     !isAbsolute(root) ||
     relative(root, realpathSync.native(root)) ||
-    readdirSync(root).length ||
+    (!script && readdirSync(root).length) ||
     /["\r\n*]/.test(root)
   )
     throw Error(failed)
   const cwd = join(root, 'empty')
   const cfg = join(root, '.cursor')
-  mkdirSync(cwd)
-  mkdirSync(cfg)
+  if (!script) mkdirSync(cwd)
+  mkdirSync(cfg, { recursive: true })
   writeFileSync(
     join(cfg, 'cli-config.json'),
     JSON.stringify({
@@ -199,10 +196,11 @@ function invoke(
       permissions: { allow: [], deny: ['Read(**)', 'Write(**)', 'Shell(*)', 'Mcp(*)', 'WebFetch(*)'] }
     })
   )
-  writeFileSync(
-    join(cfg, 'hooks.json'),
-    JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: 'exit 2', failClosed: true }] } })
-  )
+  if (!script)
+    writeFileSync(
+      join(cfg, 'hooks.json'),
+      JSON.stringify({ version: 1, hooks: { preToolUse: [{ command: 'exit 2', failClosed: true }] } })
+    )
   // 版本查询、模型目录和每次请求均在启动前复核，不把上次验证结果当作下一次的凭据。
   const { launcher, runtime, sys } = paths(env, selected)
   const powershell = join(sys, 'WindowsPowerShell', 'v1.0')
@@ -220,6 +218,7 @@ function invoke(
     NO_COLOR: '1',
     CI: '1',
     NO_OPEN_BROWSER: '1',
+    NO_PROXY: '127.0.0.1,localhost',
     PATH: sys + ';' + powershell,
     NODE_OPTIONS: (
       '--permission "--allow-fs-read=' +
@@ -235,6 +234,18 @@ function invoke(
   }
   for (const k of ['SystemRoot', 'SystemDrive', 'ComSpec', 'windir', 'PATHEXT'])
     if (env[k]) childEnv[k] = env[k]
+  if (script) childEnv.NODE_OPTIONS += ' "--require=' + script.replaceAll('\\', '/') + '"'
+  return { launcher, sys, cwd, childEnv }
+}
+function invoke(
+  env: NodeJS.ProcessEnv,
+  selected: Command,
+  root: string,
+  what: 'version' | 'list' | Query,
+  signal?: AbortSignal
+): Promise<string> {
+  if (signal?.aborted) throw Error(interrupted)
+  const { launcher, sys, cwd, childEnv } = prepare(env, selected, root)
   const query = typeof what === 'object' ? what : undefined
   if (query && !safeID(query.row.id)) throw Error(mismatch)
   const flags = query
@@ -382,12 +393,53 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
   return {
     id: 'cursor',
     name: 'Cursor',
+    requiresTools: 2,
     async models(signal) {
       const selected = command ?? cursorCommand(env)
       if ((await probe(selected, 'version', signal)).trim() !== version) throw Error(missing)
       const directory = cursorDirectory(await probe(selected, 'list', signal))
+      directory.catalog.toolMode = verified(paths(env, selected).runtime, cursorProfile)
+        ? 'native'
+        : 'text'
       current = { selected, directory }
       return directory.catalog
+    },
+    async open(host) {
+      const bound = current
+      if (!bound) throw Error(mismatch)
+      const { selected, directory } = bound
+      let resume = ''
+      return new HookedChat(host, {
+        dir: paths(env, selected).runtime,
+        profile: cursorProfile,
+        source: cursorHook,
+        launch(root, _cwd, script, channel, input) {
+          const row = directory.variants.get(key(input.model, input.effort))
+          if (!row || !safeID(row.id)) throw Error(mismatch)
+          const { launcher, sys, childEnv } = prepare(env, selected, root, script)
+          const flags =
+            '--disable-auto-update --disable-indexing --print --trust --output-format stream-json --model ' +
+            row.id +
+            (resume ? ' --resume ' + resume : '')
+          const command = '""' + launcher + '" ' + flags + '"'
+          return {
+            binary: join(sys, 'cmd.exe'),
+            args: ['/d', '/s', '/v:off', '/c', command],
+            verbatim: true,
+            env: childEnv,
+            prompt: input.text.trim() + '\n',
+            ...cursorEvents(
+              input,
+              channel,
+              (model) => confirmedModel(row, model),
+              (id) => {
+                resume = id
+              },
+              resume
+            )
+          }
+        }
+      })
     },
     async run(input) {
       const row = current?.directory.variants.get(key(input.model, input.effort))

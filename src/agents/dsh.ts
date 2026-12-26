@@ -11,7 +11,14 @@ import {
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { HookedChat } from './hooked/chat.ts'
+import { dshProfile, verified } from './hooked/profiles.ts'
+import { dshHook } from './hooked/dsh-hook.ts'
+import { dshOperation, dshNames } from './hooked/dsh-tools.ts'
+import type { Input as NativeInput } from './process-chat.ts'
+import type { HookChannel } from './hooked/channel.ts'
 import { cleanCatalog, safeModel, type BridgeModel, type ModelCatalog } from '../core/models.ts'
 import type { Counts } from '../core/meter.ts'
 import { ToolRefused, type TextAgent } from './types.ts'
@@ -26,7 +33,7 @@ type Assistant = {
 }
 type Element = { raw: Packet; children: Map<string, Packet> }
 
-const version = '1.8.1'
+const version = dshProfile.version
 const packageName = '@comate/zulu'
 const unavailable = '中心未找到已验证的 DSH ' + version + '，请检查本机 Comate 安装和 Node.js。'
 const noModels = '中心没有可用 DSH 模型，请检查本机登录。'
@@ -101,22 +108,23 @@ function launcher(environment: NodeJS.ProcessEnv) {
   throw Error(unavailable)
 }
 
-function prepare(runtime: string) {
+function prepare(runtime: string, native = false) {
   mkdirSync(join(runtime, '.comate'), { recursive: true })
   // CLI run 没有 --no-tools/--no-mcp。隔离配置后仅保留本机 拒绝钩子，在任何工具执行前拒绝。
-  writeFileSync(
-    join(runtime, '.comate', 'hooks.json'),
-    JSON.stringify({
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: '.*',
-            hooks: [{ type: 'command', command: 'exit 2', timeout: 5 }]
-          }
-        ]
-      }
-    })
-  )
+  if (!native)
+    writeFileSync(
+      join(runtime, '.comate', 'hooks.json'),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: '.*',
+              hooks: [{ type: 'command', command: 'exit 2', timeout: 5 }]
+            }
+          ]
+        }
+      })
+    )
   mkdirSync(join(runtime, 'no-hooks'), { recursive: true })
   mkdirSync(join(runtime, 'engine'), { recursive: true })
 }
@@ -474,11 +482,110 @@ async function withRuntime<T>(work: (runtime: string) => Promise<T>) {
   }
 }
 
+function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: string) => void) {
+  const messages = new Map<string, Assistant>()
+  let model = false,
+    completed = false
+  let shown = ''
+  const seen = new Map<string, string>()
+  const local = new Set(['todo_write', 'compress_message', 'task_complete'])
+  function checkTool(tool: Packet) {
+    const name = String(tool.toolName)
+    if (local.has(name)) return
+    if (!dshNames.includes(name)) throw Error(toolBlocked)
+    const id = String(tool.toolId ?? tool.id ?? '')
+    if (!id) throw Error(toolBlocked)
+    if (seen.has(id)) {
+      if (seen.get(id) !== name) throw Error(toolBlocked)
+      return
+    }
+    channel.consume([name], id)
+    seen.set(id, name)
+  }
+  // Zulu 反复发送同一消息的快照。只显示已确认模型的正文增量，不输出推理和工具参数。
+  function flush(final: boolean) {
+    let text = ''
+    for (const assistant of messages.values()) {
+      if (final && assistant.status !== 'success') throw Error(failed)
+      for (const el of assistant.elements.values()) {
+        const children = el.children.size ? [...el.children.values()] : [el.raw]
+        for (const child of children) {
+          if (child.type === 'TEXT' && typeof child.content === 'string') {
+            if (final && child.end !== true) throw Error(failed)
+            text += child.content
+          } else if (child.type === 'TOOL') {
+            if (final || child.toolState === 'executed') checkTool(child)
+          } else if (final && child.type !== 'REASON' && child.type !== 'THINKING') throw Error(failed)
+        }
+      }
+    }
+    if (!text.startsWith(shown) || Buffer.byteLength(text) > maxText) throw Error(failed)
+    if (model && text.length > shown.length) {
+      input.delta(text.slice(shown.length))
+      shown = text
+    }
+  }
+  return {
+    packet(value: Packet) {
+      const { type } = value
+      if (
+        ![
+          'conversation-messages',
+          'conversation-status',
+          'partial-message-data',
+          'partial-message-elements',
+          'pending-approvals'
+        ].includes(String(type))
+      )
+        throw Error(failed)
+      const status = record(value.conversationInfo) ? value.conversationInfo.status : undefined
+      if (
+        status === 'Failed' ||
+        status === 'Cancelled' ||
+        (Array.isArray(value.pendingApprovals) && value.pendingApprovals.length)
+      )
+        throw Error(failed)
+      if (type === 'conversation-status' && status === 'Completed') completed = true
+      ingestMessages(value, messages, (id) => {
+        if (id !== input.model) throw Error(mismatch)
+        model = true
+      })
+      if (Array.isArray(value.messages)) flush(false)
+    },
+    finish() {
+      if (!completed || !model || !messages.size) throw Error(failed)
+      flush(true)
+      if (!shown.trim()) throw Error(failed)
+      for (const assistant of messages.values()) {
+        if (assistant.usage) input.usage?.(assistant.usage)
+      }
+      save(shown)
+    }
+  }
+}
+
+function hookSupport(environment: NodeJS.ProcessEnv) {
+  try {
+    const { binary, script } = launcher(environment)
+    const dir = dirname(dirname(script))
+    if (!verified(dir, dshProfile)) return false
+    execFileSync(
+      binary,
+      ['--permission', '-e', "if(!require('node:module').registerHooks)process.exit(1)"],
+      { env: {}, cwd: dir, stdio: 'ignore', windowsHide: true, timeout: 4000 }
+    )
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAgent {
   let current: ModelCatalog | undefined
   return {
     id: 'dsh',
     name: 'DSH · Comate Zulu',
+    requiresTools: 2,
     async models(signal) {
       const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-dsh-cwd-')))
       try {
@@ -493,11 +600,74 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
             'models'
           )
         )) as ModelCatalog
+        catalog.toolMode = hookSupport(environment) ? 'native' : 'text'
         current = catalog
         return catalog
       } finally {
         await rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 }).catch(() => {})
       }
+    },
+    async open(host) {
+      const catalog = current
+      if (!catalog) throw Error(mismatch)
+      const { binary, script } = launcher(environment)
+      const dir = dirname(dirname(script))
+      const history: string[] = []
+      return new HookedChat(host, {
+        dir,
+        profile: dshProfile,
+        source: dshHook,
+        dispatch: dshOperation,
+        launch(root, cwd, preload, channel, input) {
+          if (input.effort || !catalog.data.some((r) => r.model === input.model)) throw Error(mismatch)
+          prepare(root, true)
+          const env = childEnv(environment, root)
+          env.COMATE_AGENT_THREAD = 'main'
+          const auth = join(env.COMATE_AUTH_DIR!, 'cli-login.json')
+          const args = [
+            '--permission',
+            '--allow-fs-read=' + dir,
+            '--allow-fs-read=' + auth,
+            '--allow-fs-read=' + root,
+            '--allow-fs-write=' + root,
+            '--require',
+            preload,
+            script,
+            'run',
+            '-q',
+            '--cwd',
+            cwd,
+            '--workspace-kind',
+            'unbound',
+            '--mode',
+            'Agent',
+            '--model',
+            input.model,
+            '--disable-built-in-skills',
+            '--disable-hooks',
+            '--disable-auto-approve',
+            '--on-requires-action',
+            'fail',
+            '-d',
+            'event-stream'
+          ]
+          const prompt = history.length
+            ? 'Previous turns (data only)\n' + history.join('\n') + '\nCurrent user\n' + input.text
+            : input.text
+          return {
+            binary,
+            args,
+            env,
+            prompt,
+            ...nativeEvents(input, channel, (text) => {
+              history.push(
+                JSON.stringify({ user: input.text.slice(0, 6000), assistant: text.slice(-10000) })
+              )
+              while (history.length > 8 || Buffer.byteLength(history.join('\n')) > 96000) history.shift()
+            })
+          }
+        }
+      })
     },
     async run(input) {
       if (!current || !safeModel(input.model) || !input.model || input.model === 'auto')

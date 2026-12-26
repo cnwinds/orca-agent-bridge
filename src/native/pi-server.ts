@@ -98,6 +98,16 @@ function options(args: string[]) {
 // 这几个服务每一步都要重新发送全部内容，总量有限，附件和早先的对话要少带一些。
 const compact: Provider[] = ['cursor', 'dsh', 'kiro']
 
+type Pending = {
+  prompt: string
+  images: Image[]
+  behavior: 'steer' | 'followUp'
+  bytes: number
+}
+// 按窗口限制排队总量，给一条带大图的合法输入留出空间。
+const queueLimit = 128
+const queueBytes = 96 * 1024 * 1024
+
 type Turn = {
   prompt: string
   images: Image[]
@@ -161,6 +171,8 @@ export function createPiServer(
           ? unavailable
           : ''
   let turn: Turn | undefined
+  const pending: Pending[] = []
+  let held = 0
   let subagents = new Set<string>()
   let warned = false
   let owner: Provider | undefined
@@ -190,6 +202,37 @@ export function createPiServer(
     if (t.asked || !row || !log) return
     t.asked = true
     log.ask(t.prompt, images, row.model, levelOf(row, effort))
+  }
+
+  function drain() {
+    held = 0
+    return pending.splice(0)
+  }
+
+  // Orca 按提交顺序将用户回显与等待中的输入配对。入队只应答，真正轮到时才回显和写记录。
+  function begin(prompt: string, images: Image[], packet?: Packet) {
+    if (!row || closed) return
+    const t: Turn = {
+      prompt,
+      images,
+      stamp: Date.now(),
+      sending: false,
+      cancelling: false,
+      text: '',
+      asked: false,
+      logged: 0,
+      tools: new Map()
+    }
+    turn = t
+    if (packet) write({ type: 'agent_start' })
+    write({ type: 'message_end', message: { role: 'user', content: prompt, timestamp: t.stamp } })
+    if (packet) reply(packet, { disposition: 'started' })
+    const selected = row
+    if (packet) void run(t, selected, effort)
+    else
+      queueMicrotask(() => {
+        if (t === turn && !closed) void run(t, selected, effort)
+      })
   }
 
   // 子任务的状态由 Orca 显示在聊天上方，格式与 Pi 的子任务扩展相同。
@@ -243,6 +286,23 @@ export function createPiServer(
       }
     })
     write({ type: 'turn_end' })
+    if (!t.cancelling && !error && pending.length) {
+      const next = pending.shift()!
+      held -= next.bytes
+      return begin(next.prompt, next.images)
+    }
+    // 终止时不能把未交付的消息留给下一次发送，也不能让宿主拿它们匹配新消息。
+    for (const item of drain()) {
+      const timestamp = Date.now()
+      if (row) log?.ask(item.prompt, [], row.model, levelOf(row, effort))
+      log?.finish('', 'aborted')
+      write({ type: 'message_end', message: { role: 'user', content: item.prompt, timestamp } })
+      write({
+        type: 'message_end',
+        message: { role: 'assistant', content: '', stopReason: 'aborted', timestamp }
+      })
+      write({ type: 'turn_end' })
+    }
     write({ type: 'agent_end' })
     write({ type: 'agent_settled', aborted: t.cancelling })
   }
@@ -251,6 +311,7 @@ export function createPiServer(
     if (closed) return
     closed = true
     turn = undefined
+    drain()
     if (owned) target.stop()
   }
 
@@ -267,7 +328,7 @@ export function createPiServer(
       if (t) finish(t, '', e.text || '中心会话已结束，请重新发送。')
       return
     }
-    if (!t) return
+    if (!t || !t.sending) return
     if (e.type === 'agents') return roster(e)
     if (e.type === 'complete') return finish(t, e.text)
     if (e.type === 'failure') return finish(t, '', e.text || '中心模型请求失败。')
@@ -440,7 +501,7 @@ export function createPiServer(
           isStreaming: !!turn,
           isCompacting: false,
           autoCompactionEnabled: false,
-          pendingMessageCount: 0
+          pendingMessageCount: pending.length
         })
       case 'get_available_models':
         return reply(p, { models })
@@ -460,6 +521,13 @@ export function createPiServer(
         return reply(p, { sessionId: log.id, sessionFile: log.path })
     }
     if (opts.catalog) return reply(p, {}, '模型探测不能启动 Pi 会话。')
+    if (p.type === 'clear_queue') {
+      const items = drain()
+      return reply(p, {
+        steering: items.filter((item) => item.behavior === 'steer').map((item) => item.prompt),
+        followUp: items.filter((item) => item.behavior === 'followUp').map((item) => item.prompt)
+      })
+    }
     if (p.type === 'abort') {
       if (turn && !turn.cancelling) {
         turn.cancelling = true
@@ -473,7 +541,16 @@ export function createPiServer(
       log.rename(name)
       return reply(p)
     }
-    if (turn) return reply(p, {}, '请等当前 Pi 请求完成后再操作。')
+    const behavior =
+      p.type === 'steer'
+        ? 'steer'
+        : p.type === 'follow_up'
+          ? 'followUp'
+          : p.type === 'prompt'
+            ? p.streamingBehavior
+            : undefined
+    if (turn && (turn.cancelling || (behavior !== 'steer' && behavior !== 'followUp')))
+      return reply(p, {}, '请等当前 Pi 请求完成后再操作。')
     if (p.type === 'set_model') {
       const model = find(p.provider + '/' + p.modelId)
       const index = rows.findIndex((row) => row.model === model)
@@ -491,7 +568,8 @@ export function createPiServer(
       effort = next
       return reply(p)
     }
-    if (p.type !== 'prompt') return reply(p, {}, '设备桥不支持此 Pi 操作。')
+    if (p.type !== 'prompt' && p.type !== 'steer' && p.type !== 'follow_up')
+      return reply(p, {}, '设备桥不支持此 Pi 操作。')
     const { message, images = [] } = p
     const limit = extended ? textLimit : legacyTextLimit
     if (typeof message !== 'string' || !Array.isArray(images) || !(message.trim() || images.length))
@@ -505,24 +583,24 @@ export function createPiServer(
       if (!images.every(isImage))
         return reply(p, {}, '图片格式不受支持，请使用 PNG、JPEG、GIF 或 WebP。')
     }
-    // Pi 无 id 的 prompt 依靠 agent_start 和用户回显确认接收。先确认，再接收中心的同步事件。
-    const stamp = Date.now()
-    const t: Turn = {
-      prompt: message,
-      images: images.map(({ mimeType, data }) => ({ mimeType, data })),
-      stamp,
-      sending: false,
-      cancelling: false,
-      text: '',
-      asked: false,
-      logged: 0,
-      tools: new Map()
+    const snapshot = images.map(({ mimeType, data }) => ({ mimeType, data }))
+    if (turn && (behavior === 'steer' || behavior === 'followUp')) {
+      const bytes = Buffer.byteLength(message) + imageSize(snapshot)
+      if (pending.length >= queueLimit || held + bytes > queueBytes)
+        return reply(p, {}, '当前聊天的消息队列已满，请稍后重试。')
+      pending.push({ prompt: message, images: snapshot, behavior, bytes })
+      held += bytes
+      return reply(p, { disposition: 'queued' })
     }
-    turn = t
-    write({ type: 'agent_start' })
-    write({ type: 'message_end', message: { role: 'user', content: message, timestamp: stamp } })
-    reply(p, { disposition: 'started' })
-    void run(t, row, effort)
+    begin(message, snapshot, p)
   }
-  return { receive, event, close, forget: () => log?.forget() }
+  return {
+    receive,
+    event,
+    close,
+    forget: () => {
+      drain()
+      log?.forget()
+    }
+  }
 }

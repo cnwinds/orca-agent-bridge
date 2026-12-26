@@ -17,6 +17,7 @@ import type { CommandEvent } from '../core/api.ts'
 import { ordinaryPart, prepareEdit } from '../core/edit.ts'
 import { allowedFile, LocalExecutor, type Ask } from '../core/executor.ts'
 import { usableRoot } from '../core/platform.ts'
+import { isWorkOp, locateRg, runWorkOp, WorkOpError, type ShellResult } from '../core/work-ops.ts'
 
 type Options = {
   binary: string
@@ -25,6 +26,8 @@ type Options = {
   active: () => boolean
   request: (a: Ask, answer: (ok: boolean) => void) => void
   event: (e: CommandEvent) => void
+  // 未指定时自动查找 rg，null 强制使用 Node 搜索实现。
+  rg?: string | null
 }
 class ToolError extends Error {}
 const argumentsFor = new Map([
@@ -111,8 +114,10 @@ export class WorkTools {
   private opts: Options
   private closed = false
   private current?: AbortController
+  private rg: string | null
   constructor(options: Options) {
     this.opts = options
+    this.rg = options.rg === undefined ? locateRg(options.binary) : options.rg
   }
   cancel() {
     this.current?.abort()
@@ -122,7 +127,36 @@ export class WorkTools {
     this.cancel()
   }
 
+  private async runOp(tool: string, args: unknown): Promise<string> {
+    const fail = (error: string, message: string) => JSON.stringify({ error, message })
+    if (this.closed) return fail('cancelled', '工具已关闭。')
+    if (this.current) return fail('failed', '工具已关闭或有其他操作正在进行。')
+    const task = (this.current = new AbortController())
+    const { workspace: root, active } = this.opts
+    const check = () => {
+      let same = false
+      try {
+        same = usableRoot(root) === root
+      } catch {}
+      if (task.signal.aborted || !active() || !same) throw new WorkOpError('cancelled', cancelled)
+    }
+    try {
+      return await runWorkOp(tool, args, {
+        workspace: root,
+        fullAccess: this.opts.fullAccess,
+        signal: task.signal,
+        check,
+        request: this.opts.request,
+        rg: this.rg,
+        shell: (command, cwd, timeoutMs) => this.executeCommand(command, cwd, timeoutMs, task.signal)
+      })
+    } finally {
+      this.current = undefined
+    }
+  }
+
   async run(tool: string, args: unknown): Promise<string> {
+    if (isWorkOp(tool)) return this.runOp(tool, args)
     if (this.closed || this.current) throw new ToolError('工具已关闭或有其他操作正在进行。')
     const task = (this.current = new AbortController())
     const { workspace: root, active } = this.opts
@@ -232,9 +266,27 @@ export class WorkTools {
     }
   }
 
-  private command(command: string, signal: AbortSignal): Promise<string> {
+  private async command(command: string, signal: AbortSignal): Promise<string> {
+    try {
+      const result = await this.executeCommand(command, this.opts.workspace, 120000, signal)
+      return '退出码 ' + result.exitCode + '\n' + result.output
+    } catch (error) {
+      if (error instanceof WorkOpError) throw new ToolError(error.message)
+      throw error
+    }
+  }
+
+  private executeCommand(
+    command: string,
+    cwdDir: string,
+    timeoutMs: number,
+    signal: AbortSignal
+  ): Promise<ShellResult> {
     const { workspace, fullAccess, active, event, request, binary } = this.opts
-    const cwd = uri(workspace)
+    const cwd = uri(cwdDir)
+    const rootUri = uri(workspace)
+    if (!allowedFile(workspace, cwd))
+      return Promise.reject(new WorkOpError('permission_denied', '执行目录超出项目范围或包含链接。'))
     const id = randomUUID()
     const win = process.platform === 'win32'
     const argv = win
@@ -257,7 +309,7 @@ export class WorkTools {
       ? null
       : {
           cwd,
-          workspaceRoots: [cwd],
+          workspaceRoots: [rootUri],
           windowsSandboxLevel: win ? 'restricted-token' : 'disabled',
           permissions: {
             type: 'managed',
@@ -269,8 +321,8 @@ export class WorkTools {
           }
         }
     const start = Date.now()
-    const card = { type: 'command' as const, id, cwd: workspace, text: command }
-    return new Promise<string>((resolve, reject) => {
+    const card = { type: 'command' as const, id, cwd: cwdDir, text: command }
+    return new Promise<ShellResult>((resolve, reject) => {
       let done = false,
         started = false,
         closed = false,
@@ -286,7 +338,7 @@ export class WorkTools {
           /* 原生窗口关闭后仍要完成清理。 */
         }
       }
-      const finish = (error?: string) => {
+      const finish = (error?: string, code: 'failed' | 'rejected' | 'cancelled' = 'failed') => {
         if (done) return
         done = true
         clearTimeout(timeout)
@@ -309,14 +361,15 @@ export class WorkTools {
             /* 部分 Node 运行时仅支持 UTF-8。 */
           }
         }
+        const durationMs = Date.now() - start
         const status = declined ? 'declined' : error || exitCode !== 0 ? 'failed' : 'completed'
-        if (error) reject(new ToolError(error))
-        else resolve('退出码 ' + exitCode + '\n' + output)
+        if (error) reject(new WorkOpError(code, error))
+        else resolve({ exitCode: exitCode as number, output, durationMs })
         notify({
           ...card,
           status,
           ...(exitCode === undefined ? {} : { exitCode }),
-          durationMs: Date.now() - start,
+          durationMs,
           output: error || output.slice(0, 65536)
         })
       }
@@ -337,7 +390,7 @@ export class WorkTools {
         failed: () => finish('工作机执行器无法启动或连接中断。'),
         publish(raw) {
           if (done) return
-          if (!live()) return finish(cancelled)
+          if (!live()) return finish(cancelled, 'cancelled')
           const msg = raw as {
             id?: number
             error?: unknown
@@ -346,7 +399,10 @@ export class WorkTools {
             result?: Record<string, unknown>
           }
           if (msg.error)
-            return finish(declined ? '工作机拒绝执行命令。' : '命令启动失败，请检查执行器和沙箱。')
+            return finish(
+              declined ? '工作机拒绝执行命令。' : '命令启动失败，请检查执行器和沙箱。',
+              declined ? 'rejected' : 'failed'
+            )
           if (msg.id === 1) {
             if (!msg.result?.sessionId) return finish('工作机执行器初始化失败。')
             agent.receive({ method: 'initialized', params: {} })
@@ -377,10 +433,10 @@ export class WorkTools {
       })
       // 没有任何输出的长任务也必须在授权失效时停止。
       const watch = setInterval(() => {
-        if (!live()) finish(cancelled)
+        if (!live()) finish(cancelled, 'cancelled')
       }, 250)
-      const timeout = setTimeout(() => finish('命令等待超时。'), 120000)
-      signal.addEventListener('abort', () => finish(cancelled), { once: true })
+      const timeout = setTimeout(() => finish('命令等待超时。'), timeoutMs)
+      signal.addEventListener('abort', () => finish(cancelled, 'cancelled'), { once: true })
       agent.turn(true)
       agent.receive({ id: 1, method: 'initialize', params: { clientName: 'device-bridge' } })
       notify({ ...card, status: 'inProgress' })

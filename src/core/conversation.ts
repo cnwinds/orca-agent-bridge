@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { WorkTools } from '../antigravity/work.ts'
 import { isWorkTool } from '../antigravity/mcp.ts'
+import { isWorkOp } from './work-ops.ts'
 import type { NativeEvent, Opened } from '../native/types.ts'
 import type { Provider, Session } from '../protocol.ts'
 import type { AgentsEvent, CodexEvent } from './api.ts'
@@ -115,7 +116,7 @@ export class Conversation {
     const active = () => !this.ended && !this.cancelling && this.view.status === 'busy'
     const { binary } = this.channel
     try {
-      // Codex 自带执行器协议，其余服务只使用设备桥的四项工具。
+      // 结构化操作只向有对应适配器的会话开放。
       if (agent !== 'codex')
         this.work = new WorkTools({
           binary,
@@ -150,6 +151,7 @@ export class Conversation {
         model,
         fullAccess,
         nativeControls: true,
+        ...((agent === 'cursor' || agent === 'dsh') && { tools: 2 }),
         ...(chat && { chat: 1, ...(thread && { thread }) }),
         ...serviceFlag(agent)
       })
@@ -188,7 +190,9 @@ export class Conversation {
       this.cancelling ||
       this.view.status !== 'busy' ||
       !safeId(id) ||
-      !isWorkTool(tool)
+      typeof tool !== 'string' ||
+      (!isWorkTool(tool) &&
+        !((this.options.agent === 'cursor' || this.options.agent === 'dsh') && isWorkOp(tool)))
     )
       return
     const reply = (output: string, error: boolean) => {

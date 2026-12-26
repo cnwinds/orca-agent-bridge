@@ -363,14 +363,35 @@ test('Pi 的命令被手动改过时说明没有经过中心，由用户决定�
   await clean(view)
 })
 
+test('工作机和中心始终显示本机插件版本，忽略待更新版本和 Codex 版本', async () => {
+  const s = sample()
+  s.updates.current = '1.2.3'
+  s.updates.offered = '1.2.4'
+  const { view, post } = await render(s)
+  assert.ok(view.find({ text: '本机插件 v1.2.3' }))
+  await view.select(tabs, 'center')
+  assert.ok(view.find({ text: '本机插件 v1.2.3' }))
+  assert.ok(!view.find({ text: /1\.2\.4|0\.177\.4/ }))
+  s.updates.current = '1.2.4'
+  await post()
+  assert.ok(view.find({ text: '本机插件 v1.2.4' }))
+  assert.ok(!view.find({ text: /1\.2\.3/ }))
+  s.updates.current = ''
+  await post()
+  assert.ok(!view.find({ text: /本机插件/ }))
+  await clean(view)
+})
+
 test('断开和移除中心收在更多里，移除需要确认', async () => {
   const s = ready()
   s.updates.current = '1.2.3'
   const { view, actions } = await render(s)
   assert.equal(view.valueOf(more), false)
-  assert.ok(!view.find({ text: /断开连接|移除中心|1\.2\.3|0\.177\.4/ }))
+  assert.ok(!view.find({ text: /断开连接|移除中心|0\.177\.4/ }))
+  assert.ok(view.find({ text: '本机插件 v1.2.3' }))
   await view.toggle(more)
-  assert.ok(view.find({ text: '家里的电脑 · 插件 1.2.3' }))
+  assert.ok(view.find({ text: '家里的电脑' }))
+  assert.equal(view.findAll({ text: /1\.2\.3/ }).length, 1)
   assert.ok(!view.find({ text: /0\.177\.4/ }))
   s.client.status = 'offline'
   s.native = initialState().native

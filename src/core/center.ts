@@ -310,6 +310,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
             model,
             fullAccess: packet.fullAccess === true,
             nativeControls: packet.nativeControls === true,
+            tools: packet.tools === 2 ? 2 : undefined,
             chat: packet.chat === 1,
             thread: typeof packet.thread === 'string' ? packet.thread : undefined,
             catalog
@@ -340,6 +341,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
 }
 
 type CentralOptions = {
+  tools?: 2
   workspace: string
   model: string
   fullAccess: boolean
@@ -502,7 +504,7 @@ class Central {
     this.emit({ type: 'closed', text: reason })
   }
   async start(config: Runtime, options: CentralOptions) {
-    const { workspace, fullAccess, nativeControls, chat, thread } = options
+    const { workspace, fullAccess, nativeControls, chat, thread, tools } = options
     let { model, catalog } = options
     this.usage = config.usage
     this.selected = model
@@ -540,6 +542,8 @@ class Central {
           ? new AntigravitySession(options)
           : new TextSession({
               ...options,
+              workspace,
+              tools,
               meter: this.meter(),
               catalog,
               adapter: selected ?? adapter(config, id)

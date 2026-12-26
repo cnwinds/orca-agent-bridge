@@ -417,6 +417,15 @@ export function accessPage(s: State, d: Device, agent: Provider) {
     <Stack gap="sm">
       {back(agentNames[agent], done)}
       {note('对「' + d.name + '」开放。' + needs[agent])}
+      {catalog?.agent === agent &&
+        catalog.toolMode &&
+        note(
+          catalog.toolMode === 'text'
+            ? '中心预检未通过，使用文本约定。'
+            : catalog.toolMode === 'mixed'
+              ? '部分登录支持原生工具，其余使用文本约定。'
+              : '中心已支持原生工具。旧版工作机和首次握手失败的会话使用文本约定。'
+        )}
       {pooling && recoverLogin(s, pooling)}
       <RadioGroup
         label="开放范围"

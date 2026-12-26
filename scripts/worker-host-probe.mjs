@@ -60,6 +60,9 @@ async function perform(task, text) {
     return {
       command: line
         .trim()
+        // 测试宿主使用独立配置目录，部分版本在任务说明里把 CLI 称为 orca-dev。
+        // 此处使用启动该宿主的正式 CLI，ORCA_USER_DATA_PATH 仍指向隔离配置。
+        .replace(/^orca-dev(?= orchestration )/, 'orca')
         .replace(/--subject '[^']*'/, "--subject '" + task.key + "'")
         .replace(/--body '[^']*'/, "--body '" + task.project.marker + "'")
     }
@@ -200,7 +203,7 @@ try {
       assert.equal(most, 3, '三个会话没有同时执行')
       const { messages } = await cli('orchestration', 'check', '--terminal', terminal.handle, '--all')
       for (const task of tasks) {
-        assert.doesNotMatch(task.result ?? '没有上报', /退出码 [1-9]|没有上报/, task.result)
+        assert.ok(task.result && !/退出码 [1-9]/.test(task.result), task.title + ' 命令执行或上报失败')
         const done = messages.find((m) => m.type === 'worker_done' && m.subject === task.key)
         assert.ok(done, '主控没有收到 ' + task.title)
         assert.equal(done.body, task.project.marker)

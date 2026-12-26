@@ -103,6 +103,30 @@ function setup(agentDir: string | undefined, options: Setup = {}) {
   return { server, rpc, select, say, turn, last, path, opened, sent, frames, cancels: () => cancels }
 }
 
+test('排队的图片和文字按提交时快照交付，历史记录只在实际发送时追加', async (t) => {
+  const dir = root(t)
+  const f = setup(dir)
+  t.after(() => f.server.close())
+  f.select('· GPT-6.3-Astra')
+  await f.say('一')
+  const picture = { ...attachment }
+  const queued = f.rpc('prompt', { message: '二', images: [picture], streamingBehavior: 'steer' })
+  assert.equal(queued.data.disposition, 'queued')
+  picture.data = 'QUJD'
+  const history = () =>
+    f
+      .rpc('get_entries')
+      .data.entries.filter((e: Packet) => e.type === 'message')
+      .map((e: Packet) => e.message.content[0]?.text)
+  assert.deepEqual(history(), ['一'])
+  f.server.event({ type: 'complete', text: '甲' })
+  for (let n = 0; n < 100 && f.sent.length < 2; n++) await sleep(5)
+  assert.deepEqual(f.sent[1].images, [image])
+  f.server.event({ type: 'complete', text: '乙' })
+  assert.deepEqual(history(), ['一', '甲', '二', '乙'])
+  assert.equal(f.opened.length, 1)
+})
+
 test('七档之外的强度成为单独的模型条目，选中后固定使用', async () => {
   const f = setup(undefined)
   const names = f.rpc('get_available_models').data.models.map((m: Packet) => m.name)

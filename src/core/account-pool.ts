@@ -223,7 +223,11 @@ export class AccountPool<R, B extends Bound> {
         if (!models.has(item.model)) models.set(item.model, item)
       }
     }
-    return cleanCatalog({ data: [...models.values()], model, effort })
+    const catalog = cleanCatalog({ data: [...models.values()], model, effort })
+    const modes = new Set(list.map(({ bound }) => bound.catalog.toolMode))
+    if (modes.size > 1) catalog.toolMode = 'mixed'
+    else if (list[0].bound.catalog.toolMode) catalog.toolMode = list[0].bound.catalog.toolMode
+    return catalog
   }
   async acquire(model: string, signal: AbortSignal, eligible?: (row: R) => boolean): Promise<Lease<B>> {
     const rev = this.revision

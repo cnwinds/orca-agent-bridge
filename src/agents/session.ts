@@ -8,14 +8,17 @@ import type { AgentSession, CodexEvent } from '../core/api.ts'
 import { textLimit, withContext, type Extra, type Image } from '../core/input.ts'
 import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
+import { isWorkOp } from '../core/work-ops.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { LeakGuard, leaked } from './leak.ts'
-import { ToolRefused, type TextAgent, type WorkChat } from './types.ts'
+import { HookUnavailable, ToolRefused, type TextAgent, type WorkChat } from './types.ts'
 
 type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
 type Reply = { output: string; error: boolean }
 type Options = {
+  tools?: 2
+  workspace?: string
   meter?: Meter
   adapter: TextAgent
   catalog: ModelCatalog
@@ -181,6 +184,8 @@ export class TextSession implements AgentSession {
   private current?: AbortController
   private pending?: { id: string; turn: string; resolve: (reply: Reply) => void }
   private chat?: Promise<WorkChat>
+  private textOnly = false
+  private attempted = false
   private active?: Active
   private serial: Promise<unknown> = Promise.resolve()
 
@@ -230,7 +235,8 @@ export class TextSession implements AgentSession {
 
   private async invoke(turn: string, call: Request, controller: AbortController) {
     const id = randomUUID()
-    const timer = setTimeout(() => controller.abort(timeout), 185000)
+    // 最长 90 秒审批加 120 秒命令，另留出传输和进程清理时间。
+    const timer = setTimeout(() => controller.abort(timeout), call.tool === 'shell' ? 230000 : 185000)
     try {
       const response = new Promise<Reply>((resolve) => {
         this.pending = { id, turn, resolve }
@@ -250,7 +256,12 @@ export class TextSession implements AgentSession {
       if (!active || this.active !== active || active.controller.signal.aborted)
         throw Error('This turn has ended.')
       const { controller, turn } = active
-      const issue = isWorkTool(tool) ? validate(tool, args) : 'Unknown workstation tool.'
+      const structured = this.opts.adapter.requiresTools === 2 && this.opts.tools === 2 && isWorkOp(tool)
+      const issue = structured
+        ? undefined
+        : isWorkTool(tool)
+          ? validate(tool, args)
+          : 'Unknown workstation tool.'
       if (issue) throw Error(issue)
       active.boundary()
       if (++active.calls > nativeLimit) {
@@ -265,7 +276,8 @@ export class TextSession implements AgentSession {
       }
       const { output, error } = await this.invoke(turn, { tool, args }, controller)
       if (error) throw Error(output.slice(0, 1000) || 'Workstation action failed or was denied.')
-      return output.length <= outputLimit
+      // 结构化结果由工作机按字段限长，不能在 JSON 中间截断。
+      return structured || output.length <= outputLimit
         ? output
         : output.slice(0, outputLimit) +
             `\n[truncated: first ${outputLimit} of ${output.length} characters. Use a narrower command for the rest.]`
@@ -278,6 +290,7 @@ export class TextSession implements AgentSession {
     return (this.chat ??= this.opts.adapter.open!({
       ...selection,
       windows: this.opts.windows,
+      workspace: this.opts.workspace,
       tool: (name, args) => this.call(name, args),
       lost: () => {
         if (this.closed) return
@@ -421,7 +434,8 @@ export class TextSession implements AgentSession {
       (packet.error !== undefined && typeof packet.error !== 'boolean')
     )
       return
-    if (packet.output.length >= 2000000) return this.current?.abort(tooLarge)
+    if (packet.output.length >= (this.opts.adapter.requiresTools === 2 ? 7 * 1024 * 1024 : 2000000))
+      return this.current?.abort(tooLarge)
     this.pending = undefined
     pending.resolve({ output: packet.output, error: packet.error === true })
   }
@@ -436,12 +450,16 @@ export class TextSession implements AgentSession {
     if (!this.ready || this.closed || this.current || !turn || !text.trim() || text.length > textLimit)
       throw Error('请在有效会话内发送一条不为空且长度合适的消息。')
     const selection = this.select(model, effort)
-    const native = !!this.opts.adapter.open
+    const { adapter, tools } = this.opts
+    const first = !this.attempted
+    this.attempted = true
+    let native =
+      !!adapter.open && !this.textOnly && (!adapter.requiresTools || tools === adapter.requiresTools)
     // 原生会话自己保存上下文，只需在首条消息里给一次。文本协议每一步都要重新带上。
     if (!native && context) this.earlier = context
     const controller = (this.current = new AbortController())
     const { signal } = controller
-    const timer = setTimeout(() => controller.abort(timeout), (native ? 30 : 10) * 60 * 1000)
+    let timer = setTimeout(() => controller.abort(timeout), (native ? 30 : 10) * 60 * 1000)
     try {
       // 迟到的回报只能交给发出时绑定的轮次。没有绑定能力的旧计量器忽略过期回包。
       const meter = this.opts.meter
@@ -453,8 +471,34 @@ export class TextSession implements AgentSession {
             }
           : undefined)
       const input = { ...selection, text, turn, usage }
-      if (native) await this.converse({ ...input, text: withContext(text, context), images }, controller)
-      else await this.exchange(input, controller)
+      if (native) {
+        try {
+          return await this.converse({ ...input, text: withContext(text, context), images }, controller)
+        } catch (error) {
+          if (
+            !first ||
+            !adapter.requiresTools ||
+            !(error instanceof HookUnavailable) ||
+            this.active?.calls ||
+            this.active?.shown ||
+            signal.aborted
+          )
+            throw error
+          native = false
+          clearTimeout(timer)
+          timer = setTimeout(() => controller.abort(timeout), 10 * 60 * 1000)
+          this.textOnly = true
+          this.active = undefined
+          this.earlier = context
+          void this.chat?.then(
+            (chat) => chat.close(),
+            () => {}
+          )
+          this.chat = undefined
+          this.opts.emit({ type: 'tool', text: '中心未能启用原生工具，本次会话使用文本约定。' })
+        }
+      }
+      await this.exchange(input, controller)
     } catch (e) {
       if (this.closed) return
       const reason = signal.aborted ? signal.reason : e

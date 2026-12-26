@@ -4,8 +4,9 @@ import { existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from 
 import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
-import { cleanCatalog, safeModel } from '../core/models.ts'
+import { cleanCatalog } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
+import { kiroModel, openKiro, type KiroChatOptions } from './kiro-chat.ts'
 import type { TextAgent } from './types.ts'
 
 type Invoke = (
@@ -16,7 +17,7 @@ type Invoke = (
   stdin?: string
 ) => Promise<string>
 
-const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
+function binaryPath() {
   const paths =
     process.platform === 'win32'
       ? [
@@ -33,9 +34,14 @@ const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
         ]
   const binary = paths.find((p) => isAbsolute(p) && !/^[/\\]{2}/.test(p) && existsSync(p))
   if (!binary) throw Error()
+  return realpathSync.native(binary)
+}
+
+const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
+  const binary = binaryPath()
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
-    const proc = spawn(realpathSync.native(binary), args, {
+    const proc = spawn(binary, args, {
       env,
       cwd,
       windowsHide: true,
@@ -64,9 +70,15 @@ const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
   })
 }
 
+export type KiroOptions = {
+  spawn?: KiroChatOptions['spawn']
+  environment?: NodeJS.ProcessEnv
+  binary?: string
+}
+
 // V3 headless 支持关闭工作区信任。另建一次性全局档案，避免用户已有工具、钩子、
 // MCP 或权限设置混入。只把官方命令列出的具体模型提供给工作机。
-export function createKiro(run: Invoke = invoke): TextAgent {
+export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): TextAgent {
   async function execute(parent?: AbortSignal, input?: Parameters<TextAgent['run']>[0]) {
     const timeout = AbortSignal.timeout(input ? 180000 : 12000)
     const signal = parent ? AbortSignal.any([timeout, parent]) : timeout
@@ -122,7 +134,16 @@ export function createKiro(run: Invoke = invoke): TextAgent {
     }
   }
   function model(id: unknown): id is string {
-    return safeModel(id) && !!id && !/^(auto|default|router|bridge-default)$/i.test(id)
+    return kiroModel(id)
+  }
+  function openBinary() {
+    if (options.binary) return options.binary
+    if (options.spawn) return 'kiro-cli'
+    try {
+      return binaryPath()
+    } catch {
+      throw Error('无法启动 Kiro 原生会话，请检查中心的 Kiro CLI 3.13.0 和登录。')
+    }
   }
   return {
     id: 'kiro',
@@ -154,6 +175,12 @@ export function createKiro(run: Invoke = invoke): TextAgent {
           input.signal.aborted ? 'Kiro 请求已取消。' : 'Kiro 未返回文本，请检查登录和所选模型。'
         )
       }
-    }
+    },
+    open: async (host) =>
+      openKiro(host, {
+        binary: openBinary(),
+        spawn: options.spawn,
+        environment: options.environment
+      })
   }
 }

@@ -293,7 +293,7 @@ function options(s: State) {
               )
             }
           )}
-          {note(s.name + (s.updates.current ? ' · 插件 ' + s.updates.current : ''))}
+          {note(s.name)}
         </Stack>
       )}
     </Collapsible>

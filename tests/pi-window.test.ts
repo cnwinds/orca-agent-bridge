@@ -221,6 +221,113 @@ test('Pi 原生协议先读状态再选择模型，首条消息才接入，工�
   assert.deepEqual(calls.slice(3), [['stop']])
 })
 
+test('Pi 忙碌时接受 Orca 的 steer 和 followUp，按到达次序逐条交付，同一批只结算一次', async (t) => {
+  const { server, rpc, calls, frames } = setup()
+  const other = setup()
+  t.after(() => {
+    server.close()
+    other.server.close()
+  })
+  rpc('prompt', { message: '一' })
+  server.receive({ type: 'prompt', message: '二', streamingBehavior: 'steer' })
+  assert.deepEqual(frames.at(-1), {
+    type: 'response',
+    command: 'prompt',
+    success: true,
+    data: { disposition: 'queued' }
+  })
+  assert.deepEqual(rpc('prompt', { message: '三', streamingBehavior: 'followUp' }), {
+    disposition: 'queued'
+  })
+  assert.equal(rpc('get_state').pendingMessageCount, 2)
+  assert.equal(other.rpc('get_state').pendingMessageCount, 0)
+  other.rpc('prompt', { message: '并行' })
+  rpc('set_model', { provider: 'other', modelId: 'vendor/model' }, false)
+  rpc('set_thinking_level', { level: 'high' }, false)
+  const users = () =>
+    frames
+      .filter((f) => f.type === 'message_end')
+      .map((f) => f.message as { role: string; content: string })
+      .filter((m) => m.role === 'user')
+      .map((m) => m.content)
+  const sent = () => calls.filter((c) => c[0] === 'send').map((c) => c[1])
+  await setImmediate()
+  assert.deepEqual(users(), ['一'])
+  assert.deepEqual(sent(), ['一'])
+  assert.equal(other.calls.at(-1)?.[1], '并行')
+  server.event({ type: 'complete', text: 'A' })
+  server.event({ type: 'complete', text: '过期' })
+  await setImmediate()
+  assert.deepEqual(sent(), ['一', '二'])
+  assert.deepEqual(users(), ['一', '二'])
+  assert.equal(rpc('get_state').pendingMessageCount, 1)
+  assert.equal(rpc('get_state').isStreaming, true)
+  server.event({ type: 'complete', text: 'B' })
+  await setImmediate()
+  assert.deepEqual(sent(), ['一', '二', '三'])
+  assert.deepEqual(users(), ['一', '二', '三'])
+  assert.equal(rpc('get_state').pendingMessageCount, 0)
+  assert.equal(frames.filter((f) => f.type === 'agent_settled').length, 0)
+  server.event({ type: 'complete', text: 'C' })
+  assert.equal(rpc('get_state').isStreaming, false)
+  for (const kind of ['agent_start', 'agent_end', 'agent_settled'])
+    assert.equal(frames.filter((f) => f.type === kind).length, 1)
+  assert.equal(frames.filter((f) => f.type === 'turn_end').length, 3)
+  assert.equal(calls.filter((c) => c[0] === 'open').length, 1)
+})
+
+test('Pi 排队前校验消息，队列可清空，达到上限后不会挤掉已有消息', async (t) => {
+  const { server, rpc, calls } = setup()
+  t.after(() => server.close())
+  rpc('prompt', { message: '工作中' })
+  await setImmediate()
+  for (const fields of [
+    { message: ' ' },
+    { message: 'x'.repeat(24001) },
+    { message: 'x', images: [{}] }
+  ]) {
+    rpc('prompt', { streamingBehavior: 'steer', ...fields }, false)
+  }
+  rpc('prompt', { message: '拒绝未知策略', streamingBehavior: 'unknown' }, false)
+  assert.equal(rpc('get_state').pendingMessageCount, 0)
+  rpc('steer', { message: '一' })
+  rpc('follow_up', { message: '二' })
+  assert.deepEqual(rpc('clear_queue'), { steering: ['一'], followUp: ['二'] })
+  const messages = Array.from({ length: 128 }, (_, i) => String(i))
+  for (const message of messages) rpc('prompt', { message, streamingBehavior: 'followUp' })
+  rpc('prompt', { message: '过量', streamingBehavior: 'steer' }, false)
+  assert.deepEqual(rpc('clear_queue'), { steering: [], followUp: messages })
+  server.event({ type: 'complete', text: 'ok' })
+  await setImmediate()
+  assert.equal(calls.length, 2)
+})
+
+test('Pi 停止、失败、授权撤销或连接丢失后，不执行队列中的命令', async () => {
+  for (const cause of ['abort', 'failure', 'lost', 'closed', 'close'] as const) {
+    const { server, rpc, calls, frames } = setup()
+    rpc('prompt', { message: '当前' })
+    await setImmediate()
+    rpc('prompt', { message: '不应执行', streamingBehavior: 'steer' })
+    if (cause === 'abort') {
+      rpc('abort')
+      rpc('prompt', { message: '正在取消', streamingBehavior: 'steer' }, false)
+      server.event({ type: 'complete', text: '' })
+    } else if (cause === 'close') server.close()
+    else server.event({ type: cause, text: '连接中断' })
+    await setImmediate()
+    if (cause !== 'closed' && cause !== 'close') {
+      assert.equal(rpc('get_state').pendingMessageCount, 0)
+      assert.equal(rpc('get_state').isStreaming, false)
+      assert.equal(frames.filter((f) => f.type === 'agent_settled').length, 1)
+      rpc('prompt', { message: '新请求' })
+      await setImmediate()
+      assert.equal(calls.at(-1)?.[1], '新请求')
+    }
+    assert.ok(!JSON.stringify(calls).includes('不应执行'))
+    server.close()
+  }
+})
+
 test('跨供应商同名、未知强度、图片、历史和工具限制均不得绕开中心权限', () => {
   const { server, rpc, calls } = setup([
     '--mode',

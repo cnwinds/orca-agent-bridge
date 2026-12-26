@@ -165,7 +165,11 @@ export type State = {
     expires: number
     pending: Pending[]
     devices: Device[]
-    catalog?: { agent: Provider; models: { model: string; displayName: string }[] }
+    catalog?: {
+      agent: Provider
+      toolMode?: 'native' | 'text' | 'mixed'
+      models: { model: string; displayName: string }[]
+    }
   }
   client: {
     configuring?: boolean

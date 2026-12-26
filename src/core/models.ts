@@ -8,7 +8,13 @@ export type BridgeModel = {
   // 能否接收图片。旧版中心不提供，按不支持处理。
   images?: boolean
 }
-export type ModelCatalog = { data: BridgeModel[]; model: string; effort?: string }
+export type ModelCatalog = {
+  data: BridgeModel[]
+  model: string
+  effort?: string
+  // 仅供中心面板显示，实际通道仍需和每台工作机逐会话协商。
+  toolMode?: 'native' | 'text' | 'mixed'
+}
 
 export const safeModel = (model: unknown): model is string =>
   typeof model === 'string' && (!model || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(model))

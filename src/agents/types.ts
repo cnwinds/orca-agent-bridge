@@ -24,9 +24,13 @@ export type WorkChat = {
 // 模型想用智能体自带的工具，请求已在执行前拦下。会话可以要求模型改用约定格式。
 export class ToolRefused extends Error {}
 
+// 只允许在首轮尚未交付消息时报告。执行途中失败不能再发送一次。
+export class HookUnavailable extends Error {}
+
 export type TextAgent = {
   id: string
   name: string
+  requiresTools?: 2
   models: (signal?: AbortSignal) => Promise<ModelCatalog>
   run: (input: {
     model: string
@@ -38,6 +42,7 @@ export type TextAgent = {
   }) => Promise<string>
   // 支持原生工具时提供。未提供的智能体仍用 run 走文本协议。
   open?: (host: {
+    workspace?: string
     model: string
     effort?: string
     windows: boolean

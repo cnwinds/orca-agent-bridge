@@ -11,7 +11,10 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 PLUGIN = DIST / "device-bridge"
-DOCS = ("README.md", "docs/联调与验收.md", "docs/原生会话窗可行性.md")
+DOCS = (
+    "README.md", "docs/架构.md", "docs/联调与验收.md", "docs/工具接管方案.md",
+    "docs/status/board.md",
+)
 SIGNED = (
     "orca-plugin.json", "worker.mjs", "THIRD-PARTY-NOTICES.txt",
     "src/panel.tsx", "src/protocol.ts",

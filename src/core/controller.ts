@@ -893,6 +893,7 @@ export class Controller {
         const listing = await hostCatalog(this.cfg, a.agent, this.shutdownSignal.signal)
         h.catalog = {
           agent: a.agent,
+          ...(listing.toolMode && { toolMode: listing.toolMode }),
           models: listing.data.map(({ model, displayName }) => ({ model, displayName }))
         }
         break

@@ -38,13 +38,21 @@ for (const agent of ['pi', 'cursor']) {
     [hostedId('cursor', cursorModel)]: '🔗 Cursor · Grok 4.7'
   }
   // 只有工具结果带回标记后才给出标记。
-  const pi = await piFixture(root, (packet, count) =>
-    count === 1
+  const busyMessage = '排队前的请求'
+  const nextMessage = '在执行时追加的请求'
+  const allowFinish = Promise.withResolvers()
+  const pi = await piFixture(root, async (packet, count) => {
+    if (count === 5) {
+      await Promise.race([allowFinish.promise, wait(12000, undefined, { ref: false })])
+      return { content: '前一轮已结束' }
+    }
+    if (count === 6) return { content: '已处理排队消息' }
+    return count === 1
       ? { content: leaked }
       : JSON.stringify(packet).includes(marker)
         ? { content: marker }
         : { command }
-  )
+  })
   const cursor = textFixture(
     { id: 'cursor', name: 'Cursor', model: cursorModel, displayName: 'Grok 4.7' },
     (prompt) => (prompt.includes(marker) ? { content: marker } : { command })
@@ -115,7 +123,7 @@ for (const agent of ['pi', 'cursor']) {
         console.log(agent, '仅接管 Pi 入口，两项服务已在同一目录')
       },
       followup: { prompt: '再说一次', expected: marker },
-      async beforeClose(history) {
+      async beforeClose(history, { cli, read, id }) {
         assert.doesNotMatch(JSON.stringify(history.entries), /DSML|"bridge"/)
         assert.deepEqual(
           history.entries.filter((e) => e.kind === 'tool').map((e) => [e.name, e.state]),
@@ -135,6 +143,31 @@ for (const agent of ['pi', 'cursor']) {
         if (agent === 'pi') {
           assert.equal(pi.requests.length, 4)
           assert.ok(pi.requests.every((r) => r.tools.length === 4 && r.reasoning_effort === 'high'))
+          // --now 让 Orca 在忙碌时立即写入 Pi RPC，复现聊天框点击发送后的交付路径。
+          await cli('agent', 'send', id, busyMessage)
+          for (let i = 0; i < 200 && pi.requests.length < 5; i++) await wait(50)
+          assert.equal(pi.requests.length, 5)
+          const [result] = await Promise.all([
+            cli('agent', 'send', id, nextMessage, '--now'),
+            wait(1500).then(() => {
+              assert.equal(pi.requests.length, 5)
+              allowFinish.resolve()
+            })
+          ])
+          assert.equal(result.status, 'accepted')
+          const after = await read(nextMessage, '已处理排队消息')
+          // Orca 按提交时间显示用户消息。逐角色核对记录，再用模型实际收到的上下文核对执行顺序。
+          const added = after.entries.filter((e) =>
+            [busyMessage, nextMessage, '前一轮已结束', '已处理排队消息'].includes(e.text)
+          )
+          const texts = (role) => added.filter((e) => e.role === role).map((e) => e.text)
+          assert.deepEqual(texts('user'), [busyMessage, nextMessage])
+          assert.deepEqual(texts('assistant'), ['前一轮已结束', '已处理排队消息'])
+          assert.equal(pi.requests.length, 6)
+          assert.ok(!JSON.stringify(pi.requests[4]).includes(nextMessage))
+          assert.ok(JSON.stringify(pi.requests[5]).includes(nextMessage))
+          assert.ok(JSON.stringify(pi.requests[5]).includes('前一轮已结束'))
+          console.log('Orca 忙碌中追加消息按顺序完成，历史记录无重复')
         }
         const [session] = work.snapshot().sessions
         assert.equal(session.fullAccess, false)

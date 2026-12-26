@@ -1,6 +1,6 @@
 {
   "name": "device-bridge",
-  "version": "0.14.2",
+  "version": "0.15.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,7 +10,7 @@
     "build": "node scripts/build.mjs",
     "types": "orca plugin types . --json",
     "typecheck": "tsc -p .",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "node --experimental-strip-types --test --test-concurrency=4 tests/*.test.ts",
     "smoke": "npm run build && node --experimental-strip-types --test scripts/smoke.ts scripts/chat-smoke.ts scripts/package.test.mjs",
     "smoke:native": "npm run build && node scripts/run-native-smoke.mjs",
     "smoke:managed": "npm run build && node --experimental-strip-types --test scripts/managed.test.mjs",
