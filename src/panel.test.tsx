@@ -827,14 +827,40 @@ const saveUsage = { text: '保存用量设置' }
 const hourly = { label: '每小时上限（轮）' }
 function usageSample() {
   const s = running()
+  const empty = { input: 0, uncached: 0, cached: 0, output: 0, priced: 0, nanoUsd: 0 }
+  const parts = {
+    input: 30000,
+    uncached: 10000,
+    cached: 20000,
+    output: 1000,
+    priced: 31000,
+    nanoUsd: 128000000
+  }
   const day = {
+    ...parts,
     turns: 6,
     tokens: 31000,
     reported: 5,
     blocked: 2,
     models: [
-      { agent: 'codex' as const, model: 'sample', effort: 'high', turns: 4, tokens: 31000, reported: 4 },
-      { agent: 'antigravity' as const, model: 'demo', effort: '', turns: 1, tokens: 0, reported: 0 }
+      {
+        ...parts,
+        agent: 'codex' as const,
+        model: 'gpt-6.3-astra',
+        effort: 'high',
+        turns: 4,
+        tokens: 31000,
+        reported: 4
+      },
+      {
+        ...empty,
+        agent: 'antigravity' as const,
+        model: 'demo',
+        effort: '',
+        turns: 1,
+        tokens: 0,
+        reported: 0
+      }
     ]
   }
   s.host.devices = ['alpha', 'beta'].map((id, i) => ({
@@ -845,8 +871,20 @@ function usageSample() {
     usage: {
       limit: { weight: 2, daily: i ? 0 : 20, paused: false },
       today: day,
-      seven: { ...day, turns: 72, reported: 72, tokens: 9800 },
-      month: { ...day, turns: 98, reported: 98, tokens: 130000 },
+      seven: { ...day, turns: 72, reported: 72, tokens: 98000 },
+      month: {
+        ...day,
+        turns: 98,
+        reported: 98,
+        tokens: 130000,
+        input: 120000,
+        uncached: 0,
+        cached: 0,
+        output: 10000,
+        priced: 0,
+        nanoUsd: 0,
+        models: []
+      },
       status: ''
     }
   }))
@@ -919,18 +957,31 @@ test('设备用量可切换周期，缺少统计时不显示零消耗，仅统�
   const s = usageSample()
   s.host.usage.settings.mode = 'observe'
   const { view, actions, post } = await render(s)
-  assert.equal(view.find(device('工作机 alpha'))?.props.description, '今日 6 轮 · 已知 3.1 万 Token')
+  assert.equal(view.find(device('工作机 alpha'))?.props.description, '今日 6 轮 · 已知 0.031M Token')
   await view.press(device('工作机 alpha'))
   assert.ok(!view.find({ type: 'Collapsible', label: /^限额/ }))
-  assert.ok(view.find({ text: '6 轮 · 已知 3.1 万 Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '6 轮 · 已知 0.031M Token · 拦截 2 次' }))
+  for (const text of ['未命中输入', '0.01M', '缓存命中', '0.02M', '输出', '0.001M'])
+    assert.ok(view.find({ text }))
+  assert.equal(view.find({ type: 'Row', text: /未命中输入.*缓存命中.*输出/ })?.props.wrap, true)
+  assert.equal(view.find({ type: 'Box', text: /缓存命中.*0\.02M/ })?.props.shrink, false)
+  assert.ok(view.find({ text: '未命中输入 0.01M · 缓存命中 0.02M · 输出 0.001M' }))
+  assert.ok(view.find({ text: 'API 估算 $0.13（仅计 0.031M）' }))
+  assert.ok(view.find({ text: '4 轮 · 0.031M Token · API 估算 $0.13' }))
   assert.ok(view.find({ text: '1 轮没有返回 Token' }))
-  assert.ok(view.find({ text: 'Codex · sample · high' }))
+  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra · high' }))
   assert.ok(view.find({ text: '1 轮 · Token 未知' }))
   assert.ok(view.find({ text: '只列出使用最多的 2 项' }))
   await view.select({ label: '统计周期' }, 'seven')
-  assert.ok(view.find({ text: '72 轮 · 9800 Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '72 轮 · 0.098M Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '未拆分' }))
+  assert.ok(view.find({ text: '0.067M' }))
   await view.select({ label: '统计周期' }, 'month')
-  assert.ok(view.find({ text: '98 轮 · 13 万 Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '98 轮 · 0.13M Token · 拦截 2 次' }))
+  for (const text of ['输入（含缓存）', '0.12M', '缓存命中', '未知', '输出', '0.01M'])
+    assert.ok(view.find({ text }))
+  assert.ok(view.find({ text: '未估价' }))
+  assert.ok(!view.find({ text: /API 估算/ }))
   s.host.usage.settings.mode = 'off'
   await post()
   assert.ok(!view.find({ label: '统计周期' }))

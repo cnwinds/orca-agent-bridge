@@ -1,4 +1,5 @@
-import type { Device, UsageSummary } from '../src/protocol.ts'
+import type { Device, UsageTotals } from '../src/protocol.ts'
+import { breakdown, estimate, tokens } from '../src/usage-format.ts'
 import type { Usage } from '../src/core/usage.ts'
 
 export const USAGE_HELP = [
@@ -19,18 +20,16 @@ function options(parts: string[], keys: string[]) {
   return result
 }
 
-function totals(s: Pick<UsageSummary, 'turns' | 'tokens' | 'reported'>) {
+function totals(s: UsageTotals, detail = false) {
   if (!s.turns) return '0 轮'
-  return (
-    s.turns +
-    ' 轮 · ' +
-    (s.reported ? '已知 ' + s.tokens + ' Token' : 'Token 未知') +
-    '（' +
-    s.reported +
-    '/' +
-    s.turns +
-    ' 轮上报）'
-  )
+  return [
+    s.turns + ' 轮',
+    tokens(s) + '（' + s.reported + '/' + s.turns + ' 轮上报）',
+    detail && breakdown(s),
+    estimate(s)
+  ]
+    .filter(Boolean)
+    .join(' · ')
 }
 
 function show(usage: Usage, devices: Device[], details = false) {
@@ -88,9 +87,9 @@ function show(usage: Usage, devices: Device[], details = false) {
         ['近 7 天', seven],
         ['本月', month]
       ] as const) {
-        lines.push(name + ' · ' + totals(span) + ' · 拦截 ' + span.blocked + ' 次')
+        lines.push(name + ' · ' + totals(span, true) + ' · 拦截 ' + span.blocked + ' 次')
         for (const m of span.models)
-          lines.push('  ' + [m.agent, m.model, m.effort, totals(m)].filter(Boolean).join(' · '))
+          lines.push('  ' + [m.agent, m.model, m.effort, totals(m, true)].filter(Boolean).join(' · '))
       }
     }
   }

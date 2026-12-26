@@ -57,18 +57,24 @@ export type UsageGroup = {
   weekend?: number
   at: number
 }
-export type ModelSummary = {
+export type UsageTotals = {
+  turns: number
+  tokens: number
+  reported: number
+  // 输入含缓存。uncached 仅统计能确定未命中的部分，差额为缓存情况未知的输入。
+  input: number
+  uncached: number
+  cached: number
+  output: number
+  priced: number
+  nanoUsd: number
+}
+export type ModelSummary = UsageTotals & {
   agent: Provider
   model: string
   effort: string
-  turns: number
-  tokens: number
-  reported: number
 }
-export type UsageSummary = {
-  turns: number
-  tokens: number
-  reported: number
+export type UsageSummary = UsageTotals & {
   blocked: number
   models: ModelSummary[]
 }

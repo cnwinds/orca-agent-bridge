@@ -107,7 +107,7 @@ export function cursorEvents(
     },
     finish() {
       if (!complete) throw Error()
-      if (total) input.usage?.(total)
+      if (total) input.usage?.({ ...total, aggregate: true })
       else for (const usage of calls.values()) input.usage?.(usage)
       save(session)
     }

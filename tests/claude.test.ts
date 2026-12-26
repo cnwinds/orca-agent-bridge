@@ -236,7 +236,7 @@ test(
     const counts: Counts[] = []
     const first = input({ effort: 'high', usage: (value) => counts.push(value) })
     assert.equal(await agent.run(first), '测试成功\n第二行')
-    assert.deepEqual(counts, [{ total: 24, input: 17, output: 7, cached: 3, reasoning: 1 }])
+    assert.deepEqual(counts, [{ total: 24, input: 17, output: 7, cached: 3, write: 2, reasoning: 1 }])
     assert.deepEqual(readdirSync(first.cwd), [])
     assert.equal(existsSync(hookMarker), false)
     assert.equal(requests.length, 1)

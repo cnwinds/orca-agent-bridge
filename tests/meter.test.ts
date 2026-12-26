@@ -111,7 +111,12 @@ test('Codex 累计值回退、缺失、迟到或跳过一轮均不得把旧用�
   tracker.bind('fifth', cb)
   tracker.update('fifth', { total: { totalTokens: 100 } })
   tracker.update('fifth', { total: { totalTokens: 106 } })
-  assert.deepEqual(events, [{ total: 42 }, { total: 4 }, { total: 1 }, { total: 6 }])
+  assert.deepEqual(events, [
+    { total: 42, aggregate: true },
+    { total: 4 },
+    { total: 1, aggregate: true },
+    { total: 6, aggregate: true }
+  ])
 })
 
 test('文本适配器缺报、负数和异常计数保持未知，缓存读写只纳入一次', () => {
@@ -122,6 +127,6 @@ test('文本适配器缺报、负数和异常计数保持未知，缓存读写�
   assert.equal(textUsage({ inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1 }, 'cursor'), undefined)
   assert.deepEqual(
     textUsage({ input: 4, cacheRead: 8, cacheWrite: 3, output: 1, totalTokens: 16 }, 'pi'),
-    { input: 15, cached: 8, output: 1, total: 16 }
+    { input: 15, cached: 8, write: 3, output: 1, total: 16 }
   )
 })

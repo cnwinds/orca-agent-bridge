@@ -22,9 +22,9 @@ import {
   type Device,
   type DeviceUpdate,
   type Provider,
-  type State,
-  type UsageSummary
+  type State
 } from '../protocol'
+import { breakdown, estimate, tokenParts, tokens } from '../usage-format'
 import { back, entry, guarded, note } from './parts'
 import {
   access,
@@ -60,16 +60,6 @@ const needs: Record<Provider, string> = {
   gemini: '中心使用 Gemini API，需 GEMINI_API_KEY。',
   kimi: '中心使用 Moonshot API，需 MOONSHOT_API_KEY。',
   kiro: '中心需登录 Kiro CLI 3.13.0。'
-}
-
-export function tokens({
-  reported,
-  turns,
-  tokens: n
-}: Pick<UsageSummary, 'reported' | 'turns' | 'tokens'>) {
-  if (!reported) return 'Token 未知'
-  const amount = n >= 10000 ? Math.round(n / 1000) / 10 + ' 万' : String(n)
-  return (reported < turns ? '已知 ' : '') + amount + ' Token'
 }
 
 export function updatePhase(d: Device): DeviceUpdate['phase'] {
@@ -242,6 +232,7 @@ function usage(s: State, d: Device) {
   const mode = s.host.usage.settings.mode
   if (!d.usage || mode === 'off') return null
   const stats = d.usage[read(period)]
+  const parts = tokenParts(stats)
   const listed = stats.models.reduce((n, m) => n + m.turns, 0)
   return (
     <Stack gap="xs">
@@ -263,17 +254,41 @@ function usage(s: State, d: Device) {
         {(stats.turns ? stats.turns + ' 轮 · ' + tokens(stats) : '没有使用') +
           (stats.blocked ? ' · 拦截 ' + stats.blocked + ' 次' : '')}
       </Text>
+      {stats.reported > 0 && (
+        <Stack gap="xs">
+          {parts.length ? (
+            <Row justify="between" gap="sm" wrap>
+              {parts.map(([label, value]) => (
+                <Box key={label} gap="none" shrink={false}>
+                  {note(label)}
+                  <Text size="sm" weight="medium">
+                    {value}
+                  </Text>
+                </Box>
+              ))}
+            </Row>
+          ) : (
+            note('未返回 Token 明细')
+          )}
+          <Text size="sm" weight="medium">
+            {estimate(stats)}
+          </Text>
+          {note('1M = 100 万 Token。按标准 API 价估算美元费用，实际扣费以账单为准。')}
+          {stats.priced < stats.tokens && note('无法确认单价、计价档位或用量明细的部分未计入。')}
+        </Stack>
+      )}
       {stats.reported > 0 &&
         stats.reported < stats.turns &&
         note(stats.turns - stats.reported + ' 轮没有返回 Token')}
       {stats.models.length > 0 && (
-        <Box maxHeight={200} scroll="y" gap="xs">
+        <Box maxHeight={240} scroll="y" gap="sm">
           {stats.models.map((m, i) => (
             <Stack key={i} gap="none">
               <Text size="xs">
                 {[agentNames[m.agent], m.model || '默认模型', m.effort].filter(Boolean).join(' · ')}
               </Text>
-              {note(m.turns + ' 轮 · ' + tokens(m))}
+              {note([m.turns + ' 轮', tokens(m), estimate(m)].filter(Boolean).join(' · '))}
+              {m.reported > 0 && note(breakdown(m))}
             </Stack>
           ))}
           {listed < stats.turns && note('只列出使用最多的 ' + stats.models.length + ' 项')}

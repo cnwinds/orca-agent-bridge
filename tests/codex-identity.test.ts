@@ -235,7 +235,7 @@ test('Codex 仅按需读额度，主组独立通知不依赖活动轮次，迟�
     }
   )
   await f.turn(usage('1', 2), usage('2', 3), usage('1', 2), usage('2', 3), end('2', null, 'completed'))
-  const step = { total: 9, input: 5, output: 4, cached: 3, reasoning: 2 }
+  const step = { total: 9, input: 5, output: 4, cached: 3, reasoning: 2, aggregate: true }
   assert.deepEqual(usages, [[step, step], [step]])
   assert.equal(quotas.length, 1)
   assert.equal(quotas[0].week?.remaining, 77)

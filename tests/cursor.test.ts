@@ -197,14 +197,14 @@ test('Cursor 命令优先使用总计，缺少总计时按调用标识去重，�
     f.mode(name)
     const stats: Counts[] = []
     assert.equal(await f.agent.run({ ...f.input(), usage: (c) => stats.push(c) }), '测试成功')
-    const one = { total: 10, input: 7, output: 3, cached: 2, reasoning: 1 }
+    const one = { total: 10, input: 7, output: 3, cached: 2, write: 1, reasoning: 1 }
     assert.deepEqual(
       stats,
       name === 'ok'
         ? []
         : name === 'calls'
           ? [one, one]
-          : [{ total: 40, input: 20, output: 20, cached: 8 }]
+          : [{ total: 40, input: 20, output: 20, cached: 8, aggregate: true }]
     )
   }
 })

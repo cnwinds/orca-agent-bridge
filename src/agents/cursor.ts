@@ -364,7 +364,7 @@ function invoke(
       // 同一命令可能同时回报每次调用和总计。仅在缺总计时使用已去重的明细。
       if (query?.usage) {
         try {
-          if (summary) query.usage(summary)
+          if (summary) query.usage({ ...summary, aggregate: true })
           else for (const counts of calls.values()) query.usage(counts)
         } catch {
           return reject(Error(failed))

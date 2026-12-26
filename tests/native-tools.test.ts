@@ -356,7 +356,13 @@ for (const id of ['gemini', 'kimi'] as const) {
                 }
               }
             ],
-            usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 7 }
+            usageMetadata: {
+              promptTokenCount: 5,
+              cachedContentTokenCount: 3,
+              candidatesTokenCount: 1,
+              thoughtsTokenCount: 1,
+              totalTokenCount: 7
+            }
           }
         return {
           choices: [
@@ -378,7 +384,12 @@ for (const id of ['gemini', 'kimi'] as const) {
               }
             }
           ],
-          usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 }
+          usage: {
+            prompt_tokens: 5,
+            prompt_tokens_details: { cached_tokens: 3 },
+            completion_tokens: 2,
+            total_tokens: 7
+          }
         }
       }
     )
@@ -393,7 +404,10 @@ for (const id of ['gemini', 'kimi'] as const) {
     await session.start()
     await session.send('看文件', undefined, undefined, undefined, 'first')
     assert.deepEqual(events.at(-1), { type: 'complete', text: '先看。\n\n完成' })
-    assert.deepEqual(counts, Array(2).fill({ total: 7, input: 5, output: 2 }))
+    assert.deepEqual(
+      counts,
+      Array(2).fill({ total: 7, input: 5, cached: 3, output: 2, ...(gemini && { reasoning: 1 }) })
+    )
     const wire = JSON.stringify(bodies[1])
     assert.match(wire, gemini ? /"thoughtSignature":"sig1"/ : /"reasoning_content":"内部思考1"/)
     assert.match(wire, /结果 read_file/)

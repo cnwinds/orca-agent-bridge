@@ -90,12 +90,25 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
     const stats = gemini ? response.usageMetadata : response.usage
     if (!object(stats)) return
     const input = gemini ? stats.promptTokenCount : stats.prompt_tokens
-    const output = gemini ? stats.candidatesTokenCount : stats.completion_tokens
+    const generated = gemini ? stats.candidatesTokenCount : stats.completion_tokens
+    const thoughts = gemini ? (stats.thoughtsTokenCount ?? 0) : 0
+    const output = count(generated) && count(thoughts) ? generated + thoughts : undefined
+    const details = object(stats.prompt_tokens_details) ? stats.prompt_tokens_details : {}
+    const cached = gemini
+      ? stats.cachedContentTokenCount
+      : (details.cached_tokens ?? stats.cached_tokens)
     const total = gemini ? stats.totalTokenCount : stats.total_tokens
     if (count(total) && total > 0)
       usage?.({
         total,
-        ...(count(input) && count(output) && input + output <= total ? { input, output } : {})
+        ...(count(input) && count(output) && input + output <= total
+          ? {
+              input,
+              output,
+              ...(count(cached) && cached <= input && { cached }),
+              ...(count(thoughts) && thoughts > 0 && { reasoning: thoughts })
+            }
+          : {})
       })
   }
   function check(model: string, effort?: string) {

@@ -6,7 +6,9 @@ export type Counts = {
   input?: number
   output?: number
   cached?: number
+  write?: number
   reasoning?: number
+  aggregate?: boolean
 }
 type Window = { remaining: number; reset: number }
 export type QuotaSnapshot = {
@@ -45,7 +47,14 @@ export function textUsage(value: unknown, agent: 'cursor' | 'pi'): Counts | unde
   const total = value.totalTokens ?? input + output
   if (!count(input) || !count(total) || !total || total < input + output) return
   const reasoning = value.reasoningTokens
-  return { total, input, output, cached, ...(count(reasoning) && reasoning <= output && { reasoning }) }
+  return {
+    total,
+    input,
+    output,
+    cached,
+    ...(write && { write }),
+    ...(count(reasoning) && reasoning <= output && { reasoning })
+  }
 }
 
 const parts = ['input', 'output', 'cached', 'reasoning'] as const
@@ -96,16 +105,19 @@ export class CodexUsage {
     const report = turn.report ?? active
     if (!report) return
     const delta: Counts = { total: next.total - prev.total }
+    const tail = breakdown(data.last)
     if (gap) {
       // 上轮完全缺报时不能把整个累计差值算到下一轮。最多采纳可核验的最后一次调用。
-      const tail = breakdown(data.last)
       if (tail && tail.total > 0 && tail.total <= delta.total) report(tail)
       return
     }
+    // 只有末次调用与本次增量相符，才能确认请求长度，并用末次明细补齐缺报。
+    if (tail?.total !== delta.total) delta.aggregate = true
     for (const key of parts) {
       const a = prev[key],
         b = next[key]
       if (a !== undefined && b !== undefined && b >= a && b - a <= delta.total) delta[key] = b - a
+      else if (!delta.aggregate && tail?.[key] !== undefined) delta[key] = tail[key]
     }
     report(delta)
   }

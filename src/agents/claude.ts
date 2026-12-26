@@ -303,6 +303,7 @@ function usageOf(value: unknown): Counts | undefined {
     input,
     output,
     cached,
+    ...(write && { write }),
     ...(count(reasoning) && reasoning > 0 && reasoning <= output && { reasoning })
   }
 }

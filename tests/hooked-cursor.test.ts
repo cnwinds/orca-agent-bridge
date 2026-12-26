@@ -109,7 +109,7 @@ test('cursorEvents：正常流输出增量与用量并保存会话', () => {
   s.packet(result({}))
   s.finish()
   assert.deepEqual(s.deltas, ['回答一 ', '回答二'])
-  assert.deepEqual(s.usages, [{ total: 7, input: 3, output: 4, cached: 0 }])
+  assert.deepEqual(s.usages, [{ total: 7, input: 3, output: 4, cached: 0, aggregate: true }])
   assert.equal(s.saved(), 'session-1')
 })
 test('cursorEvents：结果无用量时回退到逐次调用的用量', () => {
@@ -119,7 +119,7 @@ test('cursorEvents：结果无用量时回退到逐次调用的用量', () => {
   s.packet(usage({}))
   s.packet(result({ usage: undefined }))
   s.finish()
-  assert.deepEqual(s.usages, [{ total: 18, input: 13, output: 5, cached: 2 }])
+  assert.deepEqual(s.usages, [{ total: 18, input: 13, output: 5, cached: 2, write: 1 }])
 })
 test('cursorEvents：模型确认失败与坏会话标识都拒绝', () => {
   assert.throws(() => {

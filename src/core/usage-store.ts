@@ -3,8 +3,16 @@ import { createHash } from 'node:crypto'
 import { basename, dirname, join, relative, isAbsolute } from 'node:path'
 import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
 import { runtimeDirectory } from './runtime.ts'
-import type { DeviceUsage, DeviceLimit, ModelSummary, Provider, UsageSummary } from '../protocol.ts'
+import type {
+  DeviceUsage,
+  DeviceLimit,
+  ModelSummary,
+  Provider,
+  UsageSummary,
+  UsageTotals
+} from '../protocol.ts'
 import type { Counts } from './meter.ts'
+import { estimateNanoUsd } from './pricing.ts'
 
 export const hour = 3_600_000
 export const storageError = '用量记录读写失败，请检查本机存储并重载插件。'
@@ -50,8 +58,21 @@ function folder(file: string) {
   }
 }
 
+function totals(): UsageTotals {
+  return {
+    turns: 0,
+    tokens: 0,
+    reported: 0,
+    input: 0,
+    uncached: 0,
+    cached: 0,
+    output: 0,
+    priced: 0,
+    nanoUsd: 0
+  }
+}
 function summary(): UsageSummary {
-  return { turns: 0, tokens: 0, reported: 0, blocked: 0, models: [] }
+  return { ...totals(), blocked: 0, models: [] }
 }
 
 // 只有开启用量记录后才创建数据库。每条记录只包含计量字段，禁止传入整条消息。
@@ -77,7 +98,9 @@ export class Ledger {
           id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, device TEXT NOT NULL,
           agent TEXT NOT NULL, owner TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,
           status TEXT NOT NULL, steps INTEGER NOT NULL DEFAULT 0,
-          total INTEGER, input INTEGER, output INTEGER, cached INTEGER, reasoning INTEGER
+          total INTEGER, input INTEGER, output INTEGER, cached INTEGER, reasoning INTEGER,
+          uncached INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL DEFAULT 0,
+          nanoUsd INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS usage_ts ON turns(ts);
         CREATE INDEX IF NOT EXISTS usage_device ON turns(device,ts);
@@ -85,9 +108,34 @@ export class Ledger {
         CREATE INDEX IF NOT EXISTS usage_status ON turns(status);
         UPDATE turns SET status='interrupted' WHERE status='running';
       `)
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='uncached'").get())
+        this.atomic(() => this.upgradeTotals())
     } catch (e) {
       db.close()
       throw e
+    }
+  }
+  private upgradeTotals() {
+    this.db.exec(`
+      ALTER TABLE turns ADD COLUMN uncached INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE turns ADD COLUMN priced INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE turns ADD COLUMN nanoUsd INTEGER NOT NULL DEFAULT 0;
+    `)
+    // 旧版把缺报写成 0。只回填有明确缓存命中且收支相符的记录，保留原始计数。
+    const rows = this.db.prepare(`
+      SELECT id,model,ts,input,cached,output,total FROM turns
+      WHERE cached>0 AND cached<=input AND output>=0 AND input+output=total
+    `)
+    const update = this.db.prepare('UPDATE turns SET uncached=?,priced=?,nanoUsd=? WHERE id=?')
+    for (const row of rows.iterate()) {
+      const c = {
+        input: Number(row.input),
+        cached: Number(row.cached),
+        output: Number(row.output),
+        total: Number(row.total)
+      }
+      const cost = estimateNanoUsd(String(row.model), { ...c, aggregate: true }, Number(row.ts))
+      update.run(c.input - c.cached, cost == null ? 0 : c.total, cost ?? 0, row.id)
     }
   }
   close() {
@@ -143,16 +191,36 @@ export class Ledger {
     )
   }
   note(id: number, c: Counts) {
-    const valid = (n?: number) => (n != null && Number.isSafeInteger(n) && n >= 0 ? n : null)
-    if (valid(c.total) === null) return
+    const valid = (n?: number): n is number => n != null && Number.isSafeInteger(n) && n >= 0
+    if (!valid(c.total) || !c.total) return
+    const row = this.db.prepare("SELECT model,ts FROM turns WHERE id=? AND status!='blocked'").get(id)
+    if (!row) return
+    // 两项合计超过总量时无法确认哪项有误，只保留总量。
+    const conflict = valid(c.input) && valid(c.output) && c.input + c.output > c.total
+    const input = !conflict && valid(c.input) && c.input <= c.total ? c.input : 0
+    const output = !conflict && valid(c.output) && c.output <= c.total ? c.output : 0
+    const cached = valid(c.cached) && c.cached <= input ? c.cached : undefined
+    const uncached = cached == null ? 0 : input - cached
+    const cost = estimateNanoUsd(String(row.model), c, Number(row.ts))
     this.db
       .prepare(
         `UPDATE turns SET total=coalesce(total,0)+?,
-     input=coalesce(input,0)+coalesce(?,0),output=coalesce(output,0)+coalesce(?,0),
-     cached=coalesce(cached,0)+coalesce(?,0),reasoning=coalesce(reasoning,0)+coalesce(?,0)
+     input=coalesce(input,0)+?,output=coalesce(output,0)+?,
+     cached=coalesce(cached,0)+?,reasoning=coalesce(reasoning,0)+?,
+     uncached=uncached+?,priced=priced+?,nanoUsd=nanoUsd+?
      WHERE id=? AND status!='blocked'`
       )
-      .run(c.total, valid(c.input), valid(c.output), valid(c.cached), valid(c.reasoning), id)
+      .run(
+        c.total,
+        input,
+        output,
+        cached ?? 0,
+        valid(c.reasoning) && c.reasoning <= output ? c.reasoning : 0,
+        uncached,
+        cost == null ? 0 : c.total,
+        cost ?? 0,
+        id
+      )
   }
   step(id: number) {
     this.db.prepare('UPDATE turns SET steps=steps+1 WHERE id=?').run(id)
@@ -202,7 +270,11 @@ export class Ledger {
       .prepare(
         `SELECT agent,model,effort,ts>=? AS today,ts>=? AS seven,ts>=? AS month,
       sum(status!='blocked') AS turns,sum(status='blocked') AS blocked,
-      coalesce(sum(total),0) AS tokens,count(total) AS reported
+      coalesce(sum(total),0) AS tokens,count(total) AS reported,
+      sum(CASE WHEN input+output<=total THEN input ELSE 0 END) AS input,
+      sum(CASE WHEN input+output<=total THEN output ELSE 0 END) AS output,
+      sum(CASE WHEN input+output<=total AND cached<=input THEN cached ELSE 0 END) AS cached,
+      sum(uncached) AS uncached,sum(priced) AS priced,sum(nanoUsd) AS nanoUsd
       FROM turns WHERE device=? AND ts>=? GROUP BY agent,model,effort,today,seven,month ORDER BY turns DESC`
       )
       .all(today, seven, month, device, Math.min(month, seven))
@@ -218,11 +290,19 @@ export class Ledger {
           agent: row.agent as Provider,
           model: String(row.model),
           effort: String(row.effort),
-          turns: 0,
-          tokens: 0,
-          reported: 0
+          ...totals()
         }
-        for (const idx of ['turns', 'tokens', 'reported'] as const) {
+        for (const idx of [
+          'turns',
+          'tokens',
+          'reported',
+          'input',
+          'uncached',
+          'cached',
+          'output',
+          'priced',
+          'nanoUsd'
+        ] as const) {
           dest[idx] += Number(row[idx])
           target[idx] += Number(row[idx])
         }

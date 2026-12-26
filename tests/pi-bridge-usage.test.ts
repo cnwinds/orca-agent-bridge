@@ -71,7 +71,10 @@ test(
       models: async () => cleanCatalog({ data: [{ model }] }),
       async run(input) {
         assert.equal(input.model, model)
-        if (++calls === 1) input.usage?.({ input: 13, output: 4, total: 17 })
+        if (++calls === 1) {
+          input.usage?.({ input: 10, cached: 5, output: 2, total: 12 })
+          input.usage?.({ input: 3, cached: 1, output: 2, total: 5 })
+        }
         return '模拟回复'
       }
     }
@@ -146,7 +149,17 @@ test(
       assert.equal((await chat.prompt('第 ' + i + ' 轮')).content, '模拟回复')
       assert.equal(work.snapshot().sessions[0].agent, 'pi')
       assert.equal(calls, i)
-      const expected = { turns: i, tokens: 17, reported: 1 }
+      const expected = {
+        turns: i,
+        tokens: 17,
+        reported: 1,
+        input: 13,
+        uncached: 7,
+        cached: 6,
+        output: 4,
+        priced: 17,
+        nanoUsd: 3230
+      }
       assert.deepEqual(today(), {
         ...expected,
         blocked: 0,

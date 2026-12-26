@@ -19,7 +19,8 @@ import {
   Text
 } from 'orca'
 import { providerIds, type Device, type State } from '../protocol'
-import { accessPage, devicePage, tokens, updatePhase } from './device'
+import { tokens } from '../usage-format'
+import { accessPage, devicePage, updatePhase } from './device'
 import { entry, localName, nameInput, note, refreshButton } from './parts'
 import { settingsPage } from './settings'
 import {

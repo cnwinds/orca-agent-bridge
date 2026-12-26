@@ -103,6 +103,12 @@ const day = {
   turns: 53,
   reported: 53,
   tokens: 360000,
+  input: 300000,
+  uncached: 120000,
+  cached: 180000,
+  output: 60000,
+  priced: 360000,
+  nanoUsd: 2936000000,
   blocked: 2,
   models: [
     {
@@ -111,9 +117,28 @@ const day = {
       effort: 'high',
       turns: 37,
       tokens: 240000,
+      input: 200000,
+      uncached: 100000,
+      cached: 100000,
+      output: 40000,
+      priced: 240000,
+      nanoUsd: 2440000000,
       reported: 37
     },
-    { agent: 'claude' as const, model: 'opus-5.6', effort: '', turns: 16, tokens: 120000, reported: 16 }
+    {
+      agent: 'claude' as const,
+      model: 'opus-5.6',
+      effort: '',
+      turns: 16,
+      tokens: 120000,
+      reported: 16,
+      input: 100000,
+      uncached: 20000,
+      cached: 80000,
+      output: 20000,
+      priced: 120000,
+      nanoUsd: 496000000
+    }
   ]
 }
 const devices: Device[] = [
