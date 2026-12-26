@@ -11,6 +11,7 @@ import {
   read,
   Row,
   Select,
+  Separator,
   set,
   Stack,
   Switch,
@@ -21,10 +22,13 @@ import {
   providerIds,
   type Device,
   type DeviceUpdate,
+  type ModelSummary,
   type Provider,
-  type State
+  type State,
+  type UsageSummary,
+  type UsageTotals
 } from '../protocol'
-import { breakdown, estimate, tokenParts, tokens } from '../usage-format'
+import { estimate, millions, partialEstimate, tokenParts, usd } from '../usage-format'
 import { back, entry, guarded, note } from './parts'
 import { diagnosticsButton } from './diagnostics'
 import {
@@ -36,6 +40,7 @@ import {
   locked,
   poolAgents,
   poolOf,
+  usageExpanded,
   type AccessDraft,
   type Mode,
   type PoolAgent
@@ -70,9 +75,28 @@ export function updatePhase(d: Device): DeviceUpdate['phase'] {
 }
 
 // 仅依据设备上报和中心校验的状态发出请求，不自行推断旧版设备的版本。
-function update(s: State, d: Device) {
+function deviceInfo(s: State, d: Device) {
   const u = d.update
-  if (!u?.version) return d.online ? note('没有上报插件版本，请在工作机手动更新插件。', 'warning') : null
+  const version = (status: string, error = false) => (
+    <Box direction="row" gap="xs" align="center">
+      <Box grow minWidth={0}>
+        {note(
+          u?.version
+            ? '工作机插件 v' + u.version + (status ? ' · ' + status : '')
+            : '工作机插件版本未知',
+          error ? 'danger' : undefined
+        )}
+      </Box>
+      <Box shrink={false}>{diagnosticsButton(d.id)}</Box>
+    </Box>
+  )
+  if (!u?.version)
+    return (
+      <Stack gap="xs">
+        {version('')}
+        {d.online && note('请在工作机手动更新插件。', 'warning')}
+      </Stack>
+    )
   const phase = updatePhase(d)
   const target = u.target && u.target !== u.version ? u.target : ''
   const allowed =
@@ -92,12 +116,10 @@ function update(s: State, d: Device) {
   }[phase]
   return (
     <Stack gap="xs">
-      <Row justify="between" gap="xs">
-        {note(
-          '插件 ' + u.version + (label ? ' · ' + label : ''),
-          phase === 'error' ? 'danger' : undefined
-        )}
-        {allowed && (
+      {version(allowed ? '' : label, !allowed && phase === 'error')}
+      {allowed && (
+        <Row justify="between" gap="xs" wrap>
+          {note(label, phase === 'error' ? 'danger' : undefined)}
           <Button
             size="sm"
             variant="outline"
@@ -107,8 +129,8 @@ function update(s: State, d: Device) {
           >
             {phase === 'error' ? '重试' : '更新'}
           </Button>
-        )}
-      </Row>
+        </Row>
+      )}
       {phase === 'downloading' && (
         <Progress label={d.name + ' 插件下载进度'} labelHidden value={u.percent} />
       )}
@@ -122,9 +144,12 @@ function grants(s: State, d: Device) {
   const edit = (agent: Provider) => go({ at: 'access', id: d.id, agent })
   return (
     <Stack gap="xs">
-      <Text size="sm" weight="semibold">
-        开放的模型
-      </Text>
+      <Row justify="between" gap="xs" wrap>
+        <Text size="sm" weight="semibold">
+          模型权限
+        </Text>
+        {note(opened.length ? '已开放 ' + opened.length + ' 项服务' : '尚未开放服务')}
+      </Row>
       {opened.length > 0 && (
         <Stack gap="none">
           {opened.map((id) => {
@@ -133,7 +158,7 @@ function grants(s: State, d: Device) {
               id,
               agentNames[id],
               s.host.running ? () => edit(id) : undefined,
-              note(rule === '*' ? '全部' : rule?.length + ' 个')
+              note(rule === '*' ? '全部模型' : rule?.length + ' 个模型')
             )
           })}
         </Stack>
@@ -229,67 +254,162 @@ function limits(s: State, d: Device) {
   )
 }
 
+function metric(label: string, value: string) {
+  return (
+    <Box gap="none" shrink={false}>
+      {note(label)}
+      <Text weight="semibold">{value}</Text>
+    </Box>
+  )
+}
+
+function overview(stats: UsageSummary) {
+  const missing = stats.turns - stats.reported
+  return (
+    <Box background="muted" padding="sm" radius="md" gap="xs">
+      {stats.turns ? (
+        <Row justify="between" gap="sm" wrap>
+          {metric('对话轮数', String(stats.turns))}
+          {metric(
+            missing && stats.reported ? '已知 Token' : 'Token',
+            stats.reported ? millions(stats.tokens) : '未知'
+          )}
+          {metric(
+            stats.priced && partialEstimate(stats) ? 'API 估算（部分）' : 'API 估算',
+            stats.priced ? usd(stats.nanoUsd) : '未估价'
+          )}
+        </Row>
+      ) : (
+        note('本期暂无用量')
+      )}
+      {(missing > 0 || stats.blocked > 0) && (
+        <Row justify="between" gap="xs" wrap>
+          {missing > 0 && note(missing + ' 轮未返回 Token')}
+          {stats.blocked > 0 && note('拦截 ' + stats.blocked + ' 次', 'warning')}
+        </Row>
+      )}
+    </Box>
+  )
+}
+
+function details(stats: UsageTotals) {
+  const parts = tokenParts(stats)
+  return (
+    <Stack gap="xs">
+      {parts.length ? (
+        <Row justify="between" gap="sm" wrap>
+          {parts.map(([label, value]) => (
+            <Box key={label} gap="none" shrink={false}>
+              {note(label)}
+              <Text size="sm" weight="medium">
+                {value}
+              </Text>
+            </Box>
+          ))}
+        </Row>
+      ) : (
+        note('未返回 Token 明细')
+      )}
+      {note(estimate(stats))}
+    </Stack>
+  )
+}
+
+function modelRow(m: ModelSummary, expanded: boolean) {
+  const partial = m.reported > 0 && m.reported < m.turns
+  const name = m.model || '默认模型'
+  const provider = [agentNames[m.agent], m.effort].filter(Boolean).join(' · ')
+  const amount = m.reported ? (partial ? '已知 ' : '') + millions(m.tokens) : 'Token 未知'
+  const turns = m.turns + ' 轮'
+  // 长模型名在明细中独占整行，避免与右侧的数字挤在同一列。
+  if (expanded)
+    return (
+      <Stack gap="xs">
+        <Text size="sm" weight="semibold">
+          {name}
+        </Text>
+        <Row justify="between" gap="xs" wrap>
+          {note(provider + ' · ' + turns)}
+          <Text size="sm" weight="medium">
+            {amount}
+          </Text>
+        </Row>
+        {m.reported > 0 && details(m)}
+      </Stack>
+    )
+  return (
+    <Box direction="row" gap="sm" align="start">
+      <Box grow minWidth={0} gap="none">
+        <Text size="sm" weight="medium" truncate>
+          {name}
+        </Text>
+        {note(provider)}
+      </Box>
+      <Box align="end" shrink={false} gap="none">
+        <Text size="sm" weight="medium">
+          {amount}
+        </Text>
+        {note(turns)}
+      </Box>
+    </Box>
+  )
+}
+
+function usageHeading(stats: UsageSummary, expanded: boolean) {
+  if (expanded) return '用量明细'
+  if (!stats.models.length) return 'Token 构成与估价'
+  return stats.reported ? '模型用量 · 1M = 100 万 Token' : '模型用量'
+}
+
 function usage(s: State, d: Device) {
   const mode = s.host.usage.settings.mode
   if (!d.usage || mode === 'off') return null
   const stats = d.usage[read(period)]
-  const parts = tokenParts(stats)
+  const expanded = read(usageExpanded)
   const listed = stats.models.reduce((n, m) => n + m.turns, 0)
   return (
-    <Stack gap="xs">
-      <Text size="sm" weight="semibold">
-        用量
-      </Text>
-      <RadioGroup
-        label="统计周期"
-        labelHidden
-        orientation="horizontal"
-        options={periods}
-        value={read(period)}
-        onChange={(v) => {
-          const next = periods.find((p) => p.value === v)
-          if (next) set(period, next.value)
-        }}
-      />
-      <Text size="sm">
-        {(stats.turns ? stats.turns + ' 轮 · ' + tokens(stats) : '没有使用') +
-          (stats.blocked ? ' · 拦截 ' + stats.blocked + ' 次' : '')}
-      </Text>
-      {stats.reported > 0 && (
+    <Stack gap="sm">
+      <Row justify="between" gap="xs" wrap>
+        <Text size="sm" weight="semibold">
+          用量概览
+        </Text>
+        <RadioGroup
+          label="统计周期"
+          labelHidden
+          orientation="horizontal"
+          options={periods}
+          value={read(period)}
+          onChange={(v) => {
+            const next = periods.find((p) => p.value === v)
+            if (next && next.value !== read(period)) {
+              set(period, next.value)
+              set(usageExpanded, false)
+            }
+          }}
+        />
+      </Row>
+      {overview(stats)}
+      {(stats.models.length > 0 || stats.reported > 0) && (
+        <Row justify="between" gap="xs">
+          {note(usageHeading(stats, expanded))}
+          <Button size="sm" variant="ghost" onPress={() => set(usageExpanded, !expanded)}>
+            {expanded ? '收起明细' : '查看明细'}
+          </Button>
+        </Row>
+      )}
+      {expanded && stats.reported > 0 && (
         <Stack gap="xs">
-          {parts.length ? (
-            <Row justify="between" gap="sm" wrap>
-              {parts.map(([label, value]) => (
-                <Box key={label} gap="none" shrink={false}>
-                  {note(label)}
-                  <Text size="sm" weight="medium">
-                    {value}
-                  </Text>
-                </Box>
-              ))}
-            </Row>
-          ) : (
-            note('未返回 Token 明细')
-          )}
-          <Text size="sm" weight="medium">
-            {estimate(stats)}
-          </Text>
-          {note('1M = 100 万 Token。按标准 API 价估算美元费用，实际扣费以账单为准。')}
+          {details(stats)}
+          {note('1M = 100 万 Token。费用按 API 标准价估算，以账单为准。')}
           {stats.priced < stats.tokens && note('无法确认单价、计价档位或用量明细的部分未计入。')}
         </Stack>
       )}
-      {stats.reported > 0 &&
-        stats.reported < stats.turns &&
-        note(stats.turns - stats.reported + ' 轮没有返回 Token')}
       {stats.models.length > 0 && (
-        <Box maxHeight={240} scroll="y" gap="sm">
+        <Box maxHeight={expanded ? 360 : 220} scroll="y" gap="sm">
           {stats.models.map((m, i) => (
-            <Stack key={i} gap="none">
-              <Text size="xs">
-                {[agentNames[m.agent], m.model || '默认模型', m.effort].filter(Boolean).join(' · ')}
-              </Text>
-              {note([m.turns + ' 轮', tokens(m), estimate(m)].filter(Boolean).join(' · '))}
-              {m.reported > 0 && note(breakdown(m))}
+            <Stack key={i} gap="sm">
+              {expanded && <Separator />}
+              {modelRow(m, expanded)}
             </Stack>
           ))}
           {listed < stats.turns && note('只列出使用最多的 ' + stats.models.length + ' 项')}
@@ -299,24 +419,26 @@ function usage(s: State, d: Device) {
         d.usage.status &&
         note('最近状态 · ' + d.usage.status, 'warning')}
       {limits(s, d)}
+      <Separator />
     </Stack>
   )
 }
 
 export function devicePage(s: State, d: Device) {
   return (
-    <Stack gap="md">
+    <Stack gap="sm">
       <Stack gap="xs">
         {back(
           d.name,
           { at: 'home' },
           <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>
         )}
-        {update(s, d)}
+        {deviceInfo(s, d)}
       </Stack>
-      {diagnosticsButton(d.id)}
-      {grants(s, d)}
+      <Separator />
       {usage(s, d)}
+      {grants(s, d)}
+      <Separator />
       {guarded(
         'revoke/' + d.id,
         '移除设备',

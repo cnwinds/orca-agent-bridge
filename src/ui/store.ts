@@ -35,6 +35,7 @@ export const listening = atom(false)
 export const revealed = atom('')
 export const access = atom<AccessDraft | null>(null)
 export const limit = atom<LimitDraft | null>(null)
+export const usageExpanded = atom(false)
 export const usage = atom<UsageDraft | null>(null)
 // ids 为空表示还没有改动，继续跟随已保存的选择。
 export const pool = atom<{ agent: PoolAgent; ids: string[] | null } | null>(null)
@@ -68,6 +69,7 @@ export function go(next: View) {
   set(confirm, '')
   set(revealed, '')
   set(limit, null)
+  set(usageExpanded, false)
   set(usage, null)
   set(pool, null)
   const s = read(current)
@@ -92,6 +94,7 @@ function reconcile(old: State | null, s: State) {
       if (at.at === 'access' && !same(before?.access[at.agent], device.access[at.agent]))
         draftAccess(s, at.id, at.agent)
       if (!same(before?.usage?.limit, device.usage?.limit)) set(limit, null)
+      if (!device.usage || s.host.usage.settings.mode === 'off') set(usageExpanded, false)
     }
   }
   if (!same(old?.host.usage.settings, s.host.usage.settings)) set(usage, null)

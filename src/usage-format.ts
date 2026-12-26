@@ -1,7 +1,7 @@
 import type { UsageTotals } from './protocol.ts'
 
 // 六位小数可保留单个 Token。去掉末尾的零，小额调用也不会显示成 0M。
-function millions(n: number) {
+export function millions(n: number) {
   return (n / 1_000_000).toFixed(6).replace(/\.?0+$/, '') + 'M'
 }
 
@@ -35,12 +35,18 @@ export function breakdown(s: UsageTotals) {
   )
 }
 
+export function usd(nanoUsd: number) {
+  // 先把整数金额舍入到显示单位，避免 1.005 美元转成浮点数后被截为 1.00。
+  const digits = nanoUsd < 10_000_000 ? 4 : 2
+  const units = Math.round(nanoUsd / 10 ** (9 - digits))
+  return nanoUsd < 100_000 ? '< $0.0001' : '$' + (units / 10 ** digits).toFixed(digits)
+}
+
+export function partialEstimate(s: UsageTotals) {
+  return s.priced < s.tokens || s.reported < s.turns
+}
+
 export function estimate(s: UsageTotals) {
   if (!s.priced) return s.reported ? '未估价' : ''
-  // 先把整数金额舍入到显示单位，避免 1.005 美元转成浮点数后被截为 1.00。
-  const digits = s.nanoUsd < 10_000_000 ? 4 : 2
-  const units = Math.round(s.nanoUsd / 10 ** (9 - digits))
-  const cost = s.nanoUsd < 100_000 ? '< $0.0001' : '$' + (units / 10 ** digits).toFixed(digits)
-  const partial = s.priced < s.tokens || s.reported < s.turns
-  return 'API 估算 ' + cost + (partial ? '（仅计 ' + millions(s.priced) + '）' : '')
+  return 'API 估算 ' + usd(s.nanoUsd) + (partialEstimate(s) ? '（仅计 ' + millions(s.priced) + '）' : '')
 }

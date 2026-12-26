@@ -622,7 +622,9 @@ test('设备权限只修改选中的设备和服务，指定模型从目录勾�
   s.host.devices[1].access = { codex: '*', pi: ['family/bbb'] }
   await view.press(save)
   assert.deepEqual(actions[1], { type: 'setAccess', id: 'second', agent: 'pi', models: ['family/bbb'] })
-  assert.ok(view.find({ text: '1 个' }))
+  assert.ok(view.find({ text: '已开放 2 项服务' }))
+  assert.ok(view.find({ text: '1 个模型' }))
+  assert.ok(view.find({ text: '全部模型' }))
   // 收紧会断开设备，保存前先说明。
   await view.press(device('Codex'))
   await view.select(scope, 'off')
@@ -715,7 +717,8 @@ test('同名工作机按设备编号更新，进度、重试和重连只影响�
     current: update.version,
     target: update.target
   }
-  assert.ok(view.find({ text: '插件 0.9.1 · 可更新到 0.9.2' }))
+  assert.ok(view.find({ text: '工作机插件 v0.9.1' }))
+  assert.ok(view.find({ text: '可更新到 0.9.2' }))
   target.update = { ...update, phase: 'requesting', canUpdate: false }
   await view.press({ text: '更新' })
   assert.deepEqual(actions, [request])
@@ -727,7 +730,7 @@ test('同名工作机按设备编号更新，进度、重试和重连只影响�
   ] as const) {
     target.update = { ...update, phase, percent: 43, canUpdate: false }
     await post()
-    assert.ok(view.find({ text: '插件 0.9.1 · ' + text }))
+    assert.ok(view.find({ text: '工作机插件 v0.9.1 · ' + text }))
     assert.ok(!view.find({ text: '更新' }))
     if (phase === 'downloading')
       assert.equal(view.find({ label: '工作机 插件下载进度' })?.props.value, 43)
@@ -751,12 +754,14 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
   const { view, actions, post } = await render(s)
   const d = s.host.devices[0]
   await view.press(device('演示工作机'))
-  assert.ok(view.find({ text: /没有上报插件版本/ }))
+  assert.ok(view.find({ text: '尚未开放服务' }))
+  assert.ok(view.find({ text: '工作机插件版本未知' }))
+  assert.ok(view.find({ text: '请在工作机手动更新插件。' }))
   const base = { version: '0.9.1', target: '0.9.2', percent: 0, canUpdate: false }
   d.online = false
   d.update = { ...base, phase: 'available', canUpdate: true }
   await post()
-  assert.ok(view.find({ text: '插件 0.9.1' }))
+  assert.ok(view.find({ text: '工作机插件 v0.9.1' }))
   assert.ok(!view.find({ text: '更新' }))
   d.online = true
   for (const [phase, text] of [
@@ -771,7 +776,7 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
       target: phase === 'newer' ? '0.9.0' : phase === 'unavailable' ? '' : base.target
     }
     await post()
-    assert.ok(view.find({ text: '插件 0.9.1 · ' + text }))
+    assert.ok(view.find({ text: '工作机插件 v0.9.1 · ' + text }))
     assert.ok(!view.find({ type: 'Button', text: /更新|重试/ }))
   }
   assert.deepEqual(actions, [])
@@ -953,39 +958,135 @@ test('用量设置需要保存，按模式只显示相关参数，刷新时保�
   await clean(view)
 })
 
-test('设备用量可切换周期，缺少统计时不显示零消耗，仅统计时没有限额', async () => {
+test('设备用量按周期切换，概览保留统计缺口，展开后才列出费用和 Token 构成', async () => {
   const s = usageSample()
   s.host.usage.settings.mode = 'observe'
   const { view, actions, post } = await render(s)
+  const show = { text: '查看明细' }
   assert.equal(view.find(device('工作机 alpha'))?.props.description, '今日 6 轮 · 已知 0.031M Token')
   await view.press(device('工作机 alpha'))
   assert.ok(!view.find({ type: 'Collapsible', label: /^限额/ }))
-  assert.ok(view.find({ text: '6 轮 · 已知 0.031M Token · 拦截 2 次' }))
+  for (const text of [
+    '用量概览',
+    '对话轮数',
+    '6',
+    '已知 Token',
+    '0.031M',
+    'API 估算（部分）',
+    '$0.13',
+    '拦截 2 次',
+    '1 轮未返回 Token',
+    '模型用量 · 1M = 100 万 Token',
+    'gpt-6.3-astra',
+    'Codex · high',
+    '4 轮',
+    'Token 未知',
+    '只列出使用最多的 2 项'
+  ])
+    assert.ok(view.find({ text }), text)
+  assert.equal(
+    view.find({ type: 'Row', text: /对话轮数.*已知 Token.*API 估算（部分）/ })?.props.wrap,
+    true
+  )
+  assert.ok(!view.find({ text: '未命中输入' }))
+  assert.ok(!view.find({ text: /以账单为准/ }))
+  await view.press(show)
   for (const text of ['未命中输入', '0.01M', '缓存命中', '0.02M', '输出', '0.001M'])
     assert.ok(view.find({ text }))
   assert.equal(view.find({ type: 'Row', text: /未命中输入.*缓存命中.*输出/ })?.props.wrap, true)
   assert.equal(view.find({ type: 'Box', text: /缓存命中.*0\.02M/ })?.props.shrink, false)
-  assert.ok(view.find({ text: '未命中输入 0.01M · 缓存命中 0.02M · 输出 0.001M' }))
   assert.ok(view.find({ text: 'API 估算 $0.13（仅计 0.031M）' }))
-  assert.ok(view.find({ text: '4 轮 · 0.031M Token · API 估算 $0.13' }))
-  assert.ok(view.find({ text: '1 轮没有返回 Token' }))
-  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra · high' }))
-  assert.ok(view.find({ text: '1 轮 · Token 未知' }))
-  assert.ok(view.find({ text: '只列出使用最多的 2 项' }))
+  assert.ok(view.find({ text: /以账单为准/ }))
+  assert.ok(view.find({ text: 'API 估算 $0.13' }))
   await view.select({ label: '统计周期' }, 'seven')
-  assert.ok(view.find({ text: '72 轮 · 0.098M Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '72' }))
+  assert.ok(view.find({ text: '0.098M' }))
+  assert.ok(!view.find({ text: '未拆分' }))
+  await view.press(show)
   assert.ok(view.find({ text: '未拆分' }))
   assert.ok(view.find({ text: '0.067M' }))
+  assert.ok(view.find({ text: /未计入/ }))
   await view.select({ label: '统计周期' }, 'month')
-  assert.ok(view.find({ text: '98 轮 · 0.13M Token · 拦截 2 次' }))
+  assert.ok(view.find({ text: '98' }))
+  assert.ok(view.find({ text: '0.13M' }))
+  assert.ok(view.find({ text: '未估价' }))
+  assert.ok(view.find({ text: 'Token 构成与估价' }))
+  await view.press(show)
   for (const text of ['输入（含缓存）', '0.12M', '缓存命中', '未知', '输出', '0.01M'])
     assert.ok(view.find({ text }))
-  assert.ok(view.find({ text: '未估价' }))
-  assert.ok(!view.find({ text: /API 估算/ }))
+  assert.ok(!view.find({ text: /API 估算 \$/ }))
   s.host.usage.settings.mode = 'off'
   await post()
   assert.ok(!view.find({ label: '统计周期' }))
+  assert.ok(!view.find({ text: '用量概览' }))
+  assert.ok(view.find({ text: '模型权限' }))
+  s.host.usage.settings.mode = 'observe'
+  await post()
+  assert.ok(view.find(show))
+  assert.ok(!view.find({ text: '输入（含缓存）' }))
   assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('模型名和用量分列，长名称可展开，刷新保留明细，切换设备收起', async () => {
+  const s = usageSample()
+  s.host.usage.settings.mode = 'observe'
+  const model = s.host.devices[0].usage!.today.models[0]
+  model.model = 'example-provider/a-very-long-model-name-for-the-narrow-sidebar'
+  model.reported = 3
+  const { view, actions, post } = await render(s)
+  await view.press(device('工作机 alpha'))
+  const name = { type: 'Text', text: model.model }
+  assert.equal(view.find(name)?.props.truncate, true)
+  assert.equal(view.find({ type: 'Box', text: /^已知 0\.031M.*4 轮$/ })?.props.shrink, false)
+  await view.press({ text: '查看明细' })
+  await post()
+  assert.ok(view.find(name))
+  assert.ok(!view.find(name)?.props.truncate)
+  assert.ok(view.find({ text: 'Codex · high · 4 轮' }))
+  await view.press({ text: '收起明细' })
+  assert.equal(view.find(name)?.props.truncate, true)
+  await view.press({ text: '查看明细' })
+  await view.press(back)
+  await view.press(device('工作机 beta'))
+  assert.ok(view.find({ text: '查看明细' }))
+  assert.ok(!view.find({ text: '缓存命中' }))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('用量未知、已知为零和没有使用分别显示，拦截次数独立保留', async () => {
+  const s = usageSample()
+  s.host.usage.settings.mode = 'observe'
+  const day = s.host.devices[0].usage!.today
+  Object.assign(day, {
+    turns: 1,
+    reported: 0,
+    tokens: 0,
+    priced: 0,
+    input: 0,
+    cached: 0,
+    uncached: 0,
+    output: 0,
+    nanoUsd: 0,
+    models: []
+  })
+  const { view, post } = await render(s)
+  await view.press(device('工作机 alpha'))
+  assert.ok(view.find({ text: '未知' }))
+  assert.ok(view.find({ text: '1 轮未返回 Token' }))
+  assert.ok(!view.find({ text: '0M' }))
+  assert.ok(!view.find({ text: '查看明细' }))
+  day.reported = 1
+  await post()
+  assert.ok(view.find({ text: '0M' }))
+  assert.ok(!view.find({ text: '1 轮未返回 Token' }))
+  day.turns = day.reported = 0
+  await post()
+  assert.ok(view.find({ text: '本期暂无用量' }))
+  assert.ok(view.find({ text: '拦截 2 次' }))
+  assert.ok(!view.find({ text: '0M' }))
+  assert.ok(!view.find({ text: '查看明细' }))
   await clean(view)
 })
 
