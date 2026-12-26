@@ -12,6 +12,7 @@ import {
   type Image
 } from '../core/input.ts'
 import type { BridgeModel } from '../core/models.ts'
+import { paragraphGap } from '../core/paragraph.ts'
 import type { Provider } from '../protocol.ts'
 import { attachedPaths, readAttachments } from './attachments.ts'
 import { ChatLog, transcript, type Exchange } from './chat-log.ts'
@@ -115,6 +116,8 @@ type Turn = {
   // 已交给中心，或正在逐张发送图片。
   sending: boolean
   text: string
+  // 补齐段落后的显示文本。历史记录按工具分条写入，仍用原文计算偏移。
+  display: string
   // 用户消息是否已写入记录，以及回答中已写入的长度。
   asked: boolean
   logged: number
@@ -219,6 +222,7 @@ export function createPiServer(
       sending: false,
       cancelling: false,
       text: '',
+      display: '',
       asked: false,
       logged: 0,
       tools: new Map()
@@ -255,7 +259,7 @@ export function createPiServer(
     })
   }
 
-  function finish(t: Turn, result: string, error = '') {
+  function finish(t: Turn, result: string, error = '', usageLimited = false) {
     turn = undefined
     if (subagents.size)
       roster({
@@ -269,7 +273,8 @@ export function createPiServer(
     log?.finish(
       t.text ? t.text.slice(t.logged) : result,
       stopReason,
-      stopReason === 'error' ? error.slice(0, 1000) : undefined
+      stopReason === 'error' ? error.slice(0, 1000) : undefined,
+      usageLimited
     )
     if (log?.failed && !warned) {
       warned = true
@@ -280,7 +285,7 @@ export function createPiServer(
       message: {
         role: 'assistant',
         timestamp: t.stamp,
-        content: t.cancelling ? t.text : result || t.text,
+        content: t.cancelling || !result || result === t.text ? t.display : result,
         stopReason,
         ...(stopReason === 'error' && { errorMessage: error.slice(0, 1000) })
       }
@@ -331,19 +336,32 @@ export function createPiServer(
     if (!t || !t.sending) return
     if (e.type === 'agents') return roster(e)
     if (e.type === 'complete') return finish(t, e.text)
-    if (e.type === 'failure') return finish(t, '', e.text || '中心模型请求失败。')
+    if (e.type === 'failure') {
+      const limited = !t.cancelling && owner === 'codex' && e.reason === 'usageLimitExceeded'
+      if (limited) {
+        // 仅释放此窗口的中心连接。等用户再次发送时再接入，不重放失败轮或队列。
+        owned = false
+        owner = undefined
+        target.stop()
+      }
+      return finish(t, '', e.text || '中心模型请求失败。', limited)
+    }
     if (t.cancelling) return
     if (e.type === 'delta' && e.text) {
-      if (t.text.length + e.text.length > 1024 * 1024) {
+      // Codex 按消息编号分段，子任务的命令可能夹在同一句话里。
+      const afterStep = owner !== 'codex' && t.logged === t.text.length
+      const delta = afterStep ? paragraphGap(t.text, e.text) + e.text : e.text
+      if (t.display.length + delta.length > 1024 * 1024) {
         finish(t, '', '回复过长，已关闭设备桥会话。')
         return close()
       }
       if (!t.text)
         write({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: t.stamp } })
       t.text += e.text
+      t.display += delta
       write({
         type: 'message_update',
-        assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: e.text }
+        assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta }
       })
     } else if (e.type === 'command') {
       let id = t.tools.get(e.id)
@@ -470,6 +488,8 @@ export function createPiServer(
         const { context, images: earlier } = await background(missing, used, viewable, small)
         if (t !== turn) return
         if (t.cancelling) return finish(t, '')
+        if (agent === 'codex' && ready.accountChanged)
+          note('当前账号额度已用尽，已切换至其他可用账号，正在继续任务。')
         extra = { images: [...earlier, ...attached].slice(-imageLimit.count), context }
         if (!extended) whole = withContext(message, context)
       }

@@ -24,6 +24,7 @@ export type Exchange = {
   images: Image[]
   steps: Step[]
   assistant: string
+  usageLimited?: true
   // 由哪个模型服务回答，取自 Pi 模型标识的前半段。
   provider: string
 }
@@ -187,7 +188,13 @@ export class ChatLog {
           calls.set(String(part.id), { tool: String(part.name), input, output: '' })
         }
       const stopped = message.stopReason === 'error' || message.stopReason === 'aborted'
-      if (stopped && !last.assistant && !last.steps.length) {
+      if (
+        message.stopReason === 'error' &&
+        last.provider === 'bridge-codex' &&
+        message.usageLimited === true
+      )
+        last.usageLimited = true
+      if (stopped && !last.usageLimited && !last.assistant && !last.steps.length) {
         this.exchanges.pop()
         return
       }
@@ -268,7 +275,7 @@ export class ChatLog {
     this.flush()
   }
 
-  private answer(content: Packet[], stopReason: string, errorMessage?: string) {
+  private answer(content: Packet[], stopReason: string, errorMessage?: string, usageLimited = false) {
     const { provider, model } = this.written
     const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
     this.append('message', {
@@ -280,6 +287,7 @@ export class ChatLog {
         model,
         usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
         stopReason,
+        ...(usageLimited && { usageLimited: true }),
         timestamp: Date.now(),
         ...(errorMessage && { errorMessage })
       }
@@ -318,14 +326,17 @@ export class ChatLog {
     this.flush()
   }
 
-  finish(text: string, stopReason: string, error?: string) {
+  finish(text: string, stopReason: string, error?: string, usageLimited = false) {
     const last = this.exchanges.at(-1)
     if (!last) return
     last.assistant += text
-    this.answer(text ? [{ type: 'text', text }] : [], stopReason, error)
+    // 额度可能在首次输出之前耗尽，下一句“继续”仍需要这条原始任务。
+    if (usageLimited) last.usageLimited = true
+    this.answer(text ? [{ type: 'text', text }] : [], stopReason, error, usageLimited)
     this.flush()
-    if (!last.assistant && !last.steps.length) this.exchanges.pop()
-    else if (this.thread && last.provider === 'bridge-codex') this.thread.seen = this.exchanges.length
+    if (!last.assistant && !last.steps.length) {
+      if (!usageLimited) this.exchanges.pop()
+    } else if (this.thread && last.provider === 'bridge-codex') this.thread.seen = this.exchanges.length
   }
 
   link(thread: string) {
@@ -432,6 +443,10 @@ export function transcript(
     const user = expand(exchange.user) + (images.length ? `\n[${images.length} image(s)]` : '')
     const full = {
       user: clip(user, steps ? 8000 : 2000),
+      ...(exchange.usageLimited && {
+        status:
+          'Interrupted by quota. Verify completed work before continuing. Do not replay prior commands automatically. Subtasks may have stopped.'
+      }),
       ...(steps &&
         exchange.steps.length && {
           tools: exchange.steps.slice(-20).map(({ tool, input, output }) => ({

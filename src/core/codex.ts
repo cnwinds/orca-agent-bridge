@@ -7,6 +7,7 @@ import { cleanCatalog, safeEffort, safeModel, type ModelCatalog } from './models
 import { commandEvent } from './commands.ts'
 import { dataUrl, withContext, type Extra } from './input.ts'
 import { lineReader } from './lines.ts'
+import { paragraphGap } from './paragraph.ts'
 import { CodexQuota, CodexUsage, type Meter, type QuotaSnapshot } from './meter.ts'
 type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint' | 'expectedEmail'> & {
   catalogOnly: true
@@ -731,6 +732,7 @@ export class CodexSession implements AgentSession {
       } else {
         turn.outcome = {
           type: 'failure',
+          ...(turn.usageLimited && { reason: 'usageLimitExceeded' as const }),
           text: turn.usageLimited
             ? '中心当前账号的 Codex 用量已达上限。'
             : errorMessage('turn', p.turn.error)
@@ -741,16 +743,19 @@ export class CodexSession implements AgentSession {
       return
     }
     if (turn.cancelling) return
-    if (method === 'item/agentMessage/delta' && typeof p.delta === 'string') {
+    if (method === 'item/agentMessage/delta' && typeof p.delta === 'string' && p.delta) {
       const item = text(p.itemId)
+      let gap = ''
       if (turn.lastItem !== item) {
+        // Pi 把整轮增量显示在一起。间隔只用于流式显示，结算仍返回最后一条消息。
+        gap = paragraphGap(turn.text, p.delta)
         turn.text = ''
         turn.lastMessage = undefined
         turn.lastItem = item
       }
       turn.text += p.delta
       if (turn.text.length > 512 * 1024) return this.fatal('消息过长，请缩小处理范围。')
-      this.emit({ type: 'delta', text: p.delta })
+      this.emit({ type: 'delta', text: gap + p.delta })
     }
     if (method === 'item/completed' && object(p.item)) {
       const { type, text: message } = p.item

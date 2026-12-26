@@ -235,6 +235,7 @@ export class Conversation {
       this.resolve({
         model: view.model,
         effort: e.effort,
+        ...(e.accountChanged === true && { accountChanged: true as const }),
         ...(typeof e.thread === 'string' &&
           /^[A-Za-z0-9_-]{1,64}$/.test(e.thread) && { thread: e.thread, resumed: e.resumed === true })
       })

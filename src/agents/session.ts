@@ -8,6 +8,7 @@ import type { AgentSession, CodexEvent } from '../core/api.ts'
 import { textLimit, withContext, type Extra, type Image } from '../core/input.ts'
 import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
+import { paragraphGap } from '../core/paragraph.ts'
 import { isWorkOp } from '../core/work-ops.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { LeakGuard, leaked } from './leak.ts'
@@ -311,7 +312,7 @@ export class TextSession implements AgentSession {
     let gap = false
     const show = (part: string) => {
       if (!part || signal.aborted || this.active !== active) return
-      const next = gap && active.shown ? '\n\n' + part.trimStart() : part
+      const next = gap ? paragraphGap(active.shown, part) + part : part
       if (active.shown.length + next.length > 512000) return controller.abort(tooLarge)
       gap = false
       active.shown += next

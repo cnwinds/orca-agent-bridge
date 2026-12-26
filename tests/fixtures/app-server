@@ -157,6 +157,20 @@ for await (const data of createInterface({ input: process.stdin })) {
         break
       }
       if (message === 'wait') break
+      if (message === 'progress') {
+        for (const [id, chunks] of [
+          ['one', ['先', '检查。']],
+          ['two', ['正在测试。']],
+          ['answer', ['测试', '通过。']]
+        ]) {
+          const phase = id === 'answer' ? 'final_answer' : 'commentary'
+          item('item/started', { item: { type: 'agentMessage', id, phase, text: '' } })
+          for (const delta of chunks) item('item/agentMessage/delta', { itemId: id, delta })
+          item('item/completed', { item: { type: 'agentMessage', id, phase, text: chunks.join('') } })
+        }
+        finish()
+        break
+      }
       if (message.endsWith('看图')) {
         assert.deepEqual(params.input.slice(1), [{ type: 'image', url: image }])
         item('item/completed', { item: { type: 'agentMessage', id: 'msg', text: message } })

@@ -26,7 +26,10 @@ import type { Action, State } from '../src/protocol.ts'
 import { piChat } from './native-launcher.ts'
 
 type Body = { model: string; reasoning?: { effort?: string }; input: Record<string, any>[] }
-type Out = { text: string } | { exec: string } | { call: string; args: object }
+type Out =
+  | { text: string; phase?: 'commentary' | 'final_answer' }
+  | { exec: string }
+  | { call: string; args: object }
 
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1')
@@ -112,6 +115,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
           return {
             type: 'message',
             role: 'assistant',
+            phase: out.phase,
             id: 'msg_' + id,
             status: 'completed',
             content: [{ type: 'output_text', text: out.text, annotations: [] }]
@@ -297,6 +301,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         guided ||= /proactive|delegat/i.test(text(body))
         if (steps.root === 1)
           return [
+            { text: '开始检查。', phase: 'commentary' },
             {
               call: 'spawn_agent',
               args: { task_name: 'scout', message: 'read marker', fork_turns: 'none' }
@@ -304,7 +309,10 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
           ]
         if (!text(body).includes('子任务读到'))
           return [{ call: 'wait_agent', args: { timeout_ms: 20000 } }]
-        return [{ text: '汇总 ' + text(body).includes('子任务读到 ' + marker) }]
+        return [
+          { text: '检查完成。', phase: 'commentary' },
+          { text: '汇总 ' + text(body).includes('子任务读到 ' + marker), phase: 'final_answer' }
+        ]
       }
       const reply = chat.prompt('分派任务')
       let settled = false
@@ -322,6 +330,13 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       const result = await reply
       assert.equal(result.error, '')
       assert.equal(result.text, '汇总 true')
+      assert.equal(
+        result.events
+          .filter((e) => e.type === 'message_update')
+          .map((e) => e.assistantMessageEvent.delta)
+          .join(''),
+        '开始检查。\n\n检查完成。\n\n汇总 true'
+      )
       assert.ok(approvals > 0 && guided && steps.child === 2)
       const rosters = result.events
         .filter((e) => e.type === 'extension_ui_request' && e.statusKey === 'orca-subagents')

@@ -16,7 +16,7 @@ import { publishRelease } from '../update/channel.ts'
 import { cleanEnv } from './platform.ts'
 import type { AccountRow } from '../native/orca-accounts.ts'
 import type { ProfilePool, ProfileLease } from './profile-pool.ts'
-import type { AccountLease, CodexPool } from './codex-pool.ts'
+import { codexQuotaKey, type AccountLease, type CodexPool } from './codex-pool.ts'
 import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
 import { contextLimit, fits, isImage, textLimit, type Extra, type Image } from './input.ts'
 import { Threads, type SavedThread } from './threads.ts'
@@ -555,30 +555,26 @@ class Central {
     const { threads } = config
     const owner = { device: this.link.id, workspace, full: fullAccess }
     let saved = chat && thread ? threads?.find(thread, owner) : undefined
+    const limitedAccount = saved?.limitedAccount
     if (saved && !(await threads!.claim(saved.id))) saved = undefined
     if (this.ended) return
     const pool = config.codexPool
     const revision = pool?.revision
+    let accountKey: string | undefined
     if (pool?.enabled) {
       const eligible = (row: AccountRow) => this.usage?.eligible(row.email) ?? true
-      const acquire = (home?: string) =>
-        pool.acquire(
-          model,
-          this.abort.signal,
-          (row) => eligible(row) && (home === undefined || (row.home ?? '') === home)
-        )
-      // 会话只能用原来的账号恢复。该账号暂不可用时换用其他账号，从最近的对话接着做。
-      let account: AccountLease | undefined
-      if (saved) account = await acquire(saved.home).catch(() => undefined)
-      if (!account) {
-        saved = undefined
-        account = await acquire()
-      }
+      // 只有登录、模型、设备限额均允许的候选项才参与选择。正常续聊优先原目录。
+      const original = saved?.home
+      const account = await pool.acquire(model, this.abort.signal, eligible, (row) =>
+        limitedAccount ? codexQuotaKey(row) !== limitedAccount : (row.home ?? '') === original
+      )
       if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model)) {
         account.release()
         throw Error(denied)
       }
       this.account = account
+      accountKey = codexQuotaKey(account)
+      if (limitedAccount || (account.home ?? '') !== original) saved = undefined
       this.catalog = account.catalog
       model ||= account.catalog.model
     } else if (saved?.home) saved = undefined
@@ -624,6 +620,7 @@ class Central {
     const address = server.address()
     if (!address || typeof address === 'string') throw Error()
     this.dir = mkdtempSync(join(tmpdir(), 'device-session-'))
+    let activeThread: SavedThread | undefined
     const codex = (this.agent = new CodexSession({
       binary: config.binary,
       endpoint: 'ws://127.0.0.1:' + address.port,
@@ -646,8 +643,16 @@ class Central {
       emit: (e) => {
         // 先登记归属再告知工作机，工作机记下的会话一定能在这里找到。
         if (e.type === 'ready' && e.thread) {
-          threads?.put({ ...owner, id: e.thread, home, at: Date.now() } satisfies SavedThread)
+          activeThread = { ...owner, id: e.thread, home, at: Date.now() }
+          threads?.put(activeThread)
           threads?.hold(e.thread, codex.exited)
+          if (limitedAccount && accountKey && limitedAccount !== accountKey)
+            return this.emit({ ...e, accountChanged: true })
+        }
+        if (e.type === 'failure' && e.reason === 'usageLimitExceeded') {
+          if (!accountKey || !activeThread) return this.emit({ type: 'failure', text: e.text })
+          threads?.put({ ...activeThread, limitedAccount: accountKey, at: Date.now() })
+          return this.emit({ ...e, text: e.text + '发送“继续”或补充要求，中心会尝试换用其他可用账号。' })
         }
         this.emit(e)
       }

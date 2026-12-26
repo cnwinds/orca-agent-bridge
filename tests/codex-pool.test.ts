@@ -95,6 +95,20 @@ test('额度耗尽只影响后续分配，不切走正在工作的账号，不�
   assert.equal(next.email, 'two@example.invalid')
   next.release()
 })
+test('系统和托管目录登录同一账号时共用暂停状态，其他登录不受影响', async () => {
+  const same = { ...account('system', 99), email: 'ONE@example.invalid' }
+  const { pool } = await poolOf([account('one', 98), same, account('two', 10)])
+  const lease = await pool.acquire('one', signal)
+  lease.limited()
+  lease.release()
+  assert.deepEqual(
+    pool.snapshot().accounts!.map((r) => !!r.limited),
+    [true, true, false]
+  )
+  const next = await pool.acquire('shared', signal)
+  assert.equal(next.email, 'two@example.invalid')
+  next.release()
+})
 test('未知、过期、异常和耗尽的额度均不探测模型，不回退到名单外的系统账号', async () => {
   let calls = 0
   const rows = [

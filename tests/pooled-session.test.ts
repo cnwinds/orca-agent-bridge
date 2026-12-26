@@ -9,6 +9,11 @@ import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { codexCatalog, serveConnection, type Runtime } from '../src/core/center.ts'
 import { CodexPool } from '../src/core/codex-pool.ts'
+import { Conversation } from '../src/core/conversation.ts'
+import { cleanCatalog } from '../src/core/models.ts'
+import { piDirectory } from '../src/native/hosted.ts'
+import { createPiServer } from '../src/native/pi-server.ts'
+import type { NativeServer } from '../src/native/types.ts'
 import type { Link } from '../src/core/transport.ts'
 import { Usage } from '../src/core/usage.ts'
 import { defaultUsage, type Device } from '../src/protocol.ts'
@@ -29,7 +34,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   const { id: rpc, method, params } = JSON.parse(line)
   if (rpc === undefined) continue
   const reply = result => send({ id: rpc, result })
-  const threadId = 'thread'
+  const threadId = 'thread-' + (name === 'login-a' ? '1' : '2')
   if (method === 'account/read') reply({ account: { type: 'chatgpt', email: id + '@private.test' } })
   else if (method === 'account/rateLimits/read') reply({
     accountId:id,
@@ -44,8 +49,11 @@ for await (const line of createInterface({ input: process.stdin })) {
   else if (method === 'thread/start') {
     appendFileSync(join(home, 'calls'), 'start ' + params.model + '\n')
     reply({ thread: { id: threadId }, modelProvider: 'fake', model: params.model,
-      runtimeWorkspaceRoots: ['/project'], sandbox: { type: 'readOnly', networkAccess: false },
+      runtimeWorkspaceRoots: [params.environments[0].cwd], sandbox: { type: 'readOnly', networkAccess: false },
       approvalsReviewer: 'user', approvalPolicy: 'on-request' })
+  } else if (method === 'thread/resume') {
+    appendFileSync(join(home, 'calls'), 'resume\n')
+    reply({})
   } else if (method === 'turn/start') {
     const turnId = String(++n)
     appendFileSync(join(home, 'calls'), 'turn ' + turnId + ' ' + params.input[0].text + '\n')
@@ -107,7 +115,7 @@ async function setup(t: TestContext) {
   const calls = (index: number) =>
     readFileSync(join(rows[index].home, 'calls'), 'utf8').trim().split('\n')
 
-  function device(codex: Grant = '*') {
+  function device(codex: Grant = '*', deliver?: (packet: Record<string, unknown>) => void) {
     const out: any[] = []
     let receive!: (v: unknown) => void
     let end!: () => void
@@ -117,6 +125,7 @@ async function setup(t: TestContext) {
       access: { codex },
       send: (packet) => {
         out.push(packet)
+        deliver?.(packet as Record<string, unknown>)
       },
       onMessage: (fn) => {
         receive = fn
@@ -147,15 +156,17 @@ async function setup(t: TestContext) {
     }
     return {
       id: link.id,
+      receive,
+      out,
       models: async () =>
         (await ask('nativeModels')).catalog.data.map((r: { model: string }) => r.model),
-      start: (model: string) => ask('start', { model, workspace: '/project' }),
+      start: (model: string, options = {}) => ask('start', { model, workspace: '/project', ...options }),
       prompt: (text: string, model?: string) => ask('prompt', { text, model }),
       stop: () => receive({ kind: 'stop', sid }),
       close: link.close
     }
   }
-  return { runtime, rows, device, busy, calls }
+  return { runtime, rows, device, busy, calls, root }
 }
 
 test('两台工作机共享调度，跨轮固定原进程和登录，停止与断线释放各自占用', async (t) => {
@@ -217,6 +228,122 @@ test('额度耗尽不重放本轮，其他工作机刷新目录和新建会话�
   assert.deepEqual(calls(1), ['start shared'])
   second.stop()
   assert.deepEqual(busy(), [0, 0])
+})
+
+test('同一 Pi 窗口遇限后只在下一次主动发送时重新分配，跨账号仅补历史，不恢复旧线程', async (t) => {
+  let pi: NativeServer
+  t.after(() => pi?.close())
+  const { device, busy, calls, root } = await setup(t)
+  const project = join(root, 'project')
+  mkdirSync(project)
+  writeFileSync(join(project, 'exec-server'), 'process.stdin.resume()')
+  let conversation: Conversation | undefined
+  const work = device(['shared'], (packet) => {
+    if (conversation?.view.id === packet.sid) conversation?.receive(packet)
+  })
+  const { catalog, find, resolve } = piDirectory(
+    { codex: cleanCatalog({ data: [{ model: 'shared' }] }) },
+    true
+  )
+  const frames: Record<string, any>[] = []
+  pi = createPiServer(
+    {
+      extended: true,
+      catalog,
+      find,
+      route: resolve,
+      open(model, agent, thread) {
+        conversation = new Conversation(
+          {
+            project: { name: '模拟项目', path: project },
+            model,
+            agent,
+            chat: true,
+            thread,
+            fullAccess: false,
+            event: (event) => pi.event(event),
+            ended: (text) => pi.event({ type: 'lost', text })
+          },
+          {
+            binary: process.execPath,
+            send: work.receive,
+            backlog: () => 0,
+            changed() {},
+            closed() {}
+          }
+        )
+        conversation.start()
+        return conversation.ready
+      },
+      async send(text, effort, model, extra) {
+        conversation!.send(text, effort, model, undefined, extra)
+      },
+      stop() {
+        conversation?.stop()
+      },
+      cancel() {
+        conversation?.cancel()
+      }
+    },
+    (frame) => frames.push(frame)
+  )
+  async function prompt(message: string) {
+    frames.length = 0
+    pi.receive({ type: 'prompt', message })
+    const until = Date.now() + 10000
+    while (!frames.some((f) => f.type === 'agent_end') && Date.now() < until) await sleep(8)
+    return frames.find((f) => f.type === 'message_end' && f.message.role === 'assistant')?.message
+  }
+  const failure = await prompt('exhausted')
+  assert.equal(failure?.stopReason, 'error')
+  assert.match(failure.errorMessage, /尝试换用其他可用账号/)
+  assert.deepEqual(busy(), [0, 0])
+  assert.deepEqual(calls(0), ['start shared', 'turn 1 exhausted'])
+  assert.deepEqual(calls(1), [''])
+  assert.equal((await prompt('继续'))?.stopReason, 'stop')
+  assert.deepEqual(busy(), [0, 1])
+  assert.match(JSON.stringify(frames), /已切换至其他可用账号/)
+  assert.doesNotMatch(JSON.stringify(work.out), /private\.test|login-[ab]|limitedAccount|[a-f0-9]{64}/)
+  assert.equal(calls(1)[0], 'start shared')
+  assert.match(calls(1).join('\n'), /"user":"exhausted".*\n+Current message:\n继续$/)
+  assert.equal((await prompt('再看一下'))?.stopReason, 'stop')
+  assert.equal(calls(1).at(-1), 'turn 2 再看一下')
+  assert.doesNotMatch(JSON.stringify(frames), /已切换/)
+  assert.deepEqual(calls(0), ['start shared', 'turn 1 exhausted'])
+})
+
+test('暂停期后回来仍优先其他账号，原账号已恢复且无替代时不误报换号', async (t) => {
+  const { device, calls } = await setup(t)
+  const work = device()
+  const { thread } = await work.start('shared', { chat: 1 })
+  assert.equal((await work.prompt('exhausted')).reason, 'usageLimitExceeded')
+  work.stop()
+  const now = Date.now
+  t.mock.method(Date, 'now', () => now() + 6 * 60_000)
+  const next = await work.start('shared', { chat: 1, thread })
+  assert.equal(next.accountChanged, true)
+  assert.equal(next.resumed, false)
+  assert.deepEqual(calls(1), ['start shared'])
+  work.stop()
+  const only = await work.start('special-a', { chat: 1, thread })
+  assert.equal(only.type, 'ready')
+  assert.equal(only.accountChanged, undefined)
+  assert.deepEqual(calls(0), ['start shared', 'turn 1 exhausted', 'start special-a'])
+})
+
+test('额度中断后保留原模型与授权范围，没有候选时不改模型、不切换到默认登录', async (t) => {
+  const { device, calls, busy } = await setup(t)
+  const work = device(['special-a'])
+  const { thread } = await work.start('special-a', { chat: 1 })
+  assert.ok(thread)
+  assert.equal((await work.prompt('exhausted')).reason, 'usageLimitExceeded')
+  work.stop()
+  const failed = await work.start('special-a', { chat: 1, thread })
+  assert.equal(failed.type, 'closed')
+  assert.match(failed.text, /没有可用/)
+  assert.equal((await work.start('shared', { chat: 1, thread })).type, 'closed')
+  assert.deepEqual(busy(), [0, 0])
+  assert.deepEqual(calls(1), [''])
 })
 
 test('低余额只拒绝本轮，其他登录可用，模型切换不重置设备日限，重复用量事件仅算一次', async (t) => {

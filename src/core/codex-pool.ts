@@ -8,6 +8,10 @@ export type AccountProbe = (row: AccountRow, signal: AbortSignal) => Promise<Mod
 type Login = Pick<AccountRow, 'email' | 'home'> & { catalog: ModelCatalog }
 export type AccountLease = Lease<Login>
 const maximumAge = 15 * 60_000
+// 系统登录和 Orca 托管登录可能共用同一份额度。仅在中心按身份归组。
+export function codexQuotaKey({ email }: Pick<AccountRow, 'email'>) {
+  return createHash('sha256').update(email.trim().toLowerCase()).digest('hex')
+}
 // 持久化只记录获选登录的标识。重登为不同账号时，即使沿用同一个槽位也需要重新勾选。
 function keyOf(row: AccountRow) {
   return createHash('sha256')
@@ -46,6 +50,7 @@ export class CodexPool extends AccountPool<AccountRow, Login> {
         name: 'Codex 账号',
         read,
         key: keyOf,
+        quotaKey: codexQuotaKey,
         describe: (row, now) => ({
           label: label(row),
           ...windows(row, now),

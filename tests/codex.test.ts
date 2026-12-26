@@ -51,6 +51,19 @@ test('工作机根目录绑定、连续两轮增量与过期事件隔离', async
   await assert.rejects(agent.send('other'), /建立会话/)
 })
 
+test('Codex 不同进度消息分段，同一条的流式片段连续', async (t) => {
+  const { agent, events, next } = fixture(t)
+  await agent.start()
+  await agent.send('progress')
+  const result = await next('complete')
+  const stream = events
+    .filter((e) => e.type === 'delta')
+    .map((e) => e.text)
+    .join('')
+  assert.equal(stream, '先检查。\n\n正在测试。\n\n测试通过。')
+  assert.equal(result.text, '测试通过。')
+})
+
 test('不传递未授权的 RPC、外部路径、额外权限或非选中设备的审批', async (t) => {
   const { agent, events, next } = fixture(t)
   await agent.start()

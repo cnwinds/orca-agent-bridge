@@ -14,6 +14,7 @@ type Source<R, B> = {
   name: string
   read(): R[] | Promise<R[]>
   key(row: R): string
+  quotaKey?(row: R): string
   describe(row: R, now: number): Details
   probe(row: R, signal: AbortSignal): Promise<B>
   // 只有提供可信用量的服务按额度计权。其他服务在相同占用时轮转。
@@ -88,7 +89,7 @@ export class AccountPool<R, B extends Bound> {
           ...this.source.describe(r.value, now),
           busy: this.active.get(r.key) ?? 0,
           ...(this.failed.has(r.key) && { unavailable: true }),
-          ...((this.limited.get(r.key) ?? 0) > now && { limited: true })
+          ...((this.limited.get(this.quotaKey(r)) ?? 0) > now && { limited: true })
         }))
       })
     }
@@ -160,8 +161,11 @@ export class AccountPool<R, B extends Bound> {
     )
     return task
   }
+  private quotaKey(row: Entry<R>) {
+    return this.source.quotaKey?.(row.value) ?? row.key
+  }
   private remaining(row: Entry<R>, now: number) {
-    if ((this.limited.get(row.key) ?? 0) > now) return 0
+    if ((this.limited.get(this.quotaKey(row)) ?? 0) > now) return 0
     return this.source.quota?.(row.value, now).remaining ?? 1
   }
   private async candidates(signal: AbortSignal, fresh: boolean): Promise<Candidate<R, B>[]> {
@@ -229,20 +233,27 @@ export class AccountPool<R, B extends Bound> {
     else if (list[0].bound.catalog.toolMode) catalog.toolMode = list[0].bound.catalog.toolMode
     return catalog
   }
-  async acquire(model: string, signal: AbortSignal, eligible?: (row: R) => boolean): Promise<Lease<B>> {
+  async acquire(
+    model: string,
+    signal: AbortSignal,
+    eligible?: (row: R) => boolean,
+    prefer?: (row: R) => boolean
+  ): Promise<Lease<B>> {
     const rev = this.revision
     const list = await this.candidates(signal, true)
     signal.throwIfAborted()
     if (rev !== this.revision) throw Error(changed)
     // 排序与占位之间没有 await，确保同时发起的会话能看到彼此的占用。
-    const selected = this.rank(list).find(
+    const available = this.rank(list).filter(
       ({ bound, row }) =>
         (!model || bound.catalog.data.some((r) => r.model === model)) &&
         (!eligible || eligible(row.value))
     )
+    const selected = (prefer && available.find(({ row }) => prefer(row.value))) || available[0]
     if (!selected)
       throw Error('当前没有可用的 ' + this.source.name + ' 支持该模型，请换模型或检查中心配置。')
     const { key } = selected.row
+    const quotaKey = this.quotaKey(selected.row)
     if (!this.source.quota) this.last.set(key, ++this.sequence)
     this.active.set(key, (this.active.get(key) ?? 0) + 1)
     this.notify()
@@ -259,7 +270,7 @@ export class AccountPool<R, B extends Bound> {
       },
       limited: () => {
         if (!open) return
-        this.limited.set(key, Date.now() + 5 * 60_000)
+        this.limited.set(quotaKey, Date.now() + 5 * 60_000)
         this.loadedAt = 0
         this.notify()
       }

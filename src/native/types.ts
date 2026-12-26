@@ -1,5 +1,5 @@
 // 原生窗口仅能操作当前工作机明确授予的会话。
-import type { AgentsEvent, CommandEvent } from '../core/api.ts'
+import type { AgentsEvent, CodexEvent, CommandEvent } from '../core/api.ts'
 import type { Extra } from '../core/input.ts'
 import type { ModelCatalog } from '../core/models.ts'
 import type { Provider } from '../protocol.ts'
@@ -8,10 +8,17 @@ import type { Provider } from '../protocol.ts'
 export type NativeEvent =
   | CommandEvent
   | AgentsEvent
-  | { type: 'delta' | 'complete' | 'failure' | 'lost' | 'closed'; text: string }
+  | Extract<CodexEvent, { type: 'failure' }>
+  | { type: 'delta' | 'complete' | 'lost' | 'closed'; text: string }
   // notice 只是当时的提示，不写入聊天记录。
   | { type: 'tool'; text: string; notice?: true }
-export type Opened = { model: string; effort?: string; thread?: string; resumed?: boolean }
+export type Opened = {
+  model: string
+  effort?: string
+  thread?: string
+  resumed?: boolean
+  accountChanged?: true
+}
 // 一个 Pi Chat 窗口在工作机上的会话。各窗口互不影响。
 export type NativeWindow = {
   // thread 是以前保存在中心的会话。resumed 为假时，中心已经没有它的上下文。

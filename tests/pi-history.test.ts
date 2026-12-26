@@ -230,6 +230,77 @@ test('会话中断后的下一条消息仍接着原来的会话，失败的消�
   assert.ok(third.context.includes('答一') && !third.context.includes('"二"'))
 })
 
+test('额度失败后补充要求沿用 Ultra、原任务和已完成的步骤，不重放排队消息', async (t) => {
+  const f = setup(root(t), {
+    open: (thread) => (thread ? { thread: 'second', accountChanged: true } : { thread: 'first' })
+  })
+  f.select('· Ultra')
+  await f.say('核对版本，发布一次')
+  f.server.event({ type: 'delta', text: '已检查版本。' })
+  f.server.event({
+    type: 'command',
+    id: 'x',
+    cwd: '/project',
+    text: 'check',
+    status: 'completed',
+    output: 'done'
+  })
+  f.rpc('prompt', { message: '旧队列', streamingBehavior: 'steer' })
+  f.server.event({ type: 'failure', reason: 'usageLimitExceeded', text: '额度已用完' })
+  assert.equal(f.sent.length, 1)
+  assert.equal(f.opened.length, 1)
+  const next = await f.turn('还要显示版本号', '好')
+  assert.deepEqual(f.opened[1], { model: 'gpt', agent: 'codex', thread: 'first' })
+  assert.deepEqual([next.model, next.effort, next.text], ['gpt', 'ultra', '还要显示版本号'])
+  assert.match(next.context, /核对版本.*Interrupted by quota.*check.*done.*已检查版本/)
+  assert.doesNotMatch(next.context, /旧队列|还要显示版本号/)
+  assert.equal(f.sent.length, 2)
+  assert.equal((await f.turn('下一步', '好')).context, '')
+  assert.equal(f.opened.length, 2)
+})
+
+test('首条任务还没输出就遇限，重开窗口和一次分配失败后仍能接上任务', async (t) => {
+  const dir = root(t)
+  const first = setup(dir, { open: () => ({ thread: 'initial' }) })
+  first.select('· GPT-6.3-Astra')
+  await first.say('需要补上的原任务')
+  first.server.event({ type: 'failure', reason: 'usageLimitExceeded', text: '用量上限' })
+  const path = first.path()
+  first.server.close()
+  let attempts = 0
+  const f = setup(dir, {
+    launch: ['--session', path],
+    open: () => {
+      if (++attempts === 1) throw Error('没有可用账号')
+      return { thread: 'new' }
+    }
+  })
+  await f.say('重试一次')
+  assert.match(f.last().errorMessage, /没有可用/)
+  const next = await f.turn('继续', '收到')
+  assert.match(next.context, /需要补上的原任务/)
+  assert.doesNotMatch(next.context, /重试一次/)
+  assert.deepEqual(
+    f.opened.map((a) => a.thread),
+    ['initial', 'initial']
+  )
+  assert.doesNotMatch(JSON.stringify(f.frames), /已切换/)
+})
+
+test('普通错误文字、设备限额和取消都不会触发自动换号', async () => {
+  const f = setup(undefined, { open: () => ({ thread: 'initial' }) })
+  f.select('· GPT-6.3-Astra')
+  for (const text of ['中心当前账号的 Codex 用量已达上限。', '今天的用量已用完', 'usageLimitExceeded']) {
+    await f.say('测试')
+    f.server.event({ type: 'failure', text })
+  }
+  await f.say('取消')
+  f.rpc('abort')
+  f.server.event({ type: 'failure', reason: 'usageLimitExceeded', text: '取消' })
+  await f.turn('继续', '收到')
+  assert.equal(f.opened.length, 1)
+})
+
 test('Orca 按上次的位置读取新条目，工具结果与回答的顺序一致', async (t) => {
   const f = setup(root(t))
   await f.turn('一', '答一')

@@ -256,7 +256,8 @@ test('把工具标记当正文输出时不执行也不显示，要求重新调�
   const { session, events, calls, requests } = f
   await session.send('列出文件', undefined, model, undefined, 'first')
   assert.equal(calls.length, 1)
-  assert.deepEqual(events.at(-1), { type: 'complete', text: '我来查看。\n\n\n共 3 个文件' })
+  // 首条消息已有一个换行，工具执行后只需再补一个。
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '我来查看。\n\n共 3 个文件' })
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /printed a tool call as plain text/)
   await session.send('再试', undefined, model, undefined, 'second')
   assert.equal(calls.length, 1)

@@ -8,6 +8,8 @@ export type SavedThread = {
   workspace: string
   // 账号所在的 Codex 目录，空值为中心默认目录。会话只能在创建它的目录里打开。
   home: string
+  // 上轮因额度中断时仅保留中心侧的身份摘要。下次接入优先选其他可用登录。
+  limitedAccount?: string
   full: boolean
   at: number
 }

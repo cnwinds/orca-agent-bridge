@@ -221,6 +221,66 @@ test('Pi 原生协议先读状态再选择模型，首条消息才接入，工�
   assert.deepEqual(calls.slice(3), [['stop']])
 })
 
+function streamedText(frames: Record<string, unknown>[]) {
+  return frames
+    .filter((f) => f.type === 'message_update')
+    .map((f) => (f.assistantMessageEvent as { delta: string }).delta)
+    .join('')
+}
+
+test('Pi 在工具前后把不同进度消息分段，同一条的流式片段连续', async (t) => {
+  const { server, rpc, frames } = setup()
+  t.after(() => server.close())
+  rpc('prompt', { message: 'test' })
+  await setImmediate()
+  server.event({ type: 'delta', text: '先' })
+  server.event({ type: 'delta', text: '检查。' })
+  server.event({ type: 'tool', text: '列出文件' })
+  server.event({ type: 'delta', text: '正在测试。' })
+  const command = { type: 'command' as const, id: 'test', cwd: '/project', text: 'test' }
+  server.event({ ...command, status: 'inProgress' })
+  server.event({ ...command, status: 'completed', output: 'ok' })
+  server.event({ type: 'delta', text: '测试通过。' })
+  const stream = streamedText(frames)
+  assert.equal(stream, '先检查。\n\n正在测试。\n\n测试通过。')
+  server.event({ type: 'complete', text: '先检查。正在测试。测试通过。' })
+  assert.equal((frames.at(-4)?.message as { content: string }).content, stream)
+})
+
+test('Pi 不重复添加现有空行，保留代码缩进，普通提示不打断句子', async (t) => {
+  const { server, rpc, frames } = setup()
+  t.after(() => server.close())
+  rpc('prompt', { message: 'test' })
+  await setImmediate()
+  const tool = { type: 'tool' as const, text: '读取文件' }
+  server.event(tool)
+  server.event({ type: 'delta', text: '先' })
+  server.event({ ...tool, notice: true })
+  server.event({ type: 'delta', text: '检查。\r\n' })
+  server.event(tool)
+  server.event(tool)
+  server.event({ type: 'delta', text: '\r\n    example()' })
+  server.event(tool)
+  server.event({ type: 'delta', text: '\n\n完成。' })
+  const expected = '先检查。\r\n\r\n    example()\n\n完成。'
+  server.event({ type: 'complete', text: expected })
+  assert.equal(streamedText(frames), expected)
+})
+
+test('Codex 子任务的命令不切断同一条主线程消息，最终回复单独结算', async (t) => {
+  const { server, rpc, frames } = setup([], { route: (model) => ({ agent: 'codex', model }) })
+  t.after(() => server.close())
+  rpc('prompt', { message: 'test' })
+  await setImmediate()
+  server.event({ type: 'delta', text: '正在' })
+  server.event({ type: 'command', id: 'child', cwd: '/project', text: 'pwd', status: 'completed' })
+  server.event({ type: 'delta', text: '检查。' })
+  server.event({ type: 'delta', text: '\n\n检查完成。' })
+  server.event({ type: 'complete', text: '检查完成。' })
+  assert.equal(streamedText(frames), '正在检查。\n\n检查完成。')
+  assert.equal((frames.at(-4)?.message as { content: string }).content, '检查完成。')
+})
+
 test('Pi 忙碌时接受 Orca 的 steer 和 followUp，按到达次序逐条交付，同一批只结算一次', async (t) => {
   const { server, rpc, calls, frames } = setup()
   const other = setup()

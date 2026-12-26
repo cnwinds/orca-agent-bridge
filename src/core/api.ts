@@ -30,12 +30,13 @@ export type CodexEvent =
       // 保存在中心、以后可以恢复的 Codex 会话。
       thread?: string
       resumed?: boolean
+      accountChanged?: true
     }
   | { type: 'delta'; text: string }
   | { type: 'tool'; text: string }
   | { type: 'approval'; id: string; command: string; cwd: string; reason: string }
   | { type: 'complete'; text: string }
-  | { type: 'failure'; text: string }
+  | { type: 'failure'; text: string; reason?: 'usageLimitExceeded' }
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
