@@ -1,3 +1,4 @@
+import { percent } from '../usage-format'
 import {
   atom,
   Badge,
@@ -48,8 +49,8 @@ function accountStatus(agent: PoolAgent, a: Account) {
   const quota = a.limited
     ? '额度受限'
     : [
-        a.session !== undefined && '5 小时剩余 ' + a.session + '%',
-        a.weekly !== undefined && '周剩余 ' + a.weekly + '%'
+        a.session !== undefined && '5 小时剩余 ' + percent(a.session),
+        a.weekly !== undefined && '周剩余 ' + percent(a.weekly)
       ]
         .filter(Boolean)
         .join(' · ') || '额度未知'
@@ -141,7 +142,6 @@ function quotas(groups: UsageGroup[], settings: UsageSettings) {
   if (!groups.length) return smart && note('使用 Codex 后显示额度和限速原因。')
   const opened = read(quotaOpen)
   const slowed = smart && groups.some((g) => g.rate < settings.hourly)
-  const pct = (n: number) => Math.round(n * 100) / 100 + '%'
   return (
     <Collapsible
       title={'Codex 额度' + (slowed ? ' · 正在限速' : '')}
@@ -152,9 +152,9 @@ function quotas(groups: UsageGroup[], settings: UsageSettings) {
         <Box maxHeight={260} scroll="y" gap="sm">
           {groups.map((g, i) => {
             const info = [
-              g.short !== undefined && '5 小时剩 ' + pct(g.short),
-              g.week !== undefined && '周剩 ' + pct(g.week),
-              g.weekend !== undefined && '周末需求 ' + pct(g.weekend)
+              g.short !== undefined && '5 小时剩 ' + percent(g.short),
+              g.week !== undefined && '周剩 ' + percent(g.week),
+              g.weekend !== undefined && '周末需求 ' + percent(g.weekend)
             ].filter(Boolean)
             return (
               <Stack key={i} gap="xs">
@@ -171,7 +171,7 @@ function quotas(groups: UsageGroup[], settings: UsageSettings) {
                 {info.length > 0 && note(info.join(' · '))}
                 {g.target !== undefined &&
                   g.left !== undefined &&
-                  note('今日分配 ' + pct(g.target) + ' · 还可用 ' + pct(g.left) + ' 周额度')}
+                  note('今日分配 ' + percent(g.target) + ' · 还可用 ' + percent(g.left) + ' 周额度')}
                 {smart && g.rate < settings.hourly && g.reason && note(g.reason, 'warning')}
                 {g.at > 0 &&
                   note(

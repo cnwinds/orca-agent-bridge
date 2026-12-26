@@ -19,7 +19,7 @@ import {
   Text
 } from 'orca'
 import { providerIds, type Device, type State } from '../protocol'
-import { tokens } from '../usage-format'
+import { partialEstimate, priceLabel, tokens } from '../usage-format'
 import { accessPage, devicePage, updatePhase } from './device'
 import { diagnosticsButton } from './diagnostics'
 import { entry, localName, nameInput, note, refreshButton } from './parts'
@@ -214,7 +214,7 @@ function invite(s: State) {
   )
 }
 
-// 每台设备只说最需要知道的事，详情在下一层。
+// 操作状态和用量分开显示，暂停或更新中的设备仍可核对当天费用。
 function summary(s: State, d: Device): string {
   const usage = s.host.usage.settings.mode === 'off' ? undefined : d.usage
   const limited = s.host.usage.settings.mode === 'smart' || s.host.usage.settings.mode === 'fixed'
@@ -225,10 +225,6 @@ function summary(s: State, d: Device): string {
   else if (usage && limited && usage.limit.paused) items.push('已暂停')
   else if (usage && limited && usage.limit.daily && usage.today.turns >= usage.limit.daily)
     items.push('已达每日上限')
-  else if (usage)
-    items.push(
-      usage.today.turns ? '今日 ' + usage.today.turns + ' 轮 · ' + tokens(usage.today) : '今日未使用'
-    )
   const update = {
     current: '',
     available: d.update?.canUpdate ? '可更新' : '',
@@ -244,6 +240,30 @@ function summary(s: State, d: Device): string {
   }[updatePhase(d)]
   if (update) items.push(update)
   return items.join(' · ')
+}
+
+function deviceRow(s: State, d: Device) {
+  const today = s.host.usage.settings.mode === 'off' ? undefined : d.usage?.today
+  const price = today?.priced
+    ? (partialEstimate(today) ? '部分估价 ' : '估价 ') + priceLabel(today)
+    : '未估价'
+  return (
+    <Stack key={d.id} gap="none">
+      {entry(
+        d.id,
+        d.name,
+        () => go({ at: 'device', id: d.id }),
+        <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>,
+        summary(s, d)
+      )}
+      {today && (
+        <Box direction="row" justify="between" gap="xs" wrap paddingX="sm" paddingY="xs">
+          {note(today.turns ? '今日 ' + tokens(today) : '今日未使用')}
+          {today.turns > 0 && note(price)}
+        </Box>
+      )}
+    </Stack>
+  )
 }
 
 function devices(s: State) {
@@ -275,19 +295,7 @@ function devices(s: State) {
       {!devices.length &&
         !read(revealed) &&
         note(s.host.running ? '点「添加」生成邀请，粘贴到另一台电脑。' : '启动中心后可以添加。')}
-      {devices.length > 0 && (
-        <Stack gap="none">
-          {devices.map((d) =>
-            entry(
-              d.id,
-              d.name,
-              () => go({ at: 'device', id: d.id }),
-              <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>,
-              summary(s, d)
-            )
-          )}
-        </Stack>
-      )}
+      {devices.length > 0 && <Stack gap="xs">{devices.map((d) => deviceRow(s, d))}</Stack>}
     </Stack>
   )
 }

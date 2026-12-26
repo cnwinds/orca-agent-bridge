@@ -158,7 +158,8 @@ test(
         cached: 6,
         output: 4,
         priced: 17,
-        nanoUsd: 3230
+        nanoUsd: 3230,
+        extraNanoUsd: 0
       }
       assert.deepEqual(today(), {
         ...expected,

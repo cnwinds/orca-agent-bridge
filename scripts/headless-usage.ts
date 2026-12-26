@@ -1,5 +1,5 @@
-import type { Device, UsageTotals } from '../src/protocol.ts'
-import { breakdown, estimate, tokens } from '../src/usage-format.ts'
+import { usagePeriods, type Device, type UsageTotals } from '../src/protocol.ts'
+import { breakdown, estimate, percent, tokens } from '../src/usage-format.ts'
 import type { Usage } from '../src/core/usage.ts'
 
 export const USAGE_HELP = [
@@ -26,7 +26,8 @@ function totals(s: UsageTotals, detail = false) {
     s.turns + ' 轮',
     tokens(s) + '（' + s.reported + '/' + s.turns + ' 轮上报）',
     detail && breakdown(s),
-    estimate(s)
+    estimate(s),
+    detail && s.extraNanoUsd > 0 && '部分请求长度未知，区间按短、长上下文单价估算'
   ]
     .filter(Boolean)
     .join(' · ')
@@ -52,12 +53,12 @@ function show(usage: Usage, devices: Device[], details = false) {
       lines.push(
         [
           g.label,
-          g.short != null ? '5 小时余 ' + g.short + '%' : '',
-          g.week != null ? '周余 ' + g.week + '%' : '',
+          g.short != null ? '5 小时余 ' + percent(g.short) : '',
+          g.week != null ? '周余 ' + percent(g.week) : '',
           g.left != null && g.target != null
             ? '今日余 ' + g.left.toFixed(2) + ' / ' + g.target.toFixed(2) + ' 个百分点'
             : '',
-          g.weekend != null && s.auto ? '周末 ' + g.weekend + '%' : '',
+          g.weekend != null && s.auto ? '周末 ' + percent(g.weekend) : '',
           g.rate + ' 轮/小时',
           g.reason
         ]
@@ -67,7 +68,7 @@ function show(usage: Usage, devices: Device[], details = false) {
   }
   for (const device of devices) {
     if (!device.usage) continue
-    const { limit, today, seven, month, status } = device.usage
+    const { limit, today, status } = device.usage
     lines.push(
       [
         device.id.slice(0, 12),
@@ -82,12 +83,9 @@ function show(usage: Usage, devices: Device[], details = false) {
         .join(' · ')
     )
     if (details) {
-      for (const [name, span] of [
-        ['今日', today],
-        ['近 7 天', seven],
-        ['本月', month]
-      ] as const) {
-        lines.push(name + ' · ' + totals(span, true) + ' · 拦截 ' + span.blocked + ' 次')
+      for (const { value, label } of usagePeriods) {
+        const span = device.usage[value]
+        lines.push(label + ' · ' + totals(span, true) + ' · 拦截 ' + span.blocked + ' 次')
         for (const m of span.models)
           lines.push('  ' + [m.agent, m.model, m.effort, totals(m, true)].filter(Boolean).join(' · '))
       }

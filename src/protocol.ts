@@ -109,7 +109,9 @@ export type UsageTotals = {
   cached: number
   output: number
   priced: number
+  // 可估价部分的下限和上限差额。能确认全部请求档位时差额为零。
   nanoUsd: number
+  extraNanoUsd: number
 }
 export type ModelSummary = UsageTotals & {
   agent: Provider
@@ -120,11 +122,16 @@ export type UsageSummary = UsageTotals & {
   blocked: number
   models: ModelSummary[]
 }
-export type DeviceUsage = {
+export const usagePeriods = [
+  { value: 'today', label: '今日' },
+  { value: 'yesterday', label: '昨日' },
+  { value: 'week', label: '本周' },
+  { value: 'seven', label: '7日' },
+  { value: 'month', label: '本月' }
+] as const
+export type UsagePeriod = (typeof usagePeriods)[number]['value']
+export type DeviceUsage = Record<UsagePeriod, UsageSummary> & {
   limit: DeviceLimit
-  today: UsageSummary
-  seven: UsageSummary
-  month: UsageSummary
   status: string
 }
 export type UsageView = { settings: UsageSettings; error?: string; groups: UsageGroup[] }

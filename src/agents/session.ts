@@ -44,25 +44,25 @@ type Turn = {
 type Active = {
   turn: string
   controller: AbortController
-  calls: number
+  toolStarted: boolean
   shown: string
   boundary: () => void
 }
 
-const toolLimit = 12
-// 原生工具不必每步重启智能体，上限只用来拦住失控的循环。
-const nativeLimit = 80
+// 文本约定每一步都要重启命令，只有这条通道限制单轮调用次数。
+const textToolLimit = 12
 // 自带工具的误用是随机的，每一步都可能出现，按连续次数限制。
 const strayLimit = 3
 const outputLimit = 48000
 const timeout = Symbol('timeout')
 const invalid = Symbol('invalid')
 const tooLarge = Symbol('tooLarge')
-const exhausted = Symbol('exhausted')
+const textExhausted = Symbol('textExhausted')
 const limited = Symbol('limited')
 const markup = Symbol('markup')
 const reasons = new Map<unknown, string>([
   [limited, '已达到中心用量限制，已停止本轮。'],
+  [textExhausted, `本轮已达到 ${textToolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`],
   [invalid, '模型返回了无效的工具请求或空回复，请重试。'],
   [tooLarge, '消息或响应过长，请缩小范围。'],
   [markup, '所选模型没有正确调用工具，本轮未继续执行。请重试或换一个模型。']
@@ -154,7 +154,7 @@ function prompt(
     JSON.stringify({ text }),
     `Most recent ${steps.length} of ${count} workstation results this turn`,
     ...steps,
-    count === toolLimit
+    count === textToolLimit
       ? 'The tool limit is reached. Summarize completed and remaining work in plain text now.'
       : ''
   ].join('\n')
@@ -272,16 +272,14 @@ export class TextSession implements AgentSession {
           : 'Unknown workstation tool.'
       if (issue) throw Error(issue)
       active.boundary()
-      if (++active.calls > nativeLimit) {
-        if (active.calls > nativeLimit + 3) controller.abort(exhausted)
-        throw Error('Tool limit reached. Summarize completed and remaining work now.')
-      }
       try {
         this.beforeStep()
       } catch (e) {
         controller.abort(e)
         throw Error('Usage limit reached.')
       }
+      // 一旦交给工作机，就不能再降级重发，否则可能重复执行。
+      active.toolStarted = true
       const { output, error } = await this.invoke(turn, { tool, args }, controller)
       if (error) throw Error(output.slice(0, 1000) || 'Workstation action failed or was denied.')
       // 结构化结果由工作机按字段限长，不能在 JSON 中间截断。
@@ -336,7 +334,7 @@ export class TextSession implements AgentSession {
       show(guard.end().rest)
       gap = true
     }
-    const active: Active = (this.active = { turn, controller, calls: 0, shown: '', boundary })
+    const active: Active = (this.active = { turn, controller, toolStarted: false, shown: '', boundary })
     let message = text
     let attached = images
     for (let retried = false; ; retried = true) {
@@ -420,7 +418,7 @@ export class TextSession implements AgentSession {
         if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
         return
       }
-      if (count >= toolLimit) throw exhausted
+      if (count >= textToolLimit) throw textExhausted
       const { output, error } = await this.invoke(turn, call, controller)
       signal.throwIfAborted()
       count++
@@ -471,7 +469,7 @@ export class TextSession implements AgentSession {
     const { adapter, tools } = this.opts
     const first = !this.attempted
     this.attempted = true
-    let native =
+    const native =
       !!adapter.open && !this.textOnly && (!adapter.requiresTools || tools === adapter.requiresTools)
     // 原生会话自己保存上下文，只需在首条消息里给一次。文本协议每一步都要重新带上。
     if (!native && context) this.earlier = context
@@ -502,12 +500,11 @@ export class TextSession implements AgentSession {
             !first ||
             !adapter.requiresTools ||
             !(error instanceof HookUnavailable) ||
-            this.active?.calls ||
+            this.active?.toolStarted ||
             this.active?.shown ||
             signal.aborted
           )
             throw error
-          native = false
           this.opts.trace?.()?.warn('HOOK_UNAVAILABLE', { stage: 'handshake' })
           this.opts.trace?.()?.note({ mode: 'text', stage: 'model' })
           clearTimeout(timer)
@@ -530,23 +527,21 @@ export class TextSession implements AgentSession {
       const trace = this.opts.trace?.()
       if (reason instanceof Fault) trace?.fail(reason.code, reason.details)
       else if (reason === timeout) trace?.fail('TIMEOUT', { stoppedBy: 'timeout' })
-      else if (reason === limited || reason === exhausted)
+      else if (reason === limited || reason === textExhausted)
         trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })
       else if (signal.aborted) trace?.fail('CANCELLED', { stoppedBy: 'user' })
       if (reason === timeout) {
         this.close()
         this.opts.fatal('中心或工作机响应超时，已结束本次会话。')
-      } else if (signal.aborted && reason !== exhausted && !reasons.has(reason)) {
+      } else if (signal.aborted && !reasons.has(reason)) {
         this.opts.emit({ type: 'complete', text: this.active?.shown ?? '' })
       } else {
         this.opts.emit({
           type: 'failure',
           text:
-            reason === exhausted
-              ? `本轮已达到 ${native ? nativeLimit : toolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`
-              : reason instanceof Fault
-                ? reason.message
-                : (reasons.get(reason) ?? '中心模型请求失败，请检查登录、可用模型和网络。')
+            reason instanceof Fault
+              ? reason.message
+              : (reasons.get(reason) ?? '中心模型请求失败，请检查登录、可用模型和网络。')
         })
       }
     } finally {

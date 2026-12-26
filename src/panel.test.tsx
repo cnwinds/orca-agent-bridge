@@ -107,13 +107,13 @@ test('准备期间保留配对输入，下载显示进度，校验完成后允�
   assert.equal(view.find(connect)?.disabled, true)
   s.runtime = { status: 'downloading', source: 'managed', received: 1024, total: 0, message: '' }
   await post()
-  assert.ok(view.find({ text: '已下载 1.0 KiB' }))
+  assert.ok(view.find({ text: '已下载 1.00 KiB' }))
   assert.equal(view.find({ type: 'Progress' })?.props.value, undefined)
   s.runtime.received = 2 * 1024 * 1024
   s.runtime.total = 8 * 1024 * 1024
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 25)
-  assert.ok(view.find({ text: '已下载 2.0 MiB / 8.0 MiB' }))
+  assert.ok(view.find({ text: '已下载 2.00 MiB / 8.00 MiB' }))
   s.runtime.status = 'verifying'
   await post()
   assert.ok(view.find({ label: '正在校验 Codex CLI' }))
@@ -832,14 +832,15 @@ const saveUsage = { text: '保存用量设置' }
 const hourly = { label: '每小时上限（轮）' }
 function usageSample() {
   const s = running()
-  const empty = { input: 0, uncached: 0, cached: 0, output: 0, priced: 0, nanoUsd: 0 }
+  const empty = { input: 0, uncached: 0, cached: 0, output: 0, priced: 0, nanoUsd: 0, extraNanoUsd: 0 }
   const parts = {
     input: 30000,
     uncached: 10000,
     cached: 20000,
     output: 1000,
     priced: 31000,
-    nanoUsd: 128000000
+    nanoUsd: 128000000,
+    extraNanoUsd: 0
   }
   const day = {
     ...parts,
@@ -876,6 +877,8 @@ function usageSample() {
     usage: {
       limit: { weight: 2, daily: i ? 0 : 20, paused: false },
       today: day,
+      yesterday: { ...day, turns: 12, reported: 12, tokens: 160000, priced: 160000, nanoUsd: 500000000 },
+      week: { ...day, turns: 25, reported: 25, tokens: 270000, priced: 270000, nanoUsd: 740000000 },
       seven: { ...day, turns: 72, reported: 72, tokens: 98000 },
       month: {
         ...day,
@@ -958,12 +961,51 @@ test('用量设置需要保存，按模式只显示相关参数，刷新时保�
   await clean(view)
 })
 
+test('中心列表始终显示今日 Token 和估价，切换详情周期不改变列表，暂停和离线也保留统计', async () => {
+  const s = usageSample()
+  s.host.usage.settings.mode = 'fixed'
+  const beta = s.host.devices[1].usage!
+  beta.today = {
+    ...beta.today,
+    reported: 6,
+    tokens: 1950000,
+    priced: 1950000,
+    nanoUsd: 9500000000,
+    extraNanoUsd: 8100000000
+  }
+  beta.limit.paused = true
+  const { view, post } = await render(s)
+  assert.ok(view.find({ text: '今日 已知 0.03M Token' }))
+  assert.ok(view.find({ text: '部分估价 $0.13' }))
+  assert.equal(view.find(device('工作机 beta'))?.props.description, '已暂停')
+  assert.ok(view.find({ text: '今日 1.95M Token' }))
+  assert.ok(view.find({ text: '估价 $9.50–$17.60' }))
+  await view.press(device('工作机 beta'))
+  await view.select({ label: '统计周期' }, 'yesterday')
+  assert.ok(view.find({ text: '$0.50' }))
+  await view.press(back)
+  assert.ok(view.find({ text: '估价 $9.50–$17.60' }))
+  Object.assign(beta.today, { reported: 0, tokens: 0, priced: 0, nanoUsd: 0, extraNanoUsd: 0 })
+  await post()
+  assert.ok(view.find({ text: '今日 Token 未知' }))
+  assert.ok(view.find({ text: '未估价' }))
+  beta.today.turns = 0
+  await post()
+  assert.ok(view.find({ text: '今日未使用' }))
+  s.host.usage.settings.mode = 'off'
+  await post()
+  assert.ok(!view.find({ text: '今日未使用' }))
+  assert.ok(!view.find({ text: '部分估价 $0.13' }))
+  await clean(view)
+})
+
 test('设备用量按周期切换，概览保留统计缺口，展开后才列出费用和 Token 构成', async () => {
   const s = usageSample()
   s.host.usage.settings.mode = 'observe'
   const { view, actions, post } = await render(s)
   const show = { text: '查看明细' }
-  assert.equal(view.find(device('工作机 alpha'))?.props.description, '今日 6 轮 · 已知 0.031M Token')
+  assert.equal(view.findAll({ text: '今日 已知 0.03M Token' }).length, 2)
+  assert.equal(view.findAll({ text: '部分估价 $0.13' }).length, 2)
   await view.press(device('工作机 alpha'))
   assert.ok(!view.find({ type: 'Collapsible', label: /^限额/ }))
   for (const text of [
@@ -971,7 +1013,7 @@ test('设备用量按周期切换，概览保留统计缺口，展开后才列�
     '对话轮数',
     '6',
     '已知 Token',
-    '0.031M',
+    '0.03M',
     'API 估算（部分）',
     '$0.13',
     '拦截 2 次',
@@ -991,20 +1033,30 @@ test('设备用量按周期切换，概览保留统计缺口，展开后才列�
   assert.ok(!view.find({ text: '未命中输入' }))
   assert.ok(!view.find({ text: /以账单为准/ }))
   await view.press(show)
-  for (const text of ['未命中输入', '0.01M', '缓存命中', '0.02M', '输出', '0.001M'])
+  for (const text of ['未命中输入', '0.01M', '缓存命中', '0.02M', '输出', '< 0.01M'])
     assert.ok(view.find({ text }))
   assert.equal(view.find({ type: 'Row', text: /未命中输入.*缓存命中.*输出/ })?.props.wrap, true)
   assert.equal(view.find({ type: 'Box', text: /缓存命中.*0\.02M/ })?.props.shrink, false)
-  assert.ok(view.find({ text: 'API 估算 $0.13（仅计 0.031M）' }))
+  assert.ok(view.find({ text: 'API 估算 $0.13（仅计 0.03M）' }))
   assert.ok(view.find({ text: /以账单为准/ }))
   assert.ok(view.find({ text: 'API 估算 $0.13' }))
+  await view.select({ label: '统计周期' }, 'yesterday')
+  assert.ok(view.find({ text: '12' }))
+  assert.ok(view.find({ text: '0.16M' }))
+  assert.ok(view.find({ text: '$0.50' }))
+  assert.ok(view.find(show))
+  await view.select({ label: '统计周期' }, 'week')
+  assert.ok(view.find({ text: '25' }))
+  assert.ok(view.find({ text: '0.27M' }))
+  assert.ok(view.find({ text: '$0.74' }))
   await view.select({ label: '统计周期' }, 'seven')
   assert.ok(view.find({ text: '72' }))
-  assert.ok(view.find({ text: '0.098M' }))
+  assert.ok(view.find({ text: '0.10M' }))
+  assert.ok(view.find({ text: '已知用量中有 0.07M 未估价' }))
   assert.ok(!view.find({ text: '未拆分' }))
   await view.press(show)
   assert.ok(view.find({ text: '未拆分' }))
-  assert.ok(view.find({ text: '0.067M' }))
+  assert.ok(view.find({ text: '0.07M' }))
   assert.ok(view.find({ text: /未计入/ }))
   await view.select({ label: '统计周期' }, 'month')
   assert.ok(view.find({ text: '98' }))
@@ -1028,6 +1080,34 @@ test('设备用量按周期切换，概览保留统计缺口，展开后才列�
   await clean(view)
 })
 
+test('概览和明细显示合并请求的费用区间和计价范围，区分未上报与未计价', async () => {
+  const s = usageSample()
+  s.host.usage.settings.mode = 'observe'
+  const day = s.host.devices[0].usage!.today
+  const combined = {
+    input: 400000,
+    uncached: 100000,
+    cached: 300000,
+    output: 20000,
+    tokens: 420000,
+    priced: 420000,
+    nanoUsd: 1720000000,
+    extraNanoUsd: 1320000000
+  }
+  Object.assign(day, combined)
+  Object.assign(day.models[0], combined)
+  const { view } = await render(s)
+  await view.press(device('工作机 alpha'))
+  assert.ok(view.find({ text: '$1.72–$3.04' }))
+  assert.ok(view.find({ text: '1 轮未返回 Token' }))
+  assert.ok(!view.find({ text: /已知用量中有/ }))
+  await view.press({ text: '查看明细' })
+  assert.ok(view.find({ text: 'API 估算 $1.72–$3.04（仅计 0.42M）' }))
+  assert.ok(view.find({ text: 'API 估算 $1.72–$3.04' }))
+  assert.ok(view.find({ text: /单次请求长度/ }))
+  await clean(view)
+})
+
 test('模型名和用量分列，长名称可展开，刷新保留明细，切换设备收起', async () => {
   const s = usageSample()
   s.host.usage.settings.mode = 'observe'
@@ -1038,7 +1118,7 @@ test('模型名和用量分列，长名称可展开，刷新保留明细，切�
   await view.press(device('工作机 alpha'))
   const name = { type: 'Text', text: model.model }
   assert.equal(view.find(name)?.props.truncate, true)
-  assert.equal(view.find({ type: 'Box', text: /^已知 0\.031M.*4 轮$/ })?.props.shrink, false)
+  assert.equal(view.find({ type: 'Box', text: /^已知 0\.03M.*4 轮$/ })?.props.shrink, false)
   await view.press({ text: '查看明细' })
   await post()
   assert.ok(view.find(name))
@@ -1075,17 +1155,17 @@ test('用量未知、已知为零和没有使用分别显示，拦截次数独�
   await view.press(device('工作机 alpha'))
   assert.ok(view.find({ text: '未知' }))
   assert.ok(view.find({ text: '1 轮未返回 Token' }))
-  assert.ok(!view.find({ text: '0M' }))
+  assert.ok(!view.find({ text: '0.00M' }))
   assert.ok(!view.find({ text: '查看明细' }))
   day.reported = 1
   await post()
-  assert.ok(view.find({ text: '0M' }))
+  assert.ok(view.find({ text: '0.00M' }))
   assert.ok(!view.find({ text: '1 轮未返回 Token' }))
   day.turns = day.reported = 0
   await post()
   assert.ok(view.find({ text: '本期暂无用量' }))
   assert.ok(view.find({ text: '拦截 2 次' }))
-  assert.ok(!view.find({ text: '0M' }))
+  assert.ok(!view.find({ text: '0.00M' }))
   assert.ok(!view.find({ text: '查看明细' }))
   await clean(view)
 })

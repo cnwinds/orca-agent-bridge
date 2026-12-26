@@ -122,6 +122,7 @@ test('不同服务和登录共用设备日限，Token 迟到仍归原轮，重�
   assert.deepEqual(today, seven)
   f.advance(24 * hour)
   assert.deepEqual([f.view().today.turns, f.view().seven.turns], [0, 2])
+  assert.deepEqual(f.view().yesterday, today)
   assert.ok((await f.send()).id)
 })
 
@@ -253,8 +254,51 @@ test('跨月与跨周只累计对应时间范围，保留九十个自然日', as
   await f.send()
   f.gate.close()
   const ledger = new Ledger(f.path)
-  assert.equal(ledger.summary('a', friday, defaultLimit(), '').today.turns, 1)
+  assert.equal(ledger.turns('a', friday), 1)
+  assert.equal(ledger.summary('a', f.now, defaultLimit(), '').today.turns, 1)
   ledger.close()
+})
+
+test('五个用量周期按本地日历分界，跨年按周一重置，轮数、模型、费用和拦截分别归集', (t) => {
+  const db = new Ledger(':memory:')
+  t.after(() => db.close())
+  const now = new Date(2027, 0, 1, 12).getTime() // 周五
+  const request = { device: 'a', agent: 'codex' as const, model: 'gpt-6.3-astra', effort: 'high' }
+  const record = (at: number, amount: number) => {
+    const id = db.start(request, 'p', at)
+    db.note(id, { total: amount, input: amount, cached: 0, output: 0 })
+    db.finish(id, 'complete')
+  }
+  record(midnight(now, -6) - 1, 100)
+  record(midnight(now, -6), 1000)
+  record(midnight(now, -4) - 1, 2000)
+  record(midnight(now, -4), 3000)
+  record(midnight(now, -1), 4000)
+  record(midnight(now) - 1, 5000)
+  db.start(request, 'p', midnight(now) - 1, true)
+  record(midnight(now), 6000)
+  record(midnight(now, 1), 7000)
+  const stats = db.summary('a', now, defaultLimit(), '')
+  for (const [span, turns, amount, blocked] of [
+    ['today', 1, 6000, 0],
+    ['yesterday', 2, 9000, 1],
+    ['week', 4, 18000, 1],
+    ['seven', 6, 21000, 1],
+    ['month', 1, 6000, 0]
+  ] as const) {
+    const s = stats[span]
+    assert.deepEqual([s.turns, s.tokens, s.blocked], [turns, amount, blocked], span)
+    assert.equal(s.priced, amount)
+    assert.equal(s.nanoUsd, amount * 8000)
+    assert.equal(s.models.length, 1)
+    assert.equal(s.models[0].nanoUsd, s.nanoUsd)
+  }
+  const sunday = db.summary('a', midnight(now, 2), defaultLimit(), '')
+  assert.deepEqual(sunday.week, sunday.seven)
+  const monday = db.summary('a', midnight(now, 3), defaultLimit(), '')
+  assert.equal(monday.week.turns, 0)
+  assert.equal(monday.seven.turns, 4)
+  assert.equal(monday.month.turns, 2)
 })
 
 test('竞争期间按权重留份额，其他设备空闲后可借用', async (t) => {

@@ -324,6 +324,35 @@ test('同一对话可换模型和推理强度，上游错误脱敏且不丢上�
   await assert.rejects(session.send('x', 'max', 'fixture/two', undefined, 'e'), /推理强度/)
 })
 
+test('同一轮连续执行 120 次原生工作机操作，逐次检查用量并返回结果', { timeout: 60000 }, async (t) => {
+  const paths = Array.from({ length: 120 }, (_, i) => `file-${i}.txt`)
+  let checks = 0
+  const f = await setup(
+    t,
+    (_request, i) => {
+      const batch = paths.slice(i * 10, (i + 1) * 10)
+      return batch.length
+        ? { calls: batch.map((path) => ['read_file', { path }]) }
+        : { text: ['已完成'] }
+    },
+    (data, session) => reply(String(data.args.path))(data, session),
+    { usage: () => {}, beforeStep: () => void checks++, quota: () => {} }
+  )
+  if (!f) return
+  const { session, events, calls, requests } = f
+  await session.send('连续读取', undefined, model, undefined, 'long')
+  assert.equal(calls.length, paths.length)
+  assert.equal(checks, paths.length + 1)
+  assert.deepEqual(
+    requests
+      .at(-1)
+      ?.messages.filter((m) => m.role === 'tool')
+      .map((m) => m.content),
+    paths
+  )
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '已完成' })
+})
+
 test(
   '用量达到上限时停在工作机操作之前，Pi 意外退出时说明需要新建对话',
   { timeout: 60000 },

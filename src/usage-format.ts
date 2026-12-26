@@ -1,8 +1,13 @@
 import type { UsageTotals } from './protocol.ts'
 
-// 六位小数可保留单个 Token。去掉末尾的零，小额调用也不会显示成 0M。
+// 仅在显示时把整数计量值四舍五入。小于半个显示单位的正数不能误报为零。
 export function millions(n: number) {
-  return (n / 1_000_000).toFixed(6).replace(/\.?0+$/, '') + 'M'
+  const units = Math.round(n / 10_000)
+  return n > 0 && !units ? '< 0.01M' : (units / 100).toFixed(2) + 'M'
+}
+
+export function percent(n: number) {
+  return (Number.isInteger(n) ? String(n) : (Math.round(n * 100) / 100).toFixed(2)) + '%'
 }
 
 export function tokens(s: UsageTotals) {
@@ -37,9 +42,16 @@ export function breakdown(s: UsageTotals) {
 
 export function usd(nanoUsd: number) {
   // 先把整数金额舍入到显示单位，避免 1.005 美元转成浮点数后被截为 1.00。
-  const digits = nanoUsd < 10_000_000 ? 4 : 2
-  const units = Math.round(nanoUsd / 10 ** (9 - digits))
-  return nanoUsd < 100_000 ? '< $0.0001' : '$' + (units / 10 ** digits).toFixed(digits)
+  const cents = Math.round(nanoUsd / 10_000_000)
+  return nanoUsd > 0 && !cents ? '< $0.01' : '$' + (cents / 100).toFixed(2)
+}
+
+export function priceLabel(s: UsageTotals) {
+  if (!s.priced) return '未估价'
+  const low = usd(s.nanoUsd)
+  if (!s.extraNanoUsd) return low
+  const high = usd(s.nanoUsd + s.extraNanoUsd)
+  return low === high ? low : low + '–' + high
 }
 
 export function partialEstimate(s: UsageTotals) {
@@ -48,5 +60,5 @@ export function partialEstimate(s: UsageTotals) {
 
 export function estimate(s: UsageTotals) {
   if (!s.priced) return s.reported ? '未估价' : ''
-  return 'API 估算 ' + usd(s.nanoUsd) + (partialEstimate(s) ? '（仅计 ' + millions(s.priced) + '）' : '')
+  return 'API 估算 ' + priceLabel(s) + (partialEstimate(s) ? '（仅计 ' + millions(s.priced) + '）' : '')
 }

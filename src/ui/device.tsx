@@ -15,20 +15,24 @@ import {
   set,
   Stack,
   Switch,
+  Tab,
+  Tabs,
   Text
 } from 'orca'
 import {
   agentNames,
   providerIds,
+  usagePeriods,
   type Device,
   type DeviceUpdate,
   type ModelSummary,
   type Provider,
   type State,
+  type UsagePeriod,
   type UsageSummary,
   type UsageTotals
 } from '../protocol'
-import { estimate, millions, partialEstimate, tokenParts, usd } from '../usage-format'
+import { estimate, millions, partialEstimate, percent, priceLabel, tokenParts } from '../usage-format'
 import { back, entry, guarded, note } from './parts'
 import { diagnosticsButton } from './diagnostics'
 import {
@@ -46,13 +50,7 @@ import {
   type PoolAgent
 } from './store'
 
-type Period = 'today' | 'seven' | 'month'
-const period = atom<Period>('today')
-const periods = [
-  { value: 'today', label: '今日' },
-  { value: 'seven', label: '近 7 天' },
-  { value: 'month', label: '本月' }
-] as const
+const period = atom<UsagePeriod>('today')
 
 // 中心为各服务准备的登录方式。
 const needs: Record<Provider, string> = {
@@ -108,7 +106,7 @@ function deviceInfo(s: State, d: Device) {
     newer: '高于中心版本',
     unavailable: '中心没有可用的更新包',
     requesting: '已请求更新',
-    downloading: '下载中 ' + u.percent + '%',
+    downloading: '下载中 ' + percent(u.percent),
     waiting: '等待工作机空闲',
     installing: d.online ? '正在安装' : '等待重连',
     error: '更新失败',
@@ -276,7 +274,7 @@ function overview(stats: UsageSummary) {
           )}
           {metric(
             stats.priced && partialEstimate(stats) ? 'API 估算（部分）' : 'API 估算',
-            stats.priced ? usd(stats.nanoUsd) : '未估价'
+            priceLabel(stats)
           )}
         </Row>
       ) : (
@@ -288,6 +286,8 @@ function overview(stats: UsageSummary) {
           {stats.blocked > 0 && note('拦截 ' + stats.blocked + ' 次', 'warning')}
         </Row>
       )}
+      {stats.priced < stats.tokens &&
+        note('已知用量中有 ' + millions(stats.tokens - stats.priced) + ' 未估价', 'warning')}
     </Box>
   )
 }
@@ -364,31 +364,32 @@ function usageHeading(stats: UsageSummary, expanded: boolean) {
 function usage(s: State, d: Device) {
   const mode = s.host.usage.settings.mode
   if (!d.usage || mode === 'off') return null
-  const stats = d.usage[read(period)]
+  const selected = read(period)
+  const stats = d.usage[selected]
   const expanded = read(usageExpanded)
   const listed = stats.models.reduce((n, m) => n + m.turns, 0)
   return (
     <Stack gap="sm">
-      <Row justify="between" gap="xs" wrap>
-        <Text size="sm" weight="semibold">
-          用量概览
-        </Text>
-        <RadioGroup
-          label="统计周期"
-          labelHidden
-          orientation="horizontal"
-          options={periods}
-          value={read(period)}
-          onChange={(v) => {
-            const next = periods.find((p) => p.value === v)
-            if (next && next.value !== read(period)) {
-              set(period, next.value)
-              set(usageExpanded, false)
-            }
-          }}
-        />
-      </Row>
-      {overview(stats)}
+      <Text size="sm" weight="semibold">
+        用量概览
+      </Text>
+      <Tabs
+        label="统计周期"
+        value={selected}
+        onChange={(v) => {
+          const next = usagePeriods.find((p) => p.value === v)
+          if (next && next.value !== selected) {
+            set(period, next.value)
+            set(usageExpanded, false)
+          }
+        }}
+      >
+        {usagePeriods.map(({ value, label }) => (
+          <Tab key={value} label={label} value={value}>
+            {selected === value && overview(stats)}
+          </Tab>
+        ))}
+      </Tabs>
       {(stats.models.length > 0 || stats.reported > 0) && (
         <Row justify="between" gap="xs">
           {note(usageHeading(stats, expanded))}
@@ -400,7 +401,8 @@ function usage(s: State, d: Device) {
       {expanded && stats.reported > 0 && (
         <Stack gap="xs">
           {details(stats)}
-          {note('1M = 100 万 Token。费用按 API 标准价估算，以账单为准。')}
+          {note('1M = 100 万 Token。按厂商公开的标准 API 价估算，实际费用以账单为准。')}
+          {stats.extraNanoUsd > 0 && note('部分汇总缺少单次请求长度，区间按短、长上下文单价分别估算。')}
           {stats.priced < stats.tokens && note('无法确认单价、计价档位或用量明细的部分未计入。')}
         </Stack>
       )}

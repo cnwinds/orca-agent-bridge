@@ -109,6 +109,7 @@ const day = {
   output: 60000,
   priced: 360000,
   nanoUsd: 2936000000,
+  extraNanoUsd: 0,
   blocked: 2,
   models: [
     {
@@ -123,6 +124,7 @@ const day = {
       output: 40000,
       priced: 240000,
       nanoUsd: 2440000000,
+      extraNanoUsd: 0,
       reported: 37
     },
     {
@@ -137,7 +139,8 @@ const day = {
       cached: 80000,
       output: 20000,
       priced: 120000,
-      nanoUsd: 496000000
+      nanoUsd: 496000000,
+      extraNanoUsd: 0
     }
   ]
 }
@@ -151,6 +154,8 @@ const devices: Device[] = [
     usage: {
       limit: { daily: 80, paused: false, weight: 2 },
       today: day,
+      yesterday: day,
+      week: day,
       seven: day,
       month: day,
       status: ''
