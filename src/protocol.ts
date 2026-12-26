@@ -109,9 +109,7 @@ export type UsageTotals = {
   cached: number
   output: number
   priced: number
-  // 可估价部分的下限和上限差额。能确认全部请求档位时差额为零。
   nanoUsd: number
-  extraNanoUsd: number
 }
 export type ModelSummary = UsageTotals & {
   agent: Provider

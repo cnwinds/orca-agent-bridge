@@ -402,7 +402,6 @@ function usage(s: State, d: Device) {
         <Stack gap="xs">
           {details(stats)}
           {note('1M = 100 万 Token。按厂商公开的标准 API 价估算，实际费用以账单为准。')}
-          {stats.extraNanoUsd > 0 && note('部分汇总缺少单次请求长度，区间按短、长上下文单价分别估算。')}
           {stats.priced < stats.tokens && note('无法确认单价、计价档位或用量明细的部分未计入。')}
         </Stack>
       )}

@@ -26,8 +26,7 @@ function totals(s: UsageTotals, detail = false) {
     s.turns + ' 轮',
     tokens(s) + '（' + s.reported + '/' + s.turns + ' 轮上报）',
     detail && breakdown(s),
-    estimate(s),
-    detail && s.extraNanoUsd > 0 && '部分请求长度未知，区间按短、长上下文单价估算'
+    estimate(s)
   ]
     .filter(Boolean)
     .join(' · ')

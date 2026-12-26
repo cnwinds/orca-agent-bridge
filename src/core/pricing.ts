@@ -66,20 +66,11 @@ export function estimateCost(model: string, c: Counts, at: number, agent?: strin
   const id = priceId(model, agent)
   const rate = rates(id, at)
   if (!rate) return
-  const long = id.startsWith('gpt-') && input > 272000
   const [normal, hit, out, create = normal] = rate
   const inputCost = (input - cached - write) * normal + cached * hit + write * create
   const outputCost = output * out
-  // 多次请求的总输入超过门槛，不能判定每次的长度。保留短价下限和长价上限的差额。
-  const shortCost = Math.round(inputCost * 1000 + outputCost * 1000)
-  const upper = long ? Math.round(inputCost * 2000 + outputCost * 1500) : shortCost
-  if (!Number.isSafeInteger(upper)) return
-  const nanoUsd = long && !c.aggregate ? upper : shortCost
-  return { nanoUsd, extraNanoUsd: upper - nanoUsd }
-}
-
-// 仅当能确定单价档位时才返回单个金额。
-export function estimateNanoUsd(model: string, c: Counts, at: number) {
-  const cost = estimateCost(model, c, at)
-  if (cost && !cost.extraNanoUsd) return cost.nanoUsd
+  // GPT 长上下文档不再区分，合并用量也按标准档估价。
+  const nanoUsd = Math.round(inputCost * 1000 + outputCost * 1000)
+  if (!Number.isSafeInteger(nanoUsd)) return
+  return nanoUsd
 }

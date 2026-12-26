@@ -832,15 +832,14 @@ const saveUsage = { text: '保存用量设置' }
 const hourly = { label: '每小时上限（轮）' }
 function usageSample() {
   const s = running()
-  const empty = { input: 0, uncached: 0, cached: 0, output: 0, priced: 0, nanoUsd: 0, extraNanoUsd: 0 }
+  const empty = { input: 0, uncached: 0, cached: 0, output: 0, priced: 0, nanoUsd: 0 }
   const parts = {
     input: 30000,
     uncached: 10000,
     cached: 20000,
     output: 1000,
     priced: 31000,
-    nanoUsd: 128000000,
-    extraNanoUsd: 0
+    nanoUsd: 128000000
   }
   const day = {
     ...parts,
@@ -970,8 +969,7 @@ test('中心列表始终显示今日 Token 和估价，切换详情周期不改�
     reported: 6,
     tokens: 1950000,
     priced: 1950000,
-    nanoUsd: 9500000000,
-    extraNanoUsd: 8100000000
+    nanoUsd: 9500000000
   }
   beta.limit.paused = true
   const { view, post } = await render(s)
@@ -979,13 +977,13 @@ test('中心列表始终显示今日 Token 和估价，切换详情周期不改�
   assert.ok(view.find({ text: '部分估价 $0.13' }))
   assert.equal(view.find(device('工作机 beta'))?.props.description, '已暂停')
   assert.ok(view.find({ text: '今日 1.95M Token' }))
-  assert.ok(view.find({ text: '估价 $9.50–$17.60' }))
+  assert.ok(view.find({ text: '估价 $9.50' }))
   await view.press(device('工作机 beta'))
   await view.select({ label: '统计周期' }, 'yesterday')
   assert.ok(view.find({ text: '$0.50' }))
   await view.press(back)
-  assert.ok(view.find({ text: '估价 $9.50–$17.60' }))
-  Object.assign(beta.today, { reported: 0, tokens: 0, priced: 0, nanoUsd: 0, extraNanoUsd: 0 })
+  assert.ok(view.find({ text: '估价 $9.50' }))
+  Object.assign(beta.today, { reported: 0, tokens: 0, priced: 0, nanoUsd: 0 })
   await post()
   assert.ok(view.find({ text: '今日 Token 未知' }))
   assert.ok(view.find({ text: '未估价' }))
@@ -1080,7 +1078,7 @@ test('设备用量按周期切换，概览保留统计缺口，展开后才列�
   await clean(view)
 })
 
-test('概览和明细显示合并请求的费用区间和计价范围，区分未上报与未计价', async () => {
+test('概览和明细显示合并请求按标准档估价，区分未上报与未计价', async () => {
   const s = usageSample()
   s.host.usage.settings.mode = 'observe'
   const day = s.host.devices[0].usage!.today
@@ -1091,20 +1089,18 @@ test('概览和明细显示合并请求的费用区间和计价范围，区分�
     output: 20000,
     tokens: 420000,
     priced: 420000,
-    nanoUsd: 1720000000,
-    extraNanoUsd: 1320000000
+    nanoUsd: 1720000000
   }
   Object.assign(day, combined)
   Object.assign(day.models[0], combined)
   const { view } = await render(s)
   await view.press(device('工作机 alpha'))
-  assert.ok(view.find({ text: '$1.72–$3.04' }))
+  assert.ok(view.find({ text: '$1.72' }))
   assert.ok(view.find({ text: '1 轮未返回 Token' }))
   assert.ok(!view.find({ text: /已知用量中有/ }))
   await view.press({ text: '查看明细' })
-  assert.ok(view.find({ text: 'API 估算 $1.72–$3.04（仅计 0.42M）' }))
-  assert.ok(view.find({ text: 'API 估算 $1.72–$3.04' }))
-  assert.ok(view.find({ text: /单次请求长度/ }))
+  assert.ok(view.find({ text: 'API 估算 $1.72（仅计 0.42M）' }))
+  assert.ok(view.find({ text: 'API 估算 $1.72' }))
   await clean(view)
 })
 

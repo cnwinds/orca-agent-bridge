@@ -69,8 +69,7 @@ function totals(): UsageTotals {
     cached: 0,
     output: 0,
     priced: 0,
-    nanoUsd: 0,
-    extraNanoUsd: 0
+    nanoUsd: 0
   }
 }
 function summary(): UsageSummary {
@@ -103,14 +102,14 @@ export class Ledger {
           status TEXT NOT NULL, steps INTEGER NOT NULL DEFAULT 0,
           total INTEGER, input INTEGER, output INTEGER, cached INTEGER, reasoning INTEGER,
           uncached INTEGER NOT NULL DEFAULT 0, priced INTEGER NOT NULL DEFAULT 0,
-          nanoUsd INTEGER NOT NULL DEFAULT 0, extraNanoUsd INTEGER NOT NULL DEFAULT 0
+          nanoUsd INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS usage_ts ON turns(ts);
         CREATE INDEX IF NOT EXISTS usage_device ON turns(device,ts);
         CREATE INDEX IF NOT EXISTS usage_owner ON turns(owner,ts);
         CREATE INDEX IF NOT EXISTS usage_status ON turns(status);
       `)
-      if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='extraNanoUsd'").get())
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='uncached'").get())
         this.atomic(() => this.upgradePricing())
       this.recovered = Number(
         db.prepare("UPDATE turns SET status='interrupted' WHERE status='running'").run().changes
@@ -122,22 +121,20 @@ export class Ledger {
   }
   private upgradePricing() {
     // 0.15.2 及更早版本把缓存缺报写成 0，只有明确命中时才能补出未命中量。
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='uncached'").get())
-      this.db.exec(`
-        ALTER TABLE turns ADD COLUMN uncached INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE turns ADD COLUMN priced INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE turns ADD COLUMN nanoUsd INTEGER NOT NULL DEFAULT 0;
-        UPDATE turns SET uncached=input-cached
-        WHERE cached>0 AND cached<=input AND output>=0 AND input+output=total;
-      `)
-    this.db.exec('ALTER TABLE turns ADD COLUMN extraNanoUsd INTEGER NOT NULL DEFAULT 0')
+    this.db.exec(`
+      ALTER TABLE turns ADD COLUMN uncached INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE turns ADD COLUMN priced INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE turns ADD COLUMN nanoUsd INTEGER NOT NULL DEFAULT 0;
+      UPDATE turns SET uncached=input-cached
+      WHERE cached>0 AND cached<=input AND output>=0 AND input+output=total;
+    `)
     // 已计过价的轮次不能用合并数重算，尤其不能重复计入部分已估价的调用。
     const rows = this.db.prepare(`
       SELECT id,agent,model,ts,input,cached,output,total FROM turns
       WHERE priced=0 AND nanoUsd=0 AND input>0 AND cached+uncached=input
         AND output>=0 AND input+output=total AND status!='blocked'
     `)
-    const update = this.db.prepare('UPDATE turns SET priced=total,nanoUsd=?,extraNanoUsd=? WHERE id=?')
+    const update = this.db.prepare('UPDATE turns SET priced=total,nanoUsd=? WHERE id=?')
     for (const row of rows.iterate()) {
       const c = {
         input: Number(row.input),
@@ -145,13 +142,8 @@ export class Ledger {
         output: Number(row.output),
         total: Number(row.total)
       }
-      const cost = estimateCost(
-        String(row.model),
-        { ...c, aggregate: true },
-        Number(row.ts),
-        String(row.agent)
-      )
-      if (cost) update.run(cost.nanoUsd, cost.extraNanoUsd, row.id)
+      const cost = estimateCost(String(row.model), c, Number(row.ts), String(row.agent))
+      if (cost != null) update.run(cost, row.id)
     }
   }
   close() {
@@ -225,7 +217,7 @@ export class Ledger {
         `UPDATE turns SET total=coalesce(total,0)+?,
      input=coalesce(input,0)+?,output=coalesce(output,0)+?,
      cached=coalesce(cached,0)+?,reasoning=coalesce(reasoning,0)+?,
-     uncached=uncached+?,priced=priced+?,nanoUsd=nanoUsd+?,extraNanoUsd=extraNanoUsd+?
+     uncached=uncached+?,priced=priced+?,nanoUsd=nanoUsd+?
      WHERE id=? AND status!='blocked'`
       )
       .run(
@@ -236,8 +228,7 @@ export class Ledger {
         valid(c.reasoning) && c.reasoning <= output ? c.reasoning : 0,
         uncached,
         cost == null ? 0 : c.total,
-        cost?.nanoUsd ?? 0,
-        cost?.extraNanoUsd ?? 0,
+        cost ?? 0,
         id
       )
   }
@@ -306,8 +297,7 @@ export class Ledger {
       sum(CASE WHEN input+output<=total THEN input ELSE 0 END) AS input,
       sum(CASE WHEN input+output<=total THEN output ELSE 0 END) AS output,
       sum(CASE WHEN input+output<=total AND cached<=input THEN cached ELSE 0 END) AS cached,
-      sum(uncached) AS uncached,sum(priced) AS priced,sum(nanoUsd) AS nanoUsd,
-      sum(extraNanoUsd) AS extraNanoUsd
+      sum(uncached) AS uncached,sum(priced) AS priced,sum(nanoUsd) AS nanoUsd
       FROM turns WHERE device=? AND ts>=? AND ts<?
       GROUP BY agent,model,effort,today,yesterday,week,seven,month ORDER BY turns DESC`
       )
@@ -335,8 +325,7 @@ export class Ledger {
           'cached',
           'output',
           'priced',
-          'nanoUsd',
-          'extraNanoUsd'
+          'nanoUsd'
         ] as const) {
           dest[idx] += Number(row[idx])
           target[idx] += Number(row[idx])

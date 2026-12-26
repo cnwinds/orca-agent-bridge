@@ -48,10 +48,7 @@ export function usd(nanoUsd: number) {
 
 export function priceLabel(s: UsageTotals) {
   if (!s.priced) return '未估价'
-  const low = usd(s.nanoUsd)
-  if (!s.extraNanoUsd) return low
-  const high = usd(s.nanoUsd + s.extraNanoUsd)
-  return low === high ? low : low + '–' + high
+  return usd(s.nanoUsd)
 }
 
 export function partialEstimate(s: UsageTotals) {

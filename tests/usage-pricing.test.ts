@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexUsage, type Counts } from '../src/core/meter.ts'
-import { estimateCost, estimateNanoUsd } from '../src/core/pricing.ts'
+import { estimateCost } from '../src/core/pricing.ts'
 import { Ledger, midnight } from '../src/core/usage-store.ts'
 import { defaultLimit } from '../src/protocol.ts'
 import { breakdown, estimate, millions, percent, tokens } from '../src/usage-format.ts'
@@ -16,23 +16,23 @@ const request = { device: 'a', agent: 'codex' as const, model, effort: 'high' }
 const report = { input: 200000, cached: 150000, output: 10000, reasoning: 4000, total: 210000 }
 
 test('按 API 标准价区分输入、缓存读写和输出，长上下文门槛含缓存，缺报不套价格', () => {
-  const cost = (c: Counts) => estimateNanoUsd(model, c, now)
+  const cost = (c: Counts) => estimateCost(model, c, now)
   assert.equal(cost(report), 860000000)
   assert.equal(cost({ ...report, write: 10000 }), 880000000)
   const atLimit = { input: 272000, cached: 270000, output: 1000, total: 273000 }
   assert.equal(cost(atLimit), 164000000)
   const long = { ...atLimit, input: 272001, total: 273001 }
-  assert.equal(cost(long), 308016000)
-  assert.equal(cost({ ...long, aggregate: true }), undefined)
+  assert.equal(cost(long), 164008000)
+  assert.equal(cost({ ...long, aggregate: true }), 164008000)
   assert.equal(cost({ ...report, cached: undefined }), undefined)
   assert.equal(cost({ ...report, cached: 200001 }), undefined)
   assert.equal(cost({ ...report, write: 50001 }), undefined)
   assert.equal(cost({ ...report, total: 210001 }), undefined)
-  assert.equal(estimateNanoUsd('local/gpt-6.3-astra-preview', report, now), undefined)
-  assert.equal(estimateNanoUsd('custom/glm-5.3-flash', report, now), 17000000)
-  assert.equal(estimateNanoUsd('claude-opus-5-6', { ...report, write: 10000 }, now), 440000000)
-  assert.equal(estimateNanoUsd('deepseek-v4.1-flash', report, now), 27900000)
-  assert.equal(estimateNanoUsd('deepseek-flash', report, now + 86400000), 13950000)
+  assert.equal(estimateCost('local/gpt-6.3-astra-preview', report, now), undefined)
+  assert.equal(estimateCost('custom/glm-5.3-flash', report, now), 17000000)
+  assert.equal(estimateCost('claude-opus-5-6', { ...report, write: 10000 }, now), 440000000)
+  assert.equal(estimateCost('deepseek-v4.1-flash', report, now), 27900000)
+  assert.equal(estimateCost('deepseek-flash', report, now + 86400000), 13950000)
 })
 
 test('同轮多个短请求不触发长上下文加价，去重、跨周期、跨设备与混合价格覆盖', (t) => {
@@ -78,13 +78,13 @@ test('同轮多个短请求不触发长上下文加价，去重、跨周期、�
   codex.update('one', { total: data(4), last: data(1) })
   assert.equal(stats().today.tokens, 840000)
   assert.equal(stats().today.priced, 840000)
-  assert.equal(estimate(stats().today), 'API 估算 $3.44–$4.76')
+  assert.equal(estimate(stats().today), 'API 估算 $3.44')
 })
 
 test('仅 DSH 能识别已知 DeepSeek 名称的完整渠道后缀，其他标识不套价', (t) => {
   const flash = 'deepseek-v4.1-flash'
   const tagged = flash + '_' + 'ab12'.repeat(8)
-  assert.deepEqual(estimateCost(tagged, report, now, 'dsh'), { nanoUsd: 27900000, extraNanoUsd: 0 })
+  assert.equal(estimateCost(tagged, report, now, 'dsh'), 27900000)
   assert.equal(estimateCost(tagged, report, now, 'pi'), undefined)
   assert.equal(estimateCost(tagged + 'x', report, now, 'dsh'), undefined)
   assert.equal(estimateCost(tagged.slice(0, -1), report, now, 'dsh'), undefined)
@@ -99,7 +99,7 @@ test('仅 DSH 能识别已知 DeepSeek 名称的完整渠道后缀，其他标�
   assert.equal(day.priced, report.total)
 })
 
-test('0.15.3 仅补算此前整轮未计价且明细齐全的数据，重开后区间和已计费用不变', (t) => {
+test('0.15.3 的旧库保留已计费用并忽略估价差额，重开不变', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-price-upgrade-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const path = join(dir, 'usage.sqlite')
@@ -107,17 +107,17 @@ test('0.15.3 仅补算此前整轮未计价且明细齐全的数据，重开后�
   old.exec(`CREATE TABLE turns(
     id INTEGER PRIMARY KEY AUTOINCREMENT,ts INTEGER,device TEXT,agent TEXT,owner TEXT,model TEXT,
     effort TEXT,status TEXT,steps INTEGER DEFAULT 0,total INTEGER,input INTEGER,output INTEGER,
-    cached INTEGER,reasoning INTEGER,uncached INTEGER,priced INTEGER,nanoUsd INTEGER
+    cached INTEGER,reasoning INTEGER,uncached INTEGER,priced INTEGER,nanoUsd INTEGER,extraNanoUsd INTEGER
   )`)
   const insert =
-    old.prepare(`INSERT INTO turns(ts,device,agent,owner,model,effort,status,total,input,output,cached,uncached,priced,nanoUsd)
-    VALUES(?,'a',?,'p',?,'high','complete',420000,400000,20000,300000,?,?,?)`)
-  insert.run(now, 'codex', model, 100000, 0, 0)
-  insert.run(now, 'dsh', 'deepseek-v4.1-flash_' + '1234abcd'.repeat(4), 100000, 0, 0)
-  insert.run(now, 'codex', model, 100000, 210000, 860000000)
-  insert.run(now, 'codex', model, 100000, 420000, 3040000000)
-  insert.run(now, 'codex', model, 50000, 0, 0)
-  insert.run(now, 'pi', 'other', 100000, 0, 0)
+    old.prepare(`INSERT INTO turns(ts,device,agent,owner,model,effort,status,total,input,output,cached,uncached,priced,nanoUsd,extraNanoUsd)
+    VALUES(?,'a',?,'p',?,'high','complete',420000,400000,20000,300000,?,?,?,?)`)
+  insert.run(now, 'codex', model, 100000, 0, 0, 0)
+  insert.run(now, 'dsh', 'deepseek-v4.1-flash_' + '1234abcd'.repeat(4), 100000, 0, 0, 0)
+  insert.run(now, 'codex', model, 100000, 210000, 860000000, 0)
+  insert.run(now, 'codex', model, 100000, 420000, 3040000000, 1320000000)
+  insert.run(now, 'codex', model, 50000, 0, 0, 0)
+  insert.run(now, 'pi', 'other', 100000, 0, 0, 0)
   old.close()
   for (let i = 0; i < 2; i++) {
     const ledger = new Ledger(path)
@@ -126,10 +126,9 @@ test('0.15.3 仅补算此前整轮未计价且明细齐全的数据，重开后�
       assert.deepEqual(today, seven)
       assert.deepEqual(today, month)
       assert.equal(today.tokens, 2520000)
-      assert.equal(today.priced, 1470000)
-      assert.equal(today.nanoUsd, 5675800000)
-      assert.equal(today.extraNanoUsd, 1320000000)
-      assert.equal(estimate(today), 'API 估算 $5.68–$7.00（仅计 1.47M）')
+      assert.equal(today.priced, 630000)
+      assert.equal(today.nanoUsd, 3900000000)
+      assert.equal(estimate(today), 'API 估算 $3.90（仅计 0.63M）')
       assert.equal(estimate(today.models.find((m) => m.agent === 'pi')!), '未估价')
     } finally {
       ledger.close()
@@ -137,7 +136,7 @@ test('0.15.3 仅补算此前整轮未计价且明细齐全的数据，重开后�
   }
 })
 
-test('Codex 累计差值没有末次用量时不猜长上下文，末次可核对时补齐明细', (t) => {
+test('Codex 累计差值没有末次用量时按标准档估价，末次可核对时补齐明细', (t) => {
   const ledger = new Ledger(':memory:')
   t.after(() => ledger.close())
   const stats = () => ledger.summary('a', now, defaultLimit(), '').today
@@ -153,12 +152,12 @@ test('Codex 累计差值没有末次用量时不猜长上下文，末次可核�
   codex.update('one', { total: call })
   assert.equal(stats().tokens, 420000)
   assert.equal(stats().priced, 420000)
-  assert.equal(estimate(stats()), 'API 估算 $1.72–$3.04')
+  assert.equal(estimate(stats()), 'API 估算 $1.72')
   codex.update('one', { total: { totalTokens: 840000 }, last: call })
   assert.equal(stats().tokens, 840000)
   assert.equal(stats().cached, 600000)
   assert.equal(stats().priced, 840000)
-  assert.equal(estimate(stats()), 'API 估算 $4.76–$6.08')
+  assert.equal(estimate(stats()), 'API 估算 $3.44')
 })
 
 test('展示时才按十亿分之一美元累计值四舍五入，半分不受浮点误差影响', (t) => {
@@ -230,7 +229,7 @@ test('模型列表只展示前 30 项，设备总价和三项用量仍覆盖全�
   assert.equal(estimate(today), 'API 估算 $26.66')
 })
 
-test('旧库升级保留用量，缓存不明不猜价，合并长请求用区间，重开不重复回填', (t) => {
+test('旧库升级保留用量，缓存不明不猜价，重开不重复回填', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'bridge-usage-upgrade-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const path = join(dir, 'usage.sqlite')
@@ -256,8 +255,7 @@ test('旧库升级保留用量，缓存不明不猜价，合并长请求用区�
       assert.equal(today.tokens, 840009)
       assert.equal(today.priced, 630000)
       assert.equal(today.nanoUsd, 2580000000)
-      assert.equal(today.extraNanoUsd, 1320000000)
-      assert.equal(estimate(today), 'API 估算 $2.58–$3.90（仅计 0.63M）')
+      assert.equal(estimate(today), 'API 估算 $2.58（仅计 0.63M）')
       assert.equal(today.uncached, 150000)
       assert.equal(today.cached, 450000)
       assert.equal(today.output, 40000)
