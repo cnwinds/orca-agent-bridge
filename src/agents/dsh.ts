@@ -488,6 +488,7 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
   let model = false,
     completed = false
   let shown = ''
+  let thoughtLength = 0
   const seen = new Map<string, string>()
   const local = new Set(['todo_write', 'compress_message', 'task_complete'])
   function checkTool(tool: Packet) {
@@ -506,6 +507,7 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
   // Zulu 反复发送同一消息的快照。只显示已确认模型的正文增量，不输出推理和工具参数。
   function flush(final: boolean) {
     let text = ''
+    let thinking = 0
     for (const assistant of messages.values()) {
       if (final && assistant.status !== 'success') throw Error(failed)
       for (const el of assistant.elements.values()) {
@@ -516,11 +518,17 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
             text += child.content
           } else if (child.type === 'TOOL') {
             if (final || child.toolState === 'executed') checkTool(child)
-          } else if (final && child.type !== 'REASON' && child.type !== 'THINKING') throw Error(failed)
+          } else if (child.type === 'REASON' || child.type === 'THINKING') {
+            if (typeof child.content === 'string') thinking += child.content.trimEnd().length
+          } else if (final) throw Error(failed)
         }
       }
     }
     if (!text.startsWith(shown) || Buffer.byteLength(text) > maxText) throw Error(failed)
+    if (model && thinking > thoughtLength) {
+      thoughtLength = thinking
+      input.progress?.()
+    }
     if (model && text.length > shown.length) {
       input.delta(text.slice(shown.length))
       shown = text

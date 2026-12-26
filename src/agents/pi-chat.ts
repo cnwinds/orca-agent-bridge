@@ -165,7 +165,10 @@ class PiChat extends ProcessChat {
     if (!run) return
     if (msg.type === 'message_update') {
       const e = msg.assistantMessageEvent
-      if (record(e) && e.type === 'text_delta' && typeof e.delta === 'string') run.input.delta(e.delta)
+      if (!record(e) || typeof e.delta !== 'string') return
+      if (e.type === 'text_delta') run.input.delta(e.delta)
+      else if ((e.type === 'thinking_delta' || e.type === 'toolcall_delta') && e.delta.trim())
+        run.input.progress?.()
     } else if (msg.type === 'message_end' && record(msg.message) && msg.message.role === 'assistant') {
       const answer = msg.message
       run.stop = String(answer.stopReason)

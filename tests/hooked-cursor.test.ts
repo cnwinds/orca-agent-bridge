@@ -27,12 +27,14 @@ function eventsSetup(
 ) {
   const deltas: string[] = []
   const usages: Counts[] = []
+  let progress = 0
   let saved = ''
   const input: Input = {
     model: 'composer-2.5',
     text,
     signal: new AbortController().signal,
     delta: (part) => deltas.push(part),
+    progress: () => void progress++,
     usage: (counts) => usages.push(counts)
   }
   const receipts = (options.receipts ?? ['read']).map((row) =>
@@ -56,7 +58,14 @@ function eventsSetup(
     options.resume
   )
   const packet = (p: object) => events.packet({ ...p })
-  return { deltas, usages, saved: () => saved, packet, finish: () => events.finish() }
+  return {
+    deltas,
+    usages,
+    progress: () => progress,
+    saved: () => saved,
+    packet,
+    finish: () => events.finish()
+  }
 }
 const init = (session = 'session-1', model = 'composer-2.5') => ({
   type: 'system',
@@ -67,6 +76,16 @@ const init = (session = 'session-1', model = 'composer-2.5') => ({
 const echo = (text: string) => ({
   type: 'user',
   message: { role: 'user', content: [{ type: 'text', text }] }
+})
+test('Cursor 仅非空推理增量通知进展，推理内容不进入答复', () => {
+  const s = eventsSetup('检查')
+  s.packet(init())
+  s.packet(echo('检查'))
+  s.packet({ type: 'thinking', subtype: 'delta', text: '  ' })
+  s.packet({ type: 'thinking', subtype: 'delta', text: '片段' })
+  s.packet({ type: 'thinking', subtype: 'completed', text: '片段' })
+  assert.equal(s.progress(), 1)
+  assert.deepEqual(s.deltas, [])
 })
 const usage = (overrides: object) => ({
   type: 'usage',

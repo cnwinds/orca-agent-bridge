@@ -520,6 +520,25 @@ test('shell 在子目录安全执行并返回结构化结果', needsCLI, async (
   assert.equal((await call('shell', { command: 'echo x', extra: 1 })).error, 'invalid_request')
 })
 
+test('shell 等待审批时不消耗命令执行时间，批准后仍能超时停止', needsCLI, async (t) => {
+  const { call, asks, events } = setup(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const running = call('shell', {
+    command: win ? 'Start-Sleep -Seconds 10' : 'sleep 10',
+    timeoutMs: 5000
+  })
+  for (let i = 0; i < 200 && !asks.length; i++) await delay(25)
+  assert.equal(asks.length, 1)
+  t.mock.timers.tick(80_000)
+  assert.equal(events.at(-1)?.status, 'inProgress')
+  asks[0].answer(true)
+  t.mock.timers.tick(5001)
+  const result = await running
+  assert.equal(result.error, 'failed')
+  assert.match(result.message, /超时/)
+  t.mock.timers.reset()
+})
+
 test('shell 逐次审批、拒绝和超时', needsCLI, async (t) => {
   const { call, controls, events } = setup(t)
   controls.decision = false

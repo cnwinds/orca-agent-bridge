@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { nativePrompt, WorkMcp, workTools } from '../antigravity/mcp.ts'
 import { lineReader } from '../core/lines.ts'
+import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { safeModel } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { record, type Host, type Input, type Packet } from './process-chat.ts'
@@ -177,7 +178,7 @@ class KiroChat implements WorkChat {
         bridge: {
           type: 'http',
           url,
-          requestTimeout: 200000
+          requestTimeout: mcpToolTimeoutMs
         }
       },
       hooks: {},
@@ -326,7 +327,15 @@ class KiroChat implements WorkChat {
           for (const text of textBlocks(update.content)) emit(text)
           return
         }
-        if (kind === 'agent_thought_chunk' || kind === 'user_message_chunk' || kind === 'plan') return
+        if (kind === 'agent_thought_chunk') {
+          if (
+            (typeof update.text === 'string' && update.text.trim()) ||
+            textBlocks(update.content).some((s) => s.trim())
+          )
+            input.progress?.()
+          return
+        }
+        if (kind === 'user_message_chunk' || kind === 'plan') return
         if (kind === 'tool_call' || kind === 'tool_call_update') {
           const name = toolName(update, kind === 'tool_call')
           if (kind === 'tool_call') {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { nativePrompt, workTools } from '../antigravity/mcp.ts'
 import type { Counts } from '../core/meter.ts'
+import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { opened, ProcessChat, record, type Host, type Input, type Packet } from './process-chat.ts'
 
 type Options = {
@@ -91,7 +92,7 @@ class ClaudeChat extends ProcessChat {
         ENABLE_TOOL_SEARCH: 'false',
         CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
         CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-        MCP_TOOL_TIMEOUT: '200000',
+        MCP_TOOL_TIMEOUT: String(mcpToolTimeoutMs),
         MAX_MCP_OUTPUT_TOKENS: '60000'
       }
     )
@@ -120,14 +121,14 @@ class ClaudeChat extends ProcessChat {
       this.accept = undefined
     } else if (msg.type === 'stream_event') {
       const e = msg.event
-      if (
-        record(e) &&
-        e.type === 'content_block_delta' &&
-        record(e.delta) &&
-        e.delta.type === 'text_delta' &&
-        typeof e.delta.text === 'string'
+      if (!record(e) || e.type !== 'content_block_delta' || !record(e.delta)) return
+      const d = e.delta
+      if (d.type === 'text_delta' && typeof d.text === 'string') run.input.delta(d.text)
+      else if (
+        (d.type === 'thinking_delta' && typeof d.thinking === 'string' && d.thinking.trim()) ||
+        (d.type === 'input_json_delta' && typeof d.partial_json === 'string' && d.partial_json.trim())
       )
-        run.input.delta(e.delta.text)
+        run.input.progress?.()
     } else if (msg.type === 'assistant' && record(msg.message)) {
       // 接口报错时 CLI 会合成一条说明，随后的 result 才是结论。
       const model = String(msg.message.model)

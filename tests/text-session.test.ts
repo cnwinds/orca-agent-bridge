@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { ToolRefused, type TextAgent } from '../src/agents/types.ts'
+import { HookUnavailable, ToolRefused, type TextAgent, type WorkChat } from '../src/agents/types.ts'
 import { TextSession } from '../src/agents/session.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
@@ -32,7 +32,8 @@ function fixture(
   run: (input: Input, i: number) => string | Promise<string>,
   tool?: (data: Tool) => void,
   model = '',
-  meter?: Meter
+  meter?: Meter,
+  open?: TextAgent['open']
 ) {
   const inputs: Input[] = []
   const events: CodexEvent[] = []
@@ -43,6 +44,8 @@ function fixture(
     adapter: {
       id: 'test',
       name: 'Test',
+      open,
+      requiresTools: open ? 2 : undefined,
       models: async () => catalog,
       run: async (input) => {
         inputs.push(input)
@@ -50,6 +53,7 @@ function fixture(
       }
     },
     catalog,
+    tools: open ? 2 : undefined,
     model,
     fullAccess: false,
     windows: true,
@@ -276,13 +280,14 @@ test('取消等待中的工具，丢弃过期响应，关闭时终止待处理�
   assert.equal(existsSync(inputs[3].cwd), false)
 })
 
-test('错误脱敏，拒绝超长响应，限制历史与单轮工具次数', async () => {
+test('文本工具超过 12 次仍可完成，保持历史有界、错误脱敏、拒绝超长响应', async () => {
   const secret = 'sensitive-test-value'
   const { session, events, inputs, calls } = fixture(
     (input, i) => {
       if (i === 0) throw Error(secret)
       if (i === 1) return 'x'.repeat(262145)
       if (i < 12) return 'a'.repeat(9000)
+      if (i === 32) return '完成'
       return action(input)
     },
     (data) =>
@@ -297,13 +302,169 @@ test('错误脱敏，拒绝超长响应，限制历史与单轮工具次数', as
     await session.send('question-' + i, undefined, undefined, undefined, String(i))
   assert.equal(events[1].type, 'failure')
   assert.equal(events[2].type, 'failure')
-  assert.equal(events.at(-1)?.type, 'failure')
-  assert.equal(calls.length, 12)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.equal(calls.length, 20)
+  assert.match(inputs.at(-1)!.prompt, /of 20 workstation results/)
+  assert.ok(inputs.every((input) => !input.prompt.includes('tool limit is reached')))
   assert.ok(inputs.every((e) => Buffer.byteLength(e.prompt) <= 256 * 1024 && !e.prompt.includes(secret)))
   assert.doesNotMatch(JSON.stringify(events), /sensitive-test-value/)
   assert.doesNotMatch(inputs[12].prompt, /question-2"/)
   assert.match(inputs[13].prompt, /denied/)
   assert.match(inputs[14].prompt, /truncated/)
+})
+
+const minute = 60_000
+
+test('从原生降级后连续处理 16 个工具，每步接近 15 分钟也没有整轮期限', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { session, events, calls, fatal } = fixture(
+    (input, i) => {
+      t.mock.timers.tick(14 * minute)
+      return i < 16 ? action(input) : '完成'
+    },
+    (data) => {
+      t.mock.timers.tick(80_000)
+      session.result({ ...data, output: 'ok' })
+    },
+    '',
+    undefined,
+    async () => {
+      throw new HookUnavailable()
+    }
+  )
+  await session.start()
+  await session.send('任务', undefined, undefined, undefined, 'one')
+  assert.equal(calls.length, 16)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.deepEqual(fatal, [])
+  session.close()
+})
+
+test('原生流式输出和推理增量刷新计时，审批和命令独立计时，回执后恢复', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { session, events, fatal, calls } = fixture(
+    () => assert.fail(),
+    (data) => {
+      t.mock.timers.tick(89_000 + 119_000)
+      session.result({ ...data, output: 'ok' })
+    },
+    '',
+    undefined,
+    async (host) => ({
+      close() {},
+      async send(input) {
+        t.mock.timers.tick(14 * minute)
+        input.delta('开始')
+        t.mock.timers.tick(14 * minute)
+        input.progress?.()
+        t.mock.timers.tick(14 * minute)
+        await host.tool('run_command', { command: 'echo ok' })
+        t.mock.timers.tick(14 * minute)
+        input.delta('完成')
+      }
+    })
+  )
+  await session.start()
+  await session.send('任务', undefined, undefined, undefined, 'one')
+  assert.equal(calls.length, 1)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '开始\n\n完成' })
+  t.mock.timers.tick(20 * minute)
+  assert.deepEqual(fatal, [])
+  session.close()
+})
+
+test('原生连续 15 分钟无进展才超时，空白、用量和旧轮次迟到事件不能续期', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  type Native = Parameters<WorkChat['send']>[0]
+  const entered = deferred<Native>()
+  let previous!: Native
+  const { session, fatal, events } = fixture(
+    () => assert.fail(),
+    undefined,
+    '',
+    { usage() {}, beforeStep() {}, quota() {} },
+    async () => ({
+      close() {},
+      async send(input) {
+        if (input.text === '第一轮') {
+          previous = input
+          return input.delta('完成')
+        }
+        entered.resolve(input)
+        await new Promise<void>((resolve) => input.signal.addEventListener('abort', () => resolve()))
+      }
+    })
+  )
+  await session.start()
+  await session.send('第一轮', undefined, undefined, undefined, 'one')
+  const running = session.send('第二轮', undefined, undefined, undefined, 'two')
+  const input = await entered.promise
+  t.mock.timers.tick(14 * minute)
+  previous.delta('迟到')
+  previous.progress?.()
+  input.delta('  \n')
+  input.usage?.({ total: 8 })
+  t.mock.timers.tick(minute - 1)
+  assert.equal(input.signal.aborted, false)
+  t.mock.timers.tick(1)
+  assert.equal(input.signal.aborted, true)
+  await running
+  assert.equal(fatal.length, 1)
+  assert.match(fatal[0], /15 分钟/)
+  assert.doesNotMatch(JSON.stringify(events), /迟到/)
+})
+
+test('上游先于工作机回执退出时释放串行队列，迟到回执不影响下一轮', async (t) => {
+  const issued = deferred<Tool>()
+  const { session, calls, events } = fixture(
+    () => assert.fail(),
+    (data) => {
+      if (data.turn === 'one') issued.resolve(data)
+      else session.result({ ...data, output: '新结果' })
+    },
+    '',
+    undefined,
+    async (host) => ({
+      close() {},
+      async send(input) {
+        const result = host.tool('list_files', { path: '.' })
+        if (input.text === '第一轮') {
+          void result.catch(() => {})
+          await issued.promise
+          throw Error('upstream failed')
+        }
+        input.delta(await result)
+      }
+    })
+  )
+  t.after(() => session.close())
+  await session.start()
+  await session.send('第一轮', undefined, undefined, undefined, 'one')
+  assert.equal(events.at(-1)?.type, 'failure')
+  const next = session.send('第二轮', undefined, undefined, undefined, 'two')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(calls.length, 2)
+  session.result({ ...calls[0], output: '迟到' })
+  await next
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '新结果' })
+})
+
+test('文本通道无进展满 15 分钟才超时，取消后不遗留计时器', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { session, inputs, fatal } = fixture(() => new Promise<string>(() => {}))
+  await session.start()
+  const first = session.send('取消', undefined, undefined, undefined, 'one')
+  t.mock.timers.tick(11 * minute)
+  assert.equal(inputs[0].signal.aborted, false)
+  session.cancel()
+  await first
+  const next = session.send('等待', undefined, undefined, undefined, 'two')
+  t.mock.timers.tick(15 * minute - 1)
+  assert.equal(inputs[1].signal.aborted, false)
+  t.mock.timers.tick(1)
+  await next
+  assert.equal(fatal.length, 1)
+  assert.match(fatal[0], /15 分钟/)
 })
 
 test('适配器迟退时，取消后的旧轮次工具请求不会执行或污染新轮次', async () => {

@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import type { AgentSession, CodexEvent } from '../core/api.ts'
 import { withContext, type Extra } from '../core/input.ts'
 import { lineReader } from '../core/lines.ts'
+import { idleMessage, toolTimeoutMessage, TurnWatch } from '../core/turn-watch.ts'
 import type { ModelCatalog } from '../core/models.ts'
 import {
   agyBinary,
@@ -48,6 +49,7 @@ export class AntigravitySession implements AgentSession {
   private session = ''
   private closed = false
   private turn = ''
+  private watch?: TurnWatch
   private cancelled = false
   private n = 0
   private rpcs = new Map<number, { finish: (v?: unknown) => void }>()
@@ -66,7 +68,14 @@ export class AntigravitySession implements AgentSession {
     details: import('../core/diagnostics.ts').Details = {}
   ) {
     if (!this.closed) this.opts.trace?.()?.fail(code, { mode: 'mcp', canContinue: false, ...details })
-    if (!this.closed) this.opts.fatal('Antigravity 已断开。请在中心核对 agy 版本、登录和网络。')
+    if (!this.closed)
+      this.opts.fatal(
+        code === 'TIMEOUT'
+          ? details.stage === 'tool'
+            ? toolTimeoutMessage
+            : idleMessage
+          : 'Antigravity 已断开。请在中心核对 agy 版本、登录和网络。'
+      )
     this.close()
   }
   private write(data: Obj) {
@@ -78,10 +87,14 @@ export class AntigravitySession implements AgentSession {
   private rpc(method: string, params: Obj, timeout = 16000) {
     return new Promise<Obj>((resolve, reject) => {
       const id = ++this.n
-      const timer = setTimeout(() => {
-        finish()
-        this.fatal()
-      }, timeout)
+      // session/prompt 覆盖整个回合，由 TurnWatch 跟踪模型和工作机的进展。
+      const timer =
+        method === 'session/prompt'
+          ? undefined
+          : setTimeout(() => {
+              finish()
+              this.fatal()
+            }, timeout)
       const finish = (value?: unknown) => {
         clearTimeout(timer)
         this.rpcs.delete(id)
@@ -121,11 +134,13 @@ export class AntigravitySession implements AgentSession {
       return
     const u = params.update
     if (
-      u.sessionUpdate === 'agent_message_chunk' &&
+      (u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk') &&
       obj(u.content) &&
       u.content.type === 'text' &&
       typeof u.content.text === 'string'
     ) {
+      if (u.content.text.trim()) this.watch?.progress()
+      if (u.sessionUpdate === 'agent_thought_chunk') return
       if (this.text.length + u.content.text.length > 512000) throw Error()
       this.text += u.content.text
       this.opts.emit({ type: 'delta', text: u.content.text })
@@ -260,15 +275,12 @@ export class AntigravitySession implements AgentSession {
           const id = randomUUID()
           const finish = (v?: string, error?: boolean) => {
             if (this.call?.id !== id) return
-            clearTimeout(timer)
+            this.watch?.result()
             this.call = undefined
             if (typeof v === 'string' && !error) resolve(v)
             else reject(Error(v || '工作机未完成请求。'))
           }
-          const timer = setTimeout(() => {
-            finish()
-            this.fatal()
-          }, 185000)
+          this.watch?.tool(tool)
           this.call = { id, finish }
           try {
             this.opts.tool({ id, turn, tool, args })
@@ -309,23 +321,20 @@ export class AntigravitySession implements AgentSession {
     this.cancelled = false
     this.text = ''
     this.turn = turn
+    this.watch = new TurnWatch((stage) => this.fatal('TIMEOUT', { stage, stoppedBy: 'timeout' }))
     try {
       if ((model || effort) && this.selected !== prev.id) await this.select(prev.id)
       if (!this.cancelled) {
         // 保持为普通用户文本，禁止从工作机调用中心斜杠命令。
         const content = withContext(/^\s*\//.test(text) ? 'User message:\n' + text : text, context)
         this.opts.trace?.()?.note({ mode: 'mcp', stage: 'rpc', delivered: true })
-        const r = await this.rpc(
-          'session/prompt',
-          {
-            sessionId: this.session,
-            prompt: [
-              { type: 'text', text: content },
-              ...images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
-            ]
-          },
-          30 * 60 * 1000
-        )
+        const r = await this.rpc('session/prompt', {
+          sessionId: this.session,
+          prompt: [
+            { type: 'text', text: content },
+            ...images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
+          ]
+        })
         if (!this.cancelled && !['end_turn', 'cancelled', 'max_tokens'].includes(String(r.stopReason)))
           throw Error()
       }
@@ -340,6 +349,8 @@ export class AntigravitySession implements AgentSession {
           })
       }
     } finally {
+      this.watch?.close()
+      this.watch = undefined
       this.turn = ''
       this.call?.finish()
     }
@@ -360,6 +371,7 @@ export class AntigravitySession implements AgentSession {
   close() {
     if (this.closed) return
     this.closed = true
+    this.watch?.close()
     this.turn = ''
     this.call?.finish()
     this.server.close()

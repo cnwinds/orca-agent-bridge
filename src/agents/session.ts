@@ -9,6 +9,7 @@ import { textLimit, withContext, type Extra, type Image } from '../core/input.ts
 import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
 import { paragraphGap } from '../core/paragraph.ts'
+import { idleMessage, toolTimeoutMessage, TurnWatch } from '../core/turn-watch.ts'
 import { Fault, type Trace } from '../core/diagnostics.ts'
 import { isWorkOp } from '../core/work-ops.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
@@ -49,20 +50,17 @@ type Active = {
   boundary: () => void
 }
 
-// 文本约定每一步都要重启命令，只有这条通道限制单轮调用次数。
-const textToolLimit = 12
 // 自带工具的误用是随机的，每一步都可能出现，按连续次数限制。
 const strayLimit = 3
 const outputLimit = 48000
 const timeout = Symbol('timeout')
 const invalid = Symbol('invalid')
 const tooLarge = Symbol('tooLarge')
-const textExhausted = Symbol('textExhausted')
+const idleTimeout = Symbol('idleTimeout')
 const limited = Symbol('limited')
 const markup = Symbol('markup')
 const reasons = new Map<unknown, string>([
   [limited, '已达到中心用量限制，已停止本轮。'],
-  [textExhausted, `本轮已达到 ${textToolLimit} 次工作机操作上限，请在下一轮说明剩余任务。`],
   [invalid, '模型返回了无效的工具请求或空回复，请重试。'],
   [tooLarge, '消息或响应过长，请缩小范围。'],
   [markup, '所选模型没有正确调用工具，本轮未继续执行。请重试或换一个模型。']
@@ -153,10 +151,7 @@ function prompt(
     'Current user',
     JSON.stringify({ text }),
     `Most recent ${steps.length} of ${count} workstation results this turn`,
-    ...steps,
-    count === textToolLimit
-      ? 'The tool limit is reached. Summarize completed and remaining work in plain text now.'
-      : ''
+    ...steps
   ].join('\n')
   if (Buffer.byteLength(input) > 256 * 1024) throw tooLarge
   return input
@@ -185,6 +180,7 @@ export class TextSession implements AgentSession {
   private ready = false
   private closed = false
   private current?: AbortController
+  private watch?: TurnWatch
   private pending?: { id: string; turn: string; resolve: (reply: Reply) => void }
   private chat?: Promise<WorkChat>
   private textOnly = false
@@ -238,8 +234,8 @@ export class TextSession implements AgentSession {
 
   private async invoke(turn: string, call: Request, controller: AbortController) {
     const id = randomUUID()
-    // 最长 90 秒审批加 120 秒命令，另留出传输和进程清理时间。
-    const timer = setTimeout(() => controller.abort(timeout), call.tool === 'shell' ? 230000 : 185000)
+    const watch = this.watch!
+    watch.tool(call.tool)
     try {
       const trace = this.opts.trace?.()
       trace?.note({ stage: 'tool', last: 'tool', tool: call.tool, confirmed: false, delivered: true })
@@ -252,8 +248,8 @@ export class TextSession implements AgentSession {
       trace?.note({ stage: 'stream', confirmed: true })
       return answer
     } finally {
-      clearTimeout(timer)
-      this.pending = undefined
+      watch.result()
+      if (this.pending?.id === id) this.pending = undefined
     }
   }
 
@@ -319,12 +315,14 @@ export class TextSession implements AgentSession {
     const { signal } = controller
     const { text, images, turn, usage, ...selection } = input
     const chat = await waitFor(this.connect(selection), signal)
+    const watch = this.watch!
     let guard = new LeakGuard()
     let gap = false
     const show = (part: string) => {
       if (!part || signal.aborted || this.active !== active) return
       const next = gap ? paragraphGap(active.shown, part) + part : part
       if (active.shown.length + next.length > 512000) return controller.abort(tooLarge)
+      if (part.trim()) watch.progress()
       gap = false
       active.shown += next
       this.opts.emit({ type: 'delta', text: next })
@@ -346,6 +344,7 @@ export class TextSession implements AgentSession {
           images: attached,
           signal,
           usage,
+          progress: () => watch.progress(),
           delta: (part) => show(guard.push(part))
         }),
         signal
@@ -418,7 +417,6 @@ export class TextSession implements AgentSession {
         if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
         return
       }
-      if (count >= textToolLimit) throw textExhausted
       const { output, error } = await this.invoke(turn, call, controller)
       signal.throwIfAborted()
       count++
@@ -475,7 +473,9 @@ export class TextSession implements AgentSession {
     if (!native && context) this.earlier = context
     const controller = (this.current = new AbortController())
     const { signal } = controller
-    let timer = setTimeout(() => controller.abort(timeout), (native ? 30 : 10) * 60 * 1000)
+    const watch = (this.watch = new TurnWatch((stage) =>
+      controller.abort(stage === 'model' ? idleTimeout : timeout)
+    ))
     try {
       // 迟到的回报只能交给发出时绑定的轮次。没有绑定能力的旧计量器忽略过期回包。
       const meter = this.opts.meter
@@ -507,8 +507,6 @@ export class TextSession implements AgentSession {
             throw error
           this.opts.trace?.()?.warn('HOOK_UNAVAILABLE', { stage: 'handshake' })
           this.opts.trace?.()?.note({ mode: 'text', stage: 'model' })
-          clearTimeout(timer)
-          timer = setTimeout(() => controller.abort(timeout), 10 * 60 * 1000)
           this.textOnly = true
           this.active = undefined
           this.earlier = context
@@ -526,13 +524,13 @@ export class TextSession implements AgentSession {
       const reason = signal.aborted ? signal.reason : e
       const trace = this.opts.trace?.()
       if (reason instanceof Fault) trace?.fail(reason.code, reason.details)
-      else if (reason === timeout) trace?.fail('TIMEOUT', { stoppedBy: 'timeout' })
-      else if (reason === limited || reason === textExhausted)
-        trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })
+      else if (reason === timeout || reason === idleTimeout)
+        trace?.fail('TIMEOUT', { stoppedBy: 'timeout', stage: reason === timeout ? 'tool' : 'model' })
+      else if (reason === limited) trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })
       else if (signal.aborted) trace?.fail('CANCELLED', { stoppedBy: 'user' })
-      if (reason === timeout) {
+      if (reason === timeout || reason === idleTimeout) {
         this.close()
-        this.opts.fatal('中心或工作机响应超时，已结束本次会话。')
+        this.opts.fatal(reason === idleTimeout ? idleMessage : toolTimeoutMessage)
       } else if (signal.aborted && !reasons.has(reason)) {
         this.opts.emit({ type: 'complete', text: this.active?.shown ?? '' })
       } else {
@@ -545,7 +543,10 @@ export class TextSession implements AgentSession {
         })
       }
     } finally {
-      clearTimeout(timer)
+      watch.close()
+      // 上游可能先于工作机回执报错退出。解除串行队列中的等待，避免卡住下一轮。
+      if (this.pending?.turn === turn) controller.abort()
+      this.watch = undefined
       this.active = undefined
       this.current = undefined
     }

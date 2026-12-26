@@ -97,6 +97,8 @@ class OpenCodeChat implements WorkChat {
         const part = record(msg.part) ? msg.part : {}
         if (msg.type === 'error') return stop(failed)
         if (msg.type === 'text' && typeof part.text === 'string') input.delta(part.text)
+        else if (msg.type === 'reasoning' && typeof part.text === 'string' && part.text.trim())
+          input.progress?.()
         // 其他工具均已关闭，出现时说明配置没有生效。
         else if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_'))
           stop(failed, 'TOOL_DENIED')

@@ -112,7 +112,10 @@ export function cursorEvents(
         user = true
         return
       }
-      if (p.type === 'thinking') return
+      if (p.type === 'thinking') {
+        if (p.subtype === 'delta' && typeof p.text === 'string' && p.text.trim()) input.progress?.()
+        return
+      }
       if (p.type === 'usage' && p.subtype === 'model_call') {
         if (typeof p.model_call_id !== 'string' || !p.model_call_id || p.model_call_id.length > 256)
           fail('STREAM_INVALID_EVENT')

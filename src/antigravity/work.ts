@@ -380,10 +380,16 @@ export class WorkTools {
         active: live,
         request: (ask, answer) => {
           let answered = false
+          // 工作机独立控制审批有效期，等待用户决定不消耗命令的执行时间。
+          clearTimeout(timeout)
+          const remaining = deadline - performance.now()
+          if (remaining <= 0) return finish('命令等待超时。')
           request(ask, (ok) => {
             if (done || answered) return
             answered = true
             declined = ok !== true
+            deadline = performance.now() + remaining
+            timeout = setTimeout(expire, remaining)
             answer(!declined && live())
           })
         },
@@ -435,7 +441,9 @@ export class WorkTools {
       const watch = setInterval(() => {
         if (!live()) finish(cancelled, 'cancelled')
       }, 250)
-      const timeout = setTimeout(() => finish('命令等待超时。'), timeoutMs)
+      const expire = () => finish('命令等待超时。')
+      let deadline = performance.now() + timeoutMs
+      let timeout = setTimeout(expire, timeoutMs)
       signal.addEventListener('abort', () => finish(cancelled, 'cancelled'), { once: true })
       agent.turn(true)
       agent.receive({ id: 1, method: 'initialize', params: { clientName: 'device-bridge' } })

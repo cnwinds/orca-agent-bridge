@@ -216,7 +216,7 @@ test('Kiro 原生会话只挂 WorkMcp 四个工具，使用一次性档案并保
       const servers = config.mcpServers as Record<string, Record<string, unknown>>
       assert.deepEqual(Object.keys(servers), ['bridge'])
       assert.equal(servers.bridge.type, 'http')
-      assert.equal(servers.bridge.requestTimeout, 200000)
+      assert.equal(servers.bridge.requestTimeout, 240000)
       url = String(servers.bridge.url)
       assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{64}$/)
       assert.equal(dirname(call.env.KIRO_HOME ?? ''), dirname(call.cwd))

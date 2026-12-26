@@ -10,6 +10,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
+import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import {
@@ -92,7 +93,9 @@ function configuration(providers?: Record<string, unknown>, work?: Work) {
     update: 'disable',
     share: 'disabled',
     plugin: [],
-    mcp: work ? { bridge: { type: 'remote', url: work.url, enabled: true, timeout: 200000 } } : {},
+    mcp: work
+      ? { bridge: { type: 'remote', url: work.url, enabled: true, timeout: mcpToolTimeoutMs } }
+      : {},
     instructions: [],
     ...(providers && Object.keys(providers).length ? { provider: providers } : {}),
     default_agent: agentName,

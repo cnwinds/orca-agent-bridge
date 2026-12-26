@@ -144,7 +144,6 @@ export class HookedChat implements WorkChat {
       this.cancel = () => stop(fault('INTERRUPTED', { stoppedBy: 'plugin' }))
       const abort = () => stop(fault('CANCELLED', { stoppedBy: 'user' }))
       const timer = setTimeout(() => stop(fault('HANDSHAKE_TIMEOUT', { stoppedBy: 'timeout' })), 15000)
-      const total = setTimeout(() => stop(fault('TIMEOUT', { stoppedBy: 'timeout' })), 30 * 60 * 1000)
       const parseFailure = (e: unknown, fallback: Code = 'STREAM_INVALID_EVENT') =>
         e instanceof Fault
           ? e
@@ -207,7 +206,6 @@ export class HookedChat implements WorkChat {
       if (input.signal.aborted) abort()
       child.once('close', (code, signal) => {
         clearTimeout(timer)
-        clearTimeout(total)
         input.signal.removeEventListener('abort', abort)
         const end: Details = {
           exit: code ?? undefined,

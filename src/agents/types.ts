@@ -17,6 +17,8 @@ export type WorkChat = {
     images?: readonly Image[]
     signal: AbortSignal
     delta: (text: string) => void
+    // 模型正在生成非正文增量，仅通知进展，不传递内容。
+    progress?: () => void
     usage?: (counts: Counts) => void
   }) => Promise<void>
   close: () => void
