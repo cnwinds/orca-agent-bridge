@@ -1145,3 +1145,291 @@ test('各服务单独分配登录，Cursor 与 Pi 默认不选，超过 32 个�
   assert.equal(view.find(cursorPool)?.label, 'Cursor · 默认登录')
   await clean(view)
 })
+
+type DiagPage = NonNullable<State['diagnostics']>
+type DiagEntry = DiagPage['rows'][number]
+
+function diagEntry(overrides: Partial<DiagEntry> = {}): DiagEntry {
+  return {
+    at: 1760000000000,
+    ref: 'diag-ref-1',
+    side: 'work',
+    level: 'error',
+    code: 'CURSOR_TOOL_UNSUPPORTED',
+    stage: 'cursor.event',
+    version: '0.15.2',
+    message: '已脱敏消息',
+    ...overrides
+  }
+}
+
+function diagPage(rows: DiagEntry[], extra: Partial<DiagPage> = {}): DiagPage {
+  return {
+    rows,
+    total: rows.length,
+    dropped: 0,
+    volatile: false,
+    devices: [{ id: 'dev-1', name: '敏感设备名' }],
+    codes: Array.from(new Set(rows.map((row) => row.code))),
+    ...extra
+  }
+}
+
+function diagState() {
+  const s = running()
+  s.client = { status: 'online', code: '', host: '个人中心', saved: true, agents: ['codex'] }
+  s.host.devices = [{ id: 'dev-1', name: '工作电脑', online: true, access: { codex: '*' } }]
+  return s
+}
+
+async function renderDiag(s: State, reply: (action: Action) => State | Promise<State> | undefined) {
+  const actions: Action[] = []
+  const snapshot = () => JSON.parse(JSON.stringify(s)) as State
+  const host = mockHost({
+    requests: {
+      'bridge.state': snapshot,
+      'bridge.discoverPools': snapshot,
+      'bridge.act': async (input) => {
+        actions.push(input)
+        const out = await reply(input)
+        if (out) return out
+        s.rev++
+        return snapshot()
+      }
+    }
+  })
+  const view = await mount(panel, { host })
+  return { view, actions, snapshot }
+}
+
+async function waitFor(check: () => boolean) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return
+    await new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  assert.fail('等待条件超时')
+}
+
+test('诊断日志可从中心、设备和工作机进入，保留返回路径并按设备预筛选', async () => {
+  const s = diagState()
+  const page = diagPage([diagEntry()])
+  const { view, actions } = await renderDiag(s, (action) => {
+    if (action.type === 'diagnostics') return { ...s, rev: s.rev + 1, diagnostics: page }
+    return undefined
+  })
+  await view.press({ text: '诊断日志' })
+  assert.deepEqual(actions[0], { type: 'diagnostics', query: {} })
+  assert.ok(view.find({ label: 'CURSOR_TOOL_UNSUPPORTED' }))
+  await view.press(back)
+  assert.ok(view.find({ text: '个人中心' }))
+
+  await view.select(tabs, 'center')
+  await view.press({ text: '诊断日志' })
+  assert.deepEqual(actions[1], { type: 'diagnostics', query: {} })
+  await view.press(back)
+  assert.ok(view.find({ text: '运行中' }))
+
+  await view.press(device('工作电脑'))
+  await view.press({ text: '诊断日志' })
+  assert.deepEqual(actions[2], { type: 'diagnostics', query: { device: 'dev-1' } })
+  await view.press(back)
+  assert.ok(view.find({ text: '移除设备' }))
+  await clean(view)
+})
+
+test('诊断日志支持时间、服务、设备、错误码和编号筛选及每页 20 条分页', async () => {
+  const s = diagState()
+  const rows = Array.from({ length: 45 }, (_, i) =>
+    diagEntry({
+      ref: 'ref-' + i,
+      at: 1760000000000 + i * 1000,
+      code: i % 2 ? 'MODEL_MISMATCH' : 'PROCESS_EXITED',
+      message: '消息 ' + i
+    })
+  )
+  const { view, actions } = await renderDiag(s, (action) => {
+    if (action.type !== 'diagnostics') return undefined
+    const offset = action.query.offset ?? 0
+    return {
+      ...s,
+      rev: s.rev + 1,
+      diagnostics: diagPage(rows.slice(offset, offset + 20), {
+        total: rows.length,
+        devices: [{ id: 'dev-1', name: '敏感设备名' }],
+        codes: ['CURSOR_TOOL_UNSUPPORTED', 'MODEL_MISMATCH']
+      })
+    }
+  })
+  await view.press({ text: '诊断日志' })
+  assert.equal(view.findAll({ type: 'ListItem' }).length, 20)
+  assert.ok(view.find({ text: '1 / 3' }))
+  await view.press({ text: '下一页' })
+  const second = actions.at(-1)
+  assert.ok(second?.type === 'diagnostics' && second.query.offset === 20)
+  assert.ok(view.find({ text: '2 / 3' }))
+  assert.ok(view.find({ text: /ref-20/ }))
+
+  await view.select({ label: '时间' }, '1h')
+  const timeQuery = actions.at(-1)
+  assert.ok(timeQuery?.type === 'diagnostics')
+  assert.ok(timeQuery.query.since !== undefined)
+  assert.ok(timeQuery.query.since <= Date.now() && timeQuery.query.since > Date.now() - 3700000)
+  assert.equal(timeQuery.query.offset, undefined)
+
+  await view.select({ label: '服务' }, 'codex')
+  const serviceQuery = actions.at(-1)
+  assert.ok(serviceQuery?.type === 'diagnostics' && serviceQuery.query.agent === 'codex')
+  await view.select({ label: '设备' }, 'dev-1')
+  const deviceQuery = actions.at(-1)
+  assert.ok(deviceQuery?.type === 'diagnostics' && deviceQuery.query.device === 'dev-1')
+  await view.select({ label: '错误码' }, 'MODEL_MISMATCH')
+  const codeQuery = actions.at(-1)
+  assert.ok(codeQuery?.type === 'diagnostics' && codeQuery.query.code === 'MODEL_MISMATCH')
+  await view.type({ label: '诊断编号' }, ' ref-9 ')
+  const refQuery = actions.at(-1)
+  assert.ok(refQuery?.type === 'diagnostics' && refQuery.query.ref === 'ref-9')
+  await clean(view)
+})
+
+test('诊断日志独立保存，迟到结果不覆盖当前筛选，通知快照不会清空', async () => {
+  const s = diagState()
+  const oldPage = diagPage([diagEntry({ ref: 'old-ref', message: '旧结果' })])
+  const newPage = diagPage([diagEntry({ ref: 'new-ref', message: '新结果' })])
+  const pending: { resolve: (state: State) => void }[] = []
+  const { view } = await renderDiag(s, (action) => {
+    if (action.type !== 'diagnostics') return undefined
+    return new Promise<State>((resolve) => pending.push({ resolve }))
+  })
+  const opening = view.press({ text: '诊断日志' })
+  await waitFor(() => pending.length === 1 && !!view.find({ label: '正在读取诊断日志' }))
+  assert.ok(view.find({ label: '正在读取诊断日志' }))
+  const selecting = view.select({ label: '服务' }, 'codex')
+  await waitFor(() => pending.length === 2)
+  pending[1].resolve({ ...s, rev: s.rev + 1, diagnostics: newPage })
+  // 宿主在 settled() 时等待所有请求。先让新筛选返回，再放行旧请求。
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  pending[0].resolve({ ...s, rev: s.rev + 1, diagnostics: oldPage })
+  await Promise.all([opening, selecting])
+  await view.settled()
+  assert.ok(view.find({ text: /new-ref/ }))
+  assert.ok(!view.find({ text: /old-ref/ }))
+
+  s.rev++
+  await view.post('bridge.changed', JSON.parse(JSON.stringify(s)) as State)
+  assert.ok(view.find({ text: /new-ref/ }))
+  await clean(view)
+})
+
+test('诊断日志显示空状态，读取失败可重试', async () => {
+  const s = diagState()
+  let fail = true
+  const { view, actions } = await renderDiag(s, (action) => {
+    if (action.type !== 'diagnostics') return undefined
+    if (fail) return { ...s, rev: s.rev + 1, error: '读取诊断日志失败。' }
+    return { ...s, rev: s.rev + 1, diagnostics: diagPage([]) }
+  })
+  await view.press({ text: '诊断日志' })
+  assert.ok(view.find({ label: '读取诊断日志失败' }))
+  fail = false
+  await view.press({ text: '重试' })
+  assert.ok(view.find({ label: '暂无诊断日志' }))
+  assert.equal(actions.length, 2)
+  await clean(view)
+})
+
+test('诊断日志支持选中详情、刷新和清空确认后重新请求', async () => {
+  const s = diagState()
+  const row = diagEntry({ device: 'dev-1', agent: 'codex', model: 'gpt-test', message: '脱敏消息' })
+  let cleared = false
+  const { view, actions } = await renderDiag(s, (action) => {
+    if (action.type === 'clearDiagnostics') {
+      cleared = true
+      return { ...s, rev: s.rev + 1 }
+    }
+    if (action.type === 'diagnostics')
+      return {
+        ...s,
+        rev: s.rev + 1,
+        diagnostics: cleared ? diagPage([]) : diagPage([row])
+      }
+    return undefined
+  })
+  await view.press({ text: '诊断日志' })
+  const item = view.find({ type: 'ListItem' })
+  assert.ok(item)
+  await view.press(item)
+  assert.ok(view.find({ type: 'KeyValue' }))
+  assert.ok(view.find({ text: /gpt-test/ }))
+  const before = actions.length
+  await view.press({ text: '刷新' })
+  assert.equal(actions.length, before + 1)
+  assert.deepEqual(actions.at(-1), { type: 'diagnostics', query: {} })
+  await view.press({ text: '清空日志' })
+  assert.ok(view.find({ label: '清空诊断日志？' }))
+  assert.equal(actions.length, before + 1)
+  await view.press({ text: '确认清空诊断日志' })
+  assert.deepEqual(actions.slice(before + 1), [
+    { type: 'clearDiagnostics' },
+    { type: 'diagnostics', query: {} }
+  ])
+  assert.ok(view.find({ label: '暂无诊断日志' }))
+  await clean(view)
+})
+
+test('复制单条和本页脱敏摘要不含设备显示名，只含固定字段和消息', async () => {
+  const s = diagState()
+  const first = diagEntry({
+    ref: 'ref-1',
+    code: 'MODEL_MISMATCH',
+    message: '已脱敏消息一',
+    device: 'dev-1',
+    agent: 'codex',
+    model: 'gpt-test'
+  })
+  const second = diagEntry({
+    ref: 'ref-2',
+    code: 'PROCESS_EXITED',
+    message: '已脱敏消息二',
+    device: 'dev-2'
+  })
+  ;(first as unknown as Record<string, unknown>).deviceName = '额外敏感名'
+  const page = diagPage([first, second], {
+    devices: [
+      { id: 'dev-1', name: '敏感设备名' },
+      { id: 'dev-2', name: '另一敏感名' }
+    ]
+  })
+  const copied: string[] = []
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async (text: string) => copied.push(text) } }
+  })
+  try {
+    const { view } = await renderDiag(s, (action) =>
+      action.type === 'diagnostics' ? { ...s, rev: s.rev + 1, diagnostics: page } : undefined
+    )
+    await view.press({ text: '诊断日志' })
+    const copies = view.findAll({ label: '复制单条摘要' })
+    assert.equal(copies.length, 2)
+    await view.press(copies[0])
+    assert.equal(copied.length, 1)
+    assert.ok(copied[0].includes('ref-1'))
+    assert.ok(copied[0].includes('MODEL_MISMATCH'))
+    assert.ok(copied[0].includes('已脱敏消息一'))
+    assert.ok(!copied[0].includes('敏感设备名'))
+    assert.ok(!copied[0].includes('额外敏感名'))
+    assert.ok(!copied[0].includes('dev-1'))
+    await view.press({ text: '复制本页摘要' })
+    assert.equal(copied.length, 2)
+    assert.ok(copied[1].includes('ref-1') && copied[1].includes('ref-2'))
+    assert.ok(copied[1].includes('已脱敏消息二'))
+    assert.ok(!copied[1].includes('敏感设备名'))
+    assert.ok(!copied[1].includes('另一敏感名'))
+    assert.ok(view.find({ text: '已复制本页摘要' }))
+    await clean(view)
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'navigator', original)
+    else delete (globalThis as { navigator?: unknown }).navigator
+  }
+})

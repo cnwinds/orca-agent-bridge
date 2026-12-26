@@ -19,6 +19,7 @@ import {
 } from 'orca'
 import { agentNames, type NativeCommand, type Session, type State } from '../protocol'
 import { confirming, guarded, localName, nameInput, note, refreshButton } from './parts'
+import { diagnosticsButton } from './diagnostics'
 import { act, busy, confirm, installing, invitation, locked } from './store'
 
 const more = atom(false)
@@ -307,6 +308,7 @@ export function work(s: State) {
       <Stack gap="sm">
         {commands(s)}
         {pair(s)}
+        {diagnosticsButton()}
       </Stack>
     )
   const online = link === 'online'
@@ -337,6 +339,7 @@ export function work(s: State) {
           {options(s)}
         </Stack>
       )}
+      {diagnosticsButton()}
     </Stack>
   )
 }

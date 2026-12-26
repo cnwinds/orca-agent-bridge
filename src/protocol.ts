@@ -11,6 +11,48 @@ export const agentNames = {
   kiro: 'Kiro'
 } as const
 export type Provider = keyof typeof agentNames
+export type Diagnostic = {
+  at: number
+  ref: string
+  side: 'center' | 'work'
+  level: 'error' | 'warning'
+  code: string
+  stage: string
+  version: string
+  device?: string
+  agent?: Provider
+  model?: string
+  effort?: string
+  cli?: string
+  mode?: string
+  elapsed?: number
+  delivered?: boolean
+  confirmed?: boolean
+  canContinue?: boolean
+  last?: string
+  tool?: string
+  stoppedBy?: string
+  exit?: number
+  signal?: string
+  http?: number
+  target?: string
+}
+export type DiagnosticQuery = {
+  since?: number
+  agent?: Provider
+  code?: string
+  ref?: string
+  device?: string
+  offset?: number
+}
+export type DiagnosticPage = {
+  rows: (Diagnostic & { message: string })[]
+  total: number
+  dropped: number
+  volatile: boolean
+  devices: { id: string; name: string }[]
+  codes: string[]
+}
 export const providerIds = Object.keys(agentNames) as Provider[]
 export type ProfileAgent = 'cursor' | 'pi'
 export type ExtraAgent = Exclude<Provider, 'codex' | 'antigravity'>
@@ -143,6 +185,7 @@ export type Session = {
   approval: Approval | null
 }
 export type State = {
+  diagnostics?: DiagnosticPage
   nativeCommands?: NativeCommands
   updates: UpdateState
   runtime: RuntimeStatus
@@ -192,6 +235,9 @@ export type State = {
   sessions: Session[]
 }
 export type Action =
+  | { type: 'diagnostics'; query: DiagnosticQuery }
+  | { type: 'clearDiagnostics' }
+  | { type: 'copyDiagnostics'; rows: Pick<Diagnostic, 'at' | 'code' | 'ref'>[] }
   | { type: 'setUsage'; settings: UsageSettings }
   | { type: 'setDeviceLimit'; id: string; limit: DeviceLimit }
   | { type: 'retryRuntime' }

@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { lineReader } from '../../core/lines.ts'
+import { Fault, fault, type Code, type Details } from '../../core/diagnostics.ts'
 import { HookUnavailable, type WorkChat } from '../types.ts'
 import { record, type Host, type Input, type Packet } from '../process-chat.ts'
 import { HookChannel, WorkFiles, type Dispatch } from './channel.ts'
@@ -68,8 +69,11 @@ export class HookedChat implements WorkChat {
     } catch (e) {
       if (input.signal.aborted || this.closed) throw e
       this.close()
-      if (!this.submitted) throw new HookUnavailable()
-      this.host.lost()
+      if (!this.submitted) {
+        if (e instanceof Fault) this.host.trace?.()?.warn(e.code, e.details)
+        throw new HookUnavailable()
+      }
+      this.host.lost(e instanceof Fault ? e : fault('SESSION_FAILED'))
       throw Error('原生会话已中断。')
     } finally {
       this.running = undefined
@@ -78,6 +82,7 @@ export class HookedChat implements WorkChat {
   }
   private async run(input: Input) {
     const { dir, profile, launch } = this.config
+    this.host.trace?.()?.note({ cli: profile.version, stage: 'handshake', mode: 'native' })
     if (!verified(dir, profile)) throw Error()
     const channel = new HookChannel(
       this.host,
@@ -114,8 +119,12 @@ export class HookedChat implements WorkChat {
       let failed = false,
         delivered = false,
         size = 0
-      const stop = (this.cancel = () => {
+      const trace = this.host.trace?.()
+      trace?.note({ cli: this.config?.profile?.version })
+      let primary: Fault | undefined
+      const stop = (cause?: Fault) => {
         if (failed) return
+        primary = cause ?? fault('HOOK_REJECTED')
         failed = true
         channel.close()
         if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
@@ -131,48 +140,96 @@ export class HookedChat implements WorkChat {
             if (child.exitCode === null) child.kill()
           }
         )
-      })
-      const timer = setTimeout(stop, 15000)
-      const total = setTimeout(stop, 30 * 60 * 1000)
+      }
+      this.cancel = () => stop(fault('INTERRUPTED', { stoppedBy: 'plugin' }))
+      const abort = () => stop(fault('CANCELLED', { stoppedBy: 'user' }))
+      const timer = setTimeout(() => stop(fault('HANDSHAKE_TIMEOUT', { stoppedBy: 'timeout' })), 15000)
+      const total = setTimeout(() => stop(fault('TIMEOUT', { stoppedBy: 'timeout' })), 30 * 60 * 1000)
+      const parseFailure = (e: unknown, fallback: Code = 'STREAM_INVALID_EVENT') =>
+        e instanceof Fault
+          ? e
+          : fault(
+              e instanceof SyntaxError
+                ? 'STREAM_INVALID_JSON'
+                : e instanceof Error && e.message === '单行数据过长。'
+                  ? 'STREAM_TOO_LARGE'
+                  : fallback
+            )
       const read = lineReader(16 * 1024 * 1024, (line) => {
         if (failed || !line.trim()) return
         const packet: unknown = JSON.parse(line)
         if (!delivered || !record(packet)) throw Error()
         spec.packet(packet)
+        trace?.note({
+          last:
+            packet.type === 'system' ? 'init' : typeof packet.type === 'string' ? packet.type : 'other'
+        })
+        if (packet.type === 'tool_call' && packet.subtype === 'completed' && record(packet.tool_call)) {
+          const tool = packet.tool_call.webSearchToolCall
+            ? 'webSearch'
+            : packet.tool_call.webFetchToolCall
+              ? 'webFetch'
+              : undefined
+          if (tool)
+            trace?.warn('WEB_DENIED', {
+              tool,
+              stage: 'tool',
+              stoppedBy: 'policy',
+              canContinue: true,
+              confirmed: false
+            })
+        }
       })
-      child.on('error', stop)
-      child.stdin.on('error', stop)
+      child.on('error', () => stop(fault('PROCESS_START')))
+      child.stdin.on('error', () => stop(fault('PROCESS_INPUT')))
+      child.stdout.on('error', () => stop(fault('STREAM_INVALID_EVENT')))
+      child.stderr.on('error', () => stop(fault('PROCESS_EXITED')))
       child.stderr.resume()
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (part: string) => {
         if (failed) return
         size += Buffer.byteLength(part)
-        if (size > 128 * 1024 * 1024) return stop()
+        if (size > 128 * 1024 * 1024) return stop(fault('STREAM_TOO_LARGE'))
         try {
           read(part)
-        } catch {
-          stop()
+        } catch (e) {
+          stop(parseFailure(e))
         }
       })
       channel.onReady(() => {
         if (delivered || failed || this.closed || input.signal.aborted) throw Error()
         clearTimeout(timer)
         this.submitted = delivered = true
+        trace?.note({ delivered: true, last: 'handshake', stage: 'stream' })
         child.stdin.end(spec.prompt)
       })
-      input.signal.addEventListener('abort', stop, { once: true })
-      if (input.signal.aborted) stop()
-      child.once('close', (code) => {
+      input.signal.addEventListener('abort', abort, { once: true })
+      if (input.signal.aborted) abort()
+      child.once('close', (code, signal) => {
         clearTimeout(timer)
         clearTimeout(total)
-        input.signal.removeEventListener('abort', stop)
-        if (failed || this.closed || !delivered || code !== 0) return reject(Error())
+        input.signal.removeEventListener('abort', abort)
+        const end: Details = {
+          exit: code ?? undefined,
+          signal: signal ?? undefined,
+          delivered,
+          canContinue: false
+        }
+        if (failed || this.closed || !delivered || code !== 0)
+          return reject(
+            fault(primary?.code ?? 'PROCESS_EXITED', {
+              ...end,
+              stoppedBy: failed ? 'plugin' : 'process',
+              ...primary?.details
+            })
+          )
         try {
           read('\n')
           spec.finish()
           resolve()
-        } catch {
-          reject(Error())
+        } catch (e) {
+          const reason = parseFailure(e, 'RESULT_MISSING')
+          reject(fault(reason.code, { ...end, stoppedBy: 'process', ...reason.details }))
         }
       })
     })

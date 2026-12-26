@@ -1,3 +1,4 @@
+import { fault } from '../core/diagnostics.ts'
 import { spawn } from 'node:child_process'
 import {
   existsSync,
@@ -492,11 +493,11 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
   function checkTool(tool: Packet) {
     const name = String(tool.toolName)
     if (local.has(name)) return
-    if (!dshNames.includes(name)) throw Error(toolBlocked)
+    if (!dshNames.includes(name)) throw fault('TOOL_DENIED', { stage: 'tool', tool: 'other' })
     const id = String(tool.toolId ?? tool.id ?? '')
     if (!id) throw Error(toolBlocked)
     if (seen.has(id)) {
-      if (seen.get(id) !== name) throw Error(toolBlocked)
+      if (seen.get(id) !== name) throw fault('TOOL_SEQUENCE', { stage: 'tool' })
       return
     }
     channel.consume([name], id)
@@ -544,18 +545,21 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
         status === 'Cancelled' ||
         (Array.isArray(value.pendingApprovals) && value.pendingApprovals.length)
       )
-        throw Error(failed)
+        throw fault(
+          status === 'Failed' ? 'REQUEST_FAILED' : status === 'Cancelled' ? 'INTERRUPTED' : 'TOOL_DENIED'
+        )
       if (type === 'conversation-status' && status === 'Completed') completed = true
       ingestMessages(value, messages, (id) => {
-        if (id !== input.model) throw Error(mismatch)
+        if (id !== input.model) throw fault('MODEL_MISMATCH')
         model = true
       })
       if (Array.isArray(value.messages)) flush(false)
     },
     finish() {
-      if (!completed || !model || !messages.size) throw Error(failed)
+      if (!model) throw fault('MODEL_MISMATCH')
+      if (!completed || !messages.size) throw fault('RESULT_MISSING')
       flush(true)
-      if (!shown.trim()) throw Error(failed)
+      if (!shown.trim()) throw fault('RESULT_MISSING')
       for (const assistant of messages.values()) {
         if (assistant.usage) input.usage?.(assistant.usage)
       }

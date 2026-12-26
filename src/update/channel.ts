@@ -1,3 +1,4 @@
+import { Fault, type Code, type Diagnostics, type Trace } from '../core/diagnostics.ts'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -106,6 +107,9 @@ export function publishRelease(link: Link, dir?: string) {
 
 // 每次只拉一片，使用固定的文件顺序。只在整包通过签名和版本校验后交给安装器。
 export class UpdateClient {
+  private diagnostics?: Diagnostics
+  private trace?: Trace
+  private failed?: { ref: string; code: Code }
   private sid = ''
   private index = 0
   private offset = 0
@@ -131,8 +135,10 @@ export class UpdateClient {
     install: Install,
     state: UpdateState,
     live: () => boolean,
-    changed: () => void
+    changed: () => void,
+    diagnostics?: Diagnostics
   ) {
+    this.diagnostics = diagnostics
     this.link = link
     this.dir = dir
     this.install = install
@@ -154,11 +160,22 @@ export class UpdateClient {
     this.sid = ''
   }
   close() {
+    if (this.state.status === 'downloading') this.trace?.fail('UPDATE_DOWNLOAD', { stoppedBy: 'peer' })
     this.closed = true
     this.reset()
   }
-  private fail(message: string) {
+  private fail(message: string, code: Code = 'UPDATE_DOWNLOAD') {
     if (this.closed) return
+    this.failed = this.trace?.fail(code, {
+      stage:
+        code === 'UPDATE_ROLLBACK'
+          ? 'rollback'
+          : code === 'UPDATE_INSTALL'
+            ? 'install'
+            : code === 'UPDATE_INVALID'
+              ? 'verify'
+              : 'download'
+    })
     this.reset()
     Object.assign(this.state, { status: 'error', message, percent: 0 })
     this.changed()
@@ -175,6 +192,7 @@ export class UpdateClient {
         enabled: mode !== 'off',
         managed: mode !== 'off',
         status,
+        ...(this.trace && status !== 'idle' && { diagnostic: this.failed ?? { ref: this.trace.ref } }),
         percent
       })
     } catch {
@@ -229,6 +247,8 @@ export class UpdateClient {
     this.start(sid)
   }
   private start(sid: string) {
+    this.trace = this.diagnostics?.begin('work', 'download', { target: this.state.offered })
+    this.failed = undefined
     this.sid = sid
     Object.assign(this.state, { status: 'downloading', percent: 0, message: '' })
     this.pull()
@@ -236,7 +256,7 @@ export class UpdateClient {
   }
   private pull() {
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.fail('接收更新超时，请重试。'), 30000)
+    this.timer = setTimeout(() => this.fail('接收更新超时，请重试。', 'UPDATE_TIMEOUT'), 30000)
     this.timer.unref()
     try {
       this.link.send({
@@ -298,7 +318,10 @@ export class UpdateClient {
       this.changed()
       this.idleChanged()
     } catch {
-      this.fail('更新包不完整、版本不符或签名校验失败。已保留原版。')
+      this.fail(
+        '更新包不完整、版本不符或签名校验失败。已保留原版。',
+        p.error ? 'UPDATE_DOWNLOAD' : 'UPDATE_INVALID'
+      )
     }
   }
   private allowInstall() {
@@ -337,9 +360,8 @@ export class UpdateClient {
       })
       .catch((e: unknown) => {
         this.fail(
-          e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
-            ? e.message.slice(0, 260)
-            : '更新失败，请核对安装来源和 Orca 权限。'
+          e instanceof Fault ? e.message : '更新失败，请核对安装来源和 Orca 权限。',
+          e instanceof Fault && e.code === 'UPDATE_ROLLBACK' ? e.code : 'UPDATE_INSTALL'
         )
       })
   }

@@ -12,6 +12,7 @@ import {
   type PanelContext
 } from 'orca'
 import { center } from './ui/center'
+import { diagOpen, diagnosticsPage } from './ui/diagnostics'
 import { approvals, note, preparation } from './ui/parts'
 import { act, busy, current, discover, failure, open, page, receive, report } from './ui/store'
 import { work } from './ui/work'
@@ -33,6 +34,7 @@ export function setup(ctx: PanelContext) {
 export default function Panel() {
   const s = read(current)
   const at = read(page)
+  const diagnostics = read(diagOpen)
   const error = read(failure) || s?.error
   // 执行器准备失败已在下方单独说明，不重复显示。
   const shown = !!error && !(s?.runtime.status === 'error' && error === s.runtime.message)
@@ -62,6 +64,8 @@ export default function Panel() {
       {s && preparation(s)}
       {!s ? (
         !error && <Spinner label="读取设备状态" />
+      ) : diagnostics ? (
+        diagnosticsPage(s)
       ) : (
         <Tabs label="使用方式" value={at} onChange={(v) => open(v === 'center' ? 'center' : 'work')}>
           <Tab value="work" label="工作机">

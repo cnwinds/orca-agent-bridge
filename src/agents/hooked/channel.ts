@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { posix, win32 } from 'node:path'
 import { isWorkOp } from '../../core/work-ops.ts'
+import { fault } from '../../core/diagnostics.ts'
 import { record, type Packet, type Host } from '../process-chat.ts'
 
 export type Identity = { version: string; hashes: Record<string, string> }
@@ -136,8 +137,9 @@ export class HookChannel {
   // 每个完成事件必须有独立的转发记录，不能复用前一次工具的成功结果。
   consume(names: readonly string[], id?: string) {
     const i = this.receipts.findIndex((r) => names.includes(r.name) && (!id || r.id === id))
-    if (i < 0) throw Error('没有对应的工作机调用。')
+    if (i < 0) throw fault('TOOL_RECEIPT_MISSING', { stage: 'tool', confirmed: false })
     this.receipts.splice(i, 1)
+    this.host.trace?.()?.note({ confirmed: true, tool: names[0] })
   }
   private async handle(req: IncomingMessage, res: ServerResponse) {
     if (

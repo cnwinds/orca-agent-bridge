@@ -14,6 +14,8 @@ import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.t
 import { addresses, probeCodex } from '../src/core/platform.ts'
 import { provider } from '../src/core/access.ts'
 import { serveConnection } from '../src/core/center.ts'
+import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
 import { Threads } from '../src/core/threads.ts'
 import { Usage } from '../src/core/usage.ts'
 import { USAGE_HELP, usageCommand } from './headless-usage.ts'
@@ -287,6 +289,10 @@ async function main() {
   const lock = join(dir, LOCK)
   const guard = await open(lock, 'wx', 0o600)
   const usage = new Usage(join(dir, USAGE_DIR, USAGE_DB))
+  const diagnostics = new Diagnostics(
+    new DiagnosticStore(join(dir, USAGE_DIR, 'diagnostics.jsonl'), sanitize)
+  )
+  if (usage.recovered) diagnostics.begin('center', 'start').fail('INTERRUPTED', { stoppedBy: 'unknown' })
   // 各工作机的 Codex 会话归属，重启后仍能恢复。
   const threads = new Threads(join(dir, USAGE_DIR, 'threads.json'))
   let seen = new Set<string>()
@@ -311,6 +317,7 @@ async function main() {
     (link) =>
       serveConnection(link, {
         ...runtime,
+        diagnostics,
         usage,
         threads,
         pluginDir: join(dirname(fileURLToPath(import.meta.url)), 'device-bridge')
@@ -358,6 +365,7 @@ async function main() {
       await hub.stop()
     } finally {
       usage.close()
+      await diagnostics.close().catch(() => {})
     }
     await guard.close()
     await unlink(lock)

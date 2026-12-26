@@ -13,12 +13,17 @@ import { preload } from '../src/agents/hooked/preload.ts'
 import { cursorEvents } from '../src/agents/hooked/cursor-events.ts'
 import type { HookChannel } from '../src/agents/hooked/channel.ts'
 import type { Input } from '../src/agents/process-chat.ts'
+import { Fault } from '../src/core/diagnostics.ts'
 import type { Counts } from '../src/core/meter.ts'
 
 // cursorEvents 离线测试：合成事件，不发请求，不依赖 CLI。
 function eventsSetup(
   text: string,
-  options: { receipts?: string[]; resume?: string; confirm?: (model: unknown) => boolean } = {}
+  options: {
+    receipts?: Array<string | { name: string; id: string }>
+    resume?: string
+    confirm?: (model: unknown) => boolean
+  } = {}
 ) {
   const deltas: string[] = []
   const usages: Counts[] = []
@@ -30,7 +35,9 @@ function eventsSetup(
     delta: (part) => deltas.push(part),
     usage: (counts) => usages.push(counts)
   }
-  const receipts = (options.receipts ?? ['read']).map((name) => ({ name, id: 'c1' }))
+  const receipts = (options.receipts ?? ['read']).map((row) =>
+    typeof row === 'string' ? { name: row, id: 'c1' } : row
+  )
   const channel = {
     consume(names: readonly string[], id?: string) {
       const i = receipts.findIndex((r) => names.includes(r.name) && (!id || !r.id || r.id === id))
@@ -96,6 +103,112 @@ const result = (overrides: object) => ({
   usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
   ...overrides
 })
+const throwsCode = (fn: () => void, code: string, tool?: string) => {
+  assert.throws(fn, (err: unknown) => {
+    assert.ok(err instanceof Fault)
+    assert.equal(err.code, code)
+    if (tool) assert.equal(err.details.tool, tool)
+    return true
+  })
+}
+const webStart = (
+  kind: 'search' | 'fetch',
+  call = 'w1',
+  extras: { session?: string; arg?: string; toolCallId?: string; outerId?: string } = {}
+) => {
+  const toolCallId = extras.toolCallId ?? call
+  const key = kind === 'search' ? 'webSearchToolCall' : 'webFetchToolCall'
+  const args =
+    kind === 'search'
+      ? { searchTerm: extras.arg ?? 'synthetic-term', toolCallId }
+      : { url: extras.arg ?? 'https://example.invalid/page', toolCallId }
+  return {
+    type: 'tool_call',
+    subtype: 'started',
+    call_id: call,
+    session_id: extras.session ?? 'session-1',
+    model_call_id: 'mc-web',
+    timestamp_ms: 1,
+    tool_call: {
+      [key]: { args },
+      hookAdditionalContexts: [],
+      toolCallId: extras.outerId ?? call,
+      startedAtMs: '1'
+    }
+  }
+}
+const webQuery = (
+  kind: 'search' | 'fetch',
+  id: number,
+  call = 'w1',
+  extras: { session?: string; arg?: string; skipApproval?: boolean } = {}
+) => ({
+  type: 'interaction_query',
+  subtype: 'request',
+  query_type: kind === 'search' ? 'webSearchRequestQuery' : 'webFetchRequestQuery',
+  session_id: extras.session ?? 'session-1',
+  timestamp_ms: 2,
+  query: {
+    id,
+    [kind === 'search' ? 'webSearchRequestQuery' : 'webFetchRequestQuery']:
+      kind === 'search'
+        ? { args: { searchTerm: extras.arg ?? 'synthetic-term', toolCallId: call } }
+        : {
+            args: { url: extras.arg ?? 'https://example.invalid/page', toolCallId: call },
+            skipApproval: extras.skipApproval ?? false
+          }
+  }
+})
+const webReply = (
+  kind: 'search' | 'fetch',
+  id: number,
+  extras: { session?: string; approved?: boolean; reason?: string } = {}
+) => ({
+  type: 'interaction_query',
+  subtype: 'response',
+  query_type: kind === 'search' ? 'webSearchRequestQuery' : 'webFetchRequestQuery',
+  session_id: extras.session ?? 'session-1',
+  timestamp_ms: 3,
+  response: {
+    id,
+    [kind === 'search' ? 'webSearchRequestResponse' : 'webFetchRequestResponse']: extras.approved
+      ? { approved: {} }
+      : { rejected: { reason: extras.reason ?? 'User Rejected' } }
+  }
+})
+const webDone = (
+  kind: 'search' | 'fetch',
+  call = 'w1',
+  extras: { session?: string; result?: object; toolCallId?: string } = {}
+) => {
+  const toolCallId = extras.toolCallId ?? call
+  const key = kind === 'search' ? 'webSearchToolCall' : 'webFetchToolCall'
+  const args =
+    kind === 'search'
+      ? { searchTerm: 'synthetic-term', toolCallId }
+      : { url: 'https://example.invalid/page', toolCallId }
+  return {
+    type: 'tool_call',
+    subtype: 'completed',
+    call_id: call,
+    session_id: extras.session ?? 'session-1',
+    model_call_id: 'mc-web',
+    timestamp_ms: 4,
+    tool_call: {
+      [key]: { args, result: extras.result ?? { rejected: { reason: 'User Rejected' } } },
+      hookAdditionalContexts: [],
+      toolCallId,
+      startedAtMs: '1',
+      completedAtMs: '2'
+    }
+  }
+}
+const rejectWeb = (s: ReturnType<typeof eventsSetup>, kind: 'search' | 'fetch', call = 'w1', id = 1) => {
+  s.packet(webStart(kind, call))
+  s.packet(webQuery(kind, id, call))
+  s.packet(webReply(kind, id))
+  s.packet(webDone(kind, call))
+}
 
 test('cursorEvents：正常流输出增量与用量并保存会话', () => {
   const s = eventsSetup('任务说明')
@@ -203,6 +316,248 @@ test('cursorEvents：未结束前调用 finish 报错，成功但仍有未完成
   b.packet(echo('任务说明'))
   b.packet(toolCall('started'))
   assert.throws(() => b.packet(result({})))
+})
+test('cursorEvents：CLI 拒绝的网页搜索与读取可完成且不消耗工作机回执', () => {
+  const s = eventsSetup('任务说明', { receipts: [] })
+  s.packet(init())
+  s.packet(echo('任务说明'))
+  rejectWeb(s, 'search', 'w1', 1)
+  rejectWeb(s, 'fetch', 'w2', 2)
+  s.packet(assistant('仅用已有知识'))
+  s.packet(result({}))
+  s.finish()
+  assert.deepEqual(s.deltas, ['仅用已有知识'])
+  assert.equal(s.saved(), 'session-1')
+})
+test('cursorEvents：网页拒绝可与已登记工具交错，回执仍逐条核对', () => {
+  const s = eventsSetup('任务说明', {
+    receipts: [
+      { name: 'read', id: 'c1' },
+      { name: 'grep', id: 'c2' }
+    ]
+  })
+  s.packet(init())
+  s.packet(echo('任务说明'))
+  s.packet(toolCall('started', 'c1'))
+  s.packet(webStart('search', 'w1'))
+  s.packet(webStart('fetch', 'w2'))
+  s.packet(webQuery('search', 11, 'w1'))
+  s.packet(toolCall('completed', 'c1'))
+  s.packet(webQuery('fetch', 12, 'w2'))
+  s.packet(toolCall('started', 'c2', 'grepToolCall'))
+  s.packet(webReply('fetch', 12))
+  s.packet(webReply('search', 11))
+  s.packet(webDone('fetch', 'w2'))
+  s.packet(toolCall('completed', 'c2', 'grepToolCall'))
+  s.packet(webDone('search', 'w1'))
+  s.packet(result({}))
+  s.finish()
+  assert.equal(s.saved(), 'session-1')
+})
+test('cursorEvents：网页拒绝的错序、伪造、批准和未完成都中止', () => {
+  const started = () => {
+    const s = eventsSetup('任务说明', { receipts: [] })
+    s.packet(init())
+    s.packet(echo('任务说明'))
+    return s
+  }
+  {
+    const s = started()
+    throwsCode(() => s.packet(webQuery('search', 1, 'w1')), 'TOOL_SEQUENCE', 'webSearch')
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    throwsCode(() => s.packet(webReply('search', 1)), 'TOOL_SEQUENCE', 'webSearch')
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    s.packet(webQuery('search', 1))
+    throwsCode(() => s.packet(webDone('search')), 'TOOL_SEQUENCE', 'webSearch')
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    throwsCode(() => s.packet(result({})), 'TOOL_SEQUENCE')
+    throwsCode(() => s.finish(), 'TOOL_SEQUENCE')
+  }
+  {
+    const s = started()
+    throwsCode(
+      () => s.packet(webStart('search', 'w1', { session: 'session-2' })),
+      'SESSION_MISMATCH',
+      'webSearch'
+    )
+  }
+  {
+    const s = started()
+    throwsCode(
+      () => s.packet(webStart('search', 'w1', { toolCallId: 'other', outerId: 'w1' })),
+      'TOOL_SEQUENCE',
+      'webSearch'
+    )
+  }
+  {
+    const s = started()
+    throwsCode(() => s.packet(webStart('search', 'w1', { outerId: '' })), 'TOOL_SEQUENCE', 'webSearch')
+  }
+  {
+    const s = started()
+    s.packet(webStart('fetch'))
+    throwsCode(
+      () => s.packet(webQuery('fetch', 4, 'w1', { skipApproval: true })),
+      'CURSOR_INTERACTION_INVALID',
+      'webFetch'
+    )
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    throwsCode(() => s.packet(webQuery('fetch', 1, 'w1')), 'TOOL_SEQUENCE', 'webFetch')
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    throwsCode(
+      () => s.packet(webQuery('search', 1, 'w1', { arg: 'different' })),
+      'CURSOR_INTERACTION_INVALID',
+      'webSearch'
+    )
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    s.packet(webQuery('search', 1))
+    throwsCode(() => s.packet(webReply('search', 9)), 'TOOL_SEQUENCE', 'webSearch')
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    s.packet(webQuery('search', 1))
+    throwsCode(
+      () => s.packet(webReply('search', 1, { approved: true })),
+      'CURSOR_INTERACTION_INVALID',
+      'webSearch'
+    )
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    s.packet(webQuery('search', 1))
+    throwsCode(
+      () =>
+        s.packet({
+          ...webReply('search', 1),
+          response: {
+            id: 1,
+            webSearchRequestResponse: { rejected: { reason: 'User Rejected' }, approved: {} }
+          }
+        }),
+      'CURSOR_INTERACTION_INVALID',
+      'webSearch'
+    )
+  }
+  {
+    const s = started()
+    s.packet(webStart('fetch'))
+    s.packet(webQuery('fetch', 3, 'w1'))
+    s.packet(webReply('fetch', 3))
+    throwsCode(
+      () =>
+        s.packet(
+          webDone('fetch', 'w1', { result: { success: { url: 'https://example.invalid/page' } } })
+        ),
+      'CURSOR_TOOL_UNSUPPORTED',
+      'webFetch'
+    )
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    throwsCode(() => s.packet(webStart('search')), 'TOOL_SEQUENCE', 'webSearch')
+  }
+  {
+    const s = started()
+    throwsCode(
+      () =>
+        s.packet({
+          type: 'tool_call',
+          subtype: 'started',
+          call_id: 'w1',
+          session_id: 'session-1',
+          tool_call: {
+            webSearchToolCall: { args: { searchTerm: 'synthetic-term', toolCallId: 'w1' } },
+            readToolCall: {},
+            toolCallId: 'w1'
+          }
+        }),
+      'CURSOR_TOOL_UNSUPPORTED',
+      'other'
+    )
+  }
+  {
+    const s = started()
+    throwsCode(
+      () =>
+        s.packet({
+          type: 'interaction_query',
+          subtype: 'request',
+          query_type: 'askQuestionInteractionQuery',
+          session_id: 'session-1',
+          query: { id: 1, askQuestionInteractionQuery: {} }
+        }),
+      'CURSOR_INTERACTION_INVALID'
+    )
+  }
+  {
+    const s = started()
+    s.packet(webStart('search'))
+    s.packet(webQuery('search', 1))
+    throwsCode(
+      () =>
+        s.packet({
+          ...webQuery('search', 1),
+          query: {
+            id: 1,
+            webSearchRequestQuery: { args: { searchTerm: 'synthetic-term', toolCallId: 'w1' } },
+            webFetchRequestQuery: { args: { url: 'https://example.invalid/page', toolCallId: 'w1' } }
+          }
+        }),
+      'CURSOR_INTERACTION_INVALID',
+      'webSearch'
+    )
+  }
+})
+test('cursorEvents：异常改用固定错误码，工作机回执缺失仍走原异常', () => {
+  throwsCode(() => {
+    const s = eventsSetup('任务说明', { confirm: () => false })
+    s.packet(init())
+  }, 'MODEL_MISMATCH')
+  throwsCode(() => {
+    const s = eventsSetup('任务说明')
+    s.packet(init('bad session!'))
+  }, 'SESSION_MISMATCH')
+  throwsCode(() => {
+    const s = eventsSetup('任务说明')
+    s.packet(init())
+    s.packet(echo('别的文本'))
+  }, 'ECHO_MISMATCH')
+  const s = eventsSetup('任务说明')
+  s.packet(init())
+  s.packet(echo('任务说明'))
+  throwsCode(() => s.packet({ ...init('session-2') }), 'SESSION_MISMATCH')
+  throwsCode(
+    () => s.packet(toolCall('started', 'c1', 'unknownToolCall')),
+    'CURSOR_TOOL_UNSUPPORTED',
+    'other'
+  )
+  s.packet(toolCall('started', 'c9'))
+  throwsCode(() => s.packet(toolCall('started', 'c9')), 'TOOL_SEQUENCE')
+  assert.throws(() => s.packet(toolCall('completed', 'c9')), /没有对应的工作机调用/)
+  throwsCode(() => s.packet({ type: 'unknown' }), 'STREAM_INVALID_EVENT')
+  throwsCode(() => s.packet(result({ result: '' })), 'TOOL_SEQUENCE')
+  throwsCode(() => s.finish(), 'TOOL_SEQUENCE')
 })
 
 // 执行器编解码测试：需要本机已固定的 Cursor CLI。缺 CLI 时整组跳过。

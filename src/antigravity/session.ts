@@ -21,6 +21,7 @@ import { WorkMcp, isWorkTool, workPrompt } from './mcp.ts'
 type Obj = Record<string, unknown>
 const obj = (o: unknown): o is Obj => !!o && typeof o === 'object' && !Array.isArray(o)
 type Options = {
+  trace?: () => import('../core/diagnostics.ts').Trace | undefined
   model: string
   fullAccess: boolean
   windows: boolean
@@ -60,7 +61,11 @@ export class AntigravitySession implements AgentSession {
   constructor(opts: Options) {
     this.opts = opts
   }
-  private fatal() {
+  private fatal(
+    code: import('../core/diagnostics.ts').Code = 'EXECUTOR_FAILED',
+    details: import('../core/diagnostics.ts').Details = {}
+  ) {
+    if (!this.closed) this.opts.trace?.()?.fail(code, { mode: 'mcp', canContinue: false, ...details })
     if (!this.closed) this.opts.fatal('Antigravity 已断开。请在中心核对 agy 版本、登录和网络。')
     this.close()
   }
@@ -176,8 +181,12 @@ export class AntigravitySession implements AgentSession {
     ))
     p.stderr.resume()
     for (const part of [p, p.stdin, p.stdout, p.stderr]) part.on('error', () => this.fatal())
-    p.once('close', () => {
-      this.fatal()
+    p.once('close', (exit, signal) => {
+      this.fatal('PROCESS_EXITED', {
+        exit: exit ?? undefined,
+        signal: signal ?? undefined,
+        stoppedBy: 'process'
+      })
       void removeScratch(this.dir)
     })
     // 发出的图片可能在历史消息里原样回传。
@@ -189,8 +198,10 @@ export class AntigravitySession implements AgentSession {
       if (this.closed) return
       try {
         read(chunk)
-      } catch {
-        this.fatal()
+      } catch (e) {
+        this.fatal(e instanceof SyntaxError ? 'STREAM_INVALID_JSON' : 'STREAM_INVALID_EVENT', {
+          stoppedBy: 'plugin'
+        })
       }
     })
     const init = await this.rpc('initialize', {
@@ -303,6 +314,7 @@ export class AntigravitySession implements AgentSession {
       if (!this.cancelled) {
         // 保持为普通用户文本，禁止从工作机调用中心斜杠命令。
         const content = withContext(/^\s*\//.test(text) ? 'User message:\n' + text : text, context)
+        this.opts.trace?.()?.note({ mode: 'mcp', stage: 'rpc', delivered: true })
         const r = await this.rpc(
           'session/prompt',
           {

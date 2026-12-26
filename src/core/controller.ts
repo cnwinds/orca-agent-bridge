@@ -16,6 +16,10 @@ import { connect, Hub, type Link, type SecretStore } from './transport.ts'
 import { provider, grant } from './access.ts'
 import { serveConnection, hostCatalog, codexCatalog, type Runtime } from './center.ts'
 import { Usage } from './usage.ts'
+import { copySummary, diagnosticSummary } from './diagnostic-copy.ts'
+import { Diagnostics, sanitize } from './diagnostics.ts'
+import { DiagnosticStore } from './diagnostic-store.ts'
+import { dirname, join } from 'node:path'
 import { CodexPool, type AccountReader } from './codex-pool.ts'
 import type { PoolChoice } from './account-pool.ts'
 import { ProfilePool, type ProfileReader } from './profile-pool.ts'
@@ -84,6 +88,7 @@ export class Controller {
   private svc: Services
   private cfg: Runtime
   private usage: Usage
+  private diagnostics: Diagnostics
   private hub: Hub
   private client?: Link
   private attempt?: AbortController
@@ -125,7 +130,14 @@ export class Controller {
     this.svc = svc
     this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
+    const file =
+      svc.usageFile && svc.usageFile !== ':memory:'
+        ? join(dirname(svc.usageFile), 'diagnostics.jsonl')
+        : undefined
+    this.diagnostics = cfg.diagnostics ??= new Diagnostics(new DiagnosticStore(file, sanitize))
     this.usage = cfg.usage ??= new Usage(svc.usageFile, () => this.update())
+    if (this.usage.recovered)
+      this.diagnostics.begin('center', 'start').fail('INTERRUPTED', { stoppedBy: 'unknown' })
     cfg.threads ??= new Threads(svc.threadsFile)
     if (svc.readAccounts) {
       cfg.codexPool = new CodexPool(
@@ -210,6 +222,7 @@ export class Controller {
       .catch((e) => {
         if (this.closed) return
         this.s.runtime = { status: 'error', source: '', received: 0, total: 0, message: friendly(e) }
+        this.diagnostics.begin('work', 'runtime').fail('RUNTIME_FAILED')
         this.update()
       })
       .finally(() => {
@@ -539,11 +552,13 @@ export class Controller {
             this.svc.installUpdate,
             this.s.updates,
             () => this.client === link && this.idleForUpdate(),
-            () => this.update()
+            () => this.update(),
+            this.diagnostics
           )
         }
         const center = (this.center = new CenterClient({
           link,
+          diagnostics: this.diagnostics,
           state: this.s,
           binary: this.cfg.binary,
           updates: this.updater,
@@ -572,6 +587,7 @@ export class Controller {
         })
         link.onClose(() => {
           if (this.client !== link) return
+          center.disconnected()
           this.syncTicket++
           this.updater = undefined
           this.lease?.close('设备已断开。')
@@ -589,6 +605,7 @@ export class Controller {
       })
       .catch((e) => {
         if (this.closed || this.attempt !== a) return
+        this.diagnostics.begin('work', 'connect').fail('CONNECT_FAILED')
         this.attempt = undefined
         this.s.error = friendly(e)
         this.offline()
@@ -838,6 +855,27 @@ export class Controller {
     }
   }
   async act(action: Action) {
+    if (action.type === 'copyDiagnostics') {
+      try {
+        await copySummary(await diagnosticSummary(this.diagnostics, action.rows))
+        return { ...this.snapshot(), error: '' }
+      } catch {
+        return { ...this.snapshot(), error: '复制失败，请刷新诊断日志后再试。' }
+      }
+    }
+    if (action.type === 'diagnostics' || action.type === 'clearDiagnostics') {
+      const state = this.snapshot()
+      try {
+        if (action.type === 'clearDiagnostics') await this.diagnostics.store.clear()
+        const diagnostics = await this.diagnostics.query(
+          action.type === 'diagnostics' ? action.query : {},
+          state.host.devices
+        )
+        return { ...state, error: '', diagnostics }
+      } catch {
+        return { ...state, error: '无法读取或清空本机诊断记录，请检查存储权限。' }
+      }
+    }
     // 读取目录可能仍在等某个服务超时。先中止请求，再按顺序恢复命令。
     if ((action.type === 'disconnect' || action.type === 'forget') && this.s.client.configuring)
       this.disconnect()
@@ -858,6 +896,40 @@ export class Controller {
       try {
         await this.perform(action)
       } catch (e) {
+        const catalog = action.type === 'hostModels'
+        const side = [
+          'setFullAccess',
+          'keepCommand',
+          'clearHistory',
+          'pair',
+          'forget',
+          'disconnect',
+          'reconnect',
+          'retryRuntime',
+          'approve',
+          'cancel'
+        ].includes(action.type)
+          ? 'work'
+          : 'center'
+        const device =
+          'id' in action &&
+          ['setAccess', 'setDeviceLimit', 'updateDevice', 'revoke'].includes(action.type)
+            ? action.id
+            : undefined
+        this.diagnostics
+          .begin(
+            side,
+            catalog ? 'catalog' : action.type === 'updateDevice' ? 'update' : 'settings',
+            catalog ? { agent: action.agent } : {},
+            device
+          )
+          .fail(
+            catalog
+              ? 'CATALOG_FAILED'
+              : action.type === 'updateDevice'
+                ? 'UPDATE_FAILED'
+                : 'SETTINGS_FAILED'
+          )
         this.s.error = friendly(e)
       }
       this.update()
@@ -1040,6 +1112,7 @@ export class Controller {
     await this.saveQueue
     await this.hub.stop()
     this.usage.close()
+    await this.diagnostics.close().catch(() => {})
     await restore
   }
 }

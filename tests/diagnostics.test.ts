@@ -1,0 +1,375 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { test } from 'node:test'
+import { EventEmitter, once } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { randomUUID } from 'node:crypto'
+import { serveConnection } from '../src/core/center.ts'
+import { Conversation } from '../src/core/conversation.ts'
+import { cleanCatalog } from '../src/core/models.ts'
+import type { Link } from '../src/core/transport.ts'
+import type { Host, Input } from '../src/agents/process-chat.ts'
+import { HookedChat } from '../src/agents/hooked/chat.ts'
+import { HookChannel } from '../src/agents/hooked/channel.ts'
+import { cursorEvents } from '../src/agents/hooked/cursor-events.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
+import { diagnosticSummary } from '../src/core/diagnostic-copy.ts'
+import { Diagnostics, deviceKey, sanitize, validRef, type Code } from '../src/core/diagnostics.ts'
+import { deviceUpdates } from '../src/update/device.ts'
+import { UpdateClient } from '../src/update/channel.ts'
+import type { UpdateState } from '../src/protocol.ts'
+
+const marker = 'never-print-private'
+const local = () => new Diagnostics(new DiagnosticStore(undefined, sanitize))
+const sample = { type: 'system', subtype: 'init', session_id: 'example', model: marker }
+const echo = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: marker }] } }
+const tool = (key: string, subtype = 'started') => ({
+  type: 'tool_call',
+  subtype,
+  session_id: 'example',
+  call_id: 'test',
+  tool_call: { [key]: { args: { path: marker } } }
+})
+const scenarios: [Code | undefined, unknown[]][] = [
+  ['CURSOR_TOOL_UNSUPPORTED', [sample, echo, tool('unknownToolCall')]],
+  ['MODEL_MISMATCH', [{ ...sample, model: 'different' }]],
+  ['STREAM_INVALID_JSON', ['{' + marker]],
+  ['RESULT_MISSING', [sample, echo]],
+  ['PROCESS_EXITED', [sample, echo]],
+  ['TOOL_RECEIPT_MISSING', [sample, echo, tool('readToolCall'), tool('readToolCall', 'completed')]],
+  [undefined, [sample, echo, { type: 'result', subtype: 'success', is_error: false, result: 'ok' }]]
+]
+for (const [code, packets] of scenarios)
+  test('中心首因与工作机提示贯通，关闭事件不覆盖 ' + (code ?? '正常结算'), async () => {
+    const center = local(),
+      work = local(),
+      pipe = new EventEmitter()
+    let receive!: (x: unknown) => void,
+      close!: () => void,
+      terminated = false,
+      submitted = 0
+    const link: Link = {
+      id: randomUUID(),
+      name: marker,
+      access: { cursor: '*' },
+      send: (p) => pipe.emit('reply', p),
+      onMessage: (f) => (receive = f),
+      onClose: (f) => (close = f),
+      close: () => close()
+    }
+    const adapter = {
+      id: 'cursor' as const,
+      name: 'Cursor',
+      requiresTools: 2 as const,
+      models: async () => cleanCatalog({ data: [{ model: marker }] }),
+      async run() {
+        throw Error('unexpected retry')
+      },
+      async open(host: Host) {
+        // 使用实际的驱动、事件解析器和回执检查，只替换命令行子进程和本机套接字。
+        return Object.assign(Object.create(HookedChat.prototype), {
+          host,
+          close(this: { closed: boolean }) {
+            this.closed = true
+          },
+          async run(this: { drive: (...args: unknown[]) => Promise<void> }, input: Input) {
+            submitted++
+            const child = Object.assign(new EventEmitter(), {
+              stdout: new PassThrough(),
+              stderr: new PassThrough(),
+              stdin: new PassThrough(),
+              pid: 1,
+              exitCode: null,
+              signalCode: null,
+              kill() {
+                terminated = true
+                queueMicrotask(() => child.emit('close', 1))
+              }
+            })
+            const channel = Object.assign(Object.create(HookChannel.prototype), {
+              host,
+              receipts: [],
+              close() {},
+              onReady(fn: () => void) {
+                fn()
+              }
+            })
+            const spec = {
+              prompt: marker,
+              ...cursorEvents(
+                input,
+                channel,
+                (x) => x === marker,
+                () => {}
+              )
+            }
+            const done = this.drive(input, spec, child, channel)
+            child.stderr.write(marker)
+            for (const p of packets)
+              child.stdout.write((typeof p === 'string' ? p : JSON.stringify(p)) + '\n')
+            if (!terminated) child.emit('close', code === 'PROCESS_EXITED' ? 7 : 0)
+            return done
+          }
+        })
+      }
+    }
+    serveConnection(link, { binary: 'no-exec', diagnostics: center, adapters: { cursor: adapter } })
+    const pending = once(pipe, 'reply', { signal: AbortSignal.timeout(2000) })
+    receive({ kind: 'nativeModels', agent: 'cursor', sid: randomUUID() })
+    assert.ok((await pending)[0].catalog)
+    let reason = '',
+      ref: unknown,
+      diagnostic: unknown
+    const w = new Conversation(
+      {
+        diagnostics: work,
+        agent: 'cursor',
+        project: { name: marker, path: '/sample' },
+        model: marker,
+        fullAccess: false,
+        chat: true,
+        event() {},
+        ended: (s) => {
+          reason = s
+        }
+      },
+      {
+        binary: '',
+        send: (p) => {
+          if (p.kind === 'prompt') ref = p.ref
+          queueMicrotask(() => receive(p))
+        },
+        backlog: () => 0,
+        changed() {},
+        closed() {}
+      }
+    )
+    pipe.on('reply', (p) => {
+      if (p.diagnostic) diagnostic = p.diagnostic
+      w.receive(p)
+    })
+    try {
+      w.start()
+      await w.ready
+      w.send(marker)
+      await new Promise((r) => setImmediate(r))
+      const a = await center.query({ device: link.id }, []),
+        b = await work.query({}, [])
+      assert.equal(submitted, 1)
+      assert.equal(a.total, code ? 1 : 0)
+      assert.equal(b.total, a.total)
+      assert.ok(validRef(ref))
+      if (code) {
+        assert.deepEqual(diagnostic, { ref, code })
+        assert.ok(reason.includes(code) && reason.includes(ref))
+        assert.equal(a.rows[0].code, code)
+        assert.equal(a.rows[0].ref, ref)
+        assert.equal(a.rows[0].delivered, true)
+        assert.equal(a.rows[0].exit, terminated ? 1 : code === 'PROCESS_EXITED' ? 7 : 0)
+        assert.equal(a.rows[0].stoppedBy, terminated ? 'plugin' : 'process')
+        assert.equal(a.rows[0].device, deviceKey(link.id))
+        assert.equal(b.rows[0].ref, ref)
+        assert.equal(b.rows[0].code, code)
+        assert.ok(!JSON.stringify({ a, b, reason, diagnostic }).includes(marker))
+      } else assert.equal(w.view.status, 'ready')
+    } finally {
+      w.stop()
+      close()
+      await center.close()
+      await work.close()
+    }
+  })
+
+test('真正落盘后重启与复制只含固定字段，清空后不再恢复', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'diag-local-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'diagnostics.jsonl')
+  const first = new Diagnostics(new DiagnosticStore(file, sanitize))
+  const { ref } = first
+    .begin(
+      'center',
+      'approval',
+      { agent: 'cursor', model: marker, tool: marker, effort: marker },
+      marker
+    )
+    .fail('APPROVAL_TIMEOUT')
+  await first.close()
+  const raw = readFileSync(file, 'utf8')
+  assert.ok(raw.includes(ref) && !raw.includes(marker))
+  const second = new Diagnostics(new DiagnosticStore(file, sanitize))
+  const page = await second.query({ device: marker, ref }, [])
+  assert.equal(page.total, 1)
+  assert.ok(!(await diagnosticSummary(second, page.rows)).includes(marker))
+  await second.store.clear()
+  await second.close()
+  const third = new Diagnostics(new DiagnosticStore(file, sanitize))
+  assert.equal((await third.query({}, [])).total, 0)
+  await third.close()
+})
+function start(work: Diagnostics) {
+  const packets: Record<string, unknown>[] = []
+  const w = new Conversation(
+    {
+      diagnostics: work,
+      agent: 'cursor',
+      project: { name: marker, path: '/sample' },
+      model: 'grok-4.7',
+      fullAccess: false,
+      chat: true,
+      event() {},
+      ended() {}
+    },
+    { binary: '', send: (p) => packets.push(p), backlog: () => 0, changed() {}, closed() {} }
+  )
+  w.start()
+  w.receive({ kind: 'event', event: { type: 'ready', model: 'grok-4.7' } })
+  w.send(marker)
+  return { w, ref: packets[1].ref as string }
+}
+test('同一台工作机两个窗口、旧中心与不匹配的编号、主动取消与断开', async () => {
+  const work = local()
+  const a = start(work),
+    b = start(work),
+    c = start(work)
+  assert.notEqual(a.ref, b.ref)
+  a.w.receive({
+    kind: 'event',
+    event: { type: 'failure', text: '旧版本' },
+    diagnostic: { code: 'PROCESS_EXITED', ref: b.ref }
+  })
+  b.w.cancel()
+  b.w.disconnected()
+  c.w.disconnected()
+  for (const { w } of [a, b, c]) w.stop()
+  const page = await work.query({}, [])
+  assert.equal(page.total, 3)
+  assert.equal((await work.query({ ref: a.ref }, [])).rows[0].code, 'REQUEST_FAILED')
+  assert.equal((await work.query({ ref: b.ref }, [])).rows[0].code, 'CANCELLED')
+  assert.equal((await work.query({ ref: c.ref }, [])).rows[0].code, 'CONNECTION_LOST')
+  await work.close()
+})
+test('拒绝和审批过期有不同记录，成功结算不再报错', async () => {
+  const work = local()
+  for (const expired of [false, true]) {
+    const { w } = start(work)
+    let approved = true
+    const id = randomUUID()
+    ;(w as any).ask({ id, text: marker }, (ok: boolean) => {
+      approved = ok
+    })
+    w.approve(id, false, expired)
+    assert.equal(approved, false)
+    w.receive({ kind: 'event', event: { type: 'complete', text: 'ok' } })
+    w.stop()
+  }
+  assert.deepEqual((await work.query({}, [])).rows.map((x) => x.code).sort(), [
+    'APPROVAL_DENIED',
+    'APPROVAL_TIMEOUT'
+  ])
+  await work.close()
+})
+test('诊断仅在本机，工作机隔离；禁用用量、敏感值、未知字段、存储失败', async () => {
+  const a = local(),
+    b = local()
+  const trace = a.begin(
+    'work',
+    'stream',
+    { model: marker, effort: marker, tool: marker, last: marker, signal: marker, cli: marker },
+    marker,
+    marker
+  )
+  trace.fail('API_FAILED', { http: 403, stoppedBy: 'provider' })
+  trace.fail('SESSION_FAILED')
+  const page = await a.query({ code: 'API_FAILED' }, [])
+  assert.equal(page.total, 1)
+  assert.equal(page.rows[0].http, 403)
+  assert.equal(page.rows[0].model, 'other')
+  assert.equal((await b.query({ ref: trace.ref }, [])).total, 0)
+  const summary = await diagnosticSummary(a, [{ ...page.rows[0], message: marker } as any])
+  assert.ok(
+    summary.includes(trace.ref) && !summary.includes(marker) && !summary.includes(deviceKey(marker))
+  )
+  await assert.rejects(diagnosticSummary(b, page.rows))
+  assert.ok(!JSON.stringify(page).includes(marker))
+  assert.ok(
+    !JSON.stringify(
+      sanitize({ ...page.rows[0], message: marker, stack: marker, command: marker })
+    ).includes(marker)
+  )
+  assert.equal(sanitize({ ...page.rows[0], code: 'constructor' }), undefined)
+  a.store.record = () => {
+    throw Error(marker)
+  }
+  assert.doesNotThrow(() => a.begin('center', 'close').fail('INTERRUPTED'))
+  await a.close()
+  await b.close()
+})
+test('签名校验、下载、安装和重连分别记录，中心只接收固定码和编号', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const center = local(),
+    work = local()
+  const link: Link = {
+    id: randomUUID(),
+    name: marker,
+    send() {},
+    onMessage() {},
+    onClose() {},
+    close() {}
+  }
+  const updates = deviceUpdates(link, '1.0.1', () => {}, center)
+  let sid = ''
+  link.send = (p: any) => {
+    if (p.kind === 'releaseGet') sid = p.sid
+    if (p.kind === 'deviceStatus') {
+      assert.ok(!JSON.stringify(p).includes(marker))
+      updates.report(p)
+    }
+  }
+  const state: UpdateState = {
+    status: 'idle',
+    current: '1.0.0',
+    offered: '',
+    mode: 'off',
+    message: '',
+    percent: 0
+  }
+  const client = new UpdateClient(
+    link,
+    '',
+    async () => {
+      throw Error(marker)
+    },
+    state,
+    () => false,
+    () => {},
+    work
+  )
+  client.offer('1.0.1', true, true)
+  client.receive({ sid, index: 0, offset: 0, size: 1, body: '' })
+  assert.equal(state.status, 'error')
+  client.request('1.0.0', '1.0.1', randomUUID())
+  client.receive({ sid, error: true })
+  client.request('1.0.0', '1.0.1', randomUUID())
+  t.mock.timers.tick(31000)
+  const a = await center.query({}, []),
+    b = await work.query({}, [])
+  assert.deepEqual(a.rows.map((r) => r.ref).sort(), b.rows.map((r) => r.ref).sort())
+  assert.deepEqual(a.rows.map((r) => r.code).sort(), [
+    'UPDATE_DOWNLOAD',
+    'UPDATE_INVALID',
+    'UPDATE_TIMEOUT'
+  ])
+  const packet = { version: '1.0.0', managed: true, enabled: true, percent: 100 }
+  updates.report({ ...packet, status: 'installing' })
+  updates.report({ ...packet, status: 'error', diagnostic: { code: 'UPDATE_INSTALL', raw: marker } })
+  updates.report({ ...packet, status: 'installing' })
+  t.mock.timers.tick(120001)
+  assert.equal((await center.query({ code: 'UPDATE_RECONNECT' }, [])).total, 1)
+  assert.equal((await center.query({ code: 'UPDATE_INSTALL' }, [])).total, 1)
+  assert.ok(!JSON.stringify(await center.query({}, [])).includes(marker))
+  client.close()
+  await center.close()
+  await work.close()
+})

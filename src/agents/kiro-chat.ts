@@ -1,3 +1,4 @@
+import type { Code } from '../core/diagnostics.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
@@ -251,6 +252,9 @@ class KiroChat implements WorkChat {
         return
       }
       this.child = child
+      const trace = this.host.trace?.()
+      trace?.note({ stage: 'stream', mode: 'mcp' })
+      let cause: Code | undefined
       let error = ''
       let finished = false
       let finalText = ''
@@ -258,8 +262,17 @@ class KiroChat implements WorkChat {
       let bytes = 0
       let observedSession = ''
       let selectedModel = ''
-      const stop = (why: string) => {
+      const stop = (why: string, code?: Code) => {
         if (error) return
+        cause =
+          code ??
+          (why === toolBlocked
+            ? 'TOOL_DENIED'
+            : why === mismatch
+              ? 'MODEL_MISMATCH'
+              : why === cancelled
+                ? 'CANCELLED'
+                : 'STREAM_INVALID_EVENT')
         error = why
         try {
           child.kill('SIGKILL')
@@ -413,27 +426,28 @@ class KiroChat implements WorkChat {
         try {
           value = JSON.parse(raw)
         } catch {
-          return stop(failed)
+          return stop(failed, 'STREAM_INVALID_JSON')
         }
         if (!record(value)) return stop(failed)
         handleEvent(value)
+        if (!error) trace?.note({ last: 'rpc' })
       }
       const read = lineReader(maxLine, handleLine)
-      child.on('error', () => stop(failed))
-      child.stdin.on('error', () => stop(failed))
+      child.on('error', () => stop(failed, 'PROCESS_START'))
+      child.stdin.on('error', () => stop(failed, 'PROCESS_INPUT'))
       child.stderr.resume()
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk: string) => {
         if (error) return
         bytes += Buffer.byteLength(chunk)
-        if (bytes > maxOutput) return stop(failed)
+        if (bytes > maxOutput) return stop(failed, 'STREAM_TOO_LARGE')
         try {
           read(chunk)
         } catch {
           stop(failed)
         }
       })
-      child.once('close', (code) => {
+      child.once('close', (code, signal) => {
         this.stopActive = undefined
         if (this.child === child) this.child = undefined
         input.signal.removeEventListener('abort', abort)
@@ -445,6 +459,15 @@ class KiroChat implements WorkChat {
           }
         }
         if (input.signal.aborted) return reject(Error(cancelled))
+        if (error || code !== 0 || !finished)
+          trace?.fail(
+            cause ?? (code === 3 ? 'MCP_FAILED' : code !== 0 ? 'PROCESS_EXITED' : 'RESULT_MISSING'),
+            {
+              exit: code ?? undefined,
+              signal: signal ?? undefined,
+              stoppedBy: error ? 'plugin' : 'process'
+            }
+          )
         if (error) return reject(Error(error))
         if (code === 3) return reject(Error(mcpFailed))
         if (code !== 0 || !finished) return reject(Error(failed))
@@ -467,6 +490,7 @@ class KiroChat implements WorkChat {
       input.signal.addEventListener('abort', abort, { once: true })
       try {
         child.stdin.end(input.text)
+        trace?.note({ delivered: true })
       } catch {
         stop(failed)
       }

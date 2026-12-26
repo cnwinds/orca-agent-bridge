@@ -111,6 +111,9 @@ export class Usage {
       this.error = storageError
     }
   }
+  get recovered() {
+    return !!this.db?.recovered
+  }
   get enabled() {
     return this.settings.mode !== 'off' || this.unavailable
   }

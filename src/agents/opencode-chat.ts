@@ -1,3 +1,4 @@
+import type { Code } from '../core/diagnostics.ts'
 import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -19,6 +20,7 @@ type Options = {
 
 // OpenCode 每轮启动一次命令，对话保存在它自己的会话记录里，结束时删除这条记录。
 class OpenCodeChat implements WorkChat {
+  private readonly host: Host
   private readonly options: Options
   private readonly server: WorkMcp
   private readonly root: string
@@ -31,6 +33,7 @@ class OpenCodeChat implements WorkChat {
   private settled: Promise<unknown> = Promise.resolve()
 
   constructor(host: Host, options: Options) {
+    this.host = host
     this.options = options
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-chat-')))
     this.cwd = join(this.root, 'work')
@@ -74,11 +77,16 @@ class OpenCodeChat implements WorkChat {
         shell: false,
         stdio: 'pipe'
       })
+      const trace = this.host.trace?.()
+      trace?.note({ stage: 'stream', mode: 'mcp' })
+      let cause: Code | undefined
       let error = ''
       let finished = false
       let partial = ''
-      const stop = (why: string) => {
-        error ||= why
+      const stop = (why: string, code: Code = 'REQUEST_FAILED') => {
+        if (error) return
+        cause = code
+        error = why
         child.kill('SIGKILL')
       }
       const abort = () => stop(cancelled)
@@ -90,20 +98,21 @@ class OpenCodeChat implements WorkChat {
         if (msg.type === 'error') return stop(failed)
         if (msg.type === 'text' && typeof part.text === 'string') input.delta(part.text)
         // 其他工具均已关闭，出现时说明配置没有生效。
-        else if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_')) stop(failed)
+        else if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_'))
+          stop(failed, 'TOOL_DENIED')
         else if (msg.type === 'step_finish') {
           const usage = record(part.tokens) && this.options.usage(part.tokens)
           if (usage) input.usage?.(usage)
           finished = part.reason === 'stop' || part.reason === 'length'
         }
       }
-      child.on('error', () => stop(failed))
-      child.stdin.on('error', () => stop(failed))
+      child.on('error', () => stop(failed, 'PROCESS_START'))
+      child.stdin.on('error', () => stop(failed, 'PROCESS_INPUT'))
       child.stderr.resume()
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (chunk: string) => {
         partial += chunk
-        if (partial.length > 32 * 1024 * 1024) return stop(failed)
+        if (partial.length > 32 * 1024 * 1024) return stop(failed, 'STREAM_TOO_LARGE')
         let i
         try {
           while (!error && (i = partial.indexOf('\n')) >= 0) {
@@ -113,19 +122,27 @@ class OpenCodeChat implements WorkChat {
             const value: unknown = JSON.parse(line)
             if (!record(value)) throw Error()
             handle(value)
+            if (!error) trace?.note({ last: 'rpc' })
           }
-        } catch {
-          stop(failed)
+        } catch (e) {
+          stop(failed, e instanceof SyntaxError ? 'STREAM_INVALID_JSON' : 'STREAM_INVALID_EVENT')
         }
       })
-      child.once('close', (code) => {
+      child.once('close', (code, signal) => {
         this.stop = undefined
         input.signal.removeEventListener('abort', abort)
+        if (!input.signal.aborted && (error || code !== 0 || !finished))
+          trace?.fail(cause ?? (code !== 0 ? 'PROCESS_EXITED' : 'RESULT_MISSING'), {
+            exit: code ?? undefined,
+            signal: signal ?? undefined,
+            stoppedBy: error ? 'plugin' : 'process'
+          })
         if (error || code !== 0 || !finished) reject(Error(error || failed))
         else resolve()
       })
       input.signal.addEventListener('abort', abort, { once: true })
       child.stdin.end(input.text)
+      trace?.note({ delivered: true })
     })
   }
 

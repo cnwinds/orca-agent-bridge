@@ -1,3 +1,4 @@
+import { Fault, fault } from '../core/diagnostics.ts'
 import { request } from 'node:https'
 import { cleanCatalog, safeModel } from '../core/models.ts'
 import { agentNames } from '../protocol.ts'
@@ -29,8 +30,20 @@ const call: Call = async (url, headers, signal, body) => {
       },
       (res) => {
         if (res.statusCode !== 200) {
+          const http = res.statusCode
           res.destroy()
-          reject(Error())
+          reject(
+            fault(
+              http === 401
+                ? 'AUTH_FAILED'
+                : http === 403
+                  ? 'ACCESS_DENIED'
+                  : http === 429
+                    ? 'RATE_LIMIT'
+                    : 'API_FAILED',
+              { http, mode: 'api', stage: 'model', stoppedBy: 'provider', delivered: true }
+            )
+          )
           return
         }
         const chunks: Buffer[] = []
@@ -79,7 +92,8 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
       signal.throwIfAborted()
       if (!object(result) || result.error) throw Error()
       return result
-    } catch {
+    } catch (e) {
+      if (e instanceof Fault) throw e
       throw Error(
         name + (signal.aborted ? ' 请求已取消或超时。' : ' 服务不可用，请检查中心的 API 密钥和模型。')
       )
