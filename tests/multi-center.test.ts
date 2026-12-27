@@ -275,6 +275,7 @@ async function fixture(t: TestContext, inputs: CenterInput[]) {
     pair,
     pi,
     chatWhen,
+    workModels: () => work.workModels(),
     choose,
     init: () => work.init('test'),
     setPrefs(next: Record<string, unknown>) {
@@ -367,6 +368,12 @@ test(
 
     // 新建窗口能看到两个同名中心的模型，旧窗口仍保留单中心目录。
     const { chat: two, models } = await f.chatWhen((list) => list.length === 4)
+    const cliModels = f.workModels()
+    assert.deepEqual(
+      cliModels.map((m) => m.model).sort(),
+      models.map((m) => m.provider + '/' + m.id).sort()
+    )
+    assert.deepEqual(new Set(cliModels.map((m) => m.centerId)), new Set(['primary', secondId]))
     assert.deepEqual(models.map((m) => m.name).sort(), [
       '🔗 中心 (1) · next',
       '🔗 中心 (1) · same',

@@ -307,7 +307,7 @@ export type Action =
       type: 'stopHost' | 'invite' | 'refresh' | 'clearError' | 'clearHistory'
     }
   | { type: 'cancel'; id: string }
-  | { type: 'decide'; id: string; accept: boolean }
+  | { type: 'decide'; id: string; accept: boolean; code?: string }
   | { type: 'revoke'; id: string }
   | { type: 'pair'; invitation: string; name: string }
   | { type: 'approve'; id: string; accept: boolean }

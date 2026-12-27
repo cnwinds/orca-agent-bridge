@@ -38,7 +38,7 @@ jobs:
       - name: 安装锁定依赖并运行不需要桌面宿主的回归测试
         run: |
           npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
-          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{device-visibility,switch-access,pi-history,multi-center,own-usage,relay,relay-permissions,cli-manager,cli-controller,cli-feed,cli-review,cli-discovery,release,update-channel,installer,device-update,access,hosted,native-tools,transport,orca-accounts,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
+          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{control,control-host,control-work,device-visibility,switch-access,pi-history,multi-center,own-usage,relay,relay-permissions,cli-manager,cli-controller,cli-feed,cli-review,cli-discovery,release,update-channel,installer,device-update,access,hosted,native-tools,transport,orca-accounts,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
       - name: 构建桌面插件、六个平台的启动器和无界面中心
         env:
           ORCA_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
@@ -46,6 +46,7 @@ jobs:
         run: |
           npm run build
           node dist/headless.mjs --help
+          node dist/headless.mjs orca --help
       - name: 重试时复用已经发布的安装包
         if: steps.plan.outputs.existing == 'true'
         run: node scripts/ci-release.mjs restore
@@ -64,6 +65,7 @@ jobs:
           ORCA_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
           EXISTING: ${{ steps.plan.outputs.existing }}
         run: |
+          node dist/headless.mjs orca verify
           python3 scripts/package-release.py "$ORCA_RELEASE_VERSION"
           (cd dist && sha256sum --check SHA256SUMS.txt)
           if [[ "$EXISTING" == false ]]; then
@@ -90,7 +92,9 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<EOF
           在 Orca 的「设置 → 插件 → 添加插件 → Git URL」粘贴 https://github.com/$GITHUB_REPOSITORY 即可安装最新版本，指定此版可在地址后加 #$tag。
 
-          手动安装或部署无界面中心请下载 **orca-agent-bridge-$VERSION.zip**，可用 SHA256SUMS.txt 核对文件。已有本地版的设备请沿用原安装方式，避免同时启用两份插件。
+          手动安装或使用命令行管理请下载 **orca-agent-bridge-$VERSION.zip**，可用 SHA256SUMS.txt 核对文件。已有本地版的设备请沿用原安装方式，避免同时启用两份插件。
+
+          使用 orca serve 的中心和工作机可通过同版本的 headless.mjs 配置和使用设备桥。[查看无头 Orca 部署与使用](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/无头Orca.md)。
 
           [升级须知](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#升级须知) · [使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md) · [本次发布源码](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)
           EOF

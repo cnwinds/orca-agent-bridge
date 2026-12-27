@@ -220,6 +220,12 @@ orca plugin install ".\device-bridge" --json
 
 首次返回 `approval_required` 是正常的。核对来源和权限后，执行它给出的确认命令。请保持文件夹完整并长期保留，自动更新会替换其中的文件，旧版备份在旁边的 `.orca-device-bridge-*/previous`。
 
+## 在无头 Orca 中配置和使用
+
+使用 `orca serve` 时，在同一系统用户和同一 `ORCA_USER_DATA_PATH` 下运行 `node headless.mjs orca --help`。中心、工作机和中转都使用已安装的插件。可通过命令行完成配对、模型授权、项目选择、运行环境管理、用量查询和逐次审批。用 Orca 的 Pi Chat 命令发起会话。
+
+从 0.18.0 起支持此功能。请从同一版本的发布压缩包取得 `headless.mjs` 和插件，按[无头 Orca 部署与使用](docs/无头Orca.md)启用本机管理。已有的独立中心仍可使用原命令启动。
+
 ## 可选的无界面中心
 
 没有图形界面的服务器可以用 `headless.mjs`。用普通用户和 Node.js 22.18 以上启动。仅共享 Codex 时才需要它的登录。请将 `headless.mjs` 与 `device-bridge` 文件夹放在同一目录。
@@ -236,7 +242,7 @@ node headless.mjs --address 100.80.10.20 --port 47681 --name 个人服务器
 | `invite`、`list` | 生成邀请，查看设备 |
 | `approve <编号> <六位码>`、`deny <编号>` | 允许或拒绝配对 |
 | `access <编号> pi <模型一>,<模型二>` | 开放指定模型。`*` 表示全部，`off` 表示关闭 |
-| `alias <编号> [备注]`、`relay <编号> on/off` | 设置或清空设备备注，允许或关闭该设备二次分享。中转端使用桌面插件 |
+| `alias <编号> [备注]`、`relay <编号> on/off` | 设置或清空设备备注，允许或关闭该设备二次分享。中转端使用 Orca 插件 |
 | `usage observe`、`usage`、`usage <编号>` | 开启统计，查看总览或单台明细 |
 | `usage smart reserve=20 weekend=25 auto=on hourly=60 steps=13` | 智能限速 |
 | `limit <编号> daily=80 weight=3 paused=off` | 单台限额 |
@@ -254,6 +260,7 @@ npm ci
 npm run verify         # 类型、单元测试、构建和插件校验
 npm run smoke          # 真实 Codex 双进程和发布包，使用模拟模型
 npm run smoke:native   # Windows 隔离的真实 Orca 宿主
+npm run smoke:control  # 两套隔离的 orca serve 与模拟上游，需指定 ORCA_CLI_COMMAND
 ```
 
 这些命令会重建 `dist/device-bridge` 和 `.orca/verify`。Orca 正从该目录加载插件时，请在仓库的副本里运行。默认测试不使用真实账号。面板源码在 `src/ui`，发布时合并为单个 `src/panel.tsx`。结构见[架构](docs/架构.md)，测试和验收见[联调与验收](docs/联调与验收.md)。

@@ -1,6 +1,6 @@
 {
   "name": "device-bridge",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -13,6 +13,7 @@
     "test": "node --experimental-strip-types --test --test-concurrency=4 tests/*.test.ts",
     "smoke": "npm run build && node --experimental-strip-types --test scripts/smoke.ts scripts/chat-smoke.ts scripts/package.test.mjs",
     "smoke:native": "npm run build && node scripts/run-native-smoke.mjs",
+    "smoke:control": "npm run build && node --experimental-strip-types scripts/control-probe.mjs",
     "cli:discover": "node --experimental-strip-types scripts/cli-discovery.mjs",
     "smoke:cli": "node --experimental-strip-types scripts/cli-managed-smoke.mjs",
     "smoke:managed": "npm run build && node --experimental-strip-types --test scripts/managed.test.mjs",

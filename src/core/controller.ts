@@ -40,6 +40,7 @@ import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
 import { CliManager, type Environment } from '../cli/manager.ts'
 import { selectedCli } from '../cli/active.ts'
 import { atomicWrite } from '../native/install.ts'
+import { combinedDirectory, levelOf } from '../native/hosted.ts'
 
 const profileAgents = ['cursor', 'pi'] as const
 type LocalWorkspace = State['workspace']
@@ -537,6 +538,21 @@ export class Controller {
         ? [{ source: p.source, windows: p.windows, name: this.title(p), chat: p.center.chat }]
         : []
     )
+  }
+  // 终端列出的标识要和 Pi Chat 的实际路由一致，不能用同名模型的短名猜测中心。
+  workModels() {
+    if (!this.lease) return []
+    const directory = combinedDirectory(this.catalogs())
+    return directory.catalog.data.map((row) => {
+      const route = directory.resolve(row.model)!
+      return {
+        centerId: this.peers.find((p) => p.source === route.source)?.id,
+        agent: route.agent,
+        model: row.model,
+        displayName: row.displayName,
+        efforts: row.supportedReasoningEfforts.flatMap((e) => levelOf(row, e.reasoningEffort) ?? [])
+      }
+    })
   }
   private refreshRoutes() {
     if (this.relay.refresh(this.peers, (p) => this.title(p))) {
@@ -1210,6 +1226,9 @@ export class Controller {
         this.hub.invite()
         break
       case 'decide':
+        // 排队期间同一设备可能发起新申请，命令行核对码必须仍匹配。
+        if (a.code !== undefined && !this.hub.pending().some((p) => p.id === a.id && p.code === a.code))
+          throw Error('配对申请已变化，请重新核对。')
         await this.hub.decide(a.id, a.accept === true)
         break
       case 'revoke':

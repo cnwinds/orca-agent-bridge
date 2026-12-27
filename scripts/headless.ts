@@ -1,4 +1,5 @@
 import { providerIds } from '../src/protocol.ts'
+import { orcaControl } from './orca-control.ts'
 // Linux / Unix 个人服务器入口。只在交互终端展示邀请及验证码，服务模式只接受此前批准的设备。
 // 手工验收：--check 不监听；新目录权限应为 0700、文件为 0600。换成符号链接或放宽权限后必须拒绝启动。
 // 回环配对时先拒绝一次再核对批准。停止重启应能续连，撤销后再次续连应失败。
@@ -27,6 +28,8 @@ import { Usage } from '../src/core/usage.ts'
 import { USAGE_HELP, usageCommand } from './headless-usage.ts'
 
 const HELP = [
+  '管理已安装在无头 Orca 中的插件  node headless.mjs orca --help（Windows、Linux、macOS）',
+  '',
   '个人设备桥 · 无界面中心（仅限本人使用）',
   '用法  node headless.mjs --address <本机私网 IPv4> [--port 47681] [--dir <独立绝对目录>] [--name <设备名>] [--antigravity]',
   '--antigravity 仅用于首次迁移开启过该服务的旧中心。此后仅按设备权限提供服务。',
@@ -101,7 +104,8 @@ async function prepareDirectory(path: string, create: boolean) {
       for (const file of files) {
         if (
           !['', '-journal', '-wal', '-shm'].some((ext) => file === USAGE_DB + ext) &&
-          !/^threads\.json(\.\d+\.tmp)?$/.test(file)
+          !/^threads\.json(\.\d+\.tmp)?$/.test(file) &&
+          !/^diagnostics\.jsonl(\.tmp)?$/.test(file)
         )
           throw new UserError('用量目录中包含未知文件。')
         requirePrivate(await lstat(join(folder, file)), false, Infinity)
@@ -267,6 +271,7 @@ async function command(hub: Hub, store: SecretStore, usage: Usage, line: string)
 }
 
 async function main() {
+  if (process.argv[2] === 'orca') return orcaControl(process.argv.slice(3))
   const { values } = parseArgs({
     options: {
       address: { type: 'string' },

@@ -1,5 +1,5 @@
 import { agentNames } from './protocol.ts'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installUpdate } from './update/installer.ts'
 import { disabledByOrca } from './native/command-setup.ts'
@@ -11,6 +11,8 @@ import { discoverCursorProfiles } from './agents/cursor-profiles.ts'
 import { discoverPiProfiles } from './agents/pi-profiles.ts'
 import { readOrcaAccounts } from './native/orca-accounts.ts'
 import type { State } from './protocol.ts'
+import { attachControl } from './control/channel.ts'
+import { createDispatch } from './control/dispatch.ts'
 
 const waiting = (s: State) => s.sessions.some((session) => session.approval)
 const unrestricted = (s: State) =>
@@ -40,9 +42,11 @@ function statusText(s: State) {
 }
 
 let current: Controller | undefined
+let stopControl: (() => void) | undefined
 
 export default async function activate(orca: OrcaWorkerApi) {
   let previous = ''
+  let selectedProject = ''
   const pluginDir = dirname(fileURLToPath(import.meta.url))
   // 执行器只能在本机目录工作，不列出远程主机和网络路径上的项目。
   const projects = async () => {
@@ -71,8 +75,10 @@ export default async function activate(orca: OrcaWorkerApi) {
     save: (p) => orca.storage.set('preferences', p),
     focus: async () => {
       const context = await orca.host.call('workspace.readContext')
-      if (!context?.workspaceId) return null
-      return (await projects()).find((w) => w.id === context.workspaceId) ?? null
+      // 无窗口宿主可能没有当前项目。命令行只能选择 Orca 登记的本机项目。
+      const id = context?.workspaceId || selectedProject
+      if (!id) return null
+      return (await projects()).find((w) => w.id === id) ?? null
     },
     projects,
     notify: (s: State) => {
@@ -107,8 +113,29 @@ export default async function activate(orca: OrcaWorkerApi) {
   })
   orca.panels.handle('bridge.discoverPools', () => c.discoverPools())
   orca.panels.handle('bridge.act', (a) => c.act(a))
+  const profile = process.env.ORCA_USER_DATA_PATH
+  // 预览和插件测试不得接管已安装插件的管理入口。
+  if (!profile || relative(join(profile, 'plugins'), dirname(dirname(pluginDir))) !== '') return
+  try {
+    const stop = await attachControl(
+      profile,
+      createDispatch({
+        controller: c,
+        projects,
+        selectProject: (id) => {
+          selectedProject = id
+        }
+      })
+    )
+    if (current === c) stopControl = stop
+    else stop?.()
+  } catch {
+    console.warn('命令行管理未启用，请检查配置目录权限。')
+  }
 }
 export async function deactivate() {
+  stopControl?.()
+  stopControl = undefined
   const c = current
   current = undefined
   await c?.shutdown()
