@@ -19,7 +19,7 @@ import {
   Text
 } from 'orca'
 import { agentNames, type State, type UsageGroup, type UsageSettings } from '../protocol'
-import { back, guarded, note } from './parts'
+import { back, guarded, note, withHelp } from './parts'
 import { act, busy, go, installing, locked, pool, poolOf, pooled, usage, type PoolAgent } from './store'
 
 const advanced = atom(false)
@@ -121,13 +121,21 @@ function accounts(s: State, agent: PoolAgent) {
           </Row>
           {agent === 'cursor' && (
             <Stack gap="xs">
-              {note('只勾选可信命令。要增加登录，在原命令旁放一个独立登录的脚本，例如：')}
+              {withHelp(
+                'Cursor 登录',
+                '增加登录时在原命令旁放一个独立登录的脚本。',
+                note('只勾选可信命令。')
+              )}
               <CodeView code={'%LOCALAPPDATA%\\cursor-agent\\agent-orca-work.cmd'} wrap maxHeight="sm" />
             </Stack>
           )}
           {agent === 'pi' && (
             <Stack gap="xs">
-              {note('要增加登录，在中心终端运行下面的命令，再用 /login 登录。')}
+              {withHelp(
+                'Pi 登录',
+                '要增加登录，在中心终端运行下面的命令，再用 /login 登录。',
+                note('新增登录命令')
+              )}
               <CodeView code="pi --agent-dir ~/.pi/profiles/work" wrap maxHeight="sm" />
             </Stack>
           )}
@@ -139,7 +147,7 @@ function accounts(s: State, agent: PoolAgent) {
 
 function quotas(groups: UsageGroup[], settings: UsageSettings) {
   const smart = settings.mode === 'smart'
-  if (!groups.length) return smart && note('使用 Codex 后显示额度和限速原因。')
+  if (!groups.length) return null
   const opened = read(quotaOpen)
   const slowed = smart && groups.some((g) => g.rate < settings.hourly)
   return (
@@ -208,34 +216,43 @@ function metering(s: State) {
   const patch = (values: Partial<UsageSettings>) =>
     set(usage, { settings: { ...value, ...values }, hourly })
   const opened = read(advanced) || invalid
+  const modeHelp = {
+    off: '开启后只在中心记录用量，不保存对话。',
+    observe: '只统计用量，不限速。',
+    smart: 'Codex 随余额调速，其他服务按固定上限。使用 Codex 后显示额度和限速原因。',
+    fixed: '按固定速度分配，可给每台工作机另设日限。'
+  }[value.mode]
+  // 会停止统计或解除限速的切换直接说明影响。
+  const impact =
+    value.mode === 'off' && settings.mode !== 'off'
+      ? settings.mode === 'observe'
+        ? '保存后停止统计。'
+        : '保存后停止统计，并解除限速和暂停。'
+      : value.mode === 'observe' && (settings.mode === 'smart' || settings.mode === 'fixed')
+        ? '保存后解除限速和暂停。'
+        : ''
   return (
     <Stack gap="sm">
       {title('用量')}
       {error && note(error, 'danger')}
-      <Select
-        label="用量模式"
-        labelHidden
-        value={value.mode}
-        disabled={pending}
-        options={Object.entries(modes).map(([value, label]) => ({ value, label }))}
-        onChange={(mode) => {
-          if (mode === 'smart' || mode === 'fixed') patch({ mode })
-          // 不限速时没有其他参数，放弃尚未保存的编辑。
-          else if (mode === 'off' || mode === 'observe')
-            set(usage, { settings: { ...settings, mode }, hourly: String(settings.hourly) })
-        }}
-      />
-      {note(
-        smart
-          ? 'Codex 随余额调速，其他服务按固定上限。'
-          : value.mode === 'fixed'
-            ? '按固定速度分配，可给每台工作机另设日限。'
-            : value.mode === 'observe'
-              ? '只统计用量，不限速。'
-              : settings.mode === 'off'
-                ? '开启后只在中心记录用量，不保存对话。'
-                : '停止统计，并解除限速和暂停。'
+      {withHelp(
+        '用量模式',
+        modeHelp,
+        <Select
+          label="用量模式"
+          labelHidden
+          value={value.mode}
+          disabled={pending}
+          options={Object.entries(modes).map(([value, label]) => ({ value, label }))}
+          onChange={(mode) => {
+            if (mode === 'smart' || mode === 'fixed') patch({ mode })
+            // 不限速时没有其他参数，放弃尚未保存的编辑。
+            else if (mode === 'off' || mode === 'observe')
+              set(usage, { settings: { ...settings, mode }, hourly: String(settings.hourly) })
+          }}
+        />
       )}
+      {impact && note(impact, 'warning')}
       {smart && (
         <Slider
           label="本人保留（%）"
@@ -327,8 +344,7 @@ export function settingsPage(s: State) {
       />
       {available.length > 0 && (
         <Stack gap="xs">
-          {title('账号分配')}
-          {note('有多个登录时，新会话优先选空闲的。')}
+          {withHelp('账号分配', '有多个登录时，新会话优先选空闲的。', title('账号分配'))}
           {available.map((agent) => accounts(s, agent))}
         </Stack>
       )}

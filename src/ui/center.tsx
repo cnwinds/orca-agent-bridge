@@ -22,8 +22,7 @@ import { providerIds, type Device, type State } from '../protocol'
 import { partialEstimate, priceLabel, tokens } from '../usage-format'
 import { accessPage, devicePage, updatePhase } from './device'
 import { diagnosticsButton } from './diagnostics'
-import { entry, localName, nameInput, note, refreshButton } from './parts'
-import { runtimes } from './runtimes'
+import { entry, localName, nameInput, note, refreshButton, withHelp } from './parts'
 import { settingsPage } from './settings'
 import {
   act,
@@ -106,15 +105,21 @@ function start(s: State) {
   return (
     <Stack gap="sm">
       <Stack gap="xs">
-        <Row justify="between" gap="xs">
-          <Text weight="semibold">共享这台电脑的模型</Text>
-          <Row gap="none">
-            {refreshButton()}
-            {settingsButton()}
+        {withHelp(
+          '启动中心',
+          '工作机使用本机登录的模型和额度。' +
+            (s.runtime.source === 'managed'
+              ? '共享 Codex 前，在「运行环境」中打开 Codex 的登录引导。'
+              : ''),
+          <Row justify="between" gap="xs">
+            <Text weight="semibold">共享本机模型</Text>
+            <Row gap="none">
+              {refreshButton()}
+              {settingsButton()}
+            </Row>
           </Row>
-        </Row>
-        {note('工作机使用这里登录的模型和额度。只在受信的私网内启动。')}
-        {s.runtime.source === 'managed' && note('共享 Codex 前，请按插件说明在终端登录专用 CLI。')}
+        )}
+        {note('仅在可信私网内启动。', 'warning')}
       </Stack>
       {!selected ? (
         note('没有可用的内网地址。连接局域网或 Tailscale 后刷新。', 'warning')
@@ -195,7 +200,7 @@ function invite(s: State) {
   if (!invitation || pending.length || read(revealed) !== invitation) return null
   return (
     <Box background="muted" padding="sm" gap="xs" radius="sm">
-      {note('粘贴到工作机的「连接你的中心」。邀请只能用一次，请勿公开。')}
+      {note('一次性邀请，请勿公开。', 'warning')}
       <CodeView label="一次性邀请" code={invitation} wrap maxHeight="sm" />
       <Row justify="between" gap="xs" wrap>
         <Text size="xs" muted>
@@ -274,31 +279,35 @@ function devices(s: State) {
   const { devices, invitation } = s.host
   return (
     <Stack gap="xs">
-      <Row justify="between" gap="xs">
-        <Text size="sm" weight="semibold">
-          工作机
-        </Text>
-        {s.host.running && (
-          <Button
-            size="sm"
-            icon="add"
-            variant="ghost"
-            disabled={locked() || read(adding)}
-            onPress={async () => {
-              if (invitation) return set(revealed, invitation)
-              set(adding, true)
-              await act({ type: 'invite' })
-              set(adding, false)
-            }}
-          >
-            添加
-          </Button>
-        )}
-      </Row>
+      {withHelp(
+        '添加工作机',
+        '点「添加」生成一次性邀请，粘贴到工作机的「连接你的中心」。两端号码一致后再允许配对。',
+        <Row justify="between" gap="xs">
+          <Text size="sm" weight="semibold">
+            工作机
+          </Text>
+          {s.host.running && (
+            <Button
+              size="sm"
+              icon="add"
+              variant="ghost"
+              disabled={locked() || read(adding)}
+              onPress={async () => {
+                if (invitation) return set(revealed, invitation)
+                set(adding, true)
+                await act({ type: 'invite' })
+                set(adding, false)
+              }}
+            >
+              添加
+            </Button>
+          )}
+        </Row>
+      )}
       {invite(s)}
       {!devices.length &&
         !read(revealed) &&
-        note(s.host.running ? '点「添加」生成邀请，粘贴到另一台电脑。' : '启动中心后可以添加。')}
+        note(s.host.running ? '尚未配对工作机' : '启动中心后可以添加。')}
       {devices.length > 0 && <Stack gap="xs">{devices.map((d) => deviceRow(s, d))}</Stack>}
     </Stack>
   )
@@ -314,7 +323,6 @@ function content(s: State) {
     <Stack gap="md">
       {s.host.running ? running(s) : start(s)}
       {(s.host.running || s.host.devices.length > 0) && devices(s)}
-      {runtimes(s)}
       {diagnosticsButton()}
     </Stack>
   )

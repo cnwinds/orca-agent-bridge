@@ -4,7 +4,31 @@ import { initialState, type Device, type Session, type State } from './protocol'
 const fresh = initialState()
 fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-fresh.updates.current = '0.14.2'
+fresh.updates.current = '0.17.1'
+fresh.cli = {
+  checking: false,
+  message: '',
+  items: [
+    {
+      id: 'codex',
+      version: '0.177.4',
+      current: '0.177.4',
+      source: 'system',
+      status: 'ready',
+      policy: 'stable',
+      message: ''
+    },
+    { id: 'pi', version: '1.8.0', status: 'idle', policy: 'stable', message: '' },
+    {
+      id: 'kiro',
+      version: '3.13.0',
+      status: 'idle',
+      policy: 'pinned',
+      manual: true,
+      message: '请在本机安装 Kiro CLI。'
+    }
+  ]
+}
 fresh.host.addresses = ['127.0.0.1', '192.168.10.2']
 
 const downloading: State = {
@@ -98,7 +122,7 @@ const offline: State = {
 }
 
 // 中心
-const update = { version: '0.14.2', target: '0.14.2', percent: 0, canUpdate: false }
+const update = { version: '0.17.1', target: '0.17.1', percent: 0, canUpdate: false }
 const day = {
   turns: 53,
   reported: 53,

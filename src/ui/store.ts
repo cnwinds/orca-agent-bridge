@@ -1,7 +1,7 @@
 import { atom, plugin, read, set, type PanelContext } from 'orca'
-import type { Action, DeviceLimit, Provider, State, UsageSettings } from '../protocol'
+import type { Action, CliId, DeviceLimit, Provider, State, UsageSettings } from '../protocol'
 
-export type Page = 'work' | 'center'
+export type Page = 'work' | 'center' | 'runtimes'
 // 中心页逐级进入，每一层只处理一件事。
 export type View =
   | { at: 'home' }
@@ -23,6 +23,8 @@ const revoking = atom(false)
 
 export const page = atom<Page>('work')
 export const view = atom<View>({ at: 'home' })
+export const openedHelp = atom('')
+export const runtimeDetail = atom<CliId | null>(null)
 // 正在二次确认的操作。同一时刻只有一项。
 export const confirm = atom('')
 
@@ -82,6 +84,8 @@ export function draftAccess(s: State, id: string, agent: Provider) {
 }
 
 export function go(next: View) {
+  set(openedHelp, '')
+  set(runtimeDetail, null)
   set(view, next)
   set(confirm, '')
   set(revealed, '')
@@ -97,9 +101,25 @@ export function go(next: View) {
 }
 
 export function open(next: Page) {
+  const keepAccess =
+    read(view).at === 'access' &&
+    (next === 'runtimes' || (read(page) === 'runtimes' && next === 'center'))
   set(page, next)
-  go({ at: 'home' })
+  if (keepAccess) {
+    set(openedHelp, '')
+    set(confirm, '')
+    set(runtimeDetail, null)
+  } else go({ at: 'home' })
   if (next === 'center') return discover()
+}
+
+// 从授权页排查本机程序时保留选择草稿，设备或权限变化仍由 reconcile 处理。
+export function inspectRuntime(id: CliId) {
+  set(openedHelp, '')
+  set(confirm, '')
+  set(revealed, '')
+  set(runtimeDetail, id)
+  set(page, 'runtimes')
 }
 
 // 设置被其他操作改变后，不能继续显示或提交依据旧值填写的草稿。
@@ -174,10 +194,15 @@ export function receive(s: State, force = false) {
     set(addingCenter, false)
   }
   if (old && switched) {
+    set(openedHelp, '')
     set(workMore, false)
     set(usageExpanded, false)
     const draft = read(aliasDraft)
     if (draft?.kind === 'center') set(aliasDraft, null)
+  }
+  if (!s.cli && read(page) === 'runtimes') {
+    set(page, s.host.running ? 'center' : 'work')
+    go({ at: 'home' })
   }
   if (s.host.pending.length || s.host.invitation !== read(revealed)) set(revealed, '')
   if (old?.host.running && !s.host.running) set(resume, null)

@@ -20,7 +20,7 @@ import {
 import { agentNames, type NativeCommand, type Session, type State } from '../protocol'
 import { aliasField } from './aliases'
 import { usagePanel } from './device'
-import { confirming, entry, guarded, localName, nameInput, note, refreshButton } from './parts'
+import { confirming, entry, guarded, localName, nameInput, note, refreshButton, withHelp } from './parts'
 import { diagnosticsButton } from './diagnostics'
 import {
   act,
@@ -58,10 +58,11 @@ function pair(s: State) {
   }
   return (
     <Stack gap="sm">
-      <Stack gap="xs">
+      {withHelp(
+        '配对',
+        '在中心的「工作机」旁点「添加」，把邀请粘贴到这里。',
         <Text weight="semibold">连接你的中心</Text>
-        {note('在中心的「工作机」旁点「添加」，把邀请粘贴到这里。')}
-      </Stack>
+      )}
       <Input
         type="password"
         maxLength={1024}
@@ -311,14 +312,14 @@ function ready(s: State) {
   const names = (ids: typeof available) => ids.map((id) => agentNames[id]).join('、')
   return (
     <Stack gap="xs">
-      <Text size="sm">新建 Pi Chat，选择带 🔗 的模型。</Text>
+      {withHelp('模型使用', '新建 Pi Chat，选择带 🔗 的模型。', note(names(available)))}
       {s.client.hasRelays &&
         note(
           '标为「中转」的模型会经另一台中心处理。两台中心均可见对话和工具数据，命令和修改始终在本机逐次审批。',
           'warning'
         )}
-      {s.client.canRelay && note('此中心已允许二次分享。可在「中心」页给其他工作机勾选直连模型。')}
-      {note(names(available))}
+      {s.client.canRelay &&
+        withHelp('二次分享', '可在「中心」页给其他工作机勾选直连模型。', note('此中心已允许二次分享。'))}
       {missing.length > 0 && note(names(missing) + ' 暂不可用，请检查中心的登录。', 'warning')}
     </Stack>
   )
@@ -354,16 +355,13 @@ function ownUsage(s: State) {
     return s.client.id && s.client.status === 'online' && s.client.agents
       ? note('尚未收到本机用量。请确认中心支持用量同步。')
       : null
+  if (typeof data === 'object') return usagePanel(data, '我的用量')
   return (
-    <Stack gap="sm">
+    <Stack gap="xs">
       <Text size="sm" weight="semibold">
         我的用量
       </Text>
-      {data === 'off'
-        ? note('中心已关闭用量统计。')
-        : data === 'error'
-          ? note('暂时无法读取本机用量。', 'warning')
-          : usagePanel(data)}
+      {data === 'off' ? note('中心已关闭用量统计。') : note('暂时无法读取本机用量。', 'warning')}
     </Stack>
   )
 }
@@ -391,7 +389,11 @@ function options(s: State) {
           )}
           {!!s.client.chats && (
             <Stack gap="xs">
-              {note('保存了 ' + s.client.chats + ' 份聊天记录，可在 Pi 的历史会话里继续。')}
+              {withHelp(
+                '聊天记录',
+                '可在 Pi 的历史会话里继续。',
+                note('保存了 ' + s.client.chats + ' 份聊天记录。')
+              )}
               {guarded(
                 'clearHistory',
                 '清除聊天记录',
@@ -400,7 +402,6 @@ function options(s: State) {
               )}
             </Stack>
           )}
-          {note('手动断开最后一个中心或停用插件后，Pi 恢复本机设置。')}
           {guarded(
             'forget',
             '移除中心',
@@ -421,7 +422,7 @@ function options(s: State) {
               )
             }
           )}
-          {note(s.name)}
+          {withHelp('本机设置', '手动断开最后一个中心或停用插件后，Pi 恢复本机设置。', note(s.name))}
         </Stack>
       )}
     </Collapsible>

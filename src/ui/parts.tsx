@@ -18,13 +18,36 @@ import {
   type OrcaNode
 } from 'orca'
 import type { Action, Session, State } from '../protocol'
-import { act, busy, confirm, deviceName, go, locked, refresh, type View } from './store'
+import { act, busy, confirm, deviceName, go, locked, openedHelp, refresh, type View } from './store'
 
 export function note(text: OrcaNode, tone?: 'warning' | 'danger') {
   return (
     <Text size="xs" muted={!tone} tone={tone}>
       {text}
     </Text>
+  )
+}
+
+// 悬停和键盘聚焦由 Orca 显示原生提示，点击可在原位展开，便于阅读长说明。
+export function withHelp(label: string, text: string, content: OrcaNode) {
+  const expanded = read(openedHelp) === label
+  return (
+    <Stack gap="xs">
+      <Box direction="row" align="center" gap="xs">
+        <Box grow minWidth={0}>
+          {content}
+        </Box>
+        <IconButton
+          icon={expanded ? 'close' : 'info'}
+          label={label + '说明'}
+          tooltip={expanded ? '收起说明' : text}
+          size="sm"
+          variant="ghost"
+          onPress={() => set(openedHelp, expanded ? '' : label)}
+        />
+      </Box>
+      {expanded && note(text)}
+    </Stack>
   )
 }
 
@@ -152,34 +175,37 @@ export function preparation(s: State) {
       <Callout tone="danger" title="Codex CLI 准备失败" icon="error">
         <Stack gap="xs">
           <Text size="sm">{message.slice(0, 800) || '请检查网络连接后重试。'}</Text>
-          {note(runtimeNote)}
-          <Row>
-            <Button size="sm" disabled={busy()} onPress={() => act({ type: 'retryRuntime' })}>
-              重试
-            </Button>
-          </Row>
+          {withHelp(
+            'Codex CLI',
+            runtimeNote,
+            <Row>
+              <Button size="sm" disabled={busy()} onPress={() => act({ type: 'retryRuntime' })}>
+                重试
+              </Button>
+            </Row>
+          )}
         </Stack>
       </Callout>
     )
   if (status !== 'downloading')
-    return (
-      <Stack gap="xs">
-        <Spinner
-          label={message || (status === 'verifying' ? '正在校验 Codex CLI' : '正在检查 Codex CLI')}
-        />
-        {note(runtimeNote)}
-      </Stack>
+    return withHelp(
+      'Codex CLI',
+      runtimeNote,
+      <Spinner
+        label={message || (status === 'verifying' ? '正在校验 Codex CLI' : '正在检查 Codex CLI')}
+      />
     )
   // 服务端未提供总长度时只显示已接收的大小，进度条保持不定状态。
   const known = total > 0
-  return (
+  return withHelp(
+    'Codex CLI',
+    runtimeNote,
     <Stack gap="xs">
       <Progress
         label="正在下载 Codex CLI"
         value={known ? Math.min(100, Math.floor((received / total) * 100)) : undefined}
       />
       {note('已下载 ' + size(received) + (known ? ' / ' + size(total) : ''))}
-      {note(runtimeNote)}
     </Stack>
   )
 }

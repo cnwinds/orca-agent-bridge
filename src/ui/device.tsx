@@ -34,8 +34,9 @@ import {
 } from '../protocol'
 import { estimate, millions, partialEstimate, percent, priceLabel, tokenParts } from '../usage-format'
 import { aliasField } from './aliases'
-import { back, entry, guarded, note } from './parts'
+import { back, entry, guarded, note, withHelp } from './parts'
 import { diagnosticsButton } from './diagnostics'
+import { runtimeLink } from './runtimes'
 import {
   access,
   act,
@@ -222,20 +223,26 @@ function sharing(s: State, d: Device) {
       <Text size="sm" weight="semibold">
         二次分享与中转
       </Text>
-      <Switch
-        label="允许二次分享"
-        checked={!!d.canRelay}
-        disabled={pending}
-        onChange={(enabled) => act({ type: 'setRelay', id: d.id, enabled })}
-      />
-      {note('允许「' + name + '」作为中心，将本机授权给它的直连模型再分享给其他工作机。')}
+      {withHelp(
+        '二次分享',
+        '允许「' + name + '」作为中心，把本机授权给它的直连模型再分享给其他工作机。',
+        <Switch
+          label="允许二次分享"
+          checked={!!d.canRelay}
+          disabled={pending}
+          onChange={(enabled) => act({ type: 'setRelay', id: d.id, enabled })}
+        />
+      )}
       {note('中转机可见对话与工具数据。只允许转发一次。', 'warning')}
       {!s.host.running && note('启动中心后可调整二次分享。')}
       <Stack gap="xs">
-        <Text size="sm" weight="medium">
-          下游授权模型
-        </Text>
-        {note('只列已授权可二次分享的模型。勾选这台工作机可用的中转模型，默认不开放。')}
+        {withHelp(
+          '下游授权',
+          '只列中心已授权可二次分享的模型。勾选这台工作机可用的中转模型，默认不开放。',
+          <Text size="sm" weight="medium">
+            下游授权模型
+          </Text>
+        )}
         {(listed.length + missing.length > pageSize || query) && (
           <Input
             label="搜索中转模型"
@@ -319,23 +326,27 @@ function limits(s: State, d: Device) {
     >
       {form && (
         <Stack gap="sm">
-          <RadioGroup
-            label="优先级"
-            orientation="horizontal"
-            disabled={busy()}
-            options={[
-              { label: '低', value: '1' },
-              { label: '普通', value: '2' },
-              { label: '高', value: '3' }
-            ]}
-            value={String(form.limit.weight)}
-            onChange={(v) =>
-              set(limit, {
-                ...form,
-                limit: { ...form.limit, weight: v === '3' ? 3 : v === '1' ? 1 : 2 }
-              })
-            }
-          />
+          {withHelp(
+            '限额',
+            '优先级决定中心繁忙时分配到的请求份额。达到每日上限后当天不再接受新请求。',
+            <RadioGroup
+              label="优先级"
+              orientation="horizontal"
+              disabled={busy()}
+              options={[
+                { label: '低', value: '1' },
+                { label: '普通', value: '2' },
+                { label: '高', value: '3' }
+              ]}
+              value={String(form.limit.weight)}
+              onChange={(v) =>
+                set(limit, {
+                  ...form,
+                  limit: { ...form.limit, weight: v === '3' ? 3 : v === '1' ? 1 : 2 }
+                })
+              }
+            />
+          )}
           <Input
             label="每日上限（轮，0 不限）"
             value={form.daily}
@@ -476,11 +487,11 @@ function modelRow(m: ModelSummary, expanded: boolean) {
 function usageHeading(stats: UsageSummary, expanded: boolean) {
   if (expanded) return '用量明细'
   if (!stats.models.length) return 'Token 构成与估价'
-  return stats.reported ? '模型用量 · 1M = 100 万 Token' : '模型用量'
+  return '模型用量'
 }
 
 // 设备用量和工作机「我的用量」共用同一份五周期统计组件。
-export function usagePanel(data: Record<UsagePeriod, UsageSummary>) {
+export function usagePanel(data: Record<UsagePeriod, UsageSummary>, title = '用量概览') {
   const selected = read(period)
   const stats = data[selected]
   const expanded = read(usageExpanded)
@@ -488,7 +499,7 @@ export function usagePanel(data: Record<UsagePeriod, UsageSummary>) {
   return (
     <Stack gap="sm">
       <Text size="sm" weight="semibold">
-        用量概览
+        {title}
       </Text>
       <Tabs
         label="统计周期"
@@ -507,21 +518,18 @@ export function usagePanel(data: Record<UsagePeriod, UsageSummary>) {
           </Tab>
         ))}
       </Tabs>
-      {(stats.models.length > 0 || stats.reported > 0) && (
-        <Row justify="between" gap="xs">
-          {note(usageHeading(stats, expanded))}
-          <Button size="sm" variant="ghost" onPress={() => set(usageExpanded, !expanded)}>
-            {expanded ? '收起明细' : '查看明细'}
-          </Button>
-        </Row>
-      )}
-      {expanded && stats.reported > 0 && (
-        <Stack gap="xs">
-          {details(stats)}
-          {note('1M = 100 万 Token。按厂商公开的标准 API 价估算，实际费用以账单为准。')}
-          {stats.priced < stats.tokens && note('无法确认单价、计价档位或用量明细的部分未计入。')}
-        </Stack>
-      )}
+      {(stats.models.length > 0 || stats.reported > 0) &&
+        withHelp(
+          '用量估算',
+          '1M = 100 万 Token。按厂商公开的标准 API 价估算，实际费用以账单为准。无法确认单价、计价档位或用量明细的部分未计入。',
+          <Row justify="between" gap="xs">
+            {note(usageHeading(stats, expanded))}
+            <Button size="sm" variant="ghost" onPress={() => set(usageExpanded, !expanded)}>
+              {expanded ? '收起明细' : '查看明细'}
+            </Button>
+          </Row>
+        )}
+      {expanded && stats.reported > 0 && details(stats)}
       {stats.models.length > 0 && (
         <Box maxHeight={expanded ? 360 : 220} scroll="y" gap="sm">
           {stats.models.map((m, i) => (
@@ -706,15 +714,15 @@ export function accessPage(s: State, d: Device, agent: Provider) {
   const original = originalName(d)
   return (
     <Stack gap="sm">
-      {back(agentNames[agent], done)}
-      {note(
-        '对「' +
-          displayName(d) +
-          '」' +
-          (original ? '（原名 ' + original + '）' : '') +
-          '开放。' +
-          needs[agent]
+      {withHelp(
+        '授权',
+        needs[agent] +
+          (catalog?.agent === agent && catalog.toolMode === 'native'
+            ? '旧版工作机和首次握手失败的会话使用文本约定。'
+            : ''),
+        back(agentNames[agent], done)
       )}
+      {note('授权对象　' + displayName(d) + (original ? '（原名 ' + original + '）' : ''))}
       {catalog?.agent === agent &&
         catalog.toolMode &&
         note(
@@ -722,7 +730,7 @@ export function accessPage(s: State, d: Device, agent: Provider) {
             ? '中心预检未通过，使用文本约定。'
             : catalog.toolMode === 'mixed'
               ? '部分登录支持原生工具，其余使用文本约定。'
-              : '中心已支持原生工具。旧版工作机和首次握手失败的会话使用文本约定。'
+              : '中心已支持原生工具。'
         )}
       {pooling && recoverLogin(s, pooling)}
       <RadioGroup
@@ -752,13 +760,21 @@ export function accessPage(s: State, d: Device, agent: Provider) {
           }
         />
       )}
-      {runtime?.status === 'error' &&
-        note(runtime.message + ' 请到中心页的「运行环境」检查修复。', 'danger')}
-      {runtime?.status === 'login' &&
-        note('请按照中心页「运行环境」的登录引导完成登录，再读取模型。', 'warning')}
+      {runtime?.status === 'error' && (
+        <Stack gap="xs">
+          {note(runtime.message || '运行环境异常', 'danger')}
+          {runtimeLink(runtime.id)}
+        </Stack>
+      )}
+      {runtime?.status === 'login' && (
+        <Stack gap="xs">
+          {note('需登录后才能读取模型。', 'warning')}
+          {runtimeLink(runtime.id)}
+        </Stack>
+      )}
       {edit.mode === 'selected' && picker(edit, listed)}
       <Row justify="between" gap="xs">
-        {note(listed ? '中心有 ' + listed.length + ' 个可用模型' : '可先确认中心的登录可用')}
+        {listed && note(listed.length + ' 个可用模型')}
         <Button
           size="sm"
           variant="ghost"

@@ -1,9 +1,7 @@
 import {
-  atom,
   Badge,
   Box,
   Button,
-  Collapsible,
   Progress,
   read,
   Row,
@@ -15,10 +13,8 @@ import {
   type Tone
 } from 'orca'
 import { agentNames, type CliId, type CliItem, type CliPolicy, type State } from '../protocol'
-import { note, size as byteSize } from './parts'
-import { act, busy } from './store'
-
-const opened = atom(false)
+import { entry, note, size as byteSize, withHelp } from './parts'
+import { act, busy, inspectRuntime, open, openedHelp, runtimeDetail, view } from './store'
 
 const names: Record<CliId, string> = {
   codex: agentNames.codex,
@@ -29,17 +25,17 @@ const names: Record<CliId, string> = {
   opencode: agentNames.opencode,
   claude: agentNames.claude,
   kiro: agentNames.kiro,
-  node: 'Node'
+  node: 'Node.js'
 }
 
 const statusLabels: Record<CliItem['status'], string> = {
-  idle: '空闲',
+  idle: '未检查',
   checking: '检查中',
   downloading: '下载中',
   verifying: '校验中',
   ready: '就绪',
   error: '失败',
-  pending: '等待中',
+  pending: '等待空闲',
   login: '需登录'
 }
 
@@ -68,13 +64,12 @@ function versionText(item: CliItem) {
     parts.push(
       item.version && item.version !== item.current
         ? '当前 v' + item.current + ' → 目标 v' + item.version
-        : '版本 v' + item.current
+        : 'v' + item.current
     )
-  } else if (item.version) parts.push('版本 v' + item.version)
+  } else if (item.version) parts.push((item.manual ? '要求 v' : '目标 v') + item.version)
   else parts.push('版本未知')
   if (item.source === 'system') parts.push('系统')
   else if (item.source === 'managed') parts.push('托管')
-  if (item.manual) parts.push('手动安装')
   return parts.join(' · ')
 }
 
@@ -83,8 +78,17 @@ function percentOf(item: CliItem) {
   return Math.min(100, Math.floor(((item.received ?? 0) / item.total) * 100))
 }
 
+export function runtimeLink(id: CliId) {
+  return (
+    <Button size="sm" variant="ghost" icon="wrench" onPress={() => inspectRuntime(id)}>
+      {'查看 ' + names[id] + ' 运行环境'}
+    </Button>
+  )
+}
+
 function runtimeItem(item: CliItem) {
   const name = names[item.id]
+  const expanded = read(runtimeDetail) === item.id
   const pending = busy()
   const active = working.has(item.status)
   const locked = pending || active
@@ -93,57 +97,33 @@ function runtimeItem(item: CliItem) {
   const mismatch = !!item.version && !!item.current && item.version !== item.current
   const install =
     !item.manual && !active && ((item.status !== 'ready' && item.status !== 'login') || mismatch)
-  const rollback = !item.manual && !!item.previous && !active
-  const cancel = !item.manual && active
+  const status = item.status
+  const toggle = () => {
+    set(openedHelp, '')
+    set(runtimeDetail, expanded ? null : item.id)
+  }
+  const showMessage = status === 'error' || (status === 'ready' && mismatch)
   return (
-    <Box key={item.id} background="muted" padding="sm" radius="sm" gap="xs">
-      <Row justify="between" gap="xs" wrap>
-        <Text size="sm" weight="semibold">
-          {name}
-        </Text>
-        <Badge tone={statusTones[item.status]}>{statusLabels[item.status]}</Badge>
-      </Row>
-      {note(versionText(item))}
-      {item.status === 'downloading' && (
+    <Stack key={item.id} gap="xs">
+      {entry(
+        item.id,
+        name,
+        toggle,
+        <Badge tone={statusTones[status]}>{statusLabels[status]}</Badge>,
+        versionText(item)
+      )}
+      {status === 'downloading' && (
         <Stack gap="xs">
-          <Progress label={'正在下载 ' + name} value={percentOf(item)} />
+          <Progress label={'正在下载 ' + name} labelHidden value={percentOf(item)} />
           {item.received !== undefined &&
             note('已下载 ' + byteSize(item.received) + (item.total ? ' / ' + byteSize(item.total) : ''))}
         </Stack>
       )}
-      {item.status === 'checking' && <Spinner label={name + ' 正在检查'} />}
-      {item.status === 'verifying' && <Spinner label={name + ' 正在校验'} />}
-      {item.status === 'pending' && <Spinner label={name + ' 等待中'} />}
-      {item.message && note(item.message, item.status === 'error' ? 'danger' : undefined)}
-      {item.status === 'login' &&
-        !item.login &&
-        !item.message &&
-        note('需要登录后才能使用。', 'warning')}
-      {item.login && note('登录引导：' + item.login)}
-      {item.manual ? (
-        note('手动安装，仅支持检查修复与登录引导。')
-      ) : (
-        <Select
-          label={name + ' 更新策略'}
-          value={item.policy}
-          disabled={locked}
-          options={policies}
-          onChange={(value) => act({ type: 'cliPolicy', id: item.id, policy: value as CliPolicy })}
-        />
-      )}
-      <Row gap="xs" wrap>
-        {install && (
-          <Button
-            size="sm"
-            variant="outline"
-            icon="download"
-            disabled={pending}
-            onPress={() => run('prepare')}
-          >
-            安装
-          </Button>
-        )}
-        {cancel && (
+      {status === 'error'
+        ? note(item.message.trim() || '请展开程序，检查安装后重试。', 'danger')
+        : showMessage && item.message && note(item.message, 'warning')}
+      {active && !item.manual && (
+        <Row justify="end">
           <Button
             size="sm"
             variant="outline"
@@ -153,52 +133,120 @@ function runtimeItem(item: CliItem) {
           >
             取消
           </Button>
-        )}
-        <Button size="sm" variant="ghost" icon="check" disabled={locked} onPress={() => run('check')}>
-          检查修复
-        </Button>
-        {rollback && (
-          <Button size="sm" variant="ghost" disabled={pending} onPress={() => run('rollback')}>
-            回滚到 {item.previous}
-          </Button>
-        )}
-        {item.login && (
-          <Button size="sm" variant="ghost" disabled={pending} onPress={() => run('login')}>
-            登录引导
-          </Button>
-        )}
-      </Row>
-    </Box>
+        </Row>
+      )}
+      {expanded && (
+        <Box background="muted" padding="sm" radius="sm" gap="xs">
+          {!showMessage &&
+            !active &&
+            (status !== 'idle' || item.message === item.login) &&
+            item.message &&
+            note(item.message)}
+          {item.manual
+            ? status === 'idle' &&
+              item.message &&
+              item.message !== item.login &&
+              withHelp(name + ' 安装', item.message, note('需要本机安装'))
+            : withHelp(
+                name + ' 更新策略',
+                '稳定版自动跟进已验证版本。固定版本保留当前版本。测试版还会接收通过兼容检查的测试版本。回滚后自动固定。',
+                <Select
+                  label={name + ' 更新策略'}
+                  value={item.policy}
+                  disabled={locked}
+                  options={policies}
+                  onChange={(value) =>
+                    act({ type: 'cliPolicy', id: item.id, policy: value as CliPolicy })
+                  }
+                />
+              )}
+          <Row gap="xs" wrap>
+            {install && (
+              <Button
+                size="sm"
+                variant="outline"
+                icon="download"
+                disabled={pending}
+                onPress={() => run('prepare')}
+              >
+                {mismatch ? '更新' : '安装'}
+              </Button>
+            )}
+            {!install && !active && (
+              <Button
+                size="sm"
+                variant="ghost"
+                icon="check"
+                disabled={pending}
+                onPress={() => run('check')}
+              >
+                {item.manual ? '检查版本' : '检查修复'}
+              </Button>
+            )}
+            {!item.manual && item.previous && !active && (
+              <Button size="sm" variant="ghost" disabled={pending} onPress={() => run('rollback')}>
+                回滚到 {item.previous}
+              </Button>
+            )}
+            {item.login && !active && (
+              <Button size="sm" variant="ghost" disabled={pending} onPress={() => run('login')}>
+                登录引导
+              </Button>
+            )}
+          </Row>
+        </Box>
+      )}
+    </Stack>
   )
 }
 
 export function runtimes(s: State) {
   const cli = s.cli
   if (!cli) return null
-  const open = read(opened)
-  const pending = busy()
+  const managed = cli.items.filter((item) => !item.manual)
+  const manual = cli.items.filter((item) => item.manual)
   return (
-    <Collapsible title="运行环境" open={open} onChange={(v) => set(opened, v)}>
-      {open && (
-        <Stack gap="sm">
-          <Row justify="between" gap="xs" wrap>
-            {note('检查兼容更新只采用签名清单中与当前插件版本兼容的版本。')}
-            <Button
-              size="sm"
-              variant="outline"
-              icon="refresh"
-              disabled={pending || cli.checking}
-              onPress={() => act({ type: 'cliRefresh' })}
-            >
-              检查兼容更新
-            </Button>
-          </Row>
-          {cli.checking && <Spinner label="正在检查兼容更新" />}
-          {cli.message && note(cli.message)}
-          {!cli.items.length && note('没有需要管理的运行环境。')}
-          {cli.items.map(runtimeItem)}
+    <Stack gap="sm">
+      {read(view).at === 'access' && (
+        <Row>
+          <Button size="sm" variant="ghost" onPress={() => open('center')}>
+            ‹ 返回授权
+          </Button>
+        </Row>
+      )}
+      {withHelp(
+        '本机程序',
+        '这里管理本机程序。工作机用 Codex 执行沙箱命令，中心按需准备各项服务。点程序名管理版本或查看登录引导。更新只接受与本插件兼容的签名清单，已有任务结束后再切换。',
+        <Row justify="between" gap="xs" wrap>
+          <Text size="sm" weight="semibold">
+            本机程序
+          </Text>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="refresh"
+            disabled={busy() || cli.checking}
+            onPress={() => act({ type: 'cliRefresh' })}
+          >
+            检查兼容更新
+          </Button>
+        </Row>
+      )}
+      {cli.checking ? <Spinner label="正在检查兼容更新" /> : cli.message && note(cli.message)}
+      {!cli.items.length && note('没有需要管理的运行环境。')}
+      {!!managed.length && <Stack gap="xs">{managed.map(runtimeItem)}</Stack>}
+      {!!manual.length && (
+        <Stack gap="xs">
+          {withHelp(
+            '手动安装',
+            '这些程序需要自行安装。插件可以检查版本和提供登录引导。',
+            <Text size="sm" weight="semibold">
+              手动安装
+            </Text>
+          )}
+          {manual.map(runtimeItem)}
         </Stack>
       )}
-    </Collapsible>
+    </Stack>
   )
 }

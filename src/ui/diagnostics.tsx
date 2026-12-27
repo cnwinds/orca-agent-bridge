@@ -31,8 +31,8 @@ import {
   type State
 } from '../protocol'
 import { summarizePage, summarizeRow } from '../diagnostic-summary'
-import { note } from './parts'
-import { receive } from './store'
+import { note, withHelp } from './parts'
+import { openedHelp, receive } from './store'
 
 export type DiagRow = Diagnostic & { message: string }
 
@@ -121,6 +121,7 @@ export async function loadDiagnostics(target?: DiagFilter) {
 
 export function openDiagnostics(device?: string) {
   const next = freshFilter(device)
+  set(openedHelp, '')
   set(diagOpen, true)
   set(filter, next)
   set(data, null)
@@ -134,6 +135,7 @@ export function openDiagnostics(device?: string) {
 
 export function closeDiagnostics() {
   sequence++
+  set(openedHelp, '')
   set(diagOpen, false)
   set(data, null)
   set(loading, false)
@@ -394,26 +396,29 @@ export function diagnosticsPage(s: State) {
   ]
   return (
     <Stack gap="sm">
-      <Row justify="between" gap="xs">
-        <Row gap="xs">
-          <Button size="sm" variant="ghost" onPress={closeDiagnostics}>
-            ‹ 返回
+      {withHelp(
+        '诊断日志',
+        '仅在本机保存，最多 7 天或 10 MiB。不含聊天内容。',
+        <Row justify="between" gap="xs">
+          <Row gap="xs">
+            <Button size="sm" variant="ghost" onPress={closeDiagnostics}>
+              ‹ 返回
+            </Button>
+            <Text weight="semibold" truncate>
+              诊断日志
+            </Text>
+          </Row>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="refresh"
+            disabled={busy}
+            onPress={() => loadDiagnostics()}
+          >
+            刷新
           </Button>
-          <Text weight="semibold" truncate>
-            诊断日志
-          </Text>
         </Row>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon="refresh"
-          disabled={busy}
-          onPress={() => loadDiagnostics()}
-        >
-          刷新
-        </Button>
-      </Row>
-      {note('仅在本机保存，最多 7 天或 10 MiB。不含聊天内容。')}
+      )}
       <Stack gap="sm">
         <Select
           label="时间"
