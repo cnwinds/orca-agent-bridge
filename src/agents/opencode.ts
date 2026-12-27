@@ -30,10 +30,12 @@ import type { TextAgent } from './types.ts'
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
 type Context = { root: string; env: NodeJS.ProcessEnv }
-const version = '1.19.6'
+import { selectedCli } from '../cli/active.ts'
+import { versions } from '../cli/versions.ts'
+const version = versions.opencode
 const packageName = 'opencode-ai'
 const agentName = 'bridge'
-const unavailable = '中心未找到已验证的 OpenCode ' + version + '，请检查全局 npm 安装。'
+const unavailable = '中心未找到已验证的 OpenCode ' + version + '，请在运行环境中检查 OpenCode。'
 const login = '中心没有可用 OpenCode 模型，请在中心登录 OpenCode 账号。'
 const failed = '中心 OpenCode 未完成本次请求，请检查登录及模型可用性。'
 const mismatch = '中心 OpenCode 的模型或推理强度与所选值不一致，已停止请求。'
@@ -41,8 +43,11 @@ const cancelled = 'OpenCode 请求已取消。'
 const timeout = '中心 OpenCode 请求超时。'
 const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
 
-// 直接运行全局官方包里的原生二进制，不解释项目目录中的 opencode.cmd 或脚本包装器。
+// 直接运行核验过的官方包里的原生二进制，不解释项目目录中的 opencode.cmd 或脚本包装器。
 function launcher() {
+  return selectedCli('opencode') ?? systemOpenCode()
+}
+export function systemOpenCode() {
   const win = process.platform === 'win32'
   const home = homedir()
   const roots = win

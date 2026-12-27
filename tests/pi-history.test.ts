@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { Image } from '../src/core/input.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import type { Windows } from '../src/core/native-catalog.ts'
-import { hostedId, piDirectory } from '../src/native/hosted.ts'
+import { combinedDirectory, hostedId, piDirectory, type CenterCatalog } from '../src/native/hosted.ts'
 import { createPiServer, type Place } from '../src/native/pi-server.ts'
 import type { NativeTarget, Opened } from '../src/native/types.ts'
 import { openPi, workstation, type Packet } from './pi-fixture.ts'
@@ -39,6 +39,7 @@ function root(t: TestContext) {
 }
 type Sent = { text: string; effort?: string; model?: string; images: Image[]; context: string }
 type Setup = {
+  centers?: CenterCatalog[]
   launch?: string[]
   place?: Partial<Place>
   extended?: boolean
@@ -47,7 +48,9 @@ type Setup = {
 }
 function setup(agentDir: string | undefined, options: Setup = {}) {
   const { launch = [], place, extended = true, open = () => ({}) } = options
-  const { catalog, find, resolve } = piDirectory(windows, extended)
+  const { catalog, find, resolve } = options.centers
+    ? combinedDirectory(options.centers)
+    : piDirectory(windows, extended)
   const opened: { model: string; agent: string; thread?: string }[] = []
   const sent: Sent[] = []
   const frames: Packet[] = []
@@ -160,6 +163,38 @@ test('七档之外的强度成为单独的模型条目，选中后固定使用',
   // 旧版中心不能处理子任务，不列出这些条目。
   const old = setup(undefined, { extended: false })
   assert.equal(old.rpc('get_available_models').data.models.length, 4)
+})
+
+test('同名模型在不同中心切换和恢复时分别保留对话、图片和线程，来源下线不改投', async (t) => {
+  const dir = root(t)
+  const centers = ['甲', '乙'].map((name, i) => ({
+    name,
+    source: String(i).repeat(24),
+    windows,
+    chat: true
+  }))
+  const first = setup(dir, { centers, open: () => ({ thread: 'thread-1' }) })
+  first.select('甲 · Codex · GPT-6.3-Astra')
+  await first.turn('甲问题', '甲回答', [attachment])
+  first.select('乙 · Codex · GPT-6.3-Astra')
+  const sent = await first.turn('乙问题', '乙回答')
+  assert.equal(first.opened.length, 2)
+  assert.equal(first.opened[1].thread, undefined)
+  assert.equal(sent.context, '')
+  assert.deepEqual(sent.images, [])
+  const launch = ['--session', first.path()]
+  first.server.close()
+  const offline = setup(dir, { centers: centers.slice(0, 1), launch })
+  assert.equal(offline.rpc('get_state').success, false)
+  offline.server.close()
+  const resumed = setup(dir, { centers, launch })
+  t.after(() => resumed.server.close())
+  resumed.select('甲 · Codex · GPT-6.3-Astra')
+  const back = await resumed.turn('甲又问', '甲又答')
+  assert.equal(resumed.opened[0].thread, undefined)
+  assert.match(back.context, /甲问题[^]*甲回答/)
+  assert.doesNotMatch(back.context, /乙问题|乙回答/)
+  assert.deepEqual(back.images, [image])
 })
 
 test('重新打开会话后沿用模型和强度，中心保存的部分不重复发送', async (t) => {

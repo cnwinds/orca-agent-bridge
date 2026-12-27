@@ -491,6 +491,91 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         '真实 Orca ' + orca + ' 显示了子任务，退出并重新启动后，同一个聊天恢复了原来的 Codex 会话'
       )
     }
+    // 在保留原直连的同时再通过一台中心接入相同 Codex，核对两条路由和末端执行器。
+    const relay = new Controller({ binary }, services([]))
+    try {
+      await relay.init(version)
+      const socket = netServer()
+      const relayPort = await listen(socket)
+      await new Promise<void>((done) => socket.close(() => done()))
+      await act(relay, {
+        type: 'startHost',
+        address: '127.0.0.1',
+        port: relayPort,
+        name: '中转站',
+        autoStart: false
+      })
+      const upstream = (await act(host, { type: 'invite' })).host
+      await act(relay, { type: 'pair', name: '中转站', invitation: upstream.invitation })
+      await until('中转配对', () => relay.snapshot().client.status === 'pending')
+      const intermediary = host.snapshot().host.pending[0].id
+      await act(host, { type: 'decide', id: intermediary, accept: true })
+      await act(host, { type: 'setRelay', id: intermediary, enabled: true })
+      await act(host, { type: 'setAccess', id: intermediary, agent: 'codex', models: '*' })
+      await until('找到中转模型', () => !!relay.snapshot().host.relayModels?.length)
+      const allowed = relay.snapshot().host.relayModels!.find((m) => /astra/i.test(m.name))
+      assert.ok(allowed)
+      const invite = (await act(relay, { type: 'invite' })).host
+      await act(work, { type: 'pair', name: '工作机', invitation: invite.invitation })
+      await until('下游配对', (s) => s.client.status === 'pending')
+      const downstream = relay.snapshot().host.pending[0].id
+      await act(relay, { type: 'decide', id: downstream, accept: true })
+      await act(relay, { type: 'setRelays', id: downstream, models: [allowed.id] })
+      await until('下游目录', (s) => !!s.client.hasRelays && !s.client.configuring)
+      const forwarded = piChat(exe, wd, env)
+      try {
+        const catalog = await forwarded.models()
+        const direct = catalog.find((m) => m.name.startsWith('🔗 中心 ·') && m.name.endsWith('Astra'))
+        const indirect = catalog.find(
+          (m) => m.name.startsWith('🔗 中转站 ·') && m.name.endsWith('Astra')
+        )
+        assert.ok(direct && indirect && direct.id !== indirect.id)
+        await forwarded.select(direct.provider + '/' + direct.id)
+        plan = () => [{ text: '仅直连可见' }]
+        assert.equal((await forwarded.prompt('直连测试')).text, '仅直连可见')
+        await forwarded.select(indirect.provider + '/' + indirect.id)
+        let first = true
+        plan = (body) => {
+          assert.ok(!text(body).includes('仅直连可见') && !text(body).includes('直连测试'))
+          if (!first) return [{ text: text(body).includes(marker) ? '已从末端读取' : '没有读到' }]
+          first = false
+          const cmd =
+            process.platform === 'win32' ? 'Get-Content -LiteralPath marker.txt' : 'cat ./marker.txt'
+          return [
+            {
+              exec:
+                'const r = await tools.exec_command({cmd: ' + JSON.stringify(cmd) + '}); text(r.output)'
+            }
+          ]
+        }
+        const reply = forwarded.prompt('经中转读取')
+        let done = false,
+          approvals = 0
+        void reply.finally(() => (done = true)).catch(() => {})
+        while (!done) {
+          const state = await until(
+            '中转审批',
+            (s) => done || s.sessions.some((session) => !!session.approval)
+          )
+          const request = state.sessions.find((session) => !!session.approval)
+          if (!request || done) break
+          assert.equal(request.center, '中转站')
+          assert.equal(request.fullAccess, false)
+          assert.equal(relay.snapshot().sessions.length, 0)
+          assert.equal(request.approval!.cwd, wd)
+          assert.match(request.approval!.command, /marker\.txt/)
+          assert.ok(++approvals <= 2)
+          await act(work, { type: 'approve', id: request.approval!.id, accept: true })
+        }
+        assert.ok(approvals > 0)
+        assert.equal((await reply).text, '已从末端读取')
+        t.diagnostic('真实 Codex 同窗直连和中转切换通过，未夹带原对话，命令由末端审批并执行')
+      } finally {
+        await forwarded.close()
+      }
+    } finally {
+      await relay.shutdown()
+    }
     if (failed) throw failed
   } finally {
     await Promise.all([work.shutdown(), host.shutdown()])

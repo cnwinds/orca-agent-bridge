@@ -108,3 +108,57 @@ export function piDirectory(windows: Windows, variants = false) {
     label: (agent: Provider, model: string) => labels.get(agent + '\n' + model)
   }
 }
+
+export type CenterCatalog = {
+  source: string
+  name: string
+  windows: Windows
+  chat: boolean
+}
+
+// 名称可编辑，路由只依赖本次配对和已核准的目录。同名短写不能任选一个中心。
+export function combinedDirectory(centers: CenterCatalog[]): ReturnType<typeof piDirectory> {
+  const routes = new Map<string, Route>()
+  const data: BridgeModel[] = []
+  const sources = centers.map(({ source, name, windows, chat }) => {
+    const directory = piDirectory(windows, chat)
+    const aliases = new Map<string, string>()
+    return { source, name, chat, directory, aliases, rows: directory.catalog.data }
+  })
+  let budget = 2000
+  for (const [i, source] of [...sources].sort((a, b) => a.rows.length - b.rows.length).entries()) {
+    source.rows.length = Math.min(source.rows.length, Math.ceil(budget / (sources.length - i)))
+    budget -= source.rows.length
+  }
+  for (const { source, name, chat, directory, aliases, rows } of sources) {
+    for (const row of rows) {
+      const route = directory.resolve(row.model)!
+      const key = hostedId(route.agent, source + '\n' + row.model)
+      const model = key.replace('/', '/' + source + '.')
+      if (routes.has(model)) throw Error('共享模型标识重复。')
+      routes.set(model, { ...route, source, extended: chat })
+      aliases.set(row.model, model)
+      data.push({
+        ...row,
+        model,
+        displayName: '🔗 ' + name + ' · ' + plain(row.displayName),
+        isDefault: !data.length,
+        images: chat && row.images
+      })
+    }
+  }
+  return {
+    catalog: { data, model: data[0]?.model ?? '' },
+    find: (name) => {
+      if (routes.has(name)) return name
+      const matches = sources.flatMap(({ directory, aliases }) => {
+        const key = aliases.get(directory.find(name) ?? '')
+        return key ? [key] : []
+      })
+      return matches.length === 1 ? matches[0] : undefined
+    },
+    resolve: (alias) => routes.get(alias),
+    label: (agent, model) =>
+      sources.length === 1 ? sources[0].directory.label(agent, model) : undefined
+  }
+}

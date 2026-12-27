@@ -12,6 +12,8 @@ export type SecretStore = {
 }
 export type Link = {
   access?: Access
+  canRelay?: boolean
+  relays?: string[]
   revoked?: boolean
   autoUpdate?: boolean
   announce?: (policyOnly?: boolean) => void
@@ -30,8 +32,15 @@ export type Link = {
 type Identity = { key: string; cert: string }
 type Endpoint = { address: string; port: number; pin: string }
 type Invite = Endpoint & { token: string; expires: number }
-type RecordOfDevice = Pick<Device, 'name' | 'id' | 'access'> & { accessVersion: 1 }
-type SavedDevice = Pick<Device, 'name' | 'id'> & { accessVersion?: unknown; access?: unknown }
+type RelayFields = { alias?: string; canRelay?: boolean; relays?: string[] }
+type RecordOfDevice = Pick<Device, 'name' | 'id' | 'access'> & RelayFields & { accessVersion: 1 }
+type SavedDevice = Pick<Device, 'name' | 'id'> & {
+  accessVersion?: unknown
+  access?: unknown
+  alias?: unknown
+  canRelay?: unknown
+  relays?: unknown
+}
 type Packet = Record<string, unknown>
 const PROTOCOL = 'device-bridge/1'
 const PREFIX = 'DB1.'
@@ -41,6 +50,8 @@ const HELLO_MS = 12_000
 const KEY_DEVICE = 'bridge-host-key'
 const KEY_ALLOW = 'bridge-allowed'
 const KEY_PAIR = 'pair'
+const INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u
+const RELAY_ID = /^relay-[0-9a-f]{64}$/
 
 // 解析失败时不把 JSON 异常转交给面板，运行时的错误文本可能带有凭据原文片段。
 function parseSaved<T>(raw: string): T {
@@ -68,15 +79,46 @@ function allowedPort(port: number): boolean {
 }
 
 function deviceName(value: unknown): string {
-  if (
-    typeof value !== 'string' ||
-    !value.trim() ||
-    value.length > 64 ||
-    /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value)
-  ) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 64 || INVISIBLE.test(value)) {
     throw new Error('设备名称需为 1 至 64 个可见字符')
   }
   return value.trim()
+}
+
+function deviceAlias(value: unknown): string {
+  if (typeof value !== 'string' || INVISIBLE.test(value)) throw new Error('设备备注最多 40 个可见字符')
+  const alias = value.trim()
+  if (!alias) return ''
+  if (alias.length > 40) throw new Error('设备备注最多 40 个可见字符')
+  return alias
+}
+
+function savedAlias(value: unknown): string {
+  if (typeof value !== 'string' || INVISIBLE.test(value)) return ''
+  const alias = value.trim()
+  return alias && alias.length <= 40 ? alias : ''
+}
+
+function relayModels(value: unknown): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.length > 256 ||
+    value.some((item) => typeof item !== 'string' || !RELAY_ID.test(item))
+  ) {
+    throw new Error('中转模型授权无效，最多指定 256 个中转模型')
+  }
+  return [...new Set(value)]
+}
+
+function savedRelays(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const relays = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !RELAY_ID.test(item)) continue
+    relays.add(item)
+    if (relays.size === 256) break
+  }
+  return [...relays]
 }
 
 function checkEndpoint(item: Endpoint) {
@@ -108,6 +150,10 @@ function parseInvitation(text: string): Invite {
   if (!Number.isSafeInteger(info.expires) || Date.now() >= info.expires)
     throw new Error('邀请已过期，请在中心重新生成')
   return info
+}
+
+export function invitationPin(text: string): string {
+  return parseInvitation(text).pin
 }
 
 export async function newIdentity(loopback = false): Promise<Identity> {
@@ -145,6 +191,8 @@ function peer(socket: tls.TLSSocket): string {
 // 每条消息为 4 字节大端长度与一个 JSON 对象。认证前限制至 4 KiB，避免把未核对的连接当作数据通道。
 class Channel implements Link {
   access?: Access
+  canRelay?: boolean
+  relays?: string[]
   revoked?: boolean
   autoUpdate?: boolean
   announce?: (policyOnly?: boolean) => void
@@ -341,7 +389,18 @@ export class Hub {
           if (legacyAgy) access.antigravity = '*'
         } else if (!legacyAgy) delete access.antigravity
       }
-      approved.set(row.id, { id: row.id, name: deviceName(row.name), access, accessVersion: 1 })
+      const alias = savedAlias(row.alias)
+      const canRelay = row.canRelay === true
+      const relays = savedRelays(row.relays)
+      approved.set(row.id, {
+        id: row.id,
+        name: deviceName(row.name),
+        access,
+        accessVersion: 1,
+        ...(alias ? { alias } : {}),
+        ...(canRelay ? { canRelay: true } : {}),
+        ...(relays.length ? { relays } : {})
+      })
     }
     if (migrated) await this.store.set(KEY_ALLOW, JSON.stringify([...approved.values()]))
 
@@ -458,17 +517,24 @@ export class Hub {
   }
 
   devices(): Device[] {
-    return Array.from(this.approved.values(), ({ id, name, access }) => ({
+    return Array.from(this.approved.values(), ({ id, name, access, alias, canRelay, relays }) => ({
       id,
       access: restoreAccess(access),
       name,
       online: this.online.has(id),
+      ...(alias ? { alias } : {}),
+      ...(canRelay ? { canRelay: true } : {}),
+      ...(relays?.length ? { relays: [...relays] } : {}),
       ...(this.versions.has(id) ? { update: { ...this.versions.get(id)! } } : {})
     }))
   }
 
   get autoUpdateEnabled() {
     return this.autoUpdate
+  }
+
+  get pin(): string | undefined {
+    return this.endpoint?.pin
   }
 
   setAutoUpdate(enabled: boolean) {
@@ -531,7 +597,8 @@ export class Hub {
     this.changed()
   }
 
-  private admit({ id, name, access }: RecordOfDevice, channel: Channel) {
+  private admit(device: RecordOfDevice, channel: Channel) {
+    const { id, name, access } = device
     if (channel.ended || !this.endpoint || this.revoked.has(id)) return channel.close()
     this.online.get(id)?.close()
     this.online.set(id, channel)
@@ -564,6 +631,8 @@ export class Hub {
     try {
       channel.write({ kind: 'accepted', host: this.name })
       channel.access = access
+      channel.canRelay = device.canRelay === true
+      channel.relays = [...(device.relays ?? [])]
       channel.autoUpdate = this.autoUpdate
       channel.open(id, name)
       this.connected(channel)
@@ -632,6 +701,99 @@ export class Hub {
       }
       this.changed()
     })
+  }
+
+  async renameDevice(id: string, alias: string) {
+    const nextAlias = deviceAlias(alias)
+    await this.update(async () => {
+      const device = this.approved.get(id)
+      if (!device || this.revoked.has(id)) throw new Error('设备不存在')
+      if ((device.alias ?? '') === nextAlias) return
+      const next: RecordOfDevice = { ...device }
+      if (nextAlias) next.alias = nextAlias
+      else delete next.alias
+      const records = [...this.approved.values()].map((d) => (d === device ? next : d))
+      await this.store.set(KEY_ALLOW, JSON.stringify(records))
+      this.approved.set(id, next)
+      this.changed()
+    })
+  }
+
+  async setRelay(id: string, enabled: boolean) {
+    if (typeof enabled !== 'boolean') throw new Error('二次共享设置无效')
+    await this.update(async () => {
+      const device = this.approved.get(id)
+      if (!device || this.revoked.has(id)) throw new Error('设备不存在')
+      if ((device.canRelay === true) === enabled) return
+      const next: RecordOfDevice = { ...device }
+      if (enabled) next.canRelay = true
+      else delete next.canRelay
+      const records = [...this.approved.values()].map((d) => (d === device ? next : d))
+      await this.store.set(KEY_ALLOW, JSON.stringify(records))
+      this.approved.set(id, next)
+      const link = this.online.get(id)
+      if (link) {
+        link.canRelay = enabled
+        if (!enabled) {
+          link.revoked = true
+          link.close()
+        } else {
+          try {
+            link.announce?.()
+          } catch {
+            link.close()
+          }
+        }
+      }
+      this.changed()
+    })
+  }
+
+  async setRelays(id: string, models: string[]) {
+    const nextRelays = relayModels(models)
+    await this.update(async () => {
+      const device = this.approved.get(id)
+      if (!device || this.revoked.has(id)) throw new Error('设备不存在')
+      const old = device.relays ?? []
+      const oldSet = new Set(old)
+      const nextSet = new Set(nextRelays)
+      if (oldSet.size === nextSet.size && [...nextSet].every((m) => oldSet.has(m))) return
+      const tightened = [...oldSet].some((m) => !nextSet.has(m))
+      const next: RecordOfDevice = { ...device }
+      if (nextRelays.length) next.relays = nextRelays
+      else delete next.relays
+      const records = [...this.approved.values()].map((d) => (d === device ? next : d))
+      await this.store.set(KEY_ALLOW, JSON.stringify(records))
+      this.approved.set(id, next)
+      const link = this.online.get(id)
+      if (link) {
+        link.relays = [...nextRelays]
+        if (tightened) {
+          link.revoked = true
+          link.close()
+        } else {
+          try {
+            link.announce?.()
+          } catch {
+            link.close()
+          }
+        }
+      }
+      this.changed()
+    })
+  }
+
+  refreshRelays() {
+    for (const [id, link] of this.online) {
+      const relays = this.approved.get(id)?.relays
+      if (!relays?.length) continue
+      link.relays = [...relays]
+      try {
+        link.announce?.()
+      } catch {
+        link.close()
+      }
+    }
   }
 
   async revoke(id: string) {

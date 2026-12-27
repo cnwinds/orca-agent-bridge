@@ -128,6 +128,7 @@ export const usagePeriods = [
   { value: 'month', label: '本月' }
 ] as const
 export type UsagePeriod = (typeof usagePeriods)[number]['value']
+export type OwnUsage = Record<UsagePeriod, UsageSummary> | 'off' | 'error'
 export type DeviceUsage = Record<UsagePeriod, UsageSummary> & {
   limit: DeviceLimit
   status: string
@@ -140,6 +141,9 @@ export function defaultLimit(): DeviceLimit {
   return { weight: 2, daily: 0, paused: false }
 }
 export type Device = {
+  alias?: string
+  canRelay?: boolean
+  relays?: string[]
   usage?: DeviceUsage
   id: string
   name: string
@@ -148,8 +152,24 @@ export type Device = {
   update?: DeviceUpdate
 }
 export type Pending = { id: string; name: string; code: string }
+export type CliId = Exclude<Provider, 'gemini' | 'kimi'> | 'node'
+export type CliPolicy = 'stable' | 'pinned' | 'beta'
+export type CliItem = {
+  id: CliId
+  version: string
+  current?: string
+  source?: 'system' | 'managed'
+  status: 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'error' | 'pending' | 'login'
+  message: string
+  manual?: boolean
+  received?: number
+  total?: number
+  login?: string
+  previous?: string
+  policy: CliPolicy
+}
 export type RuntimeStatus = {
-  status: 'checking' | 'downloading' | 'verifying' | 'ready' | 'error'
+  status: 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'error'
   source: 'system' | 'managed' | ''
   received: number
   total: number
@@ -183,6 +203,8 @@ export type PoolState = {
 export type Approval = { kind?: 'edit'; id: string; command: string; cwd: string; reason: string }
 // 一个 Pi Chat 窗口对应一个会话。会话绑定窗口所在的项目，与侧栏当前项目无关。
 export type Session = {
+  center?: string
+  centerId?: string
   id: string
   project: string
   path: string
@@ -195,7 +217,24 @@ export type Session = {
   waitSeconds?: number
   approval: Approval | null
 }
+export type ClientState = {
+  id?: string
+  title?: string
+  ready?: boolean
+  hasRelays?: boolean
+  alias?: string
+  usage?: OwnUsage
+  canRelay?: boolean
+  configuring?: boolean
+  agents?: Provider[]
+  status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
+  code: string
+  host: string
+  saved: boolean
+  chats?: number
+}
 export type State = {
+  cli?: { items: CliItem[]; message: string; checking: boolean }
   diagnostics?: DiagnosticPage
   nativeCommands?: NativeCommands
   updates: UpdateState
@@ -206,6 +245,7 @@ export type State = {
   error: string
   workspace: { id: string; name: string; path: string } | null
   host: {
+    relayModels?: { id: string; name: string }[]
     usage: UsageView
     running: boolean
     autoUpdate: boolean
@@ -225,16 +265,8 @@ export type State = {
       models: { model: string; displayName: string }[]
     }
   }
-  client: {
-    configuring?: boolean
-    agents?: Provider[]
-    status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
-    code: string
-    host: string
-    saved: boolean
-    // 保存在这台电脑上的聊天记录数。
-    chats?: number
-  }
+  centers: ClientState[]
+  client: ClientState
   // fullAccess 和 grantId 只针对侧栏的当前项目，没有打开项目时不提供 grantId。
   native: {
     status: 'idle' | 'armed'
@@ -246,6 +278,14 @@ export type State = {
   sessions: Session[]
 }
 export type Action =
+  | { type: 'cliAction'; id: CliId; op: 'prepare' | 'cancel' | 'rollback' | 'login' | 'check' }
+  | { type: 'cliPolicy'; id: CliId; policy: CliPolicy }
+  | { type: 'cliRefresh' }
+  | { type: 'selectCenter'; id: string }
+  | { type: 'renameCenter' | 'renameDevice'; id: string; alias: string }
+  | { type: 'setRelay'; id: string; enabled: boolean }
+  | { type: 'setRelays'; id: string; models: string[] }
+  | { type: 'disconnect' | 'forget' | 'reconnect'; centerId?: string }
   | { type: 'diagnostics'; query: DiagnosticQuery }
   | { type: 'clearDiagnostics' }
   | { type: 'copyDiagnostics'; rows: Pick<Diagnostic, 'at' | 'code' | 'ref'>[] }
@@ -264,15 +304,7 @@ export type Action =
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | {
-      type:
-        | 'stopHost'
-        | 'invite'
-        | 'refresh'
-        | 'disconnect'
-        | 'forget'
-        | 'reconnect'
-        | 'clearError'
-        | 'clearHistory'
+      type: 'stopHost' | 'invite' | 'refresh' | 'clearError' | 'clearHistory'
     }
   | { type: 'cancel'; id: string }
   | { type: 'decide'; id: string; accept: boolean }
@@ -310,6 +342,7 @@ export function initialState(): State {
       pending: [],
       devices: []
     },
+    centers: [],
     client: { status: 'idle', code: '', host: '', saved: false },
     native: { status: 'idle', fullAccess: false, path: '' },
     sessions: []

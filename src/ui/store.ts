@@ -14,6 +14,7 @@ export type LimitDraft = { limit: DeviceLimit; daily: string }
 export type UsageDraft = { settings: UsageSettings; hourly: string }
 export const poolAgents = ['codex', 'cursor', 'pi'] as const
 export type PoolAgent = (typeof poolAgents)[number]
+export type ClientState = State['client']
 
 export const current = atom<State | null>(null)
 export const failure = atom('')
@@ -39,6 +40,12 @@ export const usageExpanded = atom(false)
 export const usage = atom<UsageDraft | null>(null)
 // ids 为空表示还没有改动，继续跟随已保存的选择。
 export const pool = atom<{ agent: PoolAgent; ids: string[] | null } | null>(null)
+// 备注名、继续添加和更多区的面板内草稿。
+export const aliasDraft = atom<{ kind: 'center' | 'device'; id: string; value: string } | null>(null)
+export const addingCenter = atom(false)
+export const workMore = atom(false)
+// 中心侧工作机的二次分享授权草稿。
+export const relays = atom<{ id: string; models: string[]; query: string; page: number } | null>(null)
 
 export const busy = () => read(waiting)
 // 撤回权限不等待其他请求，只防止重复提交。
@@ -52,6 +59,16 @@ export function poolOf(s: State, agent: PoolAgent) {
 // 只有一个登录时没有可分配的内容。
 export function pooled(s: State) {
   return poolAgents.filter((id) => (poolOf(s, id).accounts?.length ?? 0) > 1)
+}
+
+// 旧状态没有 centers 时把选中的中心当作唯一一项，保留单中心流程。
+export function centersOf(s: State): ClientState[] {
+  if (s.centers?.length) return s.centers
+  return s.client.saved || s.client.id || s.client.status !== 'idle' || !!s.client.host ? [s.client] : []
+}
+
+export function selectedCenterId(s: State) {
+  return s.client.id
 }
 
 export function draftAccess(s: State, id: string, agent: Provider) {
@@ -72,6 +89,8 @@ export function go(next: View) {
   set(usageExpanded, false)
   set(usage, null)
   set(pool, null)
+  set(aliasDraft, null)
+  set(relays, null)
   const s = read(current)
   if (next.at === 'access' && s) draftAccess(s, next.id, next.agent)
   else set(access, null)
@@ -97,6 +116,22 @@ function reconcile(old: State | null, s: State) {
       if (!device.usage || s.host.usage.settings.mode === 'off') set(usageExpanded, false)
     }
   }
+  const relayDraft = read(relays)
+  if (relayDraft) {
+    const device = s.host.devices.find((d) => d.id === relayDraft.id)
+    const before = old?.host.devices.find((d) => d.id === relayDraft.id)
+    if (!device || !same(before?.relays, device.relays)) set(relays, null)
+  }
+  const alias = read(aliasDraft)
+  if (alias?.kind === 'device') {
+    const device = s.host.devices.find((d) => d.id === alias.id)
+    const before = old?.host.devices.find((d) => d.id === alias.id)
+    if (!device || !same(before?.alias, device.alias)) set(aliasDraft, null)
+  } else if (alias?.kind === 'center') {
+    const center = centersOf(s).find((c) => c.id === alias.id)
+    const before = old && centersOf(old).find((c) => c.id === alias.id)
+    if (!center || !same(before?.alias, center.alias)) set(aliasDraft, null)
+  }
   if (!same(old?.host.usage.settings, s.host.usage.settings)) set(usage, null)
   const editing = read(pool)
   if (editing) {
@@ -107,18 +142,49 @@ function reconcile(old: State | null, s: State) {
   }
 }
 
+// 单中心旧状态没有编号时用空字符串表示，避免切换被误判。
+function centerKey(s: State) {
+  const list = centersOf(s)
+  if (s.client.id) return s.client.id
+  return list.length > 1 ? s.client.host : ''
+}
+
 export function receive(s: State, force = false) {
   const old = read(current)
   if (!force && old && s.rev < old.rev) return
   // 只作为中心的机器打开面板时直接看到中心。
   if (!old && s.client.status !== 'online' && (s.host.running || (s.host.autoStart && !s.client.saved)))
     set(page, 'center')
-  if (s.client.status !== 'idle' || s.client.saved) set(invitation, '')
+  const before = old ? centersOf(old) : []
+  const now = centersOf(s)
+  const switched =
+    !!old &&
+    (centerKey(old) !== centerKey(s) ||
+      before.length !== now.length ||
+      (s.client.status === 'pending' && old.client.status !== 'pending'))
+  if (!old) {
+    if (s.client.status !== 'idle' || s.client.saved) set(invitation, '')
+  } else if (
+    switched ||
+    (s.client.status !== old.client.status &&
+      (s.client.status === 'pending' || s.client.status === 'connecting'))
+  ) {
+    // 新中心或配对开始后收起添加表单，也不保留旧邀请。
+    set(invitation, '')
+    set(addingCenter, false)
+  }
+  if (old && switched) {
+    set(workMore, false)
+    set(usageExpanded, false)
+    const draft = read(aliasDraft)
+    if (draft?.kind === 'center') set(aliasDraft, null)
+  }
   if (s.host.pending.length || s.host.invitation !== read(revealed)) set(revealed, '')
   if (old?.host.running && !s.host.running) set(resume, null)
   if (
     old &&
     (s.client.status !== old.client.status ||
+      s.client.id !== old.client.id ||
       s.host.running !== old.host.running ||
       s.native.grantId !== old.native.grantId ||
       s.workspace?.path !== old.workspace?.path)

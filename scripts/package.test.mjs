@@ -52,7 +52,7 @@ function machine(url, role) {
       })
       for (let i = 0; i < 240; i++) {
         const s = await this.state()
-        if (s.runtime.status === 'ready') return
+        if (s.runtime.status === 'ready' || s.runtime.status === 'idle') return
         if (s.runtime.status === 'error') assert.fail(s.runtime.message)
         await sleep(50)
       }
@@ -111,6 +111,9 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     else process.env.HOME = path
     await Promise.all([center.start(), work.start()])
     assert.equal((await center.state()).host.running, false)
+    assert.equal((await center.state()).runtime.status, 'idle')
+    assert.equal((await work.state()).runtime.status, 'idle')
+    assert.ok((await center.state()).cli.items.every((item) => item.status === 'idle'))
     await center.act('startHost', { name: '备用中心', address: '127.0.0.1', port, autoStart: true })
     assert.equal((await center.state()).host.autoUpdate, true)
     if (signed) {

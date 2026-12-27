@@ -169,12 +169,12 @@ test(
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
     assert.deepEqual(b.snapshot().client.agents, ['cursor', 'pi'])
     const [first, second] = await Promise.all([open(a, 1), open(b, 2)])
-    const bModels = ['🔗 c', '🔗 Cursor · cursor-b']
-    assert.deepEqual(await first.models(), ['🔗 a', '🔗 b'])
+    const bModels = ['🔗 测试中心 · c', '🔗 测试中心 · Cursor · cursor-b']
+    assert.deepEqual(await first.models(), ['🔗 测试中心 · a', '🔗 测试中心 · b'])
     assert.deepEqual(await second.models(), bModels)
     const pick = { provider: 'team', modelId: 'a' }
     assert.equal((await second.rpc('set_model', pick)).success, false)
-    await first.select('🔗 b')
+    await first.select('🔗 测试中心 · b')
     assert.equal((await first.prompt('测试')).stopReason, 'error')
     assert.equal((await second.prompt('测试')).stopReason, 'error')
     assert.equal(runs, 2)
@@ -196,7 +196,7 @@ test(
     assert.equal(a.snapshot().client.status, 'online')
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
     const renewed = await open(a, 1)
-    assert.deepEqual(await renewed.models(), ['🔗 a'])
+    assert.deepEqual(await renewed.models(), ['🔗 测试中心 · a'])
     assert.equal((await renewed.rpc('set_model', { provider: 'team', modelId: 'b' })).success, false)
     assert.equal(a.snapshot().sessions.length, 0)
     await renewed.prompt('测试')

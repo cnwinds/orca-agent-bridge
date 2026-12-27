@@ -1,6 +1,6 @@
 import {
-  atom,
   Badge,
+  Box,
   Button,
   Callout,
   Collapsible,
@@ -18,17 +18,44 @@ import {
   type Tone
 } from 'orca'
 import { agentNames, type NativeCommand, type Session, type State } from '../protocol'
-import { confirming, guarded, localName, nameInput, note, refreshButton } from './parts'
+import { aliasField } from './aliases'
+import { usagePanel } from './device'
+import { confirming, entry, guarded, localName, nameInput, note, refreshButton } from './parts'
 import { diagnosticsButton } from './diagnostics'
-import { act, busy, confirm, installing, invitation, locked } from './store'
+import {
+  act,
+  addingCenter,
+  busy,
+  centersOf,
+  confirm,
+  installing,
+  invitation,
+  locked,
+  selectedCenterId,
+  workMore,
+  type ClientState
+} from './store'
 
-const more = atom(false)
+const displayName = (c: ClientState) => c.title || c.alias || c.host || '中心'
+const originalName = (c: ClientState) => (c.alias && c.host && c.alias !== c.host ? c.host : '')
+
+// 多中心时每个中心自己的操作带上编号；旧单中心状态没有编号时保持原动作。
+function centerAction(s: State) {
+  const id = selectedCenterId(s)
+  return id ? { centerId: id } : {}
+}
 
 function pair(s: State) {
   const text = read(invitation).trim()
   const name = localName(s).trim()
-  const ready = s.runtime.status === 'ready' && !!text && !!name && !busy()
-  const submit = () => ready && act({ type: 'pair', invitation: text, name })
+  const ready = !!text && !!name && !busy()
+  const submit = async () => {
+    if (!ready) return
+    if (await act({ type: 'pair', invitation: text, name })) {
+      set(invitation, '')
+      set(addingCenter, false)
+    }
+  }
   return (
     <Stack gap="sm">
       <Stack gap="xs">
@@ -64,23 +91,81 @@ function status(s: State): [string, Tone] {
       return ['已断开', 'neutral']
   }
   if (s.nativeCommands?.pi === 'changed') return ['未接入', 'warning']
-  if (s.sessions.length) return ['使用中', 'success']
+  if (s.sessions.some((session) => session.centerId === s.client.id)) return ['使用中', 'success']
   if (s.client.configuring || !s.client.agents) return ['同步中', 'neutral']
   return s.native.status === 'armed' ? ['已就绪', 'success'] : ['未接入', 'warning']
 }
 
+function linkStatus(c: ClientState): [string, Tone] {
+  switch (c.status) {
+    case 'pending':
+      return ['待确认', 'warning']
+    case 'connecting':
+      return ['连接中', 'neutral']
+    case 'online':
+      return ['已连接', 'success']
+    default:
+      return ['已断开', 'neutral']
+  }
+}
+
 function header(s: State) {
   const [label, tone] = status(s)
+  const name = displayName(s.client)
+  const original = originalName(s.client)
+  const opened = read(addingCenter)
   return (
-    <Row justify="between" gap="xs">
-      <Row gap="xs">
-        <Text weight="semibold" truncate>
-          {s.client.host || '中心'}
-        </Text>
-        <Badge tone={tone}>{label}</Badge>
+    <Stack gap="xs">
+      <Row justify="between" gap="xs">
+        <Row gap="xs">
+          <Text weight="semibold" truncate>
+            {name}
+          </Text>
+          <Badge tone={tone}>{label}</Badge>
+        </Row>
+        <Row gap="none">
+          <Button
+            size="sm"
+            variant="ghost"
+            icon="add"
+            disabled={busy()}
+            onPress={() => set(addingCenter, !opened)}
+          >
+            继续添加
+          </Button>
+          {refreshButton()}
+        </Row>
       </Row>
-      {refreshButton()}
-    </Row>
+      {original && note('原名 ' + original)}
+    </Stack>
+  )
+}
+
+function centerList(s: State) {
+  const list = centersOf(s)
+  if (list.length <= 1) return null
+  const currentId = selectedCenterId(s)
+  return (
+    <Stack gap="xs">
+      <Text size="sm" weight="semibold">
+        我的中心
+      </Text>
+      <Stack gap="none">
+        {list.map((c, index) => {
+          const name = displayName(c)
+          const original = originalName(c)
+          const selected = c.id ? c.id === currentId : c === s.client
+          const [label, tone] = selected ? status(s) : linkStatus(c)
+          return entry(
+            c.id || 'center-' + index,
+            name,
+            !selected && c.id ? () => act({ type: 'selectCenter', id: c.id! }) : undefined,
+            <Badge tone={tone}>{label}</Badge>,
+            original ? '原名 ' + original : undefined
+          )
+        })}
+      </Stack>
+    </Stack>
   )
 }
 
@@ -101,7 +186,7 @@ function connecting(s: State) {
           size="sm"
           variant="outline"
           disabled={busy()}
-          onPress={() => act({ type: 'disconnect' })}
+          onPress={() => act({ type: 'disconnect', ...centerAction(s) })}
         >
           取消连接
         </Button>
@@ -164,15 +249,15 @@ function permission(s: State) {
         '开启完全访问',
         '在' +
           project +
-          '中，全部中心模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。' +
-          (s.sessions.some((session) => session.path === path)
+          '中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。中转模型仍逐次审批。' +
+          (s.sessions.some((session) => session.path === path && session.centerId === s.client.id)
             ? '这个项目里正在运行的任务会停止，需要重新发送。'
             : ''),
         () => change(true)
       ) ??
         note(
           fullAccess
-            ? '仅限' + project + '。命令和文件修改不再询问。'
+            ? '仅限' + project + '。此中心直连模型的命令和文件修改不再询问。'
             : project + '执行命令和修改文件前先问你。',
           fullAccess ? 'warning' : undefined
         )}
@@ -180,15 +265,16 @@ function permission(s: State) {
   )
 }
 
-function activity({ id, agent, model, label, effort, project, ...session }: Session) {
+function activity({ id, agent, model, label, effort, project, center, ...session }: Session) {
   const { status, approval, waitSeconds, fullAccess } = session
   const running = status === 'busy'
+  const place = [center, project + (fullAccess ? ' · 完全访问' : '')].filter(Boolean).join(' · ')
   return (
     <Stack key={id} gap="xs">
       <Text size="sm" weight="medium">
         {[agentNames[agent], label || model, effort].filter(Boolean).join(' · ')}
       </Text>
-      {note(project + (fullAccess ? ' · 完全访问' : ''))}
+      {note(place)}
       {(running || status === 'starting') && (
         <Row justify="between" gap="xs">
           {approval ? (
@@ -226,6 +312,12 @@ function ready(s: State) {
   return (
     <Stack gap="xs">
       <Text size="sm">新建 Pi Chat，选择带 🔗 的模型。</Text>
+      {s.client.hasRelays &&
+        note(
+          '标为「中转」的模型会经另一台中心处理。两台中心均可见对话和工具数据，命令和修改始终在本机逐次审批。',
+          'warning'
+        )}
+      {s.client.canRelay && note('此中心已允许二次分享。可在「中心」页给其他工作机勾选直连模型。')}
       {note(names(available))}
       {missing.length > 0 && note(names(missing) + ' 暂不可用，请检查中心的登录。', 'warning')}
     </Stack>
@@ -255,39 +347,74 @@ function updating(s: State) {
   return note('插件更新失败。' + (u.message || '请在中心重试。'), 'warning')
 }
 
+// 选中中心上报的本机五周期用量，复用设备详情里的统计组件。
+function ownUsage(s: State) {
+  const data = s.client.usage
+  if (data === undefined)
+    return s.client.id && s.client.status === 'online' && s.client.agents
+      ? note('尚未收到本机用量。请确认中心支持用量同步。')
+      : null
+  return (
+    <Stack gap="sm">
+      <Text size="sm" weight="semibold">
+        我的用量
+      </Text>
+      {data === 'off'
+        ? note('中心已关闭用量统计。')
+        : data === 'error'
+          ? note('暂时无法读取本机用量。', 'warning')
+          : usagePanel(data)}
+    </Stack>
+  )
+}
+
 function options(s: State) {
   const online = s.client.status === 'online'
-  const opened = read(more)
+  const opened = read(workMore)
+  const id = selectedCenterId(s)
   return (
-    <Collapsible title="更多" open={opened} onChange={(v) => set(more, v)}>
+    <Collapsible title="更多" open={opened} onChange={(v) => set(workMore, v)}>
       {opened && (
-        <Stack gap="xs">
+        <Stack gap="sm">
+          {id && (
+            <Stack gap="xs">
+              <Text size="sm" weight="medium">
+                中心备注
+              </Text>
+              {aliasField({
+                kind: 'center',
+                id,
+                current: s.client.alias,
+                original: s.client.host || '中心'
+              })}
+            </Stack>
+          )}
           {!!s.client.chats && (
             <Stack gap="xs">
               {note('保存了 ' + s.client.chats + ' 份聊天记录，可在 Pi 的历史会话里继续。')}
               {guarded(
                 'clearHistory',
                 '清除聊天记录',
-                '删除这台电脑上的聊天记录，以及中心为它保存的 Codex 会话。清除后不能恢复。',
+                '删除这台电脑上的聊天记录，以及所有已配对中心为它保存的 Codex 会话。清除后不能恢复。',
                 { type: 'clearHistory' }
               )}
             </Stack>
           )}
-          {note('断开或停用插件后，Pi 恢复本机设置。')}
+          {note('手动断开最后一个中心或停用插件后，Pi 恢复本机设置。')}
           {guarded(
             'forget',
             '移除中心',
             s.client.chats
               ? '再次使用需要重新配对。聊天记录仍留在这台电脑上，不需要的话请先清除。'
               : '再次使用需要重新配对。',
-            { type: 'forget' },
+            { type: 'forget', ...centerAction(s) },
             {
               beside: online && (
                 <Button
                   size="sm"
                   variant="outline"
                   disabled={busy()}
-                  onPress={() => act({ type: 'disconnect' })}
+                  onPress={() => act({ type: 'disconnect', ...centerAction(s) })}
                 >
                   断开连接
                 </Button>
@@ -302,8 +429,9 @@ function options(s: State) {
 }
 
 export function work(s: State) {
+  const list = centersOf(s)
   const { status: link, saved } = s.client
-  if (!saved && (link === 'idle' || link === 'offline'))
+  if (!list.length && !saved && (link === 'idle' || link === 'offline'))
     return (
       <Stack gap="sm">
         {commands(s)}
@@ -312,28 +440,49 @@ export function work(s: State) {
       </Stack>
     )
   const online = link === 'online'
+  const adding = read(addingCenter)
   return (
     <Stack gap="sm">
+      {centerList(s)}
       {header(s)}
+      {adding && (
+        <Box background="muted" padding="sm" radius="md" gap="xs">
+          {pair(s)}
+          <Row>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy()}
+              onPress={() => {
+                set(addingCenter, false)
+                set(invitation, '')
+              }}
+            >
+              取消
+            </Button>
+          </Row>
+        </Box>
+      )}
       {(link === 'pending' || link === 'connecting') && connecting(s)}
       {(link === 'offline' || link === 'idle') && (
         <Button
           icon="link"
           variant="solid"
           tone="accent"
-          disabled={s.runtime.status !== 'ready' || busy()}
-          onPress={() => act({ type: 'reconnect' })}
+          disabled={busy()}
+          onPress={() => act({ type: 'reconnect', ...centerAction(s) })}
         >
           重新连接
         </Button>
       )}
       {commands(s)}
-      {online && s.sessions.map(activity)}
-      {online && s.sessions.length > 0 && <Separator />}
+      {s.sessions.map(activity)}
+      {s.sessions.length > 0 && <Separator />}
       {online && session(s)}
       {online && s.nativeCommands?.pi !== 'changed' && permission(s)}
+      {ownUsage(s)}
       {updating(s)}
-      {saved && (online || link === 'offline') && (
+      {saved && (online || link === 'offline' || link === 'idle') && (
         <Stack gap="xs">
           <Separator />
           {options(s)}

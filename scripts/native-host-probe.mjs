@@ -9,6 +9,7 @@ import { createServer } from 'node:net'
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { createHash } from 'node:crypto'
 
 const run = promisify(execFile)
 const labParent = join(import.meta.dirname, '..', '.orca', 'host-lab')
@@ -27,15 +28,19 @@ async function privatePort() {
 // 仅终止本次启动且尚未退出的 CLI 进程树。另一份正在运行的 Orca 不属于这个树。
 async function stopHost(server) {
   if (!server?.pid || server.exitCode !== null || server.signalCode !== null) return
+  // 子进程先行退出时 taskkill 可能返回非零，根进程的 exit 通知也可能稍后才到。
+  let failure
   await run(
     join(process.env.SystemRoot, 'System32', 'taskkill.exe'),
     ['/F', '/T', '/PID', String(server.pid)],
     { windowsHide: true, timeout: 10000 }
   ).catch((e) => {
-    if (server.exitCode === null && server.signalCode === null) throw e
+    failure = e
   })
   if (server.exitCode === null && server.signalCode === null)
-    await once(server, 'exit', { signal: AbortSignal.timeout(10000) })
+    await once(server, 'exit', { signal: AbortSignal.timeout(10000) }).catch((e) => {
+      throw failure ?? e
+    })
 }
 
 export async function probeNativeHost({
@@ -200,15 +205,30 @@ export async function probeNativeHost({
       await configureHost(profile)
     }
     const catalog = await cli('agent', 'models', '--agent', agent, '--worktree', 'path:' + workspace)
+    // 隔离夹具只有一台中心，配对后才知道随机生成的来源编号。旧短写仍用于验证启动兼容。
+    const source = /^bridge-[a-z]+\/([a-f0-9]{24})\./.exec(catalog.models[0]?.id)?.[1]
+    const scoped = (id) => {
+      if (!source || id.includes('/' + source + '.')) return id
+      const provider = id.startsWith('bridge-') ? id.split('/')[0] : 'bridge-pi'
+      const hash = createHash('sha256')
+        .update(source + '\n' + id)
+        .digest('hex')
+        .slice(0, 32)
+      return provider + '/' + source + '.' + hash
+    }
     if (expectedModels)
       assert.deepEqual(
         catalog.models.map((m) => m.id).sort(),
-        [...expectedModels].sort(),
+        expectedModels.map(scoped).sort(),
         '原生 Chat 模型目录必须与本设备的授权一致'
       )
     if (expectedLabels)
       for (const [id, label] of Object.entries(expectedLabels))
-        assert.equal(catalog.models.find((row) => row.id === id)?.label, label, '原生 Chat 模型名不符')
+        assert.equal(
+          catalog.models.find((row) => row.id === scoped(id))?.label,
+          label,
+          '原生 Chat 模型名不符'
+        )
     if (expectedProviders)
       for (const [id, provider] of Object.entries(expectedProviders)) {
         const option = catalog.models.find((row) => row.id === id)
@@ -216,7 +236,7 @@ export async function probeNativeHost({
       }
     if (catalogOnly) return catalog.models
     assert.ok(
-      catalog.models.some((m) => m.id === (nativeModel || defaultModel)),
+      catalog.models.some((m) => m.id === scoped(nativeModel || defaultModel)),
       '工作机未返回个人设备桥的默认模型'
     )
     const { outcome } = await cli(

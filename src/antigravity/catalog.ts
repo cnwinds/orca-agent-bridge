@@ -4,6 +4,7 @@ import { lstatSync, mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
+import { versions } from '../cli/versions.ts'
 import { cleanEnv } from '../core/platform.ts'
 import {
   cleanCatalog,
@@ -14,7 +15,7 @@ import {
 } from '../core/models.ts'
 
 // 只使用中心用户自己安装、且已经过隔离用例验证的原生程序。不能在项目目录或远端参数中查找。
-export const verifiedAgy = '1.6.3'
+export const verifiedAgy = versions.antigravity
 export function agyBinary() {
   const base = process.env.LOCALAPPDATA
   const locations =

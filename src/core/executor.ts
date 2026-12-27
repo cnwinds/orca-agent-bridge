@@ -94,6 +94,7 @@ export class LocalExecutor {
   private batchMasks = new Map<number | string, boolean[]>()
   private turnId = 0
   constructor(opts: ExecutorOptions) {
+    if (!opts.binary) throw Error('执行命令需要工作机的 Codex 执行器，请在运行环境中检查修复。')
     this.opts = opts
     const scratch = mkdtempSync(join(tmpdir(), 'device-exec-'))
     const env = { ...toolEnv(), CODEX_HOME: scratch }

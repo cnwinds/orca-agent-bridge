@@ -450,7 +450,7 @@ test(
         const models = await chat.models()
         assert.deepEqual(
           models.map((m) => m.name).sort(),
-          [savedModel, 'orca-probe'].map((slug) => '🔗 Codex · Offline test ' + slug).sort()
+          [savedModel, 'orca-probe'].map((slug) => '🔗 测试中心 · Codex · Offline test ' + slug).sort()
         )
         await chat.select(alias('orca-probe'))
         return chat

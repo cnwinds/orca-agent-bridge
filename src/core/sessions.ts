@@ -4,6 +4,7 @@ import type { CenterClient } from './client.ts'
 import type { Conversation } from './conversation.ts'
 import type { Extra } from './input.ts'
 import { usableRoot } from './platform.ts'
+import { isRelay } from './models.ts'
 
 export type Workspace = NonNullable<State['workspace']>
 export const accessChanged = '执行权限已切换，请重新发送这条消息。'
@@ -109,7 +110,7 @@ export class Sessions {
         model,
         label: label(agent, model),
         agent,
-        fullAccess: fullAccess(project),
+        fullAccess: !isRelay(model) && fullAccess(project),
         thread,
         event: slot.emit,
         ended: (reason) => this.lost(slot, reason)
@@ -140,7 +141,10 @@ export class Sessions {
       await this.verify(slot, project)
       if (model && !this.host.offers(agent, model)) throw Error('中心已不再提供该模型，请重新选择。')
       // 沙箱权限在会话启动时固定，变化后必须重新启动会话。
-      if (this.host.fullAccess(project) !== conversation.view.fullAccess) {
+      if (
+        (!isRelay(conversation.view.model) && this.host.fullAccess(project)) !==
+        conversation.view.fullAccess
+      ) {
         this.lost(slot, accessChanged)
         throw Error(accessChanged)
       }

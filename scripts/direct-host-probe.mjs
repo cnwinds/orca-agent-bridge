@@ -34,8 +34,8 @@ for (const agent of ['pi', 'cursor']) {
   writeFileSync(join(cwd, 'marker.txt'), marker)
   const model = agent === 'pi' ? piModel : cursorModel
   const labels = {
-    [piModel]: '🔗 GLM 5.3 Flash',
-    [hostedId('cursor', cursorModel)]: '🔗 Cursor · Grok 4.7'
+    [piModel]: '🔗 test · GLM 5.3 Flash',
+    [hostedId('cursor', cursorModel)]: '🔗 test · Cursor · Grok 4.7'
   }
   // 只有工具结果带回标记后才给出标记。
   const busyMessage = '排队前的请求'

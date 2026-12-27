@@ -7,7 +7,6 @@ import { localCommands } from './native/orca-commands.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { Controller, type Services } from './core/controller.ts'
 import { usageFile } from './core/usage-store.ts'
-import { prepareRuntime } from './core/runtime.ts'
 import { discoverCursorProfiles } from './agents/cursor-profiles.ts'
 import { discoverPiProfiles } from './agents/pi-profiles.ts'
 import { readOrcaAccounts } from './native/orca-accounts.ts'
@@ -30,8 +29,9 @@ function statusText(s: State) {
   if (s.client.configuring) return '同步中心模型'
   if (s.nativeCommands?.pi === 'changed') return '中心未接入'
   if (native.status === 'armed') return '中心就绪' + suffix
+  if (s.centers.some((c) => c.ready)) return '中心就绪'
   if (s.host.pending.length) return '配对待确认'
-  if (s.client.status === 'online') return '中心未接入'
+  if (s.centers.some((c) => c.status === 'online')) return '中心未接入'
   if (s.host.running) return '设备中心在线'
   if (s.runtime.status === 'error') return '执行器准备失败'
   if (s.runtime.status === 'downloading') return '正在下载 Codex'
@@ -54,7 +54,10 @@ export default async function activate(orca: OrcaWorkerApi) {
   const services: Services = {
     usageFile: usageFile(pluginDir),
     threadsFile: join(dirname(usageFile(pluginDir)), 'threads.json'),
-    prepare: prepareRuntime,
+    cli: {
+      load: () => orca.storage.get('cli-environment'),
+      save: (state) => orca.storage.set('cli-environment', state)
+    },
     readAccounts: readOrcaAccounts,
     profiles: { cursor: discoverCursorProfiles, pi: discoverPiProfiles },
     installUpdate,
@@ -88,7 +91,7 @@ export default async function activate(orca: OrcaWorkerApi) {
             s.host.pending.length ||
             s.runtime.status === 'error'
               ? 'warning'
-              : s.client.status === 'online' || s.host.running
+              : s.centers.some((c) => c.status === 'online') || s.host.running
                 ? 'success'
                 : 'neutral'
         })

@@ -11,7 +11,13 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.ts'
-import { addresses, probeCodex } from '../src/core/platform.ts'
+import { addresses, probeCodex, probeBinary } from '../src/core/platform.ts'
+import { CliManager } from '../src/cli/manager.ts'
+import { selectedCli } from '../src/cli/active.ts'
+import { versions } from '../src/cli/versions.ts'
+import { builtin } from '../src/cli/packages.ts'
+import { runtimeDirectory, verifyTree } from '../src/core/runtime.ts'
+import type { CliId, Provider } from '../src/protocol.ts'
 import { provider } from '../src/core/access.ts'
 import { serveConnection } from '../src/core/center.ts'
 import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
@@ -25,12 +31,14 @@ const HELP = [
   '用法  node headless.mjs --address <本机私网 IPv4> [--port 47681] [--dir <独立绝对目录>] [--name <设备名>] [--antigravity]',
   '--antigravity 仅用于首次迁移开启过该服务的旧中心。此后仅按设备权限提供服务。',
   '      node headless.mjs --check    仅检查系统和 Codex CLI，不监听网络、不检测账号',
+  '      node headless.mjs --prepare codex|pi|node|claude|opencode    准备固定版本后退出',
   '可用环境变量 ORCA_BRIDGE_ADDRESS、ORCA_BRIDGE_PORT、ORCA_BRIDGE_DIR、ORCA_BRIDGE_NAME。',
   '默认私有目录 ~/.orca-device-bridge，建议以普通用户运行，先在同一系统用户下完成 codex login。',
   '首次在有终端的私网会话中配对。非交互模式不接受新设备。不要把端口暴露到公网。',
   '工作机默认自动更新。交互模式可通过 auto-update on|off 持久保存中心设置。',
   '数据目录保存设备密钥、授权记录和更新设置。启用用量后另存 usage/usage.sqlite。请保护数据目录和邀请。',
-  USAGE_HELP
+  'alias <编号> <备注名> 设置本地备注，省略备注名可清除\nrelay <编号> on|off 允许或禁止该设备再次分享本机授权的直连模型\n' +
+    USAGE_HELP
 ].join('\n')
 const COMMANDS =
   'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <' +
@@ -41,7 +49,9 @@ const USAGE_DIR = 'usage'
 const USAGE_DB = 'usage.sqlite'
 const LOCK = 'bridge-session.lock'
 const UPDATE_POLICY = 'bridge-auto-update'
-const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed', UPDATE_POLICY])
+const CLI_STORE = 'cli-environment'
+const SECRET_NAMES = new Set(['bridge-host-key', 'bridge-allowed', UPDATE_POLICY, CLI_STORE])
+const maxStoreSize = (name: string) => (name === CLI_STORE ? 4 * 1024 * 1024 : 65536)
 class UserError extends Error {}
 function missing(error: unknown) {
   return (error as NodeJS.ErrnoException)?.code === 'ENOENT'
@@ -99,7 +109,7 @@ async function prepareDirectory(path: string, create: boolean) {
       continue
     }
     if (!SECRET_NAMES.has(name)) throw new UserError('请使用空目录，或仅含本程序数据的目录。')
-    requirePrivate(await lstat(join(path, name)))
+    requirePrivate(await lstat(join(path, name)), false, maxStoreSize(name))
   }
 }
 
@@ -109,7 +119,7 @@ function directoryStore(dir: string): SecretStore {
     requirePrivate(await lstat(dir), true)
     const path = join(dir, name)
     try {
-      requirePrivate(await lstat(path))
+      requirePrivate(await lstat(path), false, maxStoreSize(name))
     } catch (error) {
       if (!missing(error)) throw error
     }
@@ -121,7 +131,7 @@ function directoryStore(dir: string): SecretStore {
       try {
         const file = await open(path, flags.O_RDONLY | flags.O_NOFOLLOW | flags.O_NONBLOCK)
         try {
-          requirePrivate(await file.stat())
+          requirePrivate(await file.stat(), false, maxStoreSize(name))
           return await file.readFile('utf8')
         } finally {
           await file.close()
@@ -190,7 +200,8 @@ function list(hub: Hub) {
     console.log(
       row.online ? '在线' : '离线',
       row.id.slice(0, 12),
-      row.name,
+      row.alias ? row.alias + '（' + row.name + '）' : row.name,
+      row.canRelay ? '允许二次分享' : '',
       u
         ? '插件 ' + u.version + ' · ' + status + (u.managed === false ? '（旧版）' : '')
         : '未上报插件版本',
@@ -205,6 +216,14 @@ async function command(hub: Hub, store: SecretStore, usage: Usage, line: string)
   if (verb === 'usage' || verb === 'limit') return console.log(usageCommand(usage, hub.devices(), words))
   if (!verb || verb === 'help') return console.log(COMMANDS)
   if (verb === 'list') return list(hub)
+  if ((verb === 'alias' || verb === 'relay') && /^[a-f0-9]{12}$/i.test(prefix ?? '')) {
+    const rows = hub.devices().filter((d) => d.id.startsWith(prefix.toLowerCase()))
+    if (rows.length !== 1) return console.log('请用 list 核对设备编号。')
+    if (verb === 'alias') await hub.renameDevice(rows[0].id, words.slice(2).join(' '))
+    else if (!extra && (code === 'on' || code === 'off')) await hub.setRelay(rows[0].id, code === 'on')
+    else return console.log(COMMANDS)
+    return list(hub)
+  }
   if (verb === 'invite' && !prefix) {
     const invite = hub.invite()
     console.log('一次性邀请，5 分钟内有效。仅发送给自己的工作机。')
@@ -256,6 +275,7 @@ async function main() {
       name: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
       antigravity: { type: 'boolean' },
+      prepare: { type: 'string' },
       check: { type: 'boolean' }
     }
   })
@@ -267,10 +287,39 @@ async function main() {
   const port = Number(values.port ?? process.env.ORCA_BRIDGE_PORT ?? '47681')
   const dir = values.dir ?? process.env.ORCA_BRIDGE_DIR ?? join(homedir(), '.orca-device-bridge')
   const name = values.name ?? process.env.ORCA_BRIDGE_NAME ?? '个人服务器'
-  const runtime = await probeCodex().catch(() => {
-    throw new UserError('需要可用的 Codex CLI 及 exec-server。请检查 PATH。')
-  })
-  if (values.check) return console.log('环境检查通过，尚未连接或校验订阅。')
+  if (values.check) {
+    await probeCodex()
+      .catch(async () => {
+        const r = builtin('codex')
+        if (!r) throw new UserError('不支持此平台。')
+        const root = join(runtimeDirectory(), r.version + '-' + r.platform)
+        await verifyTree(root, r, new AbortController().signal)
+        await probeBinary(join(root, 'bin', 'codex'))
+      })
+      .catch(() => {
+        throw new UserError('未找到可用的 Codex，可运行 --prepare codex。其他服务可独立启动。')
+      })
+    return console.log('环境检查通过，尚未连接或校验订阅。')
+  }
+  if (values.prepare !== undefined) {
+    const id = values.prepare as CliId
+    if (!Object.hasOwn(versions, id) || !builtin(id))
+      throw new UserError('该服务需要通过官方渠道手动安装。')
+    const manager = new CliManager({
+      load: async () => null,
+      save: async () => {},
+      notify: () => {},
+      busy: () => false
+    })
+    try {
+      await manager.ensure(id)
+      return console.log(id, versions[id], '运行环境已就绪，尚未检查登录。')
+    } catch {
+      throw new UserError('固定版本准备失败，请检查网络、磁盘空间和系统架构。')
+    } finally {
+      await manager.close()
+    }
+  }
   if (
     !address ||
     !isPrivateAddress(address) ||
@@ -296,6 +345,16 @@ async function main() {
   // 各工作机的 Codex 会话归属，重启后仍能恢复。
   const threads = new Threads(join(dir, USAGE_DIR, 'threads.json'))
   let seen = new Set<string>()
+  const cliSessions = new Set<string>()
+  const cli = new CliManager({
+    busy: () => cliSessions.size > 0,
+    notify: () => {},
+    load: async () => JSON.parse((await store.get(CLI_STORE)) ?? 'null'),
+    save: (s) => store.set(CLI_STORE, JSON.stringify(s))
+  })
+  const ensureCli = async (agent: Provider) => {
+    if (agent !== 'gemini' && agent !== 'kimi' && builtin(agent)) await cli.ensure(agent)
+  }
   const hub = new Hub(
     store,
     () => {
@@ -316,7 +375,11 @@ async function main() {
     },
     (link) =>
       serveConnection(link, {
-        ...runtime,
+        cliSessions,
+        ensureCli,
+        get binary() {
+          return selectedCli('codex')?.binary ?? ''
+        },
         diagnostics,
         usage,
         threads,
@@ -330,6 +393,7 @@ async function main() {
   process.once('SIGHUP', stop)
   try {
     await guard.writeFile(String(process.pid))
+    await cli.init()
     if (usage.view([]).error) throw new UserError('无法打开用量记录，请检查数据目录和 Node.js 版本。')
     const policy = await store.get(UPDATE_POLICY)
     if (policy !== null && policy !== 'on' && policy !== 'off')
@@ -363,6 +427,7 @@ async function main() {
   } finally {
     try {
       await hub.stop()
+      await cli.close()
     } finally {
       usage.close()
       await diagnostics.close().catch(() => {})

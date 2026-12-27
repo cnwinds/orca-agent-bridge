@@ -283,6 +283,10 @@ export class WorkTools {
     signal: AbortSignal
   ): Promise<ShellResult> {
     const { workspace, fullAccess, active, event, request, binary } = this.opts
+    if (!binary)
+      return Promise.reject(
+        new WorkOpError('permission_denied', '请先在工作机的运行环境中准备 Codex 执行器。')
+      )
     const cwd = uri(cwdDir)
     const rootUri = uri(workspace)
     if (!allowedFile(workspace, cwd))

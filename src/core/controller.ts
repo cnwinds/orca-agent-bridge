@@ -1,4 +1,4 @@
-import { emptyTrust, restoreTrust, trusted, withTrust, type Trust } from './trust.ts'
+import { emptyTrust, trusted, withTrust, type Trust } from './trust.ts'
 import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
@@ -12,7 +12,7 @@ import type {
 } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
 import { addresses, usableRoot } from './platform.ts'
-import { connect, Hub, type Link, type SecretStore } from './transport.ts'
+import { connect, Hub, invitationPin, type SecretStore } from './transport.ts'
 import { provider, grant } from './access.ts'
 import { serveConnection, hostCatalog, codexCatalog, type Runtime } from './center.ts'
 import { Usage } from './usage.ts'
@@ -23,7 +23,11 @@ import { dirname, join } from 'node:path'
 import { CodexPool, type AccountReader } from './codex-pool.ts'
 import type { PoolChoice } from './account-pool.ts'
 import { ProfilePool, type ProfileReader } from './profile-pool.ts'
-import { nativeCatalogs } from './native-catalog.ts'
+import { Peer, type SavedCenter } from './peer.ts'
+import { RelayDirectory } from './relay.ts'
+import { isRelay } from './models.ts'
+import type { NativeEvent, NativeWindow } from '../native/types.ts'
+import { nativeCatalogs, type Windows } from './native-catalog.ts'
 import { Threads } from './threads.ts'
 import { ChatFiles } from '../native/chat-files.ts'
 import { NativeLease } from '../native/lease.ts'
@@ -33,12 +37,18 @@ import { accessChanged, Sessions, type Workspace } from './sessions.ts'
 import type { CommandSettings } from '../native/orca-commands.ts'
 import { CommandBackups, keepCommand, syncCommands } from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
+import { CliManager, type Environment } from '../cli/manager.ts'
+import { selectedCli } from '../cli/active.ts'
+import { atomicWrite } from '../native/install.ts'
 
 const profileAgents = ['cursor', 'pi'] as const
 type LocalWorkspace = State['workspace']
 // 目录较新时，切换项目不必重新读取。
 const freshCatalog = 60000
 type Prefs = {
+  centers?: SavedCenter[]
+  selected?: string
+  alias?: string
   name: string
   address: string
   port: number
@@ -55,6 +65,7 @@ type Prefs = {
   antigravity?: boolean
 }
 export type Services = {
+  cli?: Omit<Environment, 'busy' | 'notify'>
   usageFile?: string
   // 中心为各工作机保存的 Codex 会话的归属。
   threadsFile?: string
@@ -84,44 +95,32 @@ function label(s: string) {
   return s.trim()
 }
 export class Controller {
+  private cli?: CliManager
   private s = initialState()
   private svc: Services
   private cfg: Runtime
   private usage: Usage
   private diagnostics: Diagnostics
   private hub: Hub
-  private client?: Link
-  private attempt?: AbortController
-  private retry?: NodeJS.Timeout
-  private delay = 3000
-  private center?: CenterClient
-  private sessions?: Sessions
+  private peers: Peer[] = []
+  private chosen?: Peer
+  private relay = new RelayDirectory()
   private lease?: NativeLease
-  private providers?: Provider[]
-  // 正在读取中心目录。旧版中心在此期间不能启动会话。
   private syncing: Promise<void> = Promise.resolve()
-  private synced = 0
-  // 正在保存完全访问的项目，保存完成前仍按逐次审批处理。
   private changing = new Set<string>()
   private accessTicket = 0
   private syncError = ''
   private installed?: Installed
   private chats?: ChatFiles
-  private forgetChats = false
   private closed = false
-  private auto = false
   private seq = 0
   private timer?: NodeJS.Timeout
   private queue = Promise.resolve()
   private preparing?: Promise<void>
   private shutdownSignal = new AbortController()
   private restore: Partial<Prefs> = {}
-  private trust = emptyTrust()
-  private updater?: UpdateClient
-  private syncTicket = 0
-  private syncRetry?: NodeJS.Timeout
-  private refreshAfterSession = false
   private saveQueue = Promise.resolve()
+  private updater?: UpdateClient
   private configuring = false
   private commands: CommandBackups
   // 仅供尚未迁移的旧设备首次启动中心时恢复实际权限。
@@ -130,6 +129,25 @@ export class Controller {
     this.svc = svc
     this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
+    if (svc.cli) {
+      cfg.cliSessions = new Set()
+      this.cli = new CliManager({
+        ...svc.cli,
+        busy: () =>
+          !!cfg.cliSessions?.size ||
+          this.peers.some((p) => !!p.sessions?.size) ||
+          this.s.updates.status === 'installing',
+        notify: () => this.cliChanged()
+      })
+      this.s.cli = this.cli.view
+      cfg.ensureCli = async (agent) => {
+        if (agent === 'gemini' || agent === 'kimi') return
+        // 由原适配器检查外部服务，保留工具预检失败后的文本通道。
+        if (!['codex', 'pi', 'opencode', 'claude'].includes(agent)) return
+        await this.cli!.ensure(agent)
+      }
+    }
+    cfg.relay = this.relay
     const file =
       svc.usageFile && svc.usageFile !== ':memory:'
         ? join(dirname(svc.usageFile), 'diagnostics.jsonl')
@@ -164,9 +182,7 @@ export class Controller {
     this.s.updates.current = installedVersion(this.cfg.pluginDir)
     const old = await this.svc.getPrefs().catch(() => ({}) as Partial<Prefs>)
     // 旧版本的执行授权按窗口区分，合并到 Pi Chat 后不再沿用，需要重新确认。
-    this.trust = restoreTrust(old.trust)
     this.legacyAgy = old.antigravity === true
-    this.forgetChats = old.forgetChats === true
     this.cfg.codexPool?.configure(old.codexPool)
     for (const id of profileAgents) this.cfg.profilePools?.[id]?.configure(old.profilePools?.[id])
     this.s.host.autoUpdate = old.autoUpdate !== false
@@ -177,12 +193,30 @@ export class Controller {
       ? old.address!
       : this.s.host.addresses[0] || ''
     this.s.host.port = old.port || 47681
-    this.s.client.host = old.host || ''
-    try {
-      this.s.client.saved = !!(await this.svc.secrets.get('pair'))
-    } catch (e) {
-      this.s.error = friendly(e)
+    const saved = Array.isArray(old.centers) ? old.centers : []
+    const primary = {
+      id: 'primary',
+      host: old.host,
+      alias: old.alias,
+      trust: old.trust,
+      auto: old.auto,
+      forgetChats: old.forgetChats
     }
+    for (const entry of [primary, ...saved.slice(0, 15)]) {
+      if (
+        !entry ||
+        (entry !== primary && !/^[a-f0-9-]{36}$/.test(entry.id)) ||
+        this.peers.some((p) => p.id === entry.id)
+      )
+        continue
+      const peer = new Peer(this.svc.secrets, entry)
+      try {
+        if (await peer.load()) this.peers.push(peer)
+      } catch (e) {
+        this.s.error = friendly(e)
+      }
+    }
+    this.choose(this.peers.find((p) => p.id === old.selected) ?? this.peers[0])
     try {
       if (this.svc.commandSettings) {
         const commands = await this.commands.load(this.svc.commandSettings)
@@ -194,7 +228,11 @@ export class Controller {
     await this.focus()
     if (this.closed) return
     this.restore = old
-    if (this.cfg.binary) {
+    if (this.cli) {
+      await this.cli.init()
+      await this.restoreConnections()
+      this.cliChanged()
+    } else if (this.cfg.binary) {
       await this.ready({ binary: this.cfg.binary, version, source: 'system' })
     } else this.prepare()
   }
@@ -231,9 +269,45 @@ export class Controller {
   }
   private async ready(info: PreparedRuntime) {
     if (this.closed) return
-    const old = this.restore
     this.cfg.binary = info.binary
     this.s.version = info.version
+    this.s.runtime = { status: 'ready', source: info.source, received: 0, total: 0, message: '' }
+    await this.restoreConnections()
+  }
+  private cliChanged() {
+    if (this.closed || !this.cli) return
+    const row = this.cli.view.items.find((v) => v.id === 'codex')!
+    const status = row.status === 'pending' ? 'checking' : row.status === 'login' ? 'ready' : row.status
+    this.s.runtime = {
+      status,
+      source: row.source ?? '',
+      received: row.received ?? 0,
+      total: row.total ?? 0,
+      message: row.message
+    }
+    if (status === 'ready') {
+      try {
+        const value = selectedCli('codex')
+        if (
+          value &&
+          (this.cfg.binary !== value.binary || this.s.version !== 'codex-cli ' + value.version)
+        ) {
+          this.cfg.binary = value.binary
+          this.s.version = 'codex-cli ' + value.version
+          if (this.installed)
+            atomicWrite(
+              join(this.installed.directory, 'local.json'),
+              JSON.stringify({ binary: value.binary })
+            )
+        }
+      } catch {
+        this.s.error = '本机执行器已变化，请在运行环境中检查修复。'
+      }
+    } else if (status === 'error' || status === 'idle') this.cfg.binary = ''
+    this.update()
+  }
+  private async restoreConnections() {
+    const old = this.restore
     if (old.nativeInstalled === true) {
       try {
         const { command } = this.install()
@@ -265,11 +339,7 @@ export class Controller {
       this.update()
     }
     if (this.closed) return
-    this.s.runtime = { status: 'ready', source: info.source, received: 0, total: 0, message: '' }
-    if (old.auto && this.s.client.saved && !this.closed) {
-      this.auto = true
-      this.dial(null)
-    }
+    for (const peer of this.peers) if (peer.auto && !this.closed) this.dial(peer, null)
     this.update()
   }
   private install() {
@@ -279,17 +349,20 @@ export class Controller {
     return this.installed
   }
   private save(autoUpdate?: boolean, change?: { agent: 'codex' | ProfileAgent; choice: PoolChoice }) {
-    const { name, host, client } = this.s
+    const { name, host } = this.s
+    const primary = this.peers.find((p) => p.id === 'primary')
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
       name,
       address: host.address,
       port: host.port,
-      auto: this.auto,
-      host: client.host,
+      auto: primary?.auto ?? false,
+      host: primary?.view.host ?? '',
+      ...(primary?.view.alias && { alias: primary.view.alias }),
+      ...(this.chosen && { selected: this.chosen.id }),
       autoStart: host.autoStart,
       ...(this.installed ? { nativeInstalled: true } : {}),
-      ...(this.forgetChats ? { forgetChats: true } : {})
+      ...(primary?.forgetChats ? { forgetChats: true } : {})
     }
     // 与其他偏好串行保存。只有落盘成功才把新策略发给在线设备。
     const write = this.saveQueue.then(async () => {
@@ -300,7 +373,8 @@ export class Controller {
       }
       await this.svc.save({
         ...prefs,
-        trust: this.trust,
+        trust: primary?.trust ?? emptyTrust(),
+        centers: this.peers.filter((p) => p.id !== 'primary' && p.view.saved).map((p) => p.saved()),
         autoUpdate: autoUpdate ?? host.autoUpdate,
         ...(this.cfg.codexPool && {
           codexPool: change?.agent === 'codex' ? change.choice : this.cfg.codexPool.preferences
@@ -336,6 +410,14 @@ export class Controller {
       if (pool) h.profilePools[id] = pool.snapshot()
     }
     this.updater?.idleChanged()
+    this.s.centers = this.peers.map((p) => {
+      p.view.title = this.title(p)
+      p.view.ready = !!this.lease && !!Object.keys(p.windows).length
+      return p.view
+    })
+    this.s.sessions = this.peers.flatMap((p) =>
+      p.state.sessions.map((view) => ({ ...view, center: this.title(p), centerId: p.id }))
+    )
     this.s.rev++
     if (!this.timer)
       this.timer = setTimeout(() => {
@@ -360,102 +442,197 @@ export class Controller {
       !this.closed &&
       !this.s.client.configuring &&
       !this.configuring &&
+      !this.cli?.busy &&
       !this.changing.size &&
-      !!this.client &&
-      !this.sessions?.size &&
+      !this.peers.some((p) => p.sessions?.size || p.view.configuring || p.attempt) &&
       !this.s.host.pending.length &&
       !this.s.host.devices.some((d) => d.online) &&
       !this.s.host.invitation
     )
   }
-  private retrySync() {
-    clearTimeout(this.syncRetry)
-    if (this.closed || !this.client) return
-    this.syncRetry = setTimeout(() => this.sync(), 30000)
-    this.syncRetry.unref()
+  private findPeer(id = this.chosen?.id) {
+    const peer = this.peers.find((p) => p.id === id)
+    if (!peer) throw Error('请选择已配对的中心。')
+    return peer
   }
-  // 旧版中心有会话时不能读取目录。
-  private get blocked() {
-    return !!this.sessions?.size && !this.center?.concurrent
+  private choose(peer?: Peer) {
+    const chats = this.s.client.chats
+    this.chosen = peer
+    this.s.client = peer?.view ?? initialState().client
+    if (chats !== undefined) this.s.client.chats = chats
+    this.regrant(true)
   }
-  // 把中心已授权的全部模型接到本机的 Pi Chat，不影响正在进行的会话。
-  private sync() {
-    const { center } = this
-    const offered = this.s.client.agents
-    const settings = this.svc.commandSettings
-    if (this.closed || !center || !offered || !settings || this.client?.id !== this.trust.pin) return
-    clearTimeout(this.syncRetry)
-    if (this.blocked) {
-      this.refreshAfterSession = true
+  private title(p: Peer) {
+    const same = this.peers.filter((other) => other.name === p.name)
+    return same.length > 1 ? p.name + ' (' + (same.indexOf(p) + 1) + ')' : p.name
+  }
+  private retrySync(p: Peer) {
+    clearTimeout(p.retrySync)
+    if (this.closed || !p.link) return
+    p.retrySync = setTimeout(() => this.sync(p), 30000)
+    p.retrySync.unref()
+  }
+  // 各中心独立读取，只有修改本机 Pi 入口时串行。
+  private sync(p: Peer) {
+    const { center, view } = p
+    const offered = view.agents
+    if (this.closed || !center || !offered || p.link?.id !== p.trust.pin) return
+    clearTimeout(p.retrySync)
+    if (p.blocked) {
+      p.deferred = true
       return
     }
-    this.refreshAfterSession = false
-    const ticket = ++this.syncTicket
-    const current = () => !this.closed && this.center === center && this.syncTicket === ticket
-    this.s.client.configuring = true
+    p.deferred = false
+    const ticket = ++p.ticket
+    const current = () => !this.closed && p.center === center && p.ticket === ticket
+    view.configuring = true
     this.update()
-    // 读取目录可能很慢，不占用面板操作的队列。
-    const run = this.syncing.then(async () => {
+    p.syncing = p.syncing.then(async () => {
       if (!current()) return
       try {
         if (this.s.updates.status === 'installing') return
-        if (this.blocked) {
-          this.refreshAfterSession = true
+        if (p.blocked) {
+          p.deferred = true
           return
         }
-        if (!offered.length) this.lease?.close()
-        if (!this.installed && (offered.length || this.commands.pending)) {
-          this.install()
-          await this.save()
-        }
-        const installed = this.installed
-        if (!current() || !installed) return
-        // 先发布临时路由，再更新宿主命令，保证 Orca 首次探测就能读取中心目录。
         let failure: unknown
-        let complete = false
+        let windows: Windows = {}
         if (offered.length) {
           try {
-            complete = await this.arm(installed, center, offered, current)
+            windows = await nativeCatalogs(center, offered, current)
           } catch (e) {
             failure = e
-            // 目录暂时读不到时，不中断正在进行的会话。
-            if (current() && !this.sessions?.size) this.lease?.close()
           }
         }
         if (!current()) return
-        this.configuring = true
-        try {
-          // 首次接管前必须已有可用模型，不因中心未安装 CLI 覆盖工作机 Pi。
-          // 接管后暂时读不到目录时保持不变，避免悄悄改用本机账号。
-          const usable = this.lease || this.s.nativeCommands?.pi === 'managed'
-          this.s.nativeCommands = await syncCommands(
-            settings(),
-            this.commands,
-            installed.command,
-            offered.length && usable ? ['pi'] : []
-          )
-        } finally {
-          this.configuring = false
-        }
+        const complete = Object.keys(windows).length === offered.length
+        if (p.sessions?.size)
+          for (const agent of offered)
+            if (!windows[agent] && p.windows[agent]) windows[agent] = p.windows[agent]
+        p.catalog(windows)
+        p.synced = Date.now()
+        this.refreshRoutes()
+        await this.publish()
         if (!current()) return
         if (failure) throw failure
-        // 只收回同步自己的提示，不清除其他操作的错误。
         if (this.syncError && this.s.error === this.syncError) this.s.error = ''
         this.syncError = ''
-        if (this.lease && !complete) this.retrySync()
+        if (!complete) this.retrySync(p)
       } catch (e) {
         if (current()) {
           this.s.error = this.syncError = friendly(e)
-          this.retrySync()
+          this.retrySync(p)
         }
       } finally {
         if (current()) {
-          delete this.s.client.configuring
+          delete view.configuring
           this.update()
         }
       }
     })
+  }
+  private catalogs() {
+    return this.peers.flatMap((p) =>
+      p.center && Object.keys(p.windows).length
+        ? [{ source: p.source, windows: p.windows, name: this.title(p), chat: p.center.chat }]
+        : []
+    )
+  }
+  private refreshRoutes() {
+    if (this.relay.refresh(this.peers, (p) => this.title(p))) {
+      this.s.host.relayModels = this.relay.models()
+      this.hub.refreshRelays()
+    }
+    const catalogs = this.catalogs()
+    if (!catalogs.length) this.lease?.close()
+    else this.lease?.updateCenters(catalogs)
+    this.regrant()
+  }
+  private publish() {
+    const run = this.syncing.then(async () => {
+      const settings = this.svc.commandSettings
+      if (this.closed || !settings || this.s.updates.status === 'installing') return
+      const available = this.catalogs().length > 0
+      if (!this.installed && (available || this.commands.pending)) {
+        this.install()
+        await this.save()
+      }
+      const installed = this.installed
+      if (!installed || this.closed) return
+      if (available && !this.lease && this.catalogs().length) {
+        const lease: NativeLease = new NativeLease(installed.directory, {
+          windows: {},
+          centers: this.catalogs(),
+          launcher: installed.launcher,
+          saved: (path) => {
+            this.s.client.chats = this.chats?.add(path)
+            this.update()
+          },
+          window: (cwd, event) => this.window(cwd, event),
+          closed: (reason) => {
+            if (this.lease !== lease) return
+            this.lease = undefined
+            for (const peer of this.peers) {
+              peer.sessions?.close()
+              if (reason) this.retrySync(peer)
+            }
+            this.regrant()
+            if (reason) this.s.error = reason
+            this.update()
+          }
+        })
+        try {
+          await lease.listen()
+          const latest = this.catalogs()
+          if (this.closed || !latest.length) {
+            lease.close()
+            return
+          }
+          lease.updateCenters(latest)
+          this.lease = lease
+          this.regrant()
+        } catch (e) {
+          lease.close()
+          throw e
+        }
+      }
+      this.configuring = true
+      try {
+        const usable = this.lease || this.s.nativeCommands?.pi === 'managed'
+        const offered = this.peers.some((p) => p.view.agents?.length)
+        // 临时离线期间不能悄悄回到工作机账号。
+        if (!offered && this.peers.some((p) => p.auto && !p.view.agents)) return
+        this.s.nativeCommands = await syncCommands(
+          settings(),
+          this.commands,
+          installed.command,
+          offered && usable ? ['pi'] : []
+        )
+      } finally {
+        this.configuring = false
+      }
+    })
     this.syncing = run.catch(() => {})
+    return run
+  }
+  private window(cwd: string, event: (e: NativeEvent) => void): NativeWindow {
+    let active: NativeWindow | undefined
+    return {
+      extended: true,
+      open: (model, agent, thread, source) => {
+        active?.stop()
+        const peer = this.peers.find((p) => p.source === source)
+        if (!peer?.sessions || !peer.offers(agent, model)) throw Error('原中心不可用，请重新选择模型。')
+        active = peer.sessions.window(cwd, event)
+        return active.open(model, agent, thread)
+      },
+      send: (...args) => {
+        if (!active) throw Error('请重新选择模型。')
+        return active.send(...args)
+      },
+      cancel: () => active?.cancel(),
+      stop: () => active?.stop()
+    }
   }
   // 侧栏的当前项目只决定显示和权限设置，不影响其他项目中的会话。
   workspaceChanged(id: string | undefined) {
@@ -483,120 +660,123 @@ export class Controller {
     this.s.workspace = w
     if (moved) this.regrant(true)
     this.update()
-    if (
-      !requireCurrent &&
-      !this.s.client.configuring &&
-      this.s.client.agents?.length &&
-      !this.s.error &&
-      (!this.lease || (moved && Date.now() - this.synced > freshCatalog))
-    )
-      this.sync()
+    if (!requireCurrent)
+      for (const p of this.peers)
+        if (
+          !p.view.configuring &&
+          p.view.agents?.length &&
+          !this.s.error &&
+          (!this.lease || (moved && Date.now() - p.synced > freshCatalog))
+        )
+          this.sync(p)
   }
-  private offline() {
-    clearTimeout(this.syncRetry)
-    this.refreshAfterSession = false
-    delete this.s.client.configuring
-    // 已关闭的下载器不会再回写状态，重连时由新中心重新发布版本。
-    this.s.updates = {
-      ...initialState().updates,
-      current: this.s.updates.current
+  private offline(p: Peer, reason = '') {
+    if (p.id === 'primary') {
+      this.updater?.close()
+      this.updater = undefined
+      this.s.updates = { ...initialState().updates, current: this.s.updates.current }
     }
-    delete this.s.client.agents
-    this.s.client.status = this.s.client.saved ? 'offline' : 'idle'
-    this.s.client.code = ''
+    p.release(reason || '设备已断开。')
+    if (p.auto && !this.closed && p.view.saved) {
+      p.retry = setTimeout(() => this.dial(p, null), p.delay)
+      p.delay = Math.min(60000, p.delay * 2)
+    }
+    if (!p.view.saved && !this.closed) this.remove(p)
+    this.refreshRoutes()
     this.update()
-    if (this.auto && !this.closed && this.s.client.saved) {
-      clearTimeout(this.retry)
-      this.retry = setTimeout(() => this.dial(null), this.delay)
-      this.delay = Math.min(60000, this.delay * 2)
-    }
   }
-  private dial(invitation: string | null) {
-    clearTimeout(this.retry)
-    if (this.attempt || this.client || this.closed) throw Error('请先断开当前连接。')
-    const a = (this.attempt = new AbortController())
-    this.s.client.status = 'connecting'
-    this.s.client.code = ''
+  private remove(p: Peer) {
+    this.peers = this.peers.filter((other) => other !== p)
+    if (this.chosen === p) this.choose(this.peers[0])
+  }
+  private dial(p: Peer, invitation: string | null) {
+    if (p.attempt || p.link || this.closed) throw Error('该中心已连接或正在连接。')
+    clearTimeout(p.retry)
+    const a = (p.attempt = new AbortController())
+    const { view } = p
+    Object.assign(view, { status: 'connecting', code: '' })
     this.update()
     void connect(
-      this.svc.secrets,
+      p.store,
       this.s.name,
       invitation,
       (code, host) => {
-        if (this.attempt !== a || this.closed) return
-        Object.assign(this.s.client, { code, host, status: 'pending' })
+        if (p.attempt !== a || this.closed) return
+        Object.assign(view, { code, host, status: 'pending' })
         this.update()
       },
       a.signal
     )
       .then((link) => {
-        if (this.closed || this.attempt !== a) {
+        if (this.closed || p.attempt !== a) {
           link.close()
           return
         }
-        this.attempt = undefined
-        this.client = link
-        this.auto = true
-        this.delay = 3000
+        p.connected(link)
+        // 配对和模型同步可先完成。工作机只需要本机执行器，不安装上游的其他 CLI。
+        if (this.cli && !this.cfg.binary) void this.cli.ensure('codex').catch(() => {})
         this.s.error = ''
-        Object.assign(this.s.client, { status: 'online', host: link.name, code: '', saved: true })
-        if (this.trust.pin !== link.id) this.trust = emptyTrust(link.id)
-        this.s.updates = {
-          ...initialState().updates,
-          current: this.s.updates.current
-        }
-        if (this.cfg.pluginDir && this.svc.installUpdate) {
+        // 只有原主配对管理插件更新，多个中心不能竞争安装。
+        if (p.id === 'primary' && this.cfg.pluginDir && this.svc.installUpdate) {
           this.updater = new UpdateClient(
             link,
             this.cfg.pluginDir,
             this.svc.installUpdate,
             this.s.updates,
-            () => this.client === link && this.idleForUpdate(),
+            () => p.link === link && this.idleForUpdate(),
             () => this.update(),
             this.diagnostics
           )
         }
-        const center = (this.center = new CenterClient({
+        const runtime = this.cfg
+        const cli = this.cli
+        const center = (p.center = new CenterClient({
           link,
           diagnostics: this.diagnostics,
-          state: this.s,
-          binary: this.cfg.binary,
-          updates: this.updater,
-          changed: () => this.update(),
+          state: p.state,
+          get binary() {
+            if (cli && !cli.available('codex')) return ''
+            return runtime.binary
+          },
+          updates: p.id === 'primary' ? this.updater : undefined,
+          changed: () => {
+            if (p.state.error) {
+              this.s.error = p.state.error
+              p.state.error = ''
+            }
+            this.update()
+          },
           permissionsChanged: () => {
-            if (this.client !== link) return
-            this.sync()
-            if (this.forgetChats) void this.forgetAtCenter()
+            // 首个公告可能在构造 CenterClient 时从通道缓存同步交付。
+            if (p.link !== link || !p.center) return
+            this.sync(p)
+            if (p.forgetChats) void this.forgetAtCenter(p)
           }
         }))
-        this.sessions = new Sessions({
+        p.sessions = new Sessions({
           client: center,
           projects: () => this.svc.projects(),
-          offers: (agent, model) => this.lease?.offers(agent, model) === true,
-          label: (agent, model) => this.lease?.label(agent, model),
-          fullAccess: (project) => this.fullAccess(project),
-          settled: () => this.syncing,
+          offers: (agent, model) => p.offers(agent, model),
+          label: (agent, model) => p.label(agent, model),
+          fullAccess: (project) => this.fullAccess(p, project),
+          settled: () => p.syncing,
           installing: () => this.s.updates.status === 'installing',
           started: () => {
             this.s.error = ''
           },
           released: () => {
-            if (this.refreshAfterSession) queueMicrotask(() => this.sync())
+            if (p.deferred) queueMicrotask(() => this.sync(p))
             this.update()
           }
         })
         link.onClose(() => {
-          if (this.client !== link) return
+          if (p.link !== link) return
           center.disconnected()
-          this.syncTicket++
-          this.updater = undefined
-          this.lease?.close('设备已断开。')
-          this.client = undefined
-          this.release()
-          this.s.error = '与中心的连接已断开。本机会话已结束。'
-          this.offline()
+          this.s.error = '与「' + this.title(p) + '」的连接已断开。该中心的会话已结束。'
+          this.offline(p, this.s.error)
         })
-        this.sync()
+        this.sync(p)
+        if (view.agents && p.forgetChats) void this.forgetAtCenter(p)
         void this.save().catch((e) => {
           this.s.error = friendly(e)
           this.update()
@@ -604,89 +784,63 @@ export class Controller {
         this.update()
       })
       .catch((e) => {
-        if (this.closed || this.attempt !== a) return
+        if (this.closed || p.attempt !== a) return
         this.diagnostics.begin('work', 'connect').fail('CONNECT_FAILED')
-        this.attempt = undefined
         this.s.error = friendly(e)
-        this.offline()
+        this.offline(p)
       })
   }
-  private disconnect() {
-    this.syncTicket++
-    this.updater?.close()
-    this.updater = undefined
-    this.lease?.close()
-    this.auto = false
-    clearTimeout(this.retry)
-    const a = this.attempt
-    this.attempt = undefined
-    a?.abort()
-    const link = this.client
-    this.client = undefined
-    link?.close()
-    this.release()
-    this.offline()
-  }
-  private release() {
-    this.sessions?.close()
-    this.sessions = undefined
-    this.center?.dispose()
-    this.center = undefined
-  }
-  private async disconnectManually(forget: boolean) {
-    this.restore.auto = false
-    this.disconnect()
+  private async disconnectManually(p: Peer, forget: boolean) {
+    p.auto = false
+    this.offline(p)
     await this.syncing
+    if (forget) {
+      await p.store.delete('pair')
+      this.remove(p)
+      this.refreshRoutes()
+    }
     try {
-      if (forget) {
-        await this.svc.secrets.delete('pair')
-        this.trust = emptyTrust()
-        // 重新配对后是另一台设备，不能再请中心删除以前的会话。
-        this.forgetChats = false
-        this.s.updates = { ...initialState().updates, current: this.s.updates.current }
-        this.s.client = { ...initialState().client, chats: this.s.client.chats }
-      }
       await this.save()
     } finally {
       const open = this.svc.commandSettings
-
-      if (open && this.commands.pending && !this.closed) {
+      if (this.peers.some((other) => other.auto || other.link || other.attempt)) {
+        await this.publish()
+      } else if (open && this.commands.pending && !this.closed) {
         const restored = await this.commands.onDisconnect(open)
         const before = this.s.nativeCommands
         const status: NativeCommands = restored ? {} : await this.commands.load(open)
-        for (const agent of ['codex', 'antigravity', 'pi', 'cursor'] as const) {
+        for (const agent of ['codex', 'antigravity', 'pi', 'cursor'] as const)
           if (before?.[agent] === 'existing') status[agent] = 'existing'
-        }
         this.s.nativeCommands = status
         if (!restored) this.s.error = '已断开，部分启动设置未能自动恢复，手动修改过的命令会保留。'
       }
     }
   }
-
   private active() {
-    if (!this.sessions || !this.client) throw Error('请先连接中心。')
-    return this.sessions
+    const p = this.findPeer()
+    if (!p.sessions || !p.link) throw Error('请先连接中心。')
+    return p
   }
-  // 删除本机的聊天记录和中心保存的 Codex 会话。中心不在线时，下次连接再删。
   private async clearHistory() {
-    if (this.sessions?.working) throw Error('有任务正在进行，请等它结束或先停止。')
-    this.sessions?.reset('')
+    if (this.peers.some((p) => p.sessions?.working)) throw Error('有任务正在进行，请等它结束或先停止。')
+    for (const p of this.peers) {
+      p.sessions?.reset('')
+      p.forgetChats = p.view.saved
+    }
     this.lease?.forget()
     const left = this.chats?.clear() ?? 0
     this.s.client.chats = left
-    this.forgetChats = this.s.client.saved
     await this.save()
-    const done = await this.forgetAtCenter()
+    await Promise.all(this.peers.filter((p) => p.forgetChats).map((p) => this.forgetAtCenter(p)))
     if (left) throw Error('有 ' + left + ' 份聊天记录正被占用，没有删除，请稍后再试。')
-    if (!done && this.forgetChats)
+    if (this.peers.some((p) => p.forgetChats))
       throw Error('本机的聊天记录已清除。中心保存的部分会在下次连接后删除。')
   }
-  private async forgetAtCenter() {
-    const { center } = this
-    if (!center || !(await center.forget())) return false
-    this.forgetChats = false
+  private async forgetAtCenter(p: Peer) {
+    const { center } = p
+    if (!center || !(await center.forget()) || p.center !== center) return
+    p.forgetChats = false
     await this.save().catch(() => {})
-    return true
   }
   // 停用或手动断开时，未能还原的入口保留备份，由用户决定以现值为准。
   private async keepCommand(target: NativeCommand) {
@@ -702,92 +856,41 @@ export class Controller {
       this.configuring = false
       this.updater?.idleChanged()
     }
-    this.sync()
+    for (const p of this.peers) this.sync(p)
   }
-
-  // 读取全部已授权服务的目录并发布给本机的 Pi Chat。已有授权时只更换目录，不影响打开的窗口。
-  // 返回是否读到了全部服务的目录。
-  private async arm(
-    installed: Installed,
-    center: CenterClient,
-    offered: Provider[],
-    current: () => boolean
-  ): Promise<boolean> {
-    const windows = await nativeCatalogs(center, offered, current)
-    if (!current()) return false
-    const complete = Object.keys(windows).length === offered.length
-    if (this.lease) this.lease.update(windows, this.sessions?.size ? offered : [])
-    else {
-      const lease: NativeLease = new NativeLease(installed.directory, {
-        windows,
-        chat: center.chat,
-        launcher: installed.launcher,
-        saved: (path) => {
-          this.s.client.chats = this.chats?.add(path)
-          this.update()
-        },
-        window: (cwd, event) => this.active().window(cwd, event),
-        closed: (reason) => {
-          if (this.lease !== lease) return
-          this.lease = undefined
-          this.providers = undefined
-          this.sessions?.close()
-          this.regrant()
-          if (reason) {
-            this.s.error = reason
-            this.retrySync()
-          }
-          this.update()
-        }
-      })
-      this.lease = lease
-      try {
-        await lease.listen()
-        if (this.lease !== lease || !current()) {
-          lease.close()
-          return false
-        }
-      } catch (e) {
-        lease.close()
-        throw e
-      }
-    }
-    this.synced = Date.now()
-    // 本机端口和启动器路由均已就绪，此时才能提示用户新建 Pi Chat。
-    this.providers = this.lease.providers
-    this.regrant()
-    return complete
-  }
-  private fullAccess(w: Workspace) {
-    return !this.changing.has(w.id) && trusted(this.trust, w, this.s.client.agents ?? [])
+  private fullAccess(p: Peer, w: Workspace) {
+    return !this.changing.has(p.id) && trusted(p.trust, w, p.view.agents ?? [])
   }
   // 重新计算当前项目的接入状态。项目或权限变化后，面板上旧的权限确认不再有效。
   private regrant(renew = false) {
     const { workspace: w, native } = this.s
-    if (!this.lease || !this.providers) {
+    const p = this.chosen
+    const providers = Object.keys(p?.windows ?? {}) as Provider[]
+    if (!this.lease || !p || !providers.length) {
       this.s.native = initialState().native
       return
     }
     const path = w?.path ?? ''
-    const fullAccess = !!w && this.fullAccess(w)
+    const direct = providers.some((agent) => p.windows[agent]?.data.some((row) => !isRelay(row.model)))
+    const fullAccess = direct && !!w && this.fullAccess(p, w)
     const keep = !renew && native.path === path && native.fullAccess === fullAccess && native.grantId
     this.s.native = {
       status: 'armed',
-      providers: this.providers,
+      providers,
       fullAccess,
       path,
-      ...(w && { grantId: keep || randomUUID() })
+      ...(w && direct && { grantId: keep || randomUUID() })
     }
   }
   // 执行器和沙箱权限在会话启动时固定，切换后结束这个项目的会话，窗口保留。
   private applyAccess(w: Workspace) {
-    this.sessions?.endProject(w, accessChanged)
+    this.chosen?.sessions?.endProject(w, accessChanged)
     this.regrant(true)
     this.update()
   }
   // 降权不等待宿主查询或偏好写入。
   private async revokeAccess(grantId?: string) {
-    this.active()
+    const p = this.active()
     // 撤回仍在核对或保存的升权，迟到的结果不会生效。
     this.accessTicket++
     const { native, workspace: w, updates } = this.s
@@ -801,7 +904,7 @@ export class Controller {
       if (this.changing.size) return
       throw Error('授权已变化，请核对后重试。')
     }
-    this.trust = withTrust(this.trust, w)
+    p.trust = withTrust(p.trust, w)
     this.applyAccess(w)
     try {
       await this.save()
@@ -810,7 +913,7 @@ export class Controller {
     }
   }
   private async grantAccess(grantId?: string) {
-    this.active()
+    const p = this.active()
     const { lease } = this
     const w = this.s.workspace
     const ticket = ++this.accessTicket
@@ -818,6 +921,8 @@ export class Controller {
       const { native, workspace } = this.s
       return (
         ticket === this.accessTicket &&
+        p === this.chosen &&
+        !!p.link &&
         !!grantId &&
         native.grantId === grantId &&
         !native.fullAccess &&
@@ -829,32 +934,41 @@ export class Controller {
     }
     if (!lease || !w || !current() || this.changing.size || this.s.updates.status === 'installing')
       throw Error('授权已变化，请核对后重试。')
-    this.changing.add(w.id)
+    this.changing.add(p.id)
     this.updater?.idleChanged()
     try {
       await this.focus(true)
       if (!current()) throw Error('授权或项目已变化，请核对后重试。')
-      this.trust = withTrust(this.trust, w, this.s.client.agents)
-      const { pin } = this.trust
+      p.trust = withTrust(p.trust, w, this.s.client.agents)
+      const { pin } = p.trust
       try {
         await this.save()
         if (!current()) throw Error('授权或连接已变化，未开启完全访问。')
       } catch (error) {
         // 保存期间切换项目、重新配对或撤销时，不能让迟到的操作留下授权。
-        if (this.trust.pin === pin) {
-          this.trust = withTrust(this.trust, w)
+        if (p.trust.pin === pin) {
+          p.trust = withTrust(p.trust, w)
           await this.save()
         }
         throw error
       }
-      this.changing.delete(w.id)
+      this.changing.delete(p.id)
       this.applyAccess(w)
     } finally {
-      this.changing.delete(w.id)
+      this.changing.delete(p.id)
       this.updater?.idleChanged()
     }
   }
   async act(action: Action) {
+    if (this.closed) return { ...this.snapshot(), error: '插件正在停止。' }
+    // 手动断开先终止该中心的目录读取或会话，再排队完成命令恢复与持久化。
+    if (action.type === 'disconnect' || action.type === 'forget') {
+      const p = this.peers.find((peer) => peer.id === (action.centerId ?? this.chosen?.id))
+      if (p?.view.configuring) {
+        p.auto = false
+        this.offline(p)
+      }
+    }
     if (action.type === 'copyDiagnostics') {
       try {
         await copySummary(await diagnosticSummary(this.diagnostics, action.rows))
@@ -876,9 +990,6 @@ export class Controller {
         return { ...state, error: '无法读取或清空本机诊断记录，请检查存储权限。' }
       }
     }
-    // 读取目录可能仍在等某个服务超时。先中止请求，再按顺序恢复命令。
-    if ((action.type === 'disconnect' || action.type === 'forget') && this.s.client.configuring)
-      this.disconnect()
     // 降权优先于正在等待宿主查询的动作。
     if (action.type === 'setFullAccess' && action.fullAccess === false) {
       this.s.error = ''
@@ -897,6 +1008,7 @@ export class Controller {
         await this.perform(action)
       } catch (e) {
         const catalog = action.type === 'hostModels'
+        if (catalog) this.cli?.catalogResult(action.agent, e)
         const side = [
           'setFullAccess',
           'keepCommand',
@@ -954,15 +1066,63 @@ export class Controller {
       ].includes(a.type)
     )
       throw Error('更新安装中，请等待插件重载。')
-    if (['startHost', 'pair', 'reconnect'].includes(a.type) && this.s.runtime.status !== 'ready')
-      throw Error(
-        this.s.runtime.status === 'error' ? this.s.runtime.message : '正在准备执行器，请稍候。'
-      )
     switch (a.type) {
+      case 'cliAction':
+      case 'cliPolicy':
+      case 'cliRefresh':
+        if (!this.cli) throw Error('当前宿主未提供运行环境管理。')
+        await this.cli.act(a)
+        break
+      case 'renameDevice':
+        await this.hub.renameDevice(a.id, a.alias)
+        break
+      case 'setRelay':
+        await this.hub.setRelay(a.id, a.enabled)
+        break
+      case 'setRelays': {
+        const prior = h.devices.find((d) => d.id === a.id)?.relays ?? []
+        if (
+          !Array.isArray(a.models) ||
+          a.models.some((id) => !prior.includes(id) && !this.relay.has(id))
+        )
+          throw Error('上游授权已变化，请刷新后重新选择。')
+        await this.hub.setRelays(a.id, a.models)
+        break
+      }
+      case 'renameCenter': {
+        const p = this.findPeer(a.id)
+        const before = p.view.alias
+        if (a.alias.trim()) p.view.alias = label(a.alias)
+        else delete p.view.alias
+        try {
+          await this.save()
+        } catch (e) {
+          if (before) p.view.alias = before
+          else delete p.view.alias
+          throw e
+        }
+        this.refreshRoutes()
+        break
+      }
+      case 'selectCenter':
+        this.choose(this.findPeer(a.id))
+        await this.save()
+        break
       case 'hostModels': {
         if (!h.running || !provider(a.agent)) throw Error('请先启动中心并选择智能体。')
         delete h.catalog
+        const item = this.s.cli?.items.find((i) => i.id === a.agent)
+        if (this.cli && item && !item.manual && !this.cli.available(item.id)) {
+          void this.cli
+            .ensure(item.id)
+            .then(() => {
+              if (h.running && !this.closed && item.status === 'ready') void this.act(a)
+            })
+            .catch(() => {})
+          break
+        }
         const listing = await hostCatalog(this.cfg, a.agent, this.shutdownSignal.signal)
+        this.cli?.catalogResult(a.agent)
         h.catalog = {
           agent: a.agent,
           ...(listing.toolMode && { toolMode: listing.toolMode }),
@@ -985,6 +1145,7 @@ export class Controller {
             throw Error('请刷新中心的模型列表后选择。')
         }
         await this.hub.setAccess(a.id, a.agent, models)
+        if (models.length && this.cli) void this.cfg.ensureCli?.(a.agent).catch(() => {})
         break
       }
       case 'updateDevice':
@@ -1015,7 +1176,8 @@ export class Controller {
         if (h.autoUpdate !== a.enabled) await this.save(a.enabled)
         break
       case 'retryRuntime':
-        if (this.s.runtime.status === 'error') this.prepare()
+        if (this.cli) void this.cli.ensure('codex', true).catch(() => {})
+        else if (this.s.runtime.status === 'error') this.prepare()
         break
       case 'startHost': {
         if (
@@ -1056,24 +1218,37 @@ export class Controller {
       case 'refresh':
         h.addresses = addresses()
         await this.focus()
-        this.sync()
+        for (const p of this.peers) {
+          p.center?.refreshUsage()
+          this.sync(p)
+        }
         break
       case 'clearError':
         break
-      case 'pair':
-        if (this.s.client.saved) throw Error('如要改用另一台中心，请先忘记配对。')
+      case 'pair': {
+        const pin = invitationPin(a.invitation)
+        if (pin === this.hub.pin) throw Error('不能连接本机启动的中心。')
+        if (this.peers.some((p) => p.pin === pin)) throw Error('此中心已在列表中，请直接重连。')
+        if (this.peers.length >= 16) throw Error('最多可保存 16 个中心。')
         this.s.name = label(a.name)
-        this.dial(a.invitation)
+        const peer = new Peer(this.svc.secrets, {
+          id: this.peers.some((p) => p.id === 'primary') ? randomUUID() : 'primary'
+        })
+        peer.pin = pin
+        this.peers.push(peer)
+        this.choose(peer)
+        this.dial(peer, a.invitation)
         break
+      }
       case 'reconnect':
-        this.dial(null)
+        this.dial(this.findPeer(a.centerId), null)
         break
       case 'clearHistory':
         await this.clearHistory()
         break
       case 'disconnect':
       case 'forget':
-        await this.disconnectManually(a.type === 'forget')
+        await this.disconnectManually(this.findPeer(a.centerId), a.type === 'forget')
         break
       case 'keepCommand':
         await this.keepCommand(a.target)
@@ -1083,10 +1258,14 @@ export class Controller {
         await this.grantAccess(a.grantId)
         break
       case 'approve':
-        await this.active().approve(a.id, a.accept === true)
+        {
+          const match = this.peers.find((p) => p.state.sessions.some((s) => s.approval?.id === a.id))
+          if (!match?.sessions) throw Error('该审批已经失效。')
+          await match.sessions.approve(a.id, a.accept === true)
+        }
         break
       case 'cancel':
-        this.active().cancel(a.id)
+        for (const p of this.peers) p.sessions?.cancel(a.id)
         break
       default:
         throw Error('不支持此操作。')
@@ -1102,13 +1281,18 @@ export class Controller {
   async shutdown() {
     this.closed = true
     this.shutdownSignal.abort()
+    const stopping = this.cli?.close()
     clearTimeout(this.timer)
-    this.disconnect()
+    this.updater?.close()
+    this.lease?.close()
+    for (const p of this.peers) p.release('插件正在停止。')
     // 停用只有两秒，不能排在模型准备、网络收尾或无关的面板操作之后。
     const restore = this.restoreOnDisable()
     await this.queue
+    await Promise.all(this.peers.map((p) => p.syncing))
     await this.syncing
     await this.preparing
+    await stopping
     await this.saveQueue
     await this.hub.stop()
     this.usage.close()

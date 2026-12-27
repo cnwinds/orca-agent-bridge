@@ -17,12 +17,12 @@ test('全部服务并入同一个 Pi Chat，个别目录失败不影响其他服
   assert.deepEqual(
     (await chat.models()).map((m) => m.name),
     [
-      '🔗 team/same',
-      '🔗 team/next',
-      '🔗 Codex · same',
-      '🔗 Codex · next',
-      '🔗 Antigravity · same',
-      '🔗 Antigravity · next'
+      '🔗 中心 · team/same',
+      '🔗 中心 · team/next',
+      '🔗 中心 · Codex · same',
+      '🔗 中心 · Codex · next',
+      '🔗 中心 · Antigravity · same',
+      '🔗 中心 · Antigravity · next'
     ].map((name) => name.replace('team/', ''))
   )
   f.failing.add('codex')
@@ -62,10 +62,10 @@ test('同一窗口空闲时可换到另一个中心服务，最近问答随首�
   assert.equal(f.of('start').length, 0, '打开窗口和选择模型不占用中心会话')
   assert.equal((await chat.prompt('第一问')).content, '合成响应')
   assert.equal(f.work.snapshot().sessions[0].agent, 'pi')
-  await chat.select('🔗 next')
+  await chat.select('🔗 中心 · next')
   await chat.prompt('第二问')
   assert.equal(f.of('start').length, 1, '同一服务换模型沿用会话')
-  await chat.select('🔗 Cursor · same')
+  await chat.select('🔗 中心 · Cursor · same')
   await chat.prompt('第三问')
   const { sessions } = f.work.snapshot()
   assert.deepEqual(
@@ -92,7 +92,7 @@ test('会话进行中目录有变化，等会话结束再同步，失效的模�
   const f = await workstation(t, { agents: ['pi', 'cursor'] })
   await f.armed('pi', 'cursor')
   const chat = await f.pi()
-  await chat.select('🔗 Cursor · same')
+  await chat.select('🔗 中心 · Cursor · same')
   await chat.prompt('测试')
   const probes = f.of('nativeModels').length
   f.offer('pi')
@@ -105,7 +105,7 @@ test('会话进行中目录有变化，等会话结束再同步，失效的模�
   const third = await f.pi()
   assert.deepEqual(
     (await third.models()).map((m) => m.name),
-    ['🔗 same', '🔗 next']
+    ['🔗 中心 · same', '🔗 中心 · next']
   )
   f.serial()
 })

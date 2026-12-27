@@ -118,12 +118,16 @@ export class Conversation {
     this.trace = this.options.diagnostics?.begin('work', 'start', { agent, model })
     const workspace = project.path
     const active = () => !this.ended && !this.cancelling && this.view.status === 'busy'
-    const { binary } = this.channel
+    const channel = this.channel
     try {
+      if (agent === 'codex' && !channel.binary)
+        return this.fail('工作机执行器尚未就绪，请在运行环境中检查修复 Codex。', 'EXECUTOR_FAILED')
       // 结构化操作只向有对应适配器的会话开放。
       if (agent !== 'codex')
         this.work = new WorkTools({
-          binary,
+          get binary() {
+            return channel.binary
+          },
           workspace,
           fullAccess,
           active,
@@ -134,7 +138,7 @@ export class Conversation {
         })
       else
         this.executor = new LocalExecutor({
-          binary,
+          binary: channel.binary,
           workspace,
           fullAccess,
           active,

@@ -135,7 +135,7 @@ test(
     await until(work, (s) => s.native.status === 'armed' && !s.client.configuring)
     chat = await openPi(JSON.parse(readFileSync(join(directory, 'route.json'), 'utf8')), undefined, cwd)
     const [row] = await chat.models()
-    assert.equal(row.name, '🔗 GLM 5.3 Flash')
+    assert.equal(row.name, '🔗 中心 · GLM 5.3 Flash')
     assert.equal(host.snapshot().host.usage.settings.mode, 'off')
     await act(host, { type: 'setUsage', settings: { ...defaultUsage(), mode: 'observe' } })
     function today() {

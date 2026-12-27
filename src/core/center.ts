@@ -5,6 +5,8 @@ import { randomBytes } from 'node:crypto'
 import { join, win32, posix } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fresh, type Usage } from './usage.ts'
+import { watchUsage } from './own-usage.ts'
+import { readCounts, type RelayDirectory, type RelaySession } from './relay.ts'
 import { codexEmailOwner, type QuotaSnapshot, type Meter } from './meter.ts'
 import type { Link } from './transport.ts'
 import { AntigravitySession } from '../antigravity/session.ts'
@@ -17,12 +19,15 @@ import { cleanEnv } from './platform.ts'
 import type { AccountRow } from '../native/orca-accounts.ts'
 import type { ProfilePool, ProfileLease } from './profile-pool.ts'
 import { codexQuotaKey, type AccountLease, type CodexPool } from './codex-pool.ts'
-import { safeModel, safeEffort, type ModelCatalog } from './models.ts'
+import { isRelay, safeModel, safeEffort, type ModelCatalog } from './models.ts'
 import { contextLimit, fits, isImage, textLimit, type Extra, type Image } from './input.ts'
 import { Threads, type SavedThread } from './threads.ts'
 import { type Diagnostics, type Trace, type Code, validRef, Fault } from './diagnostics.ts'
 
 export type Runtime = {
+  ensureCli?: (agent: Provider) => Promise<void>
+  cliSessions?: Set<string>
+  relay?: RelayDirectory
   diagnostics?: Diagnostics
   threads?: Threads
   usage?: Usage
@@ -96,6 +101,8 @@ export async function hostCatalog(
   signal: AbortSignal
 ): Promise<ModelCatalog> {
   signal.throwIfAborted()
+  await config.ensureCli?.(id)
+  signal.throwIfAborted()
   const pool = poolFor(config, id)
   if (pool?.enabled) return pool.catalog(signal)
   if (extraAgent(id)) return adapter(config, id).models(signal)
@@ -115,6 +122,7 @@ function login(config: Runtime, row?: Pick<AccountRow, 'home' | 'email'>) {
 export async function forgetThreads(config: Runtime, device: string) {
   const { threads } = config
   if (!threads) return true
+  if (threads.ofDevice(device).length) await config.ensureCli?.('codex')
   const homes = new Map<string, string[]>()
   for (const { id, home } of threads.ofDevice(device))
     if (await threads.claim(id)) homes.set(home, [...(homes.get(home) ?? []), id])
@@ -165,17 +173,26 @@ export function serveConnection(link: Link, runtime: Runtime) {
   // Claude 等适配器保留目录中已解析的模型 ID。目录和对话必须共用连接级实例，
   // 其他设备刷新目录不应使当前连接的模型失效。
   const threads = (runtime.threads ??= new Threads())
-  const config: Runtime = { ...runtime, threads, adapters: { ...runtime.adapters } }
+  const config: Runtime = {
+    ...runtime,
+    threads,
+    adapters: { ...runtime.adapters },
+    get binary() {
+      return runtime.binary
+    }
+  }
   let lookup: { id: Provider; controller: AbortController } | undefined
   const cache = new Map<Provider, { at: number; value: ModelCatalog; revision?: number }>()
   function cached(id: Provider) {
     const entry = cache.get(id)
     return entry?.revision !== poolFor(config, id)?.revision ? undefined : entry
   }
-  const sessions = new Map<string, Central>()
+  const sessions = new Map<string, Central | RelaySession>()
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
-  const allowed = (id: Provider) => !!link.access?.[id]?.length
+  const direct = (id: Provider) => !!link.access?.[id]?.length
+  const forwarded = (id: Provider) => config.relay?.list(link, id) ?? []
+  const allowed = (id: Provider) => direct(id) || !!forwarded(id).length
   function announce(policyOnly = false, legacyRequest = false) {
     const autoUpdate = link.autoUpdate !== false
     publisher.setAutoUpdate(autoUpdate)
@@ -189,6 +206,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
       autoUpdate,
       ...(policyOnly && { policyOnly: true }),
       deviceUpdates: 1,
+      ...(config.usage && { ownUsage: 1 }),
+      ...(link.canRelay && { canRelay: true }),
       sessions: sessionLimit,
       // 图片、长文本、恢复会话和子任务状态。
       chat: 1,
@@ -207,6 +226,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
     config.diagnostics
   )
   link.announce()
+  let refreshUsage: (() => void) | undefined
   async function list(sid: string, id: Provider, ref?: unknown) {
     const trace = config.diagnostics?.begin('center', 'catalog', { agent: id }, link.id, ref)
     const reply = (fields: Record<string, unknown>) => {
@@ -229,6 +249,13 @@ export function serveConnection(link: Link, runtime: Runtime) {
       })
     }
     if (!allowed(id)) return reply({ error: denied })
+    function combined(local?: ModelCatalog) {
+      const relays = forwarded(id)
+      if (!relays.length) return local
+      const data = [...(local?.data.slice(0, 2000 - relays.length) ?? []), ...relays]
+      return { ...local, data, model: local?.model ?? data[0].model }
+    }
+    if (!direct(id)) return reply({ catalog: combined() })
     if (lookup) return reply({ error: '中心正在处理其他请求。' })
     const controller = new AbortController()
     lookup = { id, controller }
@@ -243,9 +270,10 @@ export function serveConnection(link: Link, runtime: Runtime) {
         if (revision !== pool?.revision) throw Error(denied)
         cache.set(id, (entry = { value, at: Date.now(), revision }))
       }
-      reply({ catalog: restrict(entry.value, link.access?.[id]) })
+      reply({ catalog: combined(restrict(entry.value, link.access?.[id])) })
     } catch (e) {
       if (e instanceof Fault) trace?.fail(e.code, e.details)
+      if (forwarded(id).length) return reply({ catalog: combined() })
       reply({
         error:
           e instanceof Error && e.message === denied
@@ -260,6 +288,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
   }
   function stop(sid: string) {
     const session = sessions.get(sid)
+    if (session) config.cliSessions?.delete(link.id + '/' + sid)
     sessions.delete(sid)
     session?.stop()
   }
@@ -276,6 +305,11 @@ export function serveConnection(link: Link, runtime: Runtime) {
     try {
       if (!record(packet) || !safeId(packet.sid)) throw Error()
       const sid = packet.sid
+      if (packet.kind === 'getUsage') {
+        if (!refreshUsage) refreshUsage = watchUsage(link, config.usage)
+        else refreshUsage()
+        return
+      }
       if (packet.kind === 'deviceStatus') return updates.report(packet)
       if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
@@ -312,9 +346,36 @@ export function serveConnection(link: Link, runtime: Runtime) {
             ...(validRef(packet.ref) && diagnostic && { diagnostic })
           })
         }
-        if (!rule || !allowed(id)) return refuse()
+        if (
+          packet.relayed !== undefined &&
+          (packet.relayed !== true ||
+            !link.canRelay ||
+            !packet.model ||
+            packet.fullAccess !== false ||
+            packet.nativeControls !== true ||
+            packet.thread !== undefined)
+        )
+          return refuse()
         if (sessions.size >= sessionLimit)
           return refuse('这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。')
+        if (isRelay(packet.model)) {
+          if (
+            !config.relay ||
+            packet.relayed ||
+            !forwarded(id).some((row) => row.model === packet.model)
+          )
+            return refuse()
+          try {
+            const route = config.relay.start(link, id, packet.model, sid, packet, config.usage, () =>
+              sessions.delete(sid)
+            )
+            sessions.set(sid, route)
+          } catch {
+            refuse()
+          }
+          return
+        }
+        if (!rule || !direct(id)) return refuse()
         const entry = cached(id)
         if (id !== 'codex' && (!entry || packet.nativeControls !== true)) return refuse()
         let catalog: ModelCatalog | undefined
@@ -338,9 +399,11 @@ export function serveConnection(link: Link, runtime: Runtime) {
           () => stop(sid),
           config.diagnostics,
           trace,
-          validRef(packet.ref)
+          validRef(packet.ref),
+          packet.relayed === true
         )
         sessions.set(sid, central)
+        config.cliSessions?.add(link.id + '/' + sid)
         central
           .start(config, {
             workspace: packet.workspace,
@@ -348,7 +411,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
             fullAccess: packet.fullAccess === true,
             nativeControls: packet.nativeControls === true,
             tools: packet.tools === 2 ? 2 : undefined,
-            chat: packet.chat === 1,
+            chat: !packet.relayed && packet.chat === 1,
             thread: typeof packet.thread === 'string' ? packet.thread : undefined,
             catalog
           })
@@ -426,14 +489,27 @@ class Central {
   private catalog?: ModelCatalog
   // 随下一条消息发送的图片。每张单独传送，避免一帧过大。
   private images: Image[] = []
+  private relayed = false
+  private round?: string
+  private relaySteps?: number
+  private report(id = this.ticket, round = this.round): Meter['usage'] {
+    return (counts) => {
+      this.usage?.note(id, this.link.id, counts)
+      if (this.relayed && round && !this.ended && this.link.canRelay) {
+        const safe = readCounts(counts)
+        if (safe) this.link.send({ kind: 'relayUsage', sid: this.sid, round, counts: safe })
+      }
+    }
+  }
   private meter(): Meter {
     return {
-      beforeStep: () => this.usage?.beforeStep(this.ticket, this.link.id, ++this.steps),
-      usage: (counts) => this.usage?.note(this.ticket, this.link.id, counts),
-      bindUsage: () => {
-        const id = this.ticket
-        return (counts) => this.usage?.note(id, this.link.id, counts)
+      beforeStep: () => {
+        ++this.steps
+        if (this.relaySteps && this.steps > this.relaySteps) throw Error('已达本轮调用上限。')
+        this.usage?.beforeStep(this.ticket, this.link.id, this.steps)
       },
+      usage: (counts) => this.report()(counts),
+      bindUsage: () => this.report(),
       invalidateQuota: () => {
         this.quotaSnapshot = undefined
       },
@@ -530,8 +606,10 @@ class Central {
     discard: () => void,
     diagnostics?: Diagnostics,
     trace?: Trace,
-    shared = false
+    shared = false,
+    relayed = false
   ) {
+    this.relayed = relayed
     this.diagnostics = diagnostics
     this.trace = trace
     this.shared = shared
@@ -606,6 +684,10 @@ class Central {
     this.emit({ type: 'closed', text: reason })
   }
   async start(config: Runtime, options: CentralOptions) {
+    if (config.ensureCli) {
+      await config.ensureCli(this.provider)
+      if (this.ended) return
+    }
     const { workspace, fullAccess, nativeControls, chat, thread, tools } = options
     let { model, catalog } = options
     this.usage = config.usage
@@ -829,6 +911,18 @@ class Central {
         throw Error('模型名无效。')
       if (packet.effort !== undefined && !safeEffort(packet.effort)) throw Error('推理强度无效。')
       const selected = packet.model ?? this.selected
+      if (isRelay(selected)) return this.fail(denied)
+      if (this.relayed) {
+        if (!this.link.canRelay || selected !== this.selected || !safeId(packet.round))
+          return this.fail(denied)
+        this.round = packet.round
+        this.relaySteps =
+          typeof packet.relaySteps === 'number' &&
+          Number.isInteger(packet.relaySteps) &&
+          packet.relaySteps > 0
+            ? packet.relaySteps
+            : undefined
+      }
       const rule = this.link.access?.[this.provider]
       if (!allows(rule, selected)) return this.fail(denied)
       if (this.account && !this.account.catalog.data.some((r) => r.model === selected))

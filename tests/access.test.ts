@@ -124,6 +124,35 @@ test('空授权仅能获得版本信息，不能探测模型、通过旧版报�
   }
   assert.deepEqual(calls, [])
 })
+test('中转需要独立授权，不能要求完全访问、恢复线程或再次中转', async (t) => {
+  const bridge = setup({ pi: '*' })
+  t.after(() => bridge.link.close())
+  await bridge.models('pi')
+  const request = {
+    agent: 'pi',
+    model: 'team/allowed',
+    nativeControls: true,
+    fullAccess: false,
+    relayed: true
+  }
+  for (const extra of [
+    {},
+    { fullAccess: true },
+    { thread: randomUUID() },
+    { nativeControls: false },
+    { model: 'relay/' + 'a'.repeat(64) },
+    { model: '' }
+  ]) {
+    const sid = randomUUID()
+    bridge.start({ ...request, ...extra, sid })
+    assert.equal(bridge.out.at(-1).sid, sid)
+    assert.equal(bridge.out.at(-1).event.type, 'closed')
+    bridge.link.canRelay = true
+  }
+  assert.deepEqual(bridge.calls, ['catalog pi'])
+  assert.equal(bridge.closed(), false)
+})
+
 test('Antigravity 兼容标记仅随当前设备授权出现，空列表不启用服务', (t) => {
   const home = setup({ antigravity: ['team/allowed'] })
   const work = setup({ antigravity: [], pi: '*' })

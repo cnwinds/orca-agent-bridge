@@ -86,7 +86,6 @@ const system = win
     ? 'apple-darwin'
     : 'unknown-linux-musl'
 const target = (process.arch === 'arm64' ? 'aarch64' : 'x86_64') + '-' + system
-const version = 'codex-cli ' + CODEX_VERSION
 const incompatible = '需要支持 exec-server 和 app-server 的 Codex CLI ' + CODEX_VERSION + '。'
 
 function absoluteLocal(path: string) {
@@ -124,7 +123,12 @@ async function checkFormat(path: string) {
   }
 }
 
-export async function probeBinary(binary: string, signal?: AbortSignal): Promise<NativeRuntime> {
+export async function probeBinary(
+  binary: string,
+  signal?: AbortSignal,
+  expected: string = CODEX_VERSION
+): Promise<NativeRuntime> {
+  const version = 'codex-cli ' + expected
   signal?.throwIfAborted()
   const timeout = AbortSignal.timeout(5000)
   const watch = signal ? AbortSignal.any([signal, timeout]) : timeout

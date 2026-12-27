@@ -5,6 +5,7 @@ import { rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { cleanCatalog } from '../core/models.ts'
+import { versions } from '../cli/versions.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { kiroModel, openKiro, type KiroChatOptions } from './kiro-chat.ts'
 import type { TextAgent } from './types.ts'
@@ -17,7 +18,7 @@ type Invoke = (
   stdin?: string
 ) => Promise<string>
 
-function binaryPath() {
+export function binaryPath() {
   const paths =
     process.platform === 'win32'
       ? [
@@ -91,7 +92,8 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
       const env: NodeJS.ProcessEnv = { ...cleanEnv(), KIRO_HOME: home, NO_COLOR: '1', DO_NOT_TRACK: '1' }
       if (process.env.KIRO_API_KEY) env.KIRO_API_KEY = process.env.KIRO_API_KEY
       const command = (args: string[], text?: string) => run(args, cwd, env, signal, text)
-      if (!/^kiro-cli 3\.13\.0(?:\s|$)/.test(await command(['--version']))) throw Error()
+      const [namePart, actual] = (await command(['--version'])).trim().split(/\s+/)
+      if (namePart !== 'kiro-cli' || actual !== versions.kiro) throw Error()
       if (!input) return await command(['chat', '--list-models', '--format', 'json'])
       const name = 'bridge-' + randomUUID()
       writeFileSync(
@@ -142,7 +144,7 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
     try {
       return binaryPath()
     } catch {
-      throw Error('无法启动 Kiro 原生会话，请检查中心的 Kiro CLI 3.13.0 和登录。')
+      throw Error('无法启动 Kiro 原生会话，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
     }
   }
   return {
@@ -161,7 +163,7 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
           })
         })
       } catch {
-        throw Error('无法读取 Kiro 模型，请检查中心的 Kiro CLI 3.13.0 和登录。')
+        throw Error('无法读取 Kiro 模型，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
       }
     },
     async run(input) {

@@ -1,5 +1,5 @@
 import { assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { initialState, type Action, type Session, type State } from './protocol'
+import { initialState, type Action, type CliItem, type Session, type State } from './protocol'
 import * as panel from './panel'
 
 function sample() {
@@ -97,18 +97,21 @@ const allowFull = { text: '确认开启完全访问' }
 const device = (label: string) => ({ type: 'ListItem', label })
 const add = { label: '开放其他服务' }
 
-test('准备期间保留配对输入，下载显示进度，校验完成后允许连接', async () => {
+test('准备期间保留配对输入，下载显示进度且不影响配对', async () => {
   const s = sample()
   s.runtime = initialState().runtime
-  const { view, post } = await render(s)
+  const { view, actions, post } = await render(s)
   const connect = { type: 'Button', text: '连接' }
   assert.ok(view.find({ label: '正在检查 Codex CLI' }))
-  await view.type({ label: '一次性邀请' }, 'sample-invite')
+  assert.ok(view.find({ text: /仅 Codex 及沙箱命令/ }))
   assert.equal(view.find(connect)?.disabled, true)
+  await view.type({ label: '一次性邀请' }, 'sample-invite')
+  assert.equal(view.find(connect)?.disabled, false)
   s.runtime = { status: 'downloading', source: 'managed', received: 1024, total: 0, message: '' }
   await post()
   assert.ok(view.find({ text: '已下载 1.00 KiB' }))
   assert.equal(view.find({ type: 'Progress' })?.props.value, undefined)
+  assert.equal(view.find(connect)?.disabled, false)
   s.runtime.received = 2 * 1024 * 1024
   s.runtime.total = 8 * 1024 * 1024
   await post()
@@ -117,15 +120,17 @@ test('准备期间保留配对输入，下载显示进度，校验完成后允�
   s.runtime.status = 'verifying'
   await post()
   assert.ok(view.find({ label: '正在校验 Codex CLI' }))
-  assert.equal(view.find(connect)?.disabled, true)
+  assert.equal(view.find(connect)?.disabled, false)
   s.runtime.status = 'ready'
   await post()
   assert.equal(view.valueOf({ label: '一次性邀请' }), 'sample-invite')
   assert.equal(view.find(connect)?.disabled, false)
+  await view.press(connect)
+  assert.deepEqual(actions, [{ type: 'pair', name: s.name, invitation: 'sample-invite' }])
   await clean(view)
 })
 
-test('准备失败时仅显示一次错误，可重试，未就绪不能重连或启动中心', async () => {
+test('准备失败时仅显示一次错误，可重试，失败不影响重连和启动中心', async () => {
   const s = online()
   s.client.status = 'offline'
   s.runtime.status = 'error'
@@ -133,9 +138,10 @@ test('准备失败时仅显示一次错误，可重试，未就绪不能重连�
   s.error = s.runtime.message
   const { view, actions, post } = await render(s)
   assert.equal(view.findAll({ text: s.error }).length, 1)
-  assert.equal(view.find({ text: '重新连接' })?.disabled, true)
+  assert.ok(view.find({ text: /仅 Codex 及沙箱命令/ }))
+  assert.equal(view.find({ text: '重新连接' })?.disabled, false)
   await view.select(tabs, 'center')
-  assert.equal(view.find({ text: '启动中心' })?.disabled, true)
+  assert.equal(view.find({ text: '启动中心' })?.disabled, false)
   s.runtime = initialState().runtime
   s.error = ''
   await view.press({ text: '重试' })
@@ -274,7 +280,7 @@ test('开启完全访问需要确认，授权变化后旧确认失效，关闭�
   assert.equal(view.valueOf(full), false)
   await view.toggle(full)
   assert.deepEqual(actions, [])
-  assert.ok(view.find({ text: /全部中心模型.*执行命令.*项目外.*联网/ }))
+  assert.ok(view.find({ text: /所选中心的直连模型.*执行命令.*项目外.*联网.*中转模型仍逐次审批/ }))
   assert.ok(!view.find({ text: /任务会停止/ }))
   await view.press({ text: '取消' })
   assert.equal(view.valueOf(full), false)
@@ -514,7 +520,7 @@ test('仅作为中心的机器直接显示中心，自动恢复后不重复发�
   s.host.autoStart = true
   s.runtime = { ...initialState().runtime, source: 'managed' }
   const { view, actions, post } = await render(s)
-  assert.equal(view.find({ text: '启动中心' })?.disabled, true)
+  assert.equal(view.find({ text: '启动中心' })?.disabled, false)
   assert.ok(view.find({ text: /按插件说明在终端/ }))
   s.runtime.status = 'ready'
   s.host.running = true
@@ -607,6 +613,18 @@ test('设备权限只修改选中的设备和服务，指定模型从目录勾�
   assert.equal(view.find(save)?.disabled, true)
   await view.select(scope, 'selected')
   assert.deepEqual(actions, [{ type: 'hostModels', agent: 'pi' }])
+  s.cli = {
+    items: [cliItem({ id: 'pi', version: '1.8.0', status: 'downloading', received: 5, total: 10 })],
+    checking: false,
+    message: ''
+  }
+  await post()
+  assert.equal(
+    view.find({ type: 'Progress', label: '正在准备 Pi，完成后自动读取模型' })?.props.value,
+    50
+  )
+  assert.equal(view.find({ text: '读取模型' })?.disabled, true)
+  s.cli.items[0].status = 'ready'
   s.host.catalog = {
     agent: 'pi',
     models: [
@@ -897,6 +915,62 @@ function usageSample() {
   }))
   return s
 }
+
+test('工作机按中心切换只读统计和备注，选中离线中心仍能批准其他中心的操作', async () => {
+  const s = active()
+  const { today, yesterday, week, seven, month } = usageSample().host.devices[0].usage!
+  s.client.id = 'a'
+  s.client.alias = '家用'
+  s.client.usage = { today, yesterday, week, seven, month }
+  s.centers = [s.client, { id: 'b', host: '备用', status: 'offline', code: '', saved: true }]
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ text: '我的用量' }))
+  assert.ok(view.find({ text: '0.03M' }))
+  await view.select({ label: '统计周期' }, 'week')
+  assert.ok(view.find({ text: '0.27M' }))
+  await view.press({ text: '查看明细' })
+  assert.ok(view.find({ text: '缓存命中' }))
+  await view.toggle(more)
+  await view.type({ label: '备注名' }, '书房', { replace: true })
+  await view.press({ text: '保存备注' })
+  assert.deepEqual(actions.at(-1), { type: 'renameCenter', id: 'a', alias: '书房' })
+  await view.press(device('备用'))
+  assert.deepEqual(actions.at(-1), { type: 'selectCenter', id: 'b' })
+  s.client = s.centers[1]
+  s.native = initialState().native
+  Object.assign(s.sessions[0], {
+    centerId: 'a',
+    center: '家用',
+    status: 'busy',
+    approval: { id: 'ask', command: 'echo test', cwd: s.workspace!.path, reason: '' }
+  })
+  await post()
+  assert.ok(!view.find({ text: '我的用量' }))
+  await view.press({ text: '仅允许这一次' })
+  assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
+  await view.press({ text: '重新连接' })
+  assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
+  await clean(view)
+})
+
+test('中心设备页按设备保存备注和二次共享权限', async () => {
+  const s = usageSample()
+  const id = 'relay-' + 'a'.repeat(64)
+  s.host.relayModels = [{ id, name: '书房 · Pi · 测试模型' }]
+  const { view, actions } = await render(s)
+  await view.press(device('工作机 alpha'))
+  await view.type({ label: '备注名' }, '测试机')
+  await view.press({ text: '保存备注' })
+  await view.toggle({ label: '允许二次分享' })
+  await view.toggle({ label: '书房 · Pi · 测试模型' })
+  await view.press({ text: '保存授权' })
+  assert.deepEqual(actions, [
+    { type: 'renameDevice', id: 'alpha', alias: '测试机' },
+    { type: 'setRelay', id: 'alpha', enabled: true },
+    { type: 'setRelays', id: 'alpha', models: [id] }
+  ])
+  await clean(view)
+})
 
 test('用量设置需要保存，按模式只显示相关参数，刷新时保留草稿', async () => {
   const s = usageSample()
@@ -1660,4 +1734,208 @@ test('复制单条和本页脱敏摘要不含设备显示名，只含固定字�
     if (original) Object.defineProperty(globalThis, 'navigator', original)
     else delete (globalThis as { navigator?: unknown }).navigator
   }
+})
+
+function cliItem(overrides: Partial<CliItem> & Pick<CliItem, 'id'>): CliItem {
+  return {
+    version: '1.0.0',
+    status: 'ready',
+    message: '',
+    policy: 'stable',
+    ...overrides
+  }
+}
+
+test('旧状态没有 cli 时中心页保持兼容', async () => {
+  const s = sample()
+  delete s.cli
+  const { view, actions } = await render(s)
+  await view.select(tabs, 'center')
+  assert.ok(!view.find({ type: 'Collapsible', label: '运行环境' }))
+  assert.equal(view.find({ text: '启动中心' })?.disabled, false)
+  await view.press({ text: '启动中心' })
+  assert.deepEqual(actions, [
+    { type: 'startHost', address: '192.168.10.2', port: 47681, name: s.name, autoStart: false }
+  ])
+  await clean(view)
+})
+
+test('运行环境面板展示版本、进度、策略和操作，manual 仅检查与引导', async () => {
+  const s = running()
+  s.cli = {
+    checking: false,
+    message: '已检查签名兼容更新。',
+    items: [
+      cliItem({
+        id: 'codex',
+        version: '0.177.5',
+        current: '0.177.4',
+        source: 'managed',
+        status: 'downloading',
+        received: 2 * 1024 * 1024,
+        total: 8 * 1024 * 1024,
+        message: '正在下载托管版本。',
+        policy: 'stable',
+        previous: '0.177.3'
+      }),
+      cliItem({
+        id: 'claude',
+        version: '2.1.347',
+        current: '2.1.347',
+        source: 'system',
+        status: 'login',
+        message: '',
+        login: '在中心终端运行 claude 并输入 /login',
+        policy: 'pinned'
+      }),
+      cliItem({
+        id: 'cursor',
+        version: '2026.12.04',
+        current: '2026.12.04',
+        source: 'system',
+        status: 'ready',
+        message: '',
+        manual: true,
+        policy: 'pinned'
+      })
+    ]
+  }
+  const { view, actions, post } = await render(s)
+  const panel = { type: 'Collapsible', label: '运行环境' }
+  assert.ok(view.find(panel))
+  assert.ok(!view.find({ text: '已检查签名兼容更新。' }))
+  await view.toggle(panel)
+  assert.ok(view.find({ text: '已检查签名兼容更新。' }))
+  assert.ok(view.find({ text: /签名清单中与当前插件版本兼容/ }))
+  assert.ok(view.find({ text: '检查兼容更新' }))
+  assert.ok(view.find({ text: '下载中' }))
+  assert.ok(view.find({ text: '当前 v0.177.4 → 目标 v0.177.5 · 托管' }))
+  assert.equal(view.find({ type: 'Progress', label: '正在下载 Codex' })?.props.value, 25)
+  assert.ok(view.find({ text: '已下载 2.00 MiB / 8.00 MiB' }))
+  assert.ok(view.find({ text: '正在下载托管版本。' }))
+  assert.equal(view.find({ label: 'Codex 更新策略' })?.disabled, true)
+  assert.equal(view.findAll({ type: 'Button', text: '取消' }).length, 1)
+  assert.equal(view.findAll({ type: 'Button', text: '安装' }).length, 0)
+  assert.equal(view.findAll({ type: 'Button', text: '检查修复' }).length, 3)
+  assert.ok(!view.find({ text: /回滚/ }))
+  assert.ok(view.find({ text: '需登录' }))
+  assert.ok(view.find({ text: '版本 v2.1.347 · 系统' }))
+  assert.ok(view.find({ text: '登录引导：在中心终端运行 claude 并输入 /login' }))
+  assert.equal(view.findAll({ type: 'Button', text: '登录引导' }).length, 1)
+  assert.ok(view.find({ text: '就绪' }))
+  assert.ok(view.find({ text: '版本 v2026.12.04 · 系统 · 手动安装' }))
+  assert.ok(view.find({ text: '手动安装，仅支持检查修复与登录引导。' }))
+  assert.ok(!view.find({ label: 'Cursor 更新策略' }))
+  assert.deepEqual(
+    view.findAll({ type: 'Button', text: '检查修复' }).map((button) => button.disabled),
+    [true, false, false]
+  )
+  await view.press({ text: '取消' })
+  await view.press({ text: '登录引导' })
+  const checks = view.findAll({ type: 'Button', text: '检查修复' })
+  await view.press(checks[2])
+  await view.select({ label: 'Claude 更新策略' }, 'beta')
+  assert.deepEqual(actions, [
+    { type: 'cliAction', id: 'codex', op: 'cancel' },
+    { type: 'cliAction', id: 'claude', op: 'login' },
+    { type: 'cliAction', id: 'cursor', op: 'check' },
+    { type: 'cliPolicy', id: 'claude', policy: 'beta' }
+  ])
+  const codex = s.cli.items[0]
+  codex.status = 'error'
+  codex.message = '下载校验失败。'
+  delete codex.received
+  delete codex.total
+  await post()
+  assert.ok(view.find({ text: '失败' }))
+  assert.ok(view.find({ text: '下载校验失败。' }))
+  assert.ok(!view.find({ type: 'Progress', label: '正在下载 Codex' }))
+  assert.equal(view.findAll({ type: 'Button', text: '取消' }).length, 0)
+  assert.equal(view.findAll({ type: 'Button', text: '安装' }).length, 1)
+  assert.ok(view.find({ text: '回滚到 0.177.3' }))
+  assert.equal(view.find({ label: 'Codex 更新策略' })?.disabled, false)
+  await view.select({ label: 'Codex 更新策略' }, 'beta')
+  assert.deepEqual(actions.at(-1), { type: 'cliPolicy', id: 'codex', policy: 'beta' })
+  await view.press({ text: '回滚到 0.177.3' })
+  assert.deepEqual(actions.at(-1), { type: 'cliAction', id: 'codex', op: 'rollback' })
+  await view.press(view.findAll({ type: 'Button', text: '安装' })[0])
+  assert.deepEqual(actions.at(-1), { type: 'cliAction', id: 'codex', op: 'prepare' })
+  codex.status = 'ready'
+  codex.current = '0.177.5'
+  codex.message = ''
+  await post()
+  assert.equal(view.findAll({ type: 'Button', text: '安装' }).length, 0)
+  assert.ok(view.find({ text: '版本 v0.177.5 · 托管' }))
+  assert.ok(view.find({ text: '回滚到 0.177.3' }))
+  await view.press({ text: '检查兼容更新' })
+  assert.deepEqual(actions.at(-1), { type: 'cliRefresh' })
+  await clean(view)
+})
+
+test('检查兼容更新显示进度并禁用重复请求，下载总长未知时保持不定进度', async () => {
+  const s = running()
+  s.cli = {
+    checking: true,
+    message: '',
+    items: [
+      cliItem({
+        id: 'node',
+        version: '24.1.0',
+        current: '24.0.0',
+        source: 'managed',
+        status: 'downloading',
+        received: 1024,
+        total: 0,
+        policy: 'stable'
+      })
+    ]
+  }
+  const { view, actions, post } = await render(s)
+  await view.toggle({ type: 'Collapsible', label: '运行环境' })
+  assert.ok(view.find({ label: '正在检查兼容更新' }))
+  assert.equal(view.find({ text: '检查兼容更新' })?.disabled, true)
+  assert.equal(view.find({ type: 'Progress', label: '正在下载 Node' })?.props.value, undefined)
+  assert.ok(view.find({ text: '已下载 1.00 KiB' }))
+  assert.ok(view.find({ text: '当前 v24.0.0 → 目标 v24.1.0 · 托管' }))
+  s.cli.checking = false
+  s.cli.message = '没有兼容的新版本。'
+  s.cli.items[0] = {
+    ...s.cli.items[0],
+    status: 'error',
+    message: '下载校验失败。',
+    received: undefined,
+    total: undefined
+  }
+  await post()
+  assert.ok(!view.find({ label: '正在检查兼容更新' }))
+  assert.equal(view.find({ text: '检查兼容更新' })?.disabled, false)
+  assert.ok(view.find({ text: '没有兼容的新版本。' }))
+  assert.ok(view.find({ text: '下载校验失败。' }))
+  assert.ok(!view.find({ type: 'Progress' }))
+  await view.press({ text: '检查兼容更新' })
+  assert.deepEqual(actions, [{ type: 'cliRefresh' }])
+  await clean(view)
+})
+
+test('执行器下载失败时仍可配对，准备状态保留重试', async () => {
+  const s = sample()
+  s.runtime = {
+    status: 'error',
+    source: 'managed',
+    received: 0,
+    total: 0,
+    message: '下载连接已中断。'
+  }
+  s.error = s.runtime.message
+  const { view, actions } = await render(s)
+  assert.equal(view.findAll({ text: s.error }).length, 1)
+  assert.ok(view.find({ text: /仅 Codex 及沙箱命令/ }))
+  assert.ok(view.find({ text: '重试' }))
+  assert.equal(view.find({ text: '连接' })?.disabled, true)
+  await view.type({ label: '一次性邀请' }, 'demo-invite')
+  await view.type({ label: '本机名称' }, '工作电脑', { replace: true })
+  assert.equal(view.find({ text: '连接' })?.disabled, false)
+  await view.press({ text: '连接' })
+  assert.deepEqual(actions, [{ type: 'pair', name: '工作电脑', invitation: 'demo-invite' }])
+  await clean(view)
 })

@@ -8,8 +8,8 @@ import { checkServerIdentity, type TLSSocket } from 'node:tls'
 const ARCHIVE =
   /^https:\/\/registry\.npmjs\.org\/@openai\/codex\/-\/codex-\d{1,8}\.\d{1,8}\.\d{1,8}-(?:win32|linux|darwin)-(?:x64|arm64)\.tgz$/
 const MAX = 256 * 1024 * 1024
-const LIMIT = 'Codex 安装包超过 256 MiB 限制。'
-const CANCELLED = 'Codex 下载已取消。'
+const LIMIT = 'CLI 安装包超过 256 MiB 限制。'
+const CANCELLED = 'CLI 下载已取消。'
 class DownloadError extends Error {}
 
 function expectedHash(integrity: string) {
@@ -21,9 +21,10 @@ function expectedHash(integrity: string) {
 }
 
 function sizeOf(response: IncomingMessage) {
-  if ((response.socket as TLSSocket)?.authorized !== true) throw new DownloadError('npm 证书验证失败。')
+  if ((response.socket as TLSSocket)?.authorized !== true)
+    throw new DownloadError('下载服务器证书验证失败。')
   if (response.statusCode !== 200)
-    throw new DownloadError('npm 未返回完整安装包，已拒绝重定向或异常响应。')
+    throw new DownloadError('服务器未返回完整安装包，已拒绝重定向或异常响应。')
   const encoding = response.headers['content-encoding']
   if (encoding && encoding.toLowerCase() !== 'identity')
     throw new DownloadError('不支持该下载响应编码。')
@@ -44,6 +45,26 @@ export async function downloadVerified(
 ): Promise<void> {
   if (typeof url !== 'string' || !ARCHIVE.test(url))
     throw new DownloadError('只允许从 npm 官方地址下载指定平台的 Codex 安装包。')
+  return downloadPackage(url, integrity, destination, signal, progress)
+}
+
+// 兼容清单不能提供 URL，地址由本地代码按服务、平台、版本拼出。这里再限制一次来源和格式。
+export async function downloadPackage(
+  url: string,
+  integrity: string,
+  destination: string,
+  signal: AbortSignal,
+  progress: (received: number, total: number) => void
+) {
+  const node =
+    /^https:\/\/nodejs\.org\/dist\/v(\d{1,8}\.\d{1,8}\.\d{1,8})\/(?:win-(?:x64|arm64)\/node\.exe|node-v\1-(?:linux|darwin)-(?:arm64|x64)\.tar\.gz)$/.test(
+      url
+    )
+  const npm =
+    /^https:\/\/registry\.npmjs\.org\/(?:(?:@earendil-works\/(pi-coding-agent))|(?:@anthropic-ai\/(claude-code-(?:win32|linux|darwin)-(?:x64|arm64)))|(opencode-(?:windows|linux|darwin)-(?:x64-baseline|arm64)))\/-\/\1\2\3-\d{1,8}\.\d{1,8}\.\d{1,8}\.tgz$/.test(
+      url
+    )
+  if (!node && !ARCHIVE.test(url) && !npm) throw new DownloadError('安装包地址不受支持。')
   const expected = expectedHash(integrity)
   if (signal.aborted) throw new DownloadError(CANCELLED)
   let output: FileHandle
@@ -74,15 +95,18 @@ export async function downloadVerified(
   const check = () => {
     if (stopped) throw stopped
   }
-  const overall = setTimeout(() => stop('Codex 下载总时长超过 10 分钟。'), 600_000)
-  let stage = '无法连接 npm 官方服务，请检查网络和 TLS 证书。'
+  const overall = setTimeout(() => stop('CLI 下载总时长超过 10 分钟。'), 600_000)
+  let stage = '无法连接官方下载服务，请检查网络和 TLS 证书。'
   let original: { dev: bigint; ino: bigint } | undefined
   try {
     original = await output.stat({ bigint: true })
     signal.addEventListener('abort', cancel, { once: true })
     if (signal.aborted) cancel()
     check()
-    deadline = setTimeout(() => stop('连接 npm 超时，请检查网络。'), 20_000)
+    deadline = setTimeout(
+      () => stop(node ? '连接 Node.js 超时，请检查网络。' : '连接 npm 超时，请检查网络。'),
+      20_000
+    )
     response = await new Promise<IncomingMessage>((resolve, reject) => {
       waiting = reject
       request = https.get(
@@ -90,14 +114,14 @@ export async function downloadVerified(
         {
           agent: false,
           rejectUnauthorized: true,
-          servername: 'registry.npmjs.org',
+          servername: node ? 'nodejs.org' : 'registry.npmjs.org',
           checkServerIdentity,
           minVersion: 'TLSv1.2',
           headers: { 'Accept-Encoding': 'identity' }
         },
         resolve
       )
-      request.on('error', () => stop('npm 下载连接中断，请检查网络和 TLS 证书。'))
+      request.on('error', () => stop('安装包下载连接中断，请检查网络和 TLS 证书。'))
     })
     waiting = undefined
     check()

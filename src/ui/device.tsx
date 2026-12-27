@@ -33,6 +33,7 @@ import {
   type UsageTotals
 } from '../protocol'
 import { estimate, millions, partialEstimate, percent, priceLabel, tokenParts } from '../usage-format'
+import { aliasField } from './aliases'
 import { back, entry, guarded, note } from './parts'
 import { diagnosticsButton } from './diagnostics'
 import {
@@ -44,6 +45,7 @@ import {
   locked,
   poolAgents,
   poolOf,
+  relays,
   usageExpanded,
   type AccessDraft,
   type Mode,
@@ -54,13 +56,13 @@ const period = atom<UsagePeriod>('today')
 
 // 中心为各服务准备的登录方式。
 const needs: Record<Provider, string> = {
-  codex: '使用中心登录的 Codex。',
+  codex: '自动准备 Codex。请在中心登录。',
   antigravity: '中心需登录 Antigravity CLI 1.6.3。',
   cursor: '使用中心自建命令，由脚本控制网络、代理和登录。',
-  pi: '中心需安装并登录 Pi 1.8.0。',
+  pi: '自动准备 Pi。请在中心登录。',
   dsh: '使用中心 Comate 的 Zulu 1.8.1。',
-  opencode: '中心需全局安装 OpenCode 1.19.6。',
-  claude: '中心需登录 Claude Code 2.1.347。',
+  opencode: '自动准备 OpenCode。请在中心登录。',
+  claude: '自动准备 Claude Code。请在中心登录。',
   gemini: '中心使用 Gemini API，需 GEMINI_API_KEY。',
   kimi: '中心使用 Moonshot API，需 MOONSHOT_API_KEY。',
   kiro: '中心需登录 Kiro CLI 3.13.0。'
@@ -71,6 +73,9 @@ export function updatePhase(d: Device): DeviceUpdate['phase'] {
   if (!u?.version) return 'offline'
   return d.online || u.phase === 'installing' ? u.phase : 'offline'
 }
+
+const displayName = (d: Device) => d.alias || d.name
+const originalName = (d: Device) => (d.alias && d.alias !== d.name ? d.name : '')
 
 // 仅依据设备上报和中心校验的状态发出请求，不自行推断旧版设备的版本。
 function deviceInfo(s: State, d: Device) {
@@ -177,6 +182,119 @@ function grants(s: State, d: Device) {
               }}
             />
           )}
+    </Stack>
+  )
+}
+
+// 二次分享和下游中转授权。只列中心已授权可二次分享的模型，已离线的保留以便移除。
+function sharing(s: State, d: Device) {
+  const listed = s.host.relayModels ?? []
+  const saved = d.relays ?? []
+  const draft = read(relays)
+  const edit = draft?.id === d.id ? draft : { id: d.id, models: saved, query: '', page: 0 }
+  const chosen = edit.models
+  const query = edit.query.trim().toLowerCase()
+  const missing = chosen.filter((id) => !listed.some((m) => m.id === id))
+  const rows = [
+    ...listed.map((m) => ({
+      id: m.id,
+      label: m.name || m.id,
+      description: '中转编号 ' + m.id.slice(6, 12)
+    })),
+    ...missing.map((id) => ({
+      id,
+      label: '中转编号 ' + id.slice(6, 12),
+      description: '上游已离线，取消勾选后保存即可移除。'
+    }))
+  ].filter((row) => !query || (row.label + ' ' + row.description).toLowerCase().includes(query))
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize))
+  const index = Math.min(edit.page, pages - 1)
+  const changed = chosen.length !== saved.length || chosen.some((id) => !saved.includes(id))
+  const pending = busy() || !s.host.running
+  const name = displayName(d)
+  const toggle = (id: string, enabled: boolean) =>
+    set(relays, {
+      ...edit,
+      models: enabled ? [...chosen, id] : chosen.filter((x) => x !== id)
+    })
+  return (
+    <Stack gap="sm">
+      <Text size="sm" weight="semibold">
+        二次分享与中转
+      </Text>
+      <Switch
+        label="允许二次分享"
+        checked={!!d.canRelay}
+        disabled={pending}
+        onChange={(enabled) => act({ type: 'setRelay', id: d.id, enabled })}
+      />
+      {note('允许「' + name + '」作为中心，将本机授权给它的直连模型再分享给其他工作机。')}
+      {note('中转机可见对话与工具数据。只允许转发一次。', 'warning')}
+      {!s.host.running && note('启动中心后可调整二次分享。')}
+      <Stack gap="xs">
+        <Text size="sm" weight="medium">
+          下游授权模型
+        </Text>
+        {note('只列已授权可二次分享的模型。勾选这台工作机可用的中转模型，默认不开放。')}
+        {(listed.length + missing.length > pageSize || query) && (
+          <Input
+            label="搜索中转模型"
+            type="search"
+            maxLength={96}
+            value={edit.query}
+            onChange={(query) => set(relays, { ...edit, query, page: 0 })}
+          />
+        )}
+        {rows.slice(index * pageSize, (index + 1) * pageSize).map((row) => (
+          <Checkbox
+            key={row.id}
+            label={row.label}
+            description={row.description}
+            checked={chosen.includes(row.id)}
+            disabled={pending || (chosen.length >= 256 && !chosen.includes(row.id))}
+            onChange={(enabled) => toggle(row.id, enabled)}
+          />
+        ))}
+        {!rows.length && note(query ? '没有匹配的模型。' : '暂无可二次分享的模型。')}
+        {pages > 1 && (
+          <Row gap="xs">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={!index}
+              onPress={() => set(relays, { ...edit, page: index - 1 })}
+            >
+              上一页
+            </Button>
+            {note(index + 1 + ' / ' + pages)}
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={index + 1 >= pages}
+              onPress={() => set(relays, { ...edit, page: index + 1 })}
+            >
+              下一页
+            </Button>
+          </Row>
+        )}
+        {chosen.length > 0 && note('已选 ' + chosen.length + ' / 256')}
+        {changed && (
+          <Row gap="xs">
+            <Button
+              size="sm"
+              variant="solid"
+              tone="accent"
+              disabled={pending}
+              onPress={() => act({ type: 'setRelays', id: d.id, models: chosen })}
+            >
+              保存授权
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy()} onPress={() => set(relays, null)}>
+              取消
+            </Button>
+          </Row>
+        )}
+      </Stack>
     </Stack>
   )
 }
@@ -361,11 +479,10 @@ function usageHeading(stats: UsageSummary, expanded: boolean) {
   return stats.reported ? '模型用量 · 1M = 100 万 Token' : '模型用量'
 }
 
-function usage(s: State, d: Device) {
-  const mode = s.host.usage.settings.mode
-  if (!d.usage || mode === 'off') return null
+// 设备用量和工作机「我的用量」共用同一份五周期统计组件。
+export function usagePanel(data: Record<UsagePeriod, UsageSummary>) {
   const selected = read(period)
-  const stats = d.usage[selected]
+  const stats = data[selected]
   const expanded = read(usageExpanded)
   const listed = stats.models.reduce((n, m) => n + m.turns, 0)
   return (
@@ -416,6 +533,16 @@ function usage(s: State, d: Device) {
           {listed < stats.turns && note('只列出使用最多的 ' + stats.models.length + ' 项')}
         </Box>
       )}
+    </Stack>
+  )
+}
+
+function usage(s: State, d: Device) {
+  const mode = s.host.usage.settings.mode
+  if (!d.usage || mode === 'off') return null
+  return (
+    <Stack gap="sm">
+      {usagePanel(d.usage)}
       {(mode === 'smart' || mode === 'fixed') &&
         d.usage.status &&
         note('最近状态 · ' + d.usage.status, 'warning')}
@@ -426,24 +553,44 @@ function usage(s: State, d: Device) {
 }
 
 export function devicePage(s: State, d: Device) {
+  const shown = displayName(d)
+  const original = originalName(d)
   return (
     <Stack gap="sm">
       <Stack gap="xs">
         {back(
-          d.name,
+          shown,
           { at: 'home' },
           <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>
         )}
+        {original && note('原名 ' + original)}
         {deviceInfo(s, d)}
+      </Stack>
+      <Separator />
+      <Stack gap="xs">
+        <Text size="sm" weight="semibold">
+          设备备注
+        </Text>
+        {aliasField({
+          kind: 'device',
+          id: d.id,
+          current: d.alias,
+          original: d.name
+        })}
       </Stack>
       <Separator />
       {usage(s, d)}
       {grants(s, d)}
+      {sharing(s, d)}
       <Separator />
       {guarded(
         'revoke/' + d.id,
         '移除设备',
-        '「' + d.name + '」会立即断开，再次使用需要重新配对。',
+        '「' +
+          shown +
+          '」' +
+          (original ? '（原名 ' + original + '）' : '') +
+          '会立即断开，再次使用需要重新配对。',
         { type: 'revoke', id: d.id },
         { beside: note('设备编号 ' + d.id.slice(0, 8)) }
       )}
@@ -540,6 +687,9 @@ function picker(edit: AccessDraft, listed?: { model: string; displayName: string
 
 export function accessPage(s: State, d: Device, agent: Provider) {
   const edit = read(access) ?? { mode: 'off' as Mode, selected: [], query: '', page: 0 }
+  const runtime = s.cli?.items.find((item) => item.id === agent)
+  const preparing =
+    !!runtime && !runtime.current && ['checking', 'downloading', 'verifying'].includes(runtime.status)
   const catalog = s.host.catalog
   const listed = catalog?.agent === agent ? catalog.models : undefined
   const pooling = poolAgents.find((id) => id === agent)
@@ -553,10 +703,18 @@ export function accessPage(s: State, d: Device, agent: Provider) {
         (previous?.length || 0) !== models.length ||
         models.some((id) => !previous?.includes(id))
   const done = { at: 'device', id: d.id } as const
+  const original = originalName(d)
   return (
     <Stack gap="sm">
       {back(agentNames[agent], done)}
-      {note('对「' + d.name + '」开放。' + needs[agent])}
+      {note(
+        '对「' +
+          displayName(d) +
+          '」' +
+          (original ? '（原名 ' + original + '）' : '') +
+          '开放。' +
+          needs[agent]
+      )}
       {catalog?.agent === agent &&
         catalog.toolMode &&
         note(
@@ -586,13 +744,25 @@ export function accessPage(s: State, d: Device, agent: Provider) {
           if (mode === 'selected' && !listed) return act({ type: 'hostModels', agent })
         }}
       />
+      {preparing && (
+        <Progress
+          label={'正在准备 ' + agentNames[agent] + '，完成后自动读取模型'}
+          value={
+            runtime?.total ? Math.floor((100 * (runtime.received ?? 0)) / runtime.total) : undefined
+          }
+        />
+      )}
+      {runtime?.status === 'error' &&
+        note(runtime.message + ' 请到中心页的「运行环境」检查修复。', 'danger')}
+      {runtime?.status === 'login' &&
+        note('请按照中心页「运行环境」的登录引导完成登录，再读取模型。', 'warning')}
       {edit.mode === 'selected' && picker(edit, listed)}
       <Row justify="between" gap="xs">
         {note(listed ? '中心有 ' + listed.length + ' 个可用模型' : '可先确认中心的登录可用')}
         <Button
           size="sm"
           variant="ghost"
-          disabled={busy()}
+          disabled={busy() || preparing}
           onPress={() => act({ type: 'hostModels', agent })}
         >
           {listed ? '重新读取' : '读取模型'}

@@ -19,6 +19,9 @@ export type ModelCatalog = {
 export const safeModel = (model: unknown): model is string =>
   typeof model === 'string' && (!model || /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,95}$/.test(model))
 
+// Pi 允许用户将普通供应商命名为 relay，只保留中转编号的完整格式。
+export const isRelay = (model: string) => /^relay\/[0-9a-f]{64}$/.test(model)
+
 // Codex 除内置档位外允许模型定义新值，最终由中心目录决定可选范围。
 export const safeEffort = (value: unknown): value is string =>
   typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,39}$/.test(value)

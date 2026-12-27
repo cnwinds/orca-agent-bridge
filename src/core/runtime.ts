@@ -62,7 +62,7 @@ export function runtimeDirectory() {
   return join(home, '.local', 'share', 'orca-device-bridge', 'runtime')
 }
 
-async function privateFolder(dir: string) {
+export async function privateFolder(dir: string) {
   if (!isAbsolute(dir) || /^[\\/]{2}/.test(dir) || resolve(dir) !== dir || dir === dirname(dir))
     throw Error(unsafe)
   await mkdir(dir, { recursive: true, mode: 0o700 })
@@ -76,7 +76,7 @@ async function privateFolder(dir: string) {
     throw Error(unsafe)
 }
 
-function checkPlan(r: Release) {
+export function checkPlan(r: Release, entry = binaryPath) {
   let end = 0
   const files = new Set<string>()
   for (const f of r.files) {
@@ -96,12 +96,11 @@ function checkPlan(r: Release) {
     end = f.offset + f.size
     files.add(f.path)
   }
-  if (!files.has(binaryPath) || !files.has('codex-package.json'))
-    throw Error('插件的版本清单缺少执行器。')
+  if (!files.has(entry) || !files.has('codex-package.json')) throw Error('插件的版本清单缺少执行器。')
 }
 
 // 只按已固定的解压偏移、长度和文件名写入。安装包的路径、链接、权限和脚本均不参与决策。
-async function extract(archive: string, target: string, release: Release, signal: AbortSignal) {
+export async function extract(archive: string, target: string, release: Release, signal: AbortSignal) {
   const files = release.files
   const bytes = (await lstat(archive)).size
   if (bytes !== release.size) throw Error('安装包大小与发布清单不一致。')
@@ -148,9 +147,13 @@ async function extract(archive: string, target: string, release: Release, signal
 }
 
 // 复用前按发布时写进插件的摘要逐个检查所有文件，排除附加 DLL、目录链接和硬链接。
-async function verifyTree(target: string, release: Release, signal: AbortSignal) {
+export async function verifyTree(target: string, release: Release, signal: AbortSignal) {
   const paths = new Set(release.files.map((f) => f.path))
-  const dirs = new Set(['', ...release.files.map((f) => dirname(f.path)).filter((p) => p !== '.')])
+  const dirs = new Set([''])
+  for (const { path } of release.files) {
+    const parts = path.split('/')
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'))
+  }
   for (const part of dirs) {
     signal.throwIfAborted()
     const dir = join(target, part)
@@ -184,7 +187,7 @@ async function verifyTree(target: string, release: Release, signal: AbortSignal)
   }
 }
 
-async function existsDirectory(path: string) {
+export async function existsDirectory(path: string) {
   try {
     const info = await lstat(path)
     if (!info.isDirectory() || info.isSymbolicLink()) throw Error(unsafe)

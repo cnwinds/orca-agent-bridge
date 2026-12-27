@@ -11,7 +11,7 @@ import {
   type Extra,
   type Image
 } from '../core/input.ts'
-import type { BridgeModel } from '../core/models.ts'
+import { isRelay, type BridgeModel } from '../core/models.ts'
 import { paragraphGap } from '../core/paragraph.ts'
 import type { Provider } from '../protocol.ts'
 import { attachedPaths, readAttachments } from './attachments.ts'
@@ -135,8 +135,13 @@ export function createPiServer(
   const opts = options(launch)
   const { catalog, find, route } = target
   const rows = catalog.data
-  const { extended } = target
-  const models = rows.map((row) => modelInfo(row, extended && row.images === true))
+  const supportsChat = (model: string) => route(model)?.extended ?? target.extended
+  const scope = (model: string) => {
+    const actual = route(model)
+    if (!actual?.source) return undefined
+    return isRelay(actual.model) ? actual.source + '/' + actual.model : actual.source
+  }
+  const models = rows.map((row) => modelInfo(row, supportsChat(row.model) && row.images === true))
   let log: ChatLog | undefined
   let unreadable = ''
   try {
@@ -151,11 +156,13 @@ export function createPiServer(
     unreadable = e instanceof Error && !('code' in e) ? e.message : '无法读取聊天记录，请新建 Pi Chat。'
   }
   const resuming = !!log?.model
-  // 恢复会话时沿用当时的模型。中心已不再提供时改用默认模型，窗口会显示实际使用的一个。
+  // 只允许旧版无来源记录回退到默认模型。已绑定中心的会话不能自动切换到其他来源。
+  const scoped = (id?: string) => /^bridge-[a-z]+\/[a-f0-9]{24}\./.test(id ?? '')
   const selected =
     opts?.model === undefined
-      ? (find(log?.model ?? '') ?? catalog.model)
-      : (find(opts.model) ?? (resuming ? catalog.model : undefined))
+      ? (find(log?.model ?? '') ?? (scoped(log?.model) ? undefined : catalog.model))
+      : (find(opts.model) ??
+        (resuming && !scoped(opts.model) && !scoped(log?.model) ? catalog.model : undefined))
   const defaultEffort = (row: BridgeModel) =>
     row.model === catalog.model
       ? (catalog.effort ?? row.defaultReasoningEffort)
@@ -179,6 +186,7 @@ export function createPiServer(
   let subagents = new Set<string>()
   let warned = false
   let owner: Provider | undefined
+  let origin: string | undefined
   let owned = false
   let closed = false
 
@@ -204,7 +212,7 @@ export function createPiServer(
   function ask(t: Turn, images: Image[]) {
     if (t.asked || !row || !log) return
     t.asked = true
-    log.ask(t.prompt, images, row.model, levelOf(row, effort))
+    log.ask(t.prompt, images, row.model, levelOf(row, effort), scope(row.model))
   }
 
   function drain() {
@@ -299,7 +307,7 @@ export function createPiServer(
     // 终止时不能把未交付的消息留给下一次发送，也不能让宿主拿它们匹配新消息。
     for (const item of drain()) {
       const timestamp = Date.now()
-      if (row) log?.ask(item.prompt, [], row.model, levelOf(row, effort))
+      if (row) log?.ask(item.prompt, [], row.model, levelOf(row, effort), scope(row.model))
       log?.finish('', 'aborted')
       write({ type: 'message_end', message: { role: 'user', content: item.prompt, timestamp } })
       write({
@@ -425,7 +433,13 @@ export function createPiServer(
   }
 
   // 中心缺少的早先对话。exchanges 只含当前消息之前的部分。
-  async function background(exchanges: Exchange[], used: number, viewable: boolean, small: boolean) {
+  async function background(
+    exchanges: Exchange[],
+    used: number,
+    viewable: boolean,
+    small: boolean,
+    extended: boolean
+  ) {
     if (!exchanges.length) return { context: '', images: [] }
     if (!extended) {
       const budget = Math.min(12000, legacyTextLimit - used - 40)
@@ -449,6 +463,8 @@ export function createPiServer(
     try {
       const actual = route(model)
       if (!actual || !log) throw Error(unavailable)
+      const extended = supportsChat(model)
+      const source = scope(model)
       const images = t.images.length ? await fit(t.images) : []
       if (t !== turn) return
       ask(t, images)
@@ -468,24 +484,26 @@ export function createPiServer(
       const message = text + files.text
       let extra: Extra = { images: attached }
       let whole = message
-      if (!owned || owner !== agent) {
+      if (!owned || owner !== agent || origin !== source) {
         opening = owned = true
         // 每份记录对应中心的一个 Codex 会话。换用其他服务后再换回来，仍接着用它。
-        const thread = agent === 'codex' && extended ? log.thread : undefined
-        const ready = await target.open(actual.model, agent, thread?.id)
+        const thread =
+          agent === 'codex' && extended && log.thread?.source === source ? log.thread : undefined
+        const ready = await target.open(actual.model, agent, thread?.id, actual.source)
         if (t !== turn) return
         opening = false
         owner = agent
+        origin = source
         if (ready.model !== actual.model) {
           finish(t, '', unavailable)
           return close()
         }
         if (t.cancelling) return finish(t, '')
         const from = ready.resumed && thread ? thread.seen : 0
-        if (ready.thread) log.link(ready.thread)
-        const missing = log.exchanges.slice(from, -1)
+        if (ready.thread) log.link(ready.thread, source)
+        const missing = log.exchanges.slice(from, -1).filter((entry) => entry.source === source)
         const used = extended ? imageSize(attached) : message.length
-        const { context, images: earlier } = await background(missing, used, viewable, small)
+        const { context, images: earlier } = await background(missing, used, viewable, small, extended)
         if (t !== turn) return
         if (t.cancelling) return finish(t, '')
         if (agent === 'codex' && ready.accountChanged)
@@ -591,6 +609,7 @@ export function createPiServer(
     if (p.type !== 'prompt' && p.type !== 'steer' && p.type !== 'follow_up')
       return reply(p, {}, '设备桥不支持此 Pi 操作。')
     const { message, images = [] } = p
+    const extended = supportsChat(row.model)
     const limit = extended ? textLimit : legacyTextLimit
     if (typeof message !== 'string' || !Array.isArray(images) || !(message.trim() || images.length))
       return reply(p, {}, '消息无效，请重新输入。')

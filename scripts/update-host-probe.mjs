@@ -165,9 +165,9 @@ async function trialWorker(source, profile) {
             }
             throw Error()
           }
-          let stage = '等待本机执行器'
+          let stage = '等待插件初始化'
           async function verify() {
-            await until(s => s.runtime.status === 'ready')
+            await until(s => s.runtime.status === 'idle' || s.runtime.status === 'ready')
             stage = '等待回环中心邀请'
             await until(() => existsSync(marker('link')))
             const {invitation, port} = JSON.parse(readFileSync(marker('link'), 'utf8'))

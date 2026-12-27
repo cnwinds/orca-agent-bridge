@@ -136,20 +136,23 @@ export function guarded(
   )
 }
 
-function size(bytes: number) {
+export function size(bytes: number) {
   if (bytes < 1024) return bytes + ' B'
   if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(2) + ' KiB'
   return (bytes / (1024 * 1024)).toFixed(2) + ' MiB'
 }
 
+const runtimeNote = '仅 Codex 及沙箱命令依赖 Codex CLI。配对、启动中心和其他服务不受影响。'
+
 export function preparation(s: State) {
   const { status, received, total, message } = s.runtime
-  if (status === 'ready') return null
+  if (status === 'ready' || status === 'idle') return null
   if (status === 'error')
     return (
       <Callout tone="danger" title="Codex CLI 准备失败" icon="error">
         <Stack gap="xs">
           <Text size="sm">{message.slice(0, 800) || '请检查网络连接后重试。'}</Text>
+          {note(runtimeNote)}
           <Row>
             <Button size="sm" disabled={busy()} onPress={() => act({ type: 'retryRuntime' })}>
               重试
@@ -160,9 +163,12 @@ export function preparation(s: State) {
     )
   if (status !== 'downloading')
     return (
-      <Spinner
-        label={message || (status === 'verifying' ? '正在校验 Codex CLI' : '正在检查 Codex CLI')}
-      />
+      <Stack gap="xs">
+        <Spinner
+          label={message || (status === 'verifying' ? '正在校验 Codex CLI' : '正在检查 Codex CLI')}
+        />
+        {note(runtimeNote)}
+      </Stack>
     )
   // 服务端未提供总长度时只显示已接收的大小，进度条保持不定状态。
   const known = total > 0
@@ -173,6 +179,7 @@ export function preparation(s: State) {
         value={known ? Math.min(100, Math.floor((received / total) * 100)) : undefined}
       />
       {note('已下载 ' + size(received) + (known ? ' / ' + size(total) : ''))}
+      {note(runtimeNote)}
     </Stack>
   )
 }
@@ -192,7 +199,7 @@ function parts(text: string): string[] {
 // 审批始终显示在最上方，不受当前所在页面影响。
 export const approvals = (s: State) => s.sessions.map((session) => approval(s, session))
 
-function approval(s: State, { approval: a, project }: Session) {
+function approval(s: State, { approval: a, project, center, centerId }: Session) {
   if (!a) return null
   const edit = a.kind === 'edit'
   const safe =
@@ -201,7 +208,9 @@ function approval(s: State, { approval: a, project }: Session) {
     !/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(
       a.command.replace(/\r\n/g, '\n') + a.cwd
     )
-  const online = s.client.status === 'online'
+  const online = centerId
+    ? s.centers.some((c) => c.id === centerId && c.status === 'online')
+    : s.client.status === 'online'
   const answer = (accept: boolean) => act({ type: 'approve', id: a.id, accept })
   return (
     <Callout
@@ -215,6 +224,7 @@ function approval(s: State, { approval: a, project }: Session) {
           <CodeView key={i} code={code} wrap maxHeight="none" />
         ))}
         <Text size="xs">
+          {center && center + ' · '}
           {project} · 目录 <Code>{a.cwd}</Code>
         </Text>
         {a.reason && <Text size="sm">{a.reason.slice(0, 2000)}</Text>}

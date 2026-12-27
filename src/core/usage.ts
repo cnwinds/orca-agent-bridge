@@ -5,6 +5,7 @@ import {
   type Device,
   type DeviceLimit,
   type DeviceUsage,
+  type OwnUsage,
   type UsageSettings,
   type UsageView,
   type UsageGroup
@@ -17,6 +18,7 @@ type Account = { snapshot: QuotaSnapshot; state?: PaceState; alias?: string; vie
 type Bucket = { at: number; balance: number; rate: number }
 type Decision = { id?: number; wait?: number; error?: string; releaseUnsent?: () => void }
 export type Admission = RequestInfo & {
+  relayed?: boolean
   signal: AbortSignal
   quota?: () => Promise<QuotaSnapshot | undefined>
   waiting?: (seconds: number) => void
@@ -84,6 +86,7 @@ export class Usage {
   private status = new Map<string, { at: number; message: string }>()
   private cache = new Map<string, { day: number; value: DeviceUsage }>()
   private demand = new Map<string, Map<string, number>>()
+  private readonly listeners = new Set<() => void>()
   private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>
   private closed = false
   constructor(
@@ -95,7 +98,19 @@ export class Usage {
     this.path = path
     this.clock = clock
     this.sleep = sleep
-    this.change = change
+    this.change = () => {
+      try {
+        change()
+      } finally {
+        for (const listener of [...this.listeners]) {
+          try {
+            listener()
+          } catch {
+            /* 单个订阅失败不影响面板更新和其他订阅。 */
+          }
+        }
+      }
+    }
     try {
       if (!Ledger.exists(path)) return
       const db = (this.db = new Ledger(path))
@@ -114,6 +129,16 @@ export class Usage {
   get recovered() {
     return !!this.db?.recovered
   }
+  now() {
+    return this.clock()
+  }
+  subscribe(listener: () => void) {
+    if (this.closed) return () => {}
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
   get enabled() {
     return this.settings.mode !== 'off' || this.unavailable
   }
@@ -122,6 +147,9 @@ export class Usage {
   }
   private get enforce() {
     return this.settings.mode === 'smart' || this.settings.mode === 'fixed'
+  }
+  get relaySteps() {
+    return this.enforce ? this.settings.steps : undefined
   }
   configure(raw: UsageSettings) {
     const settings = policy(raw)
@@ -169,6 +197,16 @@ export class Usage {
       this.change()
     }
   }
+  private summaryFor(id: string, now: number) {
+    const old = this.cache.get(id),
+      day = midnight(now)
+    if (!old || old.day !== day) {
+      const s = this.status.get(id)
+      const value = this.db!.summary(id, now, this.limit(id), s && s.at >= day ? s.message : '')
+      this.cache.set(id, { day, value })
+    }
+    return this.cache.get(id)!.value
+  }
   view(devices: Device[]): UsageView {
     const groups: UsageGroup[] = []
     const now = this.clock()
@@ -179,21 +217,29 @@ export class Usage {
       }
     if (this.db && this.enabled && !this.unavailable) {
       try {
-        for (const d of devices) {
-          const old = this.cache.get(d.id),
-            day = midnight(now)
-          if (!old || old.day !== day) {
-            const s = this.status.get(d.id)
-            const value = this.db.summary(d.id, now, this.limit(d.id), s && s.at >= day ? s.message : '')
-            this.cache.set(d.id, { day, value })
-          }
-          d.usage = this.cache.get(d.id)!.value
-        }
+        for (const d of devices) d.usage = this.summaryFor(d.id, now)
       } catch {
         this.error = storageError
       }
     }
     return { settings: this.settings, groups, ...(this.error && { error: this.error }) }
+  }
+  own(id: string): OwnUsage {
+    if (this.closed || !this.enabled) return 'off'
+    if (this.unavailable || this.error || !this.db) return 'error'
+    try {
+      const value = this.summaryFor(id, this.clock())
+      return {
+        today: value.today,
+        yesterday: value.yesterday,
+        week: value.week,
+        seven: value.seven,
+        month: value.month
+      }
+    } catch {
+      this.error = storageError
+      return 'error'
+    }
   }
   // 新会话优先跳过已知处于保护期的登录。每轮再用当前进程核实真实账号。
   eligible(email: string) {
@@ -304,7 +350,8 @@ export class Usage {
     const db = this.db
     if (!db || !this.enabled) return {}
     if (this.enforce && this.error) return { error: storageError }
-    const smart = this.settings.mode === 'smart' && r.agent === 'codex'
+    // 中转不持有上游的账号额度。智能配速由上游执行，本机按小时限速与设备限额执行。
+    const smart = this.settings.mode === 'smart' && r.agent === 'codex' && !r.relayed
     const limit = this.limit(r.device)
     const current = q && this.accounts.get(q.owner)?.snapshot
     if (current && q && current.at >= q.at) q = current
@@ -432,6 +479,7 @@ export class Usage {
   close() {
     if (this.closed) return
     this.closed = true
+    this.listeners.clear()
     this.db?.close()
   }
 }

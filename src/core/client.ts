@@ -8,6 +8,7 @@ import { provider, denied } from './access.ts'
 import { Conversation, serviceFlag, type ConversationOptions } from './conversation.ts'
 import type { State, Provider } from '../protocol.ts'
 import { cleanCatalog, type ModelCatalog } from './models.ts'
+import { readUsage } from './own-usage.ts'
 
 type ClientOptions = {
   diagnostics?: Diagnostics
@@ -27,6 +28,8 @@ export class CenterClient {
   chat = false
   private readonly options: ClientOptions
   private readonly sessions = new Map<string, Conversation>()
+  private readonly forwarding = new Map<string, (packet: Record<string, unknown> | null) => void>()
+  private ownUsage = false
   private hasAgy = false
   private controls = false
   private featuresReady?: () => void
@@ -43,6 +46,38 @@ export class CenterClient {
   // 旧版中心在会话进行中不能读取目录，读取目录时也不能启动会话。
   get concurrent() {
     return this.limit > 1
+  }
+  refreshUsage() {
+    if (this.ownUsage && !this.stopped) this.options.link.send({ kind: 'getUsage', sid: randomUUID() })
+  }
+  // 为下游会话单独分配编号。只有会话数据经此通道，不创建本机执行器。
+  forward(service: Provider, receive: (packet: Record<string, unknown> | null) => void) {
+    this.checkAccess(service)
+    if (
+      this.stopped ||
+      !this.options.state.client.canRelay ||
+      !this.concurrent ||
+      this.forwarding.size + this.sessions.size >= this.limit
+    )
+      throw Error('上游未授权转发或已达会话上限。')
+    const sid = randomUUID()
+    this.forwarding.set(sid, receive)
+    const send = (packet: Record<string, unknown>) => {
+      if (this.stopped || !this.forwarding.has(sid) || !this.options.state.client.canRelay)
+        throw Error(denied)
+      this.options.link.send({ ...packet, sid })
+    }
+    return {
+      send,
+      close: () => {
+        if (!this.forwarding.delete(sid) || this.stopped) return
+        try {
+          this.options.link.send({ kind: 'stop', sid })
+        } catch {
+          /* 连接已结束 */
+        }
+      }
+    }
   }
   private checkAccess(id: Provider) {
     const offered = this.options.state.client.agents
@@ -139,9 +174,19 @@ export class CenterClient {
   private receive(packet: unknown) {
     if (!record(packet) || this.stopped) return
     const { state, updates, changed, permissionsChanged } = this.options
+    if (packet.kind === 'ownUsage') {
+      state.client.usage = readUsage(packet) ?? 'error'
+      changed()
+      return
+    }
     if (packet.kind === 'nativeFeatures' && packet.version === 1) {
       if (!this.controls || packet.policyOnly !== true) {
         this.controls = true
+        if (!this.ownUsage && packet.ownUsage === 1) {
+          this.ownUsage = true
+          this.refreshUsage()
+        }
+        state.client.canRelay = packet.canRelay === true
         this.hasAgy = packet.agy === true
         this.chat = packet.chat === 1
         const { sessions } = packet
@@ -175,7 +220,11 @@ export class CenterClient {
     if (packet.kind === 'forgotten' && this.forgetting && packet.sid === this.forgetting.id)
       return this.forgetting.finish(packet.done === true)
     // 已结束的会话可能还有迟到的消息，忽略即可。
-    if (typeof packet.sid === 'string') this.sessions.get(packet.sid)?.receive(packet)
+    if (typeof packet.sid === 'string') {
+      const receiver = this.forwarding.get(packet.sid)
+      if (receiver) return receiver(packet)
+      this.sessions.get(packet.sid)?.receive(packet)
+    }
   }
   // 请中心删除为这台电脑保存的 Codex 会话。返回是否已全部删除。
   forget(): Promise<boolean> {
@@ -200,10 +249,11 @@ export class CenterClient {
   }
   open(options: Omit<ConversationOptions, 'chat'>): Conversation {
     if (this.stopped) throw Error('与中心的连接已断开。')
-    if (this.sessions.size >= this.limit) throw Error('请先结束现有会话。')
+    if (this.sessions.size + this.forwarding.size >= this.limit) throw Error('请先结束现有会话。')
     if (!safeModel(options.model)) throw Error('请选择有效的模型。')
     this.checkAccess(options.agent)
-    const { state, link, binary, changed } = this.options
+    const source = this.options
+    const { state, link, changed } = source
     const session: Conversation = new Conversation(
       {
         ...options,
@@ -215,7 +265,9 @@ export class CenterClient {
         }
       },
       {
-        binary,
+        get binary() {
+          return source.binary
+        },
         changed,
         send: (packet) => link.send(packet),
         backlog: () => link.backlog?.() ?? 0,
@@ -238,6 +290,8 @@ export class CenterClient {
   }
   dispose() {
     this.stopped = true
+    for (const receive of [...this.forwarding.values()]) receive(null)
+    this.forwarding.clear()
     this.featuresReady?.()
     this.probe?.finish()
     this.forgetting?.finish(false)

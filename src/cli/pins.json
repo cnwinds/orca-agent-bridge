@@ -1,0 +1,871 @@
+[
+  {
+    "id": "pi",
+    "version": "1.8.0",
+    "platform": "any",
+    "channel": "stable",
+    "pkg": "@earendil-works/pi-coding-agent",
+    "integrity": "sha512-0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==",
+    "size": 8053364,
+    "files": [
+      {
+        "path": "dist/bundle/chunks/anthropic-messages-TZF4LOZ3.js",
+        "size": 36999,
+        "offset": 250880,
+        "sha256": "fa6d31d7875db23987c04250f8ba1fe20a170c88cf20af749d67f1b17ecf9120"
+      },
+      {
+        "path": "dist/bundle/chunks/anthropic.js",
+        "size": 14527,
+        "offset": 288768,
+        "sha256": "86ad8ef5678ee0fb1c8da9b09f1e5fe8b6110264f1091ce99769fa758e660265"
+      },
+      {
+        "path": "dist/bundle/chunks/azure-openai-responses-OPCDWPFL.js",
+        "size": 6215,
+        "offset": 400896,
+        "sha256": "93944a4463af36fabdebe33117c5580188a62e23be386a6f3d7427c30c71e432"
+      },
+      {
+        "path": "dist/bundle/chunks/bedrock-converse-stream.js",
+        "size": 898989,
+        "offset": 446976,
+        "sha256": "04f383f1dc7857986f688898fb714aa7f41d6e93ff4e202c24bf2afe26984648"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-2BKJ4UF2.js",
+        "size": 1513,
+        "offset": 1422848,
+        "sha256": "bae1dbb9f6c217b77d136f7af428edfa21dacab777d30565104e1a6a40083c78"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-3TDGKLEK.js",
+        "size": 44914,
+        "offset": 1424896,
+        "sha256": "70e2b135fce91d403e89bad52224116cc20363b59aaa76bcdf09ab54e03c3c7d"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-4L3MQGA6.js",
+        "size": 3041,
+        "offset": 1470464,
+        "sha256": "9d016e8c9a84deafb7a6345454ae59a6b28a630c8cf5ac4995270cf09d13ebba"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-5AGIVGSV.js",
+        "size": 112077,
+        "offset": 1474048,
+        "sha256": "5c90a831ae8d5f5aa8e66e2fa3c76b5e2f6046df80429172654385d23c6c9b73"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-6FED4JSS.js",
+        "size": 1387642,
+        "offset": 1586688,
+        "sha256": "d3af659f79e669887589c1d974f89fbb1f754795f1dfd45c7b6f21298d6b05c4"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-6MVVCNIJ.js",
+        "size": 4732,
+        "offset": 2975232,
+        "sha256": "fbb69604c33f52d07938d6bde9423bba41de835bb1af4eacd050e151d653f406"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-6QGV3IWD.js",
+        "size": 12059,
+        "offset": 2980864,
+        "sha256": "8849fd570c6155bcea2df8962b65e6b1b01ed88c5c25a1b29fba535ca07df35a"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-7CBJINYJ.js",
+        "size": 293583,
+        "offset": 2993664,
+        "sha256": "ba573c7e16ac49ca552f399dee4476b7bdc255212fd9a4bfda632158d1f37ef6"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-7DDKXS2Q.js",
+        "size": 777,
+        "offset": 3288064,
+        "sha256": "b5c1320c3a3648f71ce27577893cb1a538f139dc86f23c8f2669f576478175dc"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-7ZC4UXSL.js",
+        "size": 406,
+        "offset": 3289600,
+        "sha256": "c5057baea590a53e2534934d8d86fe358705859839f9e393f1482442593f41d2"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-BSRKXBKS.js",
+        "size": 2485,
+        "offset": 3290624,
+        "sha256": "985b4d41681aef6fc046004dbd007781bae954f8d4a249c612f8da5eb4df5531"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-BXIXP3HJ.js",
+        "size": 21545,
+        "offset": 3293696,
+        "sha256": "eaa307d6d44f01d51b25dd6e39c6ae222ff5df1ae6b6a01ac778c3933abe99be"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-E2BKZKAA.js",
+        "size": 6861,
+        "offset": 3316224,
+        "sha256": "5e1e8e3777424e677342cc0d6c5634e7362097e51a0aa80de4706e4d4ebd606c"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-E3JXGAHC.js",
+        "size": 1340,
+        "offset": 3323904,
+        "sha256": "d32555d271b58a74d3ed0856df28958a08730944be032a06460b7b0c8e3d1a97"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-EANOEWGP.js",
+        "size": 31641,
+        "offset": 3325952,
+        "sha256": "373e3af0deb61b9076feadbe783399ba910c60b77b63252c05685a8bf47a631f"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-F5RK6SS3.js",
+        "size": 2634087,
+        "offset": 3358208,
+        "sha256": "4120cb71e00fc51c29cadc41933984f8db9b524c87e21954d5d27c9d01f494b0"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-FFMDRXC4.js",
+        "size": 16900,
+        "offset": 5992960,
+        "sha256": "cbc3f54b5179a1ce8c4608e06cb8da72463a9ed378713e6a6d455c2fc23081ac"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-H5S7TE7A.js",
+        "size": 111284,
+        "offset": 6010880,
+        "sha256": "7e5ad2f17df3ca634b3ae99c106d0405b9f7a055b522e0acb25ca20b5996439c"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-IEBK4HQA.js",
+        "size": 1526,
+        "offset": 6123008,
+        "sha256": "6167a1ed49cb3d62d754218b4e4cef61e0809105404cbad5760b9ef126547d1e"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-IKKTFUAW.js",
+        "size": 56741,
+        "offset": 6125056,
+        "sha256": "b8b566313ad084823d89a8516f326d1552aca7deb9fad24bb1585b9706a1ca9f"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-INODY4DR.js",
+        "size": 5287,
+        "offset": 6182400,
+        "sha256": "43ad5faac32a69008fb0dce842f6fce14e2cca7f80328e5bcdc317e1130cb73c"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-JXWJOIH4.js",
+        "size": 1649,
+        "offset": 6188544,
+        "sha256": "2857397f268829d29c5b22ff366e723ba9c98f2a13fc290ff64ffe921ba1686a"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-KBNQNV33.js",
+        "size": 193251,
+        "offset": 6191104,
+        "sha256": "7e19250a234547fbc750f6f0b003ad82d0310758a8478e77f1daf49decaa3561"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-L2ZPNLYD.js",
+        "size": 278,
+        "offset": 6385152,
+        "sha256": "eeac72dce2d349ec26278d12cfc96e666a165e85fd4132a9fb1cdd2b8a893e3f"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-L6EYYEJG.js",
+        "size": 1021,
+        "offset": 6386176,
+        "sha256": "91cc175f8535a3c630ff83be3d23768628fa3cc295b5d28161a8dd00a8037304"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-LPXNMA2W.js",
+        "size": 3014,
+        "offset": 6387712,
+        "sha256": "82078b13cabe692e5bb3495c1d1c2bd29b9290a1e5a4065234c507f4b668a8d9"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-LVVZS2NO.js",
+        "size": 131073,
+        "offset": 6391296,
+        "sha256": "536c349d1d8fcc0c0e550fde15978b1db87b45e9cc0ef23b035a485d4b8270f3"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-LWG2CUTI.js",
+        "size": 670473,
+        "offset": 6523392,
+        "sha256": "f4d88372905d6642015e9d790a5f235c783708b9267d285fa7c91d17977e8f53"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-MEO7B6W3.js",
+        "size": 1080540,
+        "offset": 7194624,
+        "sha256": "7792c6962af025a3696c01649c419219b3f5e6fb3e94dc51929d0652ed54733b"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-OVXT2WQH.js",
+        "size": 2849,
+        "offset": 8275968,
+        "sha256": "133e88581f1a6e07b7b7b1cb3fef129d34df2c6d184eefba49cba855bf579a38"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-P7FPUEYA.js",
+        "size": 1042,
+        "offset": 8279552,
+        "sha256": "5e6e981a9554b58c73b7a586c8ef8916f503fb022fff32a9d0b2a318e9089b19"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-PGXDEOVV.js",
+        "size": 770,
+        "offset": 8281600,
+        "sha256": "b6187ec855046de0f97de34bc7f4ad8057e9b9d51ff057f65acf6432d2373f37"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-PHM5C7IG.js",
+        "size": 5664,
+        "offset": 8283136,
+        "sha256": "3771faf5a50bce87319bef7f05a99431cf84085ddbaefc011a902fc80f9a504c"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-PJACZCIR.js",
+        "size": 499,
+        "offset": 8289792,
+        "sha256": "5aaa7984c9ef7e2db07b44323b0e21660926302599b1e76820a538a1d7ae538b"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-PRRNXB7S.js",
+        "size": 297,
+        "offset": 8290816,
+        "sha256": "87fdebf0992e87432f8bfb873e901cdc8eb2b473c5da3444650ef6d933f5f232"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-QVZ3O23J.js",
+        "size": 12034,
+        "offset": 8291840,
+        "sha256": "af5cabc2df56b8f6141f572f75338b7436f8c9539ef6b057d8ee4ce5dafdb59d"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-RDZVAGPR.js",
+        "size": 810,
+        "offset": 8304640,
+        "sha256": "657242b8d4b3ab52369ceaf5374ea7e9da241cb64752142855eb99f32be7de81"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-SSLDNFEJ.js",
+        "size": 17801,
+        "offset": 8306176,
+        "sha256": "a39965cb0b8ac84264facb3b44c8c753103a2fbb45a1fccf687bfdc9e83635b6"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-TMTOQ7H7.js",
+        "size": 2381,
+        "offset": 8324608,
+        "sha256": "23eb2a77f71ee7e42cba6f9cf7557f8f8f2f80c9f3deb5d2ecd6d34bdb2aa5a3"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-UTB4DTYQ.js",
+        "size": 624,
+        "offset": 8327680,
+        "sha256": "956609841588139d975e018004d520ce4eee345fde5f948239a9f72a748fa91c"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-WHLWHMLX.js",
+        "size": 10670,
+        "offset": 8329216,
+        "sha256": "05f94d849c6097257e1420b1f2353bff56ad5ca0c3051e98fb800db0e8c4e70b"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-WWC2H74G.js",
+        "size": 41537,
+        "offset": 8340480,
+        "sha256": "9f340ab02dad44436eee311544c0e2dea8133763575dafa790bd58bd9b6ffbc4"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-WXHIGTRT.js",
+        "size": 477401,
+        "offset": 8382976,
+        "sha256": "7a2c3a553846f17f0ad0f2577a0d3657d7a46e1c49ccc16bc78b82f9e4902f34"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-ZFO73KYQ.js",
+        "size": 3612,
+        "offset": 8861184,
+        "sha256": "31b7d4a3786fcd0a920d60e49dba1be34a62fbd67a683faf192e8f794c690c1f"
+      },
+      {
+        "path": "dist/bundle/chunks/chunk-ZG74NES2.js",
+        "size": 603,
+        "offset": 8865792,
+        "sha256": "75791fb8ea55039975147e848a7785c930a5a21dae79c3a2eb1120513fdf4de7"
+      },
+      {
+        "path": "dist/bundle/cli-runtime.js",
+        "size": 1155,
+        "offset": 8867328,
+        "sha256": "3f776d3eeba2e13e7a899db7f3b34bb540f6b1cb9b828697b0bf91a2ec613fa1"
+      },
+      {
+        "path": "dist/bundle/chunks/cli-Y6LVN3UQ.js",
+        "size": 16788,
+        "offset": 8869376,
+        "sha256": "1fd5ae1b5f82a8ca613593e670376f99d95e5a8d37854db1deea8ab100050006"
+      },
+      {
+        "path": "dist/bundle/cli.js",
+        "size": 160,
+        "offset": 8887808,
+        "sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774"
+      },
+      {
+        "path": "dist/bundle/chunks/cloudflare-workers-ai-system-one-BCB6I5BD.js",
+        "size": 1741,
+        "offset": 8949248,
+        "sha256": "977d59f6f1070f3b9def0cc285a37f52ae6adeed5fdd4a8113ade3006edb2923"
+      },
+      {
+        "path": "dist/bundle/chunks/codemode-worker.js",
+        "size": 78676,
+        "offset": 8951808,
+        "sha256": "db524bf01323e3a7f1591a5a599b54295633097aa622e433741b5137bcd013a5"
+      },
+      {
+        "path": "dist/bundle/chunks/easter-egg-3d-Q3HN3FHR.js",
+        "size": 26110,
+        "offset": 9243648,
+        "sha256": "294c8105cd5ec6cd1d66fc3866ef85d15781052c2c6bfc61f993852a4085f0c6"
+      },
+      {
+        "path": "dist/bundle/chunks/execute-IDJJMLQA.js",
+        "size": 52483,
+        "offset": 9374720,
+        "sha256": "d0fe1bb40c63958e49f236014fc5f622d2002851c2ba5e6c14278060a29b692d"
+      },
+      {
+        "path": "dist/bundle/chunks/github-copilot.js",
+        "size": 40895,
+        "offset": 9561600,
+        "sha256": "2e194954b7aca1daa9d4c181928853fba77917e520d8fd0e270f47f7f484b674"
+      },
+      {
+        "path": "dist/bundle/chunks/google-generative-ai-ZOMWDHH6.js",
+        "size": 9340,
+        "offset": 9603072,
+        "sha256": "f9304ea06fb9757518c66a78c9aa254c79b2ff78b6b0e6c50f06661d092a2cf7"
+      },
+      {
+        "path": "dist/bundle/chunks/google-vertex-M4BCXBBV.js",
+        "size": 11378,
+        "offset": 9613312,
+        "sha256": "4caaf8254bb1f02506d38821b69914c295a19ed93979a70f3f3ec1b47e9735ea"
+      },
+      {
+        "path": "dist/bundle/chunks/https-proxy-agent-LVOO5TPL.js",
+        "size": 25947,
+        "offset": 9775104,
+        "sha256": "6d2593a18653f9f6dfd06af44a9fce0a254981c5fe273f56691f8a7858cecdbc"
+      },
+      {
+        "path": "dist/bundle/chunks/image-resize-worker.js",
+        "size": 8424,
+        "offset": 9821696,
+        "sha256": "554367f8f1877b669efed456fcc07f7304a2fe80a89889e23d6ca119f859cac0"
+      },
+      {
+        "path": "dist/bundle/index.js",
+        "size": 7145,
+        "offset": 9838080,
+        "sha256": "a8e118694f6deb37a98722940cf5455e9b1e31135671fdf93a5f509c4be9814b"
+      },
+      {
+        "path": "dist/bundle/chunks/jiti-loader-GL4HJFAD.js",
+        "size": 201917,
+        "offset": 10259968,
+        "sha256": "be2d0f1bb460e726bf4e1df1c0d20955f673f1ffa192435fd65440aa6073f38f"
+      },
+      {
+        "path": "dist/bundle/chunks/jiti-static-loader-2RCDI6B4.js",
+        "size": 369,
+        "offset": 10463744,
+        "sha256": "5e088689059655c592551fac8376f9bb9eef58d00b903a07260a8d13e62ed17c"
+      },
+      {
+        "path": "dist/bundle/chunks/kimi-coding.js",
+        "size": 9631,
+        "offset": 10489344,
+        "sha256": "92615955d9595dec134dcc1f0906c0fb155014c22664eb339d1a1957a337292c"
+      },
+      {
+        "path": "dist/bundle/chunks/lib-4AVRLBHM.js",
+        "size": 966765,
+        "offset": 10499584,
+        "sha256": "1ada30d2ddabb60ad5f86e95d7a13d7826ae737a81e8ad2da5efe90994f18c3a"
+      },
+      {
+        "path": "dist/bundle/chunks/llama-cpp-classify-PRGRPOMM.js",
+        "size": 10584,
+        "offset": 11471360,
+        "sha256": "840f26d7e5b18a5bba7a9b59125ee4fdc16d153a4237b29b243402feba1a9c5a"
+      },
+      {
+        "path": "dist/bundle/chunks/meta.js",
+        "size": 6717,
+        "offset": 11667968,
+        "sha256": "0bf7dd14521e13e6b3cc594aca9b4522bf8f3590691d093fce850cc0c62b7b39"
+      },
+      {
+        "path": "dist/bundle/chunks/mistral-conversations-D5VW6GSS.js",
+        "size": 19251,
+        "offset": 11691520,
+        "sha256": "48a0b7729b3d5a32e676ad7ef30cb70eecd62b543f43a76a7e67e83df66daadc"
+      },
+      {
+        "path": "dist/bundle/chunks/multipart-parser-FMGQ7342.js",
+        "size": 6493,
+        "offset": 11813888,
+        "sha256": "73e0ee9663313882b6146146d8fe18ca677115bb8bd1ca4a8c37aba65bc7308a"
+      },
+      {
+        "path": "dist/bundle/chunks/node-AUOGOBCN.js",
+        "size": 276,
+        "offset": 11828736,
+        "sha256": "6f5759eda9ea48b430e4c41d59e36d8e27a8b860fa392f82943b44e1feaa47b4"
+      },
+      {
+        "path": "dist/bundle/chunks/node-KCMANYC2.js",
+        "size": 62805,
+        "offset": 11829760,
+        "sha256": "755da427e754c8fff14d7486e36fac29e9c20f777c72d5a648e46d71ebc62c53"
+      },
+      {
+        "path": "dist/bundle/chunks/openai-chatgpt.js",
+        "size": 12028,
+        "offset": 11915264,
+        "sha256": "47a5c6b7d31ccbd99c407d388f0453272514219770f1f0e89de3ef0211c70136"
+      },
+      {
+        "path": "dist/bundle/chunks/openai-codex-responses-NM5HSETG.js",
+        "size": 38333,
+        "offset": 11928064,
+        "sha256": "e0aa7b875b78e17252cea3bd7377aa204570758f4d795f0f83c96790910172d7"
+      },
+      {
+        "path": "dist/bundle/chunks/openai-codex.js",
+        "size": 18727,
+        "offset": 11966976,
+        "sha256": "550ca5c4aed0a69d049d0d99843488d45cbb7b2202e37a30ef0d18d12da89820"
+      },
+      {
+        "path": "dist/bundle/chunks/openai-completions-QZF567FN.js",
+        "size": 39736,
+        "offset": 11986432,
+        "sha256": "237b82055acd83fe921b0b6dad90cd76c74b9b19eab594fb7ca79ea6cf5fa5dc"
+      },
+      {
+        "path": "dist/bundle/chunks/openai-decisions-YJYDQHYN.js",
+        "size": 4682,
+        "offset": 12026880,
+        "sha256": "3c09a02ee129f560bbf1bb2ae0d17b26c44e7b5449c86c64785565bcfb47d144"
+      },
+      {
+        "path": "dist/bundle/chunks/openai-responses-AVMLOXIQ.js",
+        "size": 11120,
+        "offset": 12032512,
+        "sha256": "88f4fd3dd88b384e02ea9da8d4301df6a176506ff66df9f4319623c121300176"
+      },
+      {
+        "path": "dist/bundle/chunks/openrouter-chat-images-3V4TR7TT.js",
+        "size": 3423,
+        "offset": 12044288,
+        "sha256": "9e8c5f33e801990af9a5de6ade73d902062664ce797f1004f4c036566a6d9485"
+      },
+      {
+        "path": "dist/bundle/chunks/openrouter-images-UBTJFBR6.js",
+        "size": 2878,
+        "offset": 12048384,
+        "sha256": "a50a48b080dd0cfe6ac7ed2f1df96eb100bb8ae623a2c21f3420d5c86bc7dc75"
+      },
+      {
+        "path": "dist/bundle/chunks/openrouter.js",
+        "size": 11621,
+        "offset": 12051968,
+        "sha256": "d8eceaabe2f47175089eea3cb4b26b294b86a839277f62dffa81b959cb8c285d"
+      },
+      {
+        "path": "dist/bundle/chunks/pi-decision-XC3CEYXE.js",
+        "size": 3924,
+        "offset": 12253184,
+        "sha256": "f11aa9a3d1181a9b744e79164c1b65bafc11d79032e97248b0d3315aac7284d6"
+      },
+      {
+        "path": "dist/bundle/chunks/pi-image-GRYH565R.js",
+        "size": 2620,
+        "offset": 12257792,
+        "sha256": "fb02b7c0200abb4fecf7a754df03db2c5ba4f296e9baf04c83340ead166e16c6"
+      },
+      {
+        "path": "dist/bundle/chunks/pi-messages-5Z2U3PEK.js",
+        "size": 7967,
+        "offset": 12265984,
+        "sha256": "cf24da5ab84c07a9b43a39be415c8dcbf5396959afdd2afea31707e46fb23119"
+      },
+      {
+        "path": "dist/bundle/chunks/radius.js",
+        "size": 14822,
+        "offset": 12363776,
+        "sha256": "a1bce48350b973047dd3062c4ef8d4bc165411b11bf047f318d91dee030e5f00"
+      },
+      {
+        "path": "dist/bundle/rpc-entry.js",
+        "size": 1153,
+        "offset": 12524032,
+        "sha256": "cd140c0f4edc8c1e30238f90cbd90f5fc55904ae12bd6e530b2d4a78d723f207"
+      },
+      {
+        "path": "dist/bundle/chunks/runtime-PSL6AEOU.js",
+        "size": 512,
+        "offset": 12615680,
+        "sha256": "17816c2d30cdc1ff25f7bac9d798f8c2539a6941f0aefe8bd1622636d354b4bc"
+      },
+      {
+        "path": "dist/bundle/chunks/src-QKGKDFSU.js",
+        "size": 30182,
+        "offset": 12959232,
+        "sha256": "78f9cd0e05f671111ec9d1722d7b7551864c3bd58c8f025d5c305495f288aa42"
+      },
+      {
+        "path": "dist/bundle/chunks/typesafe-system-one-3JC45JJT.js",
+        "size": 1040,
+        "offset": 13369856,
+        "sha256": "88d8036e077d1dae275e4fa1755f134ada0191f3def0bb1ec054e75f978c29d2"
+      },
+      {
+        "path": "dist/bundle/chunks/virtual-modules-VNIAJLNI.js",
+        "size": 12062,
+        "offset": 13430272,
+        "sha256": "466fecf367b0ed9eb2114188f0ea5cd865c1dc0a9858bc8e47cbd6daaeeb2ca6"
+      },
+      {
+        "path": "dist/bundle/chunks/xai.js",
+        "size": 6975,
+        "offset": 13470208,
+        "sha256": "1551bf9d2db9fec7be60b87c72e5b6b7163c828c1e39adfff31b146374332d9b"
+      },
+      {
+        "path": "package.json",
+        "size": 4009,
+        "offset": 13587968,
+        "sha256": "c6cea1d1b7290cd596285ca4037deccb9c9a1e68ed801daa80ba6faea12874e8"
+      }
+    ]
+  },
+  {
+    "id": "node",
+    "version": "24.14.0",
+    "platform": "win32-x64",
+    "channel": "stable",
+    "pkg": "node",
+    "integrity": "sha512-Tzk5aMVbiw7xlvbaGYly9z6prybwnMCMWHa2XyXaNbdoJz8QA2eWb4dhuXB+n//4qilQ4IA34AvMz2/9mUtQXg==",
+    "size": 91380224,
+    "files": [
+      {
+        "path": "bin/node.exe",
+        "size": 91380224,
+        "offset": 0,
+        "sha256": "63c259c81e5d472b5f11c8d506070130cb04a1ecf84b80377a34ed6ec9048088"
+      }
+    ]
+  },
+  {
+    "id": "node",
+    "version": "24.14.0",
+    "platform": "win32-arm64",
+    "channel": "stable",
+    "pkg": "node",
+    "integrity": "sha512-Glb6DIsPj4JdsG8Vs3oTzHWotQvfynDj8UB7gOLRUfatBTpF+LV9insLAypI5w7qSJVArI72GlbZ0PzdBDdyNg==",
+    "size": 80470176,
+    "files": [
+      {
+        "path": "bin/node.exe",
+        "size": 80470176,
+        "offset": 0,
+        "sha256": "8c5fd45a4a1fd3cc4a6f07da8803b05194108906cb6fb7d962448a12582a5922"
+      }
+    ]
+  },
+  {
+    "id": "node",
+    "version": "24.14.0",
+    "platform": "linux-x64",
+    "channel": "stable",
+    "pkg": "node",
+    "integrity": "sha512-BwkGIE7nnMWuWyBWFmyK4cpuboR57MK38Wi9Otj7yvEk2yH+/B62QSk9y4SnJvdIzAK4aO8UjJyAtIe1nPmz0g==",
+    "size": 56185866,
+    "files": [
+      {
+        "path": "bin/node",
+        "size": 122466960,
+        "offset": 2560,
+        "sha256": "e237a2839d0cbdc9a9a2adda1a184afc0f5b20306ffbe923af5686550472d8a8"
+      }
+    ]
+  },
+  {
+    "id": "node",
+    "version": "24.14.0",
+    "platform": "linux-arm64",
+    "channel": "stable",
+    "pkg": "node",
+    "integrity": "sha512-9ZZ1xjxAy4rG7t5RsGfrz7seaKvjNda2WDUwuRKiXymF7iLTfzhTnFJ6obNXR7w1Lpg0bvGWFfCkjrUpMvm0Ug==",
+    "size": 55971213,
+    "files": [
+      {
+        "path": "bin/node",
+        "size": 119812464,
+        "offset": 1536,
+        "sha256": "9fbdfa827e8827fe757d063f791df12f94092a4e7f0d32df758b2799114311e5"
+      }
+    ]
+  },
+  {
+    "id": "node",
+    "version": "24.14.0",
+    "platform": "darwin-x64",
+    "channel": "stable",
+    "pkg": "node",
+    "integrity": "sha512-Taex0O5xhJ2yFG5VV9xQOGu0DxpJcu76l19NEIMdJLGOw0FtYImpRSAdzNgm/tE/TBrJXXg1o5XpVBIqAes4hw==",
+    "size": 52238343,
+    "files": [
+      {
+        "path": "bin/node",
+        "size": 121446624,
+        "offset": 74523136,
+        "sha256": "50a3ba85f9a2445591012eb9932966acf313c86712847e5c2ef19774636e681f"
+      }
+    ]
+  },
+  {
+    "id": "node",
+    "version": "24.14.0",
+    "platform": "darwin-arm64",
+    "channel": "stable",
+    "pkg": "node",
+    "integrity": "sha512-qb4eFAOnMPMoPkMwbxu18HPBjQNceOOLEq4WY57o+YVZbf7NE5t/dXdLyeP52Jcqul5d6vNtEnMRYELP77ZJgw==",
+    "size": 51058258,
+    "files": [
+      {
+        "path": "bin/node",
+        "size": 119133456,
+        "offset": 74523136,
+        "sha256": "20a18709f0154d668f1bd6f6ea8c2a7ae001447b4b2c339732f22e57a8767a55"
+      }
+    ]
+  },
+  {
+    "id": "claude",
+    "version": "2.1.347",
+    "platform": "win32-x64",
+    "channel": "stable",
+    "pkg": "@anthropic-ai/claude-code-win32-x64",
+    "integrity": "sha512-vzXroKHb0puGbXM+di816WKxdRh307fgvvjmxJKVCR31XqQkgHBW4wSZHAdmRS7nMta+VpZT68+aNmbwk72a8g==",
+    "size": 161215281,
+    "files": [
+      {
+        "path": "bin/claude.exe",
+        "size": 315126432,
+        "offset": 512,
+        "sha256": "b5a0a64845ce97f00069a31c10278ac5eb66dab56f186e53cd33a12ff66ea7d6"
+      }
+    ]
+  },
+  {
+    "id": "claude",
+    "version": "2.1.347",
+    "platform": "win32-arm64",
+    "channel": "stable",
+    "pkg": "@anthropic-ai/claude-code-win32-arm64",
+    "integrity": "sha512-kAnwkPcG/ha83yeSJvliMUknQhovzeh08TNTf9bpTsO99Y1J65E3MrALLb03rrMfTv9bZyx1aQztSkh35zKBtg==",
+    "size": 162552314,
+    "files": [
+      {
+        "path": "bin/claude.exe",
+        "size": 333506720,
+        "offset": 512,
+        "sha256": "82d18669e7130355f70e15b31f399a94f9c41aa1822874bedfed7ae078a4c07b"
+      }
+    ]
+  },
+  {
+    "id": "claude",
+    "version": "2.1.347",
+    "platform": "linux-x64",
+    "channel": "stable",
+    "pkg": "@anthropic-ai/claude-code-linux-x64",
+    "integrity": "sha512-13ZShVMwoWtibYvT+gl3wEDTiwkFo1sVYtXRWNKirgxkgtxa298K0ycR2L200qy3SGQpaYur4+D7V2FqAKfmSQ==",
+    "size": 158973891,
+    "files": [
+      {
+        "path": "bin/claude",
+        "size": 313025280,
+        "offset": 512,
+        "sha256": "4e4eea994ca6eb684ac161b897e1871aa286d900b57cd7a0a813c96cdc394fb9"
+      }
+    ]
+  },
+  {
+    "id": "claude",
+    "version": "2.1.347",
+    "platform": "linux-arm64",
+    "channel": "stable",
+    "pkg": "@anthropic-ai/claude-code-linux-arm64",
+    "integrity": "sha512-w43y3GcHNgd0OBGfg5jZHyIqlvEqriCvQ7ky4wiI7H6NAra3kyedCJiqA2iHD5h4NSkMhxoqkFnuzlOZbzglOw==",
+    "size": 163155359,
+    "files": [
+      {
+        "path": "bin/claude",
+        "size": 335341208,
+        "offset": 512,
+        "sha256": "de4bc35db98b4fe09ebfb22ef405aa2f713b6fb51789540b82af90d765c34874"
+      }
+    ]
+  },
+  {
+    "id": "claude",
+    "version": "2.1.347",
+    "platform": "darwin-x64",
+    "channel": "stable",
+    "pkg": "@anthropic-ai/claude-code-darwin-x64",
+    "integrity": "sha512-/DnqETn7XRank98J6cdBhJxbkkioY0FLhwmqTMJNN0eRw8N8j9qBLzbtIvV9ePqRgbkKXsP6T0JetosC3xD3sA==",
+    "size": 152616565,
+    "files": [
+      {
+        "path": "bin/claude",
+        "size": 305036640,
+        "offset": 512,
+        "sha256": "39cf563e114bd99f1fddda6e12cd0732e2ca608aceafbe345ecfd48449dbea48"
+      }
+    ]
+  },
+  {
+    "id": "claude",
+    "version": "2.1.347",
+    "platform": "darwin-arm64",
+    "channel": "stable",
+    "pkg": "@anthropic-ai/claude-code-darwin-arm64",
+    "integrity": "sha512-32whkcx3Zi5qJvZfdx3HneraI36Ch3ET7YgpXIAHRYHkhSIAbWfZ2YANTw7zAOFiNcAfD6eMORQHuZy0DfJMAQ==",
+    "size": 153496396,
+    "files": [
+      {
+        "path": "bin/claude",
+        "size": 325017088,
+        "offset": 512,
+        "sha256": "5dc9dac5dede526b8c9fc7b8cceebc3c8b731f0bf705ba59b569897412894e57"
+      }
+    ]
+  },
+  {
+    "id": "opencode",
+    "version": "1.19.6",
+    "platform": "win32-x64",
+    "channel": "stable",
+    "pkg": "opencode-windows-x64-baseline",
+    "integrity": "sha512-oUE9xI2iSucbdg4agPyQZeEpR3Ma06I2cchvWi6tUujSFAiLj4WjkYfMSxNRjIwOkVhDQ3Sh840bweMzRTExNg==",
+    "size": 79835464,
+    "files": [
+      {
+        "path": "bin/opencode.exe",
+        "size": 213026184,
+        "offset": 1536,
+        "sha256": "520970e4fb362a1be91b52b79960aa5fb24031ceb33f4c47e38a751a6b8a24b9"
+      }
+    ]
+  },
+  {
+    "id": "opencode",
+    "version": "1.19.6",
+    "platform": "win32-arm64",
+    "channel": "stable",
+    "pkg": "opencode-windows-arm64",
+    "integrity": "sha512-vs0YKh09rQyDcr5bro3WL3MewGVT5EuPr990RtJFMk7o1fmUeGHAMlpMn42m50GsQpBEjRhG6JWbP5QEp7Mpvw==",
+    "size": 73529582,
+    "files": [
+      {
+        "path": "bin/opencode.exe",
+        "size": 194561416,
+        "offset": 1536,
+        "sha256": "81acea1a5118eb32812e822a16b44d186e26ca443e722b3105e45726f0a08399"
+      }
+    ]
+  },
+  {
+    "id": "opencode",
+    "version": "1.19.6",
+    "platform": "linux-x64",
+    "channel": "stable",
+    "pkg": "opencode-linux-x64-baseline",
+    "integrity": "sha512-514i1cj8ZGcgQKXg3EqAe2YVV5ID7EK3u6LuIqsSPhpVnWDwWjiJejYzhOWHbRMYpfbVbt6DHabs9BUbwHn7zg==",
+    "size": 79341311,
+    "files": [
+      {
+        "path": "bin/opencode",
+        "size": 215845040,
+        "offset": 1536,
+        "sha256": "aab0a58cd7fc5a1f17495b76c08e79989d331653d8b63156aca2f6e9e36d1173"
+      }
+    ]
+  },
+  {
+    "id": "opencode",
+    "version": "1.19.6",
+    "platform": "linux-arm64",
+    "channel": "stable",
+    "pkg": "opencode-linux-arm64",
+    "integrity": "sha512-WnlZe6BgxKMeauniWrfiKNSq2tkz4FGwAdsBMeN5WPwsxURVu6Qm2eQuv1SvmJYGEmNKxyVfX3m1worvcP+c9Q==",
+    "size": 78132480,
+    "files": [
+      {
+        "path": "bin/opencode",
+        "size": 212651000,
+        "offset": 1536,
+        "sha256": "0dc19cfbfaa07fbde5a8b574aab2319e898e2215a138618d7a7bd41ae7dee567"
+      }
+    ]
+  },
+  {
+    "id": "opencode",
+    "version": "1.19.6",
+    "platform": "darwin-x64",
+    "channel": "stable",
+    "pkg": "opencode-darwin-x64-baseline",
+    "integrity": "sha512-UkAI+p9HgDEnAlCOBLTAIqN4gW2+7yBEJxlNeioI1393n9RuMpJlHcOscvJG6yZn+wRRaFlSN2ct4sSLHGMhBQ==",
+    "size": 68832727,
+    "files": [
+      {
+        "path": "bin/opencode",
+        "size": 195440480,
+        "offset": 1536,
+        "sha256": "7bbfae1858ea68bd3a6b9331c5b601e22f1a5a69be6324e6845bae276fe0ad1f"
+      }
+    ]
+  },
+  {
+    "id": "opencode",
+    "version": "1.19.6",
+    "platform": "darwin-arm64",
+    "channel": "stable",
+    "pkg": "opencode-darwin-arm64",
+    "integrity": "sha512-GZjEsOTlr/e8fUF+lsFtTJGNIyHfUZcN9+iN6uXAbsH6t1PJABZrWE+5Lu2raX7g/EUXXCCB9NJ9L0AyMcWkKA==",
+    "size": 64025014,
+    "files": [
+      {
+        "path": "bin/opencode",
+        "size": 182133568,
+        "offset": 1536,
+        "sha256": "caf965f08f58574a79a9b5b579856d1cf443e8ed55d310e3529ddd5ae8cf5698"
+      }
+    ]
+  }
+]

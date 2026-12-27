@@ -81,7 +81,9 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     args = argparse.ArgumentParser()
     args.add_argument("version")
-    version = args.parse_args().version
+    args.add_argument("--output", type=Path, help="只生成候选兼容清单，保留内置版本")
+    options = args.parse_args()
+    version = options.version
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("请指定稳定版本")
     aliases = metadata(version)["optionalDependencies"]
@@ -94,6 +96,11 @@ def main():
                     raise ValueError("平台包别名不符 " + key)
                 futures.append(pool.submit(pin, version, platform, arch))
         releases = dict(f.result() for f in futures)
+    if options.output:
+        entries = [dict(id="codex", version=version, pkg="@openai/codex", channel="stable",
+                        platform=k, **v) for k, v in releases.items()]
+        options.output.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+        return
     text = "// scripts/pin_codex.py 从官方 npm 平台包生成。升级时审查差异并重新联调。\n"
     text += f"export const CODEX_VERSION = '{version}'\n"
     text += "export const RELEASES = " + json.dumps(releases, indent=2) + " as const\n"

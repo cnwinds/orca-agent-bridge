@@ -38,7 +38,7 @@ jobs:
       - name: 安装锁定依赖并运行不需要桌面宿主的回归测试
         run: |
           npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
-          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{release,update-channel,installer,device-update,access,hosted,native-tools,transport,orca-accounts,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
+          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{device-visibility,switch-access,pi-history,multi-center,own-usage,relay,relay-permissions,cli-manager,cli-controller,cli-feed,cli-review,cli-discovery,release,update-channel,installer,device-update,access,hosted,native-tools,transport,orca-accounts,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
       - name: 构建桌面插件、六个平台的启动器和无界面中心
         env:
           ORCA_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
@@ -92,7 +92,7 @@ jobs:
 
           手动安装或部署无界面中心请下载 **orca-agent-bridge-$VERSION.zip**，可用 SHA256SUMS.txt 核对文件。已有本地版的设备请沿用原安装方式，避免同时启用两份插件。
 
-          [本次发布源码](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)
+          [升级须知](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#升级须知) · [使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md) · [本次发布源码](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)
           EOF
           gh release create "$tag" --verify-tag --title "Orca Agent Bridge $tag" \
             --notes-file "$RUNNER_TEMP/notes.md" "dist/orca-agent-bridge-$VERSION.zip" dist/SHA256SUMS.txt

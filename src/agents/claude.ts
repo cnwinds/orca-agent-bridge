@@ -27,7 +27,9 @@ type Listed = {
   efforts: string[]
 }
 
-const version = '2.1.347'
+import { selectedCli } from '../cli/active.ts'
+import { versions } from '../cli/versions.ts'
+const version = versions.claude
 const unavailable = '中心未找到已验证的 Claude Code ' + version + '，请检查本机安装。'
 const login = '中心没有可用 Claude 模型，请在中心启动 claude 并登录。'
 const failed = '中心 Claude 未完成本次请求，请检查登录及模型可用性。'
@@ -85,7 +87,7 @@ function within(root: string, path: string) {
   )
 }
 
-function resolveLauncher(env: NodeJS.ProcessEnv): ClaudeLauncher {
+export function resolveLauncher(env: NodeJS.ProcessEnv): ClaudeLauncher {
   const win = process.platform === 'win32'
   const name = win ? 'claude.exe' : 'claude'
   const home = env.USERPROFILE || env.HOME || homedir()
@@ -357,9 +359,10 @@ function probeVersion(
       if (signal?.aborted) return reject(Error(cancelled))
       if (error) return reject(Error(error))
       const text = out.trim()
+      const expected = selectedCli('claude')?.version ?? version
       if (
         code !== 0 ||
-        !(text === version || text.startsWith(version + ' ') || text.startsWith(version + '('))
+        !(text === expected || text.startsWith(expected + ' ') || text.startsWith(expected + '('))
       )
         return reject(Error(unavailable))
       resolve()
@@ -603,7 +606,8 @@ export function createClaude(
   launcher?: ClaudeLauncher
 ): TextAgent {
   let current: Directory | undefined
-  const select = () => (launcher ? normalizeLauncher(launcher) : resolveLauncher(environment))
+  const select = () =>
+    launcher ? normalizeLauncher(launcher) : (selectedCli('claude') ?? resolveLauncher(environment))
   function resolve(model: string, effort?: string) {
     const row = safeModel(model) && current?.catalog.data.find((item) => item.model === model)
     if (!current || !row || (effort !== undefined && !supportsEffort(row, effort))) throw Error(mismatch)

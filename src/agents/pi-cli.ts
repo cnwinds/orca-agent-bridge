@@ -1,5 +1,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
+import { selectedCli } from '../cli/active.ts'
+import { versions } from '../cli/versions.ts'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import {
   cleanCatalog,
@@ -11,10 +13,10 @@ import {
 
 export type Packet = Record<string, unknown>
 export type PiDirectory = { path: string; current: () => boolean }
-const version = '1.8.0'
+const version = versions.pi
 const packageName = '@earendil-works/pi-coding-agent'
 export const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-export const unavailable = '中心未找到已验证的 Pi ' + version + '，请检查全局 npm 安装和 Node.js。'
+export const unavailable = '中心未找到已验证的 Pi ' + version + '，请在运行环境中检查 Pi 和 Node.js。'
 export const login = '中心没有可用 Pi 模型，请在中心启动 pi 并通过 /login 登录。'
 export const failed = '中心 Pi 未完成本次请求，请检查登录及模型可用性。'
 export const mismatch = '中心 Pi 的模型或推理强度与所选值不一致，已停止请求。'
@@ -22,8 +24,13 @@ export const cancelled = 'Pi 请求已取消。'
 export const profileChanged = '中心 Pi 配置已变化，请在中心刷新账号。'
 export const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
 
-// 直接运行全局官方包，避免解释项目目录里的 pi.cmd、脚本包装器或工作机传来的路径。
+// 直接运行核验过的官方包，避免解释项目目录里的 pi.cmd、脚本包装器或工作机传来的路径。
 export function launcher() {
+  const cli = selectedCli('pi')
+  if (cli?.entry) return { binary: selectedCli('node')?.binary ?? cli.binary, entry: cli.entry }
+  return systemPi()
+}
+export function systemPi() {
   const win = process.platform === 'win32'
   const home = homedir()
   const nodePaths = win

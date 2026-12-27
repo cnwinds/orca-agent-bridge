@@ -20,6 +20,7 @@ type Packet = Record<string, unknown>
 type Entry = Packet & { type: string; id: string; parentId: string | null }
 export type Step = { tool: string; input: string; output: string }
 export type Exchange = {
+  source?: string
   user: string
   images: Image[]
   steps: Step[]
@@ -60,7 +61,7 @@ export class ChatLog {
   model = ''
   effort = ''
   // 中心保存的 Codex 线程，以及其中已经包含的问答数。
-  thread?: { id: string; seen: number }
+  thread?: { id: string; seen: number; source?: string }
   // 无法写入时停止保存，聊天继续。
   failed = false
   private readonly header: Packet
@@ -157,8 +158,9 @@ export class ChatLog {
       } else if (entry.type === 'thinking_level_change') {
         this.effort = this.written.effort = String(entry.thinkingLevel)
       } else if (entry.type === 'custom' && entry.customType === marker && record(entry.data)) {
-        const { thread } = entry.data
-        if (typeof thread === 'string') this.thread = { id: thread, seen: 0 }
+        const { thread, source } = entry.data
+        if (typeof thread === 'string')
+          this.thread = { id: thread, seen: 0, ...(typeof source === 'string' && { source }) }
       } else if (entry.type === 'message' && record(entry.message)) this.recall(entry.message, calls)
     }
     // 上次没有任何结果就失败的消息，用户通常会重发，不重复带上。
@@ -169,6 +171,7 @@ export class ChatLog {
     if (message.role === 'user') {
       const content = Array.isArray(message.content) ? message.content : []
       this.exchanges.push({
+        ...(typeof message.bridgeSource === 'string' && { source: message.bridgeSource }),
         user: textOf(message.content),
         images: content.filter(isImage).map(({ mimeType, data }) => ({ mimeType, data })),
         steps: [],
@@ -202,7 +205,12 @@ export class ChatLog {
       const step = calls.get(String(message.toolCallId))
       if (step) last.steps.push({ ...step, output: textOf(message.content) })
     }
-    if (this.thread && last.provider === 'bridge-codex' && (last.assistant || last.steps.length))
+    if (
+      this.thread &&
+      last.source === this.thread.source &&
+      last.provider === 'bridge-codex' &&
+      (last.assistant || last.steps.length)
+    )
       this.thread.seen = this.exchanges.length
   }
 
@@ -250,7 +258,7 @@ export class ChatLog {
   }
 
   // 记录所选模型，并开始新的一轮。
-  ask(user: string, images: Image[], model: string, effort = '') {
+  ask(user: string, images: Image[], model: string, effort = '', source?: string) {
     const slash = model.indexOf('/')
     const [provider, modelId] = [model.slice(0, slash), model.slice(slash + 1)]
     if (this.written.provider !== provider || this.written.model !== modelId)
@@ -263,6 +271,7 @@ export class ChatLog {
     this.append('message', {
       message: {
         role: 'user',
+        ...(source && { bridgeSource: source }),
         content: [
           { type: 'text', text: user },
           ...images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
@@ -270,7 +279,7 @@ export class ChatLog {
         timestamp: Date.now()
       }
     })
-    this.exchanges.push({ user, images, steps: [], assistant: '', provider })
+    this.exchanges.push({ user, images, steps: [], assistant: '', provider, ...(source && { source }) })
     this.trim()
     this.flush()
   }
@@ -336,13 +345,14 @@ export class ChatLog {
     this.flush()
     if (!last.assistant && !last.steps.length) {
       if (!usageLimited) this.exchanges.pop()
-    } else if (this.thread && last.provider === 'bridge-codex') this.thread.seen = this.exchanges.length
+    } else if (this.thread && last.source === this.thread.source && last.provider === 'bridge-codex')
+      this.thread.seen = this.exchanges.length
   }
 
-  link(thread: string) {
-    if (this.thread?.id === thread) return
-    this.thread = { id: thread, seen: 0 }
-    this.append('custom', { customType: marker, data: { version: 1, thread } })
+  link(thread: string, source?: string) {
+    if (this.thread?.id === thread && this.thread.source === source) return
+    this.thread = { id: thread, seen: 0, ...(source && { source }) }
+    this.append('custom', { customType: marker, data: { version: 1, thread, source } })
     this.flush()
   }
 

@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { HookedChat } from './hooked/chat.ts'
 import { dshProfile, verified } from './hooked/profiles.ts'
+import { selectedCli } from '../cli/active.ts'
 import { dshHook } from './hooked/dsh-hook.ts'
 import { dshOperation, dshNames } from './hooked/dsh-tools.ts'
 import type { Input as NativeInput } from './process-chat.ts'
@@ -63,6 +64,8 @@ function launcher(environment: NodeJS.ProcessEnv) {
   const win = process.platform === 'win32'
   const env = { ...process.env, ...environment }
   const nodeCandidates: string[] = []
+  const managed = selectedCli('node')
+  if (managed) nodeCandidates.push(managed.binary)
   if (/^node(?:\.exe)?$/i.test(basename(process.execPath))) nodeCandidates.push(process.execPath)
   if (win) {
     const path = env.PATH ?? env.Path ?? ''
@@ -576,7 +579,7 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
   }
 }
 
-function hookSupport(environment: NodeJS.ProcessEnv) {
+export function hookSupport(environment: NodeJS.ProcessEnv) {
   try {
     const { binary, script } = launcher(environment)
     const dir = dirname(dirname(script))

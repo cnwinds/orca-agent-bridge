@@ -23,6 +23,7 @@ import { partialEstimate, priceLabel, tokens } from '../usage-format'
 import { accessPage, devicePage, updatePhase } from './device'
 import { diagnosticsButton } from './diagnostics'
 import { entry, localName, nameInput, note, refreshButton } from './parts'
+import { runtimes } from './runtimes'
 import { settingsPage } from './settings'
 import {
   act,
@@ -160,7 +161,7 @@ function start(s: State) {
         variant="solid"
         tone="accent"
         icon="play"
-        disabled={s.runtime.status !== 'ready' || !valid || !selected || !name || busy()}
+        disabled={!valid || !selected || !name || busy()}
         onPress={() =>
           act({ type: 'startHost', address: selected, port: Number(digits), name, autoStart })
         }
@@ -247,14 +248,17 @@ function deviceRow(s: State, d: Device) {
   const price = today?.priced
     ? (partialEstimate(today) ? '部分估价 ' : '估价 ') + priceLabel(today)
     : '未估价'
+  const title = d.alias || d.name
+  const original = d.alias && d.alias !== d.name ? '原名 ' + d.name : ''
+  const description = [original, summary(s, d)].filter(Boolean).join(' · ')
   return (
     <Stack key={d.id} gap="none">
       {entry(
         d.id,
-        d.name,
+        title,
         () => go({ at: 'device', id: d.id }),
         <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>,
-        summary(s, d)
+        description
       )}
       {today && (
         <Box direction="row" justify="between" gap="xs" wrap paddingX="sm" paddingY="xs">
@@ -310,6 +314,7 @@ function content(s: State) {
     <Stack gap="md">
       {s.host.running ? running(s) : start(s)}
       {(s.host.running || s.host.devices.length > 0) && devices(s)}
+      {runtimes(s)}
       {diagnosticsButton()}
     </Stack>
   )

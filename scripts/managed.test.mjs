@@ -33,7 +33,7 @@ test('发布包首次下载、禁网重启复用和专用执行器实际会话',
       worker = await import(pathToFileURL(join(temp, 'plugin', 'worker.mjs')).href)
       await worker.default({
         secrets: { get: async () => null },
-        storage: { get: async () => null },
+        storage: { get: async () => null, set: async () => {} },
         host: { call: async () => null },
         events: { on() {} },
         panels: {
@@ -42,6 +42,8 @@ test('发布包首次下载、禁网重启复用和专用执行器实际会话',
         }
       })
       const read = handlers.get('bridge.state')
+      assert.equal((await read()).runtime.status, 'idle')
+      await handlers.get('bridge.act')({ type: 'cliAction', id: 'codex', op: 'prepare' })
       for (let n = 0; n < 6600; n++) {
         const s = await read()
         if (s.runtime.status === 'error') assert.fail(s.runtime.message)

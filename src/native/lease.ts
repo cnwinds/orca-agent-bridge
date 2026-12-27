@@ -7,7 +7,7 @@ import type { Provider } from '../protocol.ts'
 import { lineReader } from '../core/lines.ts'
 import type { Windows } from '../core/native-catalog.ts'
 import { newIdentity } from '../core/transport.ts'
-import { piDirectory } from './hosted.ts'
+import { piDirectory, combinedDirectory, type CenterCatalog } from './hosted.ts'
 import { atomicWrite, routeFile } from './install.ts'
 import { shrinkImage } from './images.ts'
 import { createPiServer } from './pi-server.ts'
@@ -15,6 +15,7 @@ import type { NativeEvent, NativeServer, NativeWindow } from './types.ts'
 
 type Launch = { args: string[]; cwd: string; agentDir?: string }
 type Binding = {
+  centers?: CenterCatalog[]
   windows: Windows
   // 每个 Pi Chat 窗口各有一个会话，cwd 是 Orca 启动它的目录。
   window: (cwd: string, event: (event: NativeEvent) => void) => NativeWindow
@@ -48,7 +49,9 @@ export class NativeLease {
   constructor(directory: string, binding: Binding) {
     this.path = routeFile(directory)
     this.binding = binding
-    this.directory = piDirectory(binding.windows, binding.chat)
+    this.directory = binding.centers
+      ? combinedDirectory(binding.centers)
+      : piDirectory(binding.windows, binding.chat)
   }
   async listen() {
     const identity = await newIdentity(true)
@@ -97,6 +100,10 @@ export class NativeLease {
   }
   get providers() {
     return Object.keys(this.binding.windows) as Provider[]
+  }
+  updateCenters(centers: CenterCatalog[]) {
+    this.directory = combinedDirectory(centers)
+    this.binding.centers = centers
   }
   // 已打开的窗口沿用原来的列表，发送时再按新目录核对。
   // retain 中的服务这次没有读到目录时沿用旧目录，避免中断正在使用它的会话。

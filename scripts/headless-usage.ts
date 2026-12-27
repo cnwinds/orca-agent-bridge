@@ -71,7 +71,7 @@ function show(usage: Usage, devices: Device[], details = false) {
     lines.push(
       [
         device.id.slice(0, 12),
-        device.name,
+        device.alias || device.name,
         details ? '' : '今日 ' + totals(today),
         '日限 ' + (limit.daily || '不限'),
         '权重 ' + limit.weight,

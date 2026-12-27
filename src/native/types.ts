@@ -22,14 +22,20 @@ export type Opened = {
 // 一个 Pi Chat 窗口在工作机上的会话。各窗口互不影响。
 export type NativeWindow = {
   // thread 是以前保存在中心的会话。resumed 为假时，中心已经没有它的上下文。
-  open: (model: string, provider: Provider, thread?: string) => Promise<Opened>
+  open: (model: string, provider: Provider, thread?: string, source?: string) => Promise<Opened>
   send: (text: string, effort?: string, model?: string, extra?: Extra) => Promise<void>
   // 中心能否接收图片、长文本和早先的对话。
   readonly extended: boolean
   cancel: () => void
   stop: () => void
 }
-export type Route = { agent: Provider; model: string; effort?: string }
+export type Route = {
+  agent: Provider
+  model: string
+  effort?: string
+  source?: string
+  extended?: boolean
+}
 export type NativeTarget = NativeWindow & {
   catalog: ModelCatalog
   // 把启动参数里的模型名换成目录中的标识。

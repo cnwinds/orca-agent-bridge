@@ -80,7 +80,8 @@ export function atomicWrite(path: string, data: Buffer | string, mode = 0o600) {
 export function installNative(binary: string, config: NativeInstall = distribution()): Installed {
   const { directory, digest, source } = config
   if (!digest || !existsSync(source)) throw Error('发布包没有此平台的原生启动器，请使用对应平台的版本。')
-  if (!isAbsolute(binary) || !existsSync(binary)) throw Error('本机 Codex 未就绪。')
+  // Pi RPC 和图片处理由启动器直接提供，可在本机执行器下载期间使用。
+  if (binary && (!isAbsolute(binary) || !existsSync(binary))) throw Error('本机 Codex 未就绪。')
   const revision = pluginVersion.replace(/[^A-Za-z0-9._-]/g, '_')
   if (!revision) throw Error('启动器版本无效。')
   const launch = join(directory, 'orca-bridge-' + revision + suffix)

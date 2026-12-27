@@ -227,7 +227,7 @@ test('启动不等待下载，出错后可重试，重复点击只启动一次',
   await Promise.all([c.act({ type: 'retryRuntime' }), c.act({ type: 'retryRuntime' })])
   assert.equal(c.snapshot().runtime.received, 2)
   assert.equal(calls, 2)
-  assert.match((await c.act({ type: 'reconnect' })).error, /正在准备/)
+  assert.match((await c.act({ type: 'reconnect' })).error, /请选择已配对的中心/)
   resume()
   await delay(10)
   assert.equal(c.snapshot().runtime.source, 'managed')

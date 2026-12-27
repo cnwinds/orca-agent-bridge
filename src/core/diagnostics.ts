@@ -202,7 +202,7 @@ export class Diagnostics {
         .slice(offset, offset + 20)
         .map((r) => ({ ...r, message: messages[r.code as Code] })),
       codes: [...new Set(rows.map((r) => r.code))].sort(),
-      devices: devices.map((d) => ({ name: d.name, id: deviceKey(d.id) })),
+      devices: devices.map((d) => ({ name: d.alias || d.name, id: deviceKey(d.id) })),
       volatile: this.store.volatile,
       dropped: this.store.dropped
     }
