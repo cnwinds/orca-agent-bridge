@@ -59,6 +59,7 @@ for (const os of platforms)
         '-o',
         dest,
         './launcher/main.go',
+        './launcher/capture.go',
         './launcher/image.go'
       ],
       {

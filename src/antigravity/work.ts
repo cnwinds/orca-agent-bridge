@@ -14,6 +14,9 @@ import {
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { CommandEvent } from '../core/api.ts'
+import { CommandOutputs, outputPath } from '../core/command-output.ts'
+import { VerifiedOutput } from '../core/verified-output.ts'
+import { distribution, verifiedLauncher, type NativeInstall } from '../native/install.ts'
 import { ordinaryPart, prepareEdit } from '../core/edit.ts'
 import { allowedFile, LocalExecutor, type Ask } from '../core/executor.ts'
 import { usableRoot } from '../core/platform.ts'
@@ -28,6 +31,7 @@ type Options = {
   event: (e: CommandEvent) => void
   // 未指定时自动查找 rg，null 强制使用 Node 搜索实现。
   rg?: string | null
+  outputLauncher?: Pick<NativeInstall, 'source' | 'digest'>
 }
 class ToolError extends Error {}
 const argumentsFor = new Map([
@@ -112,6 +116,7 @@ function snapshot(file: string) {
 
 export class WorkTools {
   private opts: Options
+  private readonly outputs = new CommandOutputs()
   private closed = false
   private current?: AbortController
   private rg: string | null
@@ -125,6 +130,7 @@ export class WorkTools {
   close() {
     this.closed = true
     this.cancel()
+    this.outputs.close()
   }
 
   private async runOp(tool: string, args: unknown): Promise<string> {
@@ -148,6 +154,7 @@ export class WorkTools {
         check,
         request: this.opts.request,
         rg: this.rg,
+        readOutput: (ref) => this.outputs.read(ref),
         shell: (command, cwd, timeoutMs) => this.executeCommand(command, cwd, timeoutMs, task.signal)
       })
     } finally {
@@ -183,6 +190,12 @@ export class WorkTools {
         return await this.command(command, task.signal)
       }
       if (typeof path !== 'string') throw new ToolError('请提供项目内的相对路径。')
+      const ref = tool === 'read_file' && outputPath(path)
+      if (ref) {
+        const content = this.outputs.read(ref)
+        if (content === undefined) throw new ToolError('当前会话中没有该命令输出，或输出已过期。')
+        return content
+      }
       const file = target(root, path, tool === 'list_files')
       if (tool === 'list_files') return listing(root, file)
       const old = snapshot(file)
@@ -293,22 +306,27 @@ export class WorkTools {
       return Promise.reject(new WorkOpError('permission_denied', '执行目录超出项目范围或包含链接。'))
     const id = randomUUID()
     const win = process.platform === 'win32'
-    const argv = win
-      ? [
-          join(
-            process.env.SystemRoot || 'C:\\Windows',
-            'System32',
-            'WindowsPowerShell',
-            'v1.0',
-            'powershell.exe'
-          ),
-          '-NoLogo',
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          'try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n' + command
-        ]
-      : ['/bin/sh', '-c', command]
+    const collector = win && !fullAccess ? (this.opts.outputLauncher ?? distribution()) : undefined
+    const verify = collector && new VerifiedOutput()
+    const script = 'try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n' + command
+    const argv = collector
+      ? [collector.source, '--orca-capture', script]
+      : win
+        ? [
+            join(
+              process.env.SystemRoot || 'C:\\Windows',
+              'System32',
+              'WindowsPowerShell',
+              'v1.0',
+              'powershell.exe'
+            ),
+            '-NoLogo',
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            script
+          ]
+        : ['/bin/sh', '-c', command]
     const sandbox = fullAccess
       ? null
       : {
@@ -332,8 +350,7 @@ export class WorkTools {
         closed = false,
         declined = false
       let exitCode: number | undefined
-      let length = 0
-      const chunks: Buffer[] = []
+      const capture = this.outputs.capture()
       const live = () => !done && !signal.aborted && active()
       const notify = (e: CommandEvent) => {
         try {
@@ -355,16 +372,10 @@ export class WorkTools {
             params: { processId: id, graceful: false }
           })
         agent.close()
-        const bytes = Buffer.concat(chunks)
-        let output = bytes.toString('utf8')
-        // Windows 受限令牌有时禁止 PowerShell 切换编码，中文控制台会继续返回 GBK。
-        if (win && !Buffer.from(output).equals(bytes)) {
-          try {
-            output = new TextDecoder('gb18030').decode(bytes)
-          } catch {
-            /* 部分 Node 运行时仅支持 UTF-8。 */
-          }
-        }
+        if (!error && verify && !verify.verify())
+          error = '工作机未能核对命令输出完整性。命令可能已执行，请先检查结果，避免重复操作。'
+        if (error) capture.cancel()
+        const output = error || capture.finish()
         const durationMs = Date.now() - start
         const status = declined ? 'declined' : error || exitCode !== 0 ? 'failed' : 'completed'
         if (error) reject(new WorkOpError(code, error))
@@ -374,7 +385,7 @@ export class WorkTools {
           status,
           ...(exitCode === undefined ? {} : { exitCode }),
           durationMs,
-          output: error || output.slice(0, 65536)
+          output
         })
       }
       const agent = new LocalExecutor({
@@ -392,6 +403,8 @@ export class WorkTools {
             if (done || answered) return
             answered = true
             declined = ok !== true
+            if (ok && collector && !verifiedLauncher(collector))
+              return finish('命令输出启动器校验失败，请重新安装插件。')
             deadline = performance.now() + remaining
             timeout = setTimeout(expire, remaining)
             answer(!declined && live())
@@ -431,9 +444,8 @@ export class WorkTools {
             const p = msg.params
             if (msg.method === 'process/output' && typeof p.chunk === 'string') {
               const part = Buffer.from(p.chunk, 'base64')
-              length += part.length
-              if (length > 256 * 1024) return finish('命令输出超过 256 KiB，请缩小范围。')
-              chunks.push(part)
+              if (!capture.append(verify ? verify.push(part) : part))
+                return finish('命令输出超过 16 MiB，请缩小范围。')
             }
             if (msg.method === 'process/exited' && typeof p.exitCode === 'number') exitCode = p.exitCode
             if (msg.method === 'process/closed') closed = true

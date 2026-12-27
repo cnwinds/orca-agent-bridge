@@ -37,6 +37,23 @@ export function distribution(): NativeInstall {
   }
 }
 
+// 受限命令在用户确认之后才启动。执行前重新核对插件附带的文件，拒绝路径替换。
+export function verifiedLauncher({ source, digest }: Pick<NativeInstall, 'source' | 'digest'>) {
+  try {
+    if (!isAbsolute(source) || /^[\\/]{2}/.test(source) || !digest) return false
+    const info = lstatSync(source)
+    return (
+      info.isFile() &&
+      info.nlink === 1 &&
+      info.size <= 32 * 1024 * 1024 &&
+      relative(realpathSync.native(source), source) === '' &&
+      hash(readFileSync(source)) === digest
+    )
+  } catch {
+    return false
+  }
+}
+
 // 只在用户自己的专用目录内原子替换，拒绝链接。私密数据不通过命令行传递。
 function privateFolder(path: string) {
   if (!isAbsolute(path) || /^[\\/]{2}/.test(path) || dirname(path) === path)

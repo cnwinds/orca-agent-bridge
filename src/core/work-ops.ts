@@ -18,6 +18,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { pathToFileURL } from 'node:url'
 import { createContext, Script } from 'node:vm'
 import { ordinaryPart } from './edit.ts'
+import { outputPath } from './command-output.ts'
 import { allowedFile, type Ask } from './executor.ts'
 import { toolEnv, within } from './platform.ts'
 
@@ -40,6 +41,7 @@ export type WorkOpRuntime = {
   check: () => void
   request: (ask: Ask, answer: (ok: boolean) => void) => void
   shell: (command: string, cwd: string, timeoutMs: number) => Promise<ShellResult>
+  readOutput?: (ref: { id: string; offset: number }) => string | undefined
   rg: string | null
 }
 
@@ -346,21 +348,23 @@ function shaArg(value: unknown, allowNull: boolean): string | null {
 
 async function readOp(args: Args, rt: WorkOpRuntime) {
   fields(args, ['path', 'start', 'limit'], ['path'])
-  const { abs } = resolveInRoot(rt.workspace, args.path)
   const start = intArg(args.start, 1, 1, 1_000_000_000, 'start')
   const limit = intArg(args.limit, 2000, 1, MAX_READ_LIMIT, 'limit')
   rt.check()
-  const snap = snapshotText(abs)
-  if (!snap) throw fileNotFound('文件不存在。')
-  const lines = splitLines(snap.text)
+  const ref = typeof args.path === 'string' && outputPath(args.path, rt.workspace)
+  const snap = ref ? undefined : snapshotText(resolveInRoot(rt.workspace, args.path).abs)
+  const text = ref ? rt.readOutput?.(ref) : snap?.text
+  if (text === undefined)
+    throw fileNotFound(ref ? '当前会话中没有该命令输出，或输出已过期。' : '文件不存在。')
+  const lines = splitLines(text)
   const startIndex = start - 1
   const end = Math.min(lines.length, startIndex + limit)
   const content = startIndex >= lines.length ? '' : lines.slice(startIndex, end).join('')
   return {
     content,
-    totalLines: snap.totalLines,
-    size: snap.size,
-    sha256: snap.sha256,
+    totalLines: lines.length,
+    size: snap?.size ?? Buffer.byteLength(text),
+    sha256: snap?.sha256 ?? createHash('sha256').update(text).digest('hex'),
     truncated: startIndex < lines.length && end < lines.length
   }
 }

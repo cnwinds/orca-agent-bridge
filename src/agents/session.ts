@@ -8,6 +8,7 @@ import type { AgentSession, CodexEvent } from '../core/api.ts'
 import { textLimit, withContext, type Extra, type Image } from '../core/input.ts'
 import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
+import { outputPath } from '../core/command-output.ts'
 import { paragraphGap } from '../core/paragraph.ts'
 import { idleMessage, toolTimeoutMessage, TurnWatch } from '../core/turn-watch.ts'
 import { Fault, type Trace } from '../core/diagnostics.ts'
@@ -108,7 +109,9 @@ function request(text: string, nonce: string): Request | undefined {
     if (
       key === 'path' &&
       (Buffer.byteLength(value) > 4096 ||
-        (!(value === '.' && tool === 'list_files') && !value.split(/[\\/]/).every(ordinaryPart)))
+        (!(value === '.' && tool === 'list_files') &&
+          !(tool === 'read_file' && outputPath(value)) &&
+          !value.split(/[\\/]/).every(ordinaryPart)))
     )
       throw invalid
   }
@@ -429,7 +432,9 @@ export class TextSession implements AgentSession {
               ? { command: clip(call.args.command, 5000) }
               : { path: call.args.path },
           error,
-          output: error ? 'Workstation action failed or was denied.' : clip(output, 24000)
+          output: error
+            ? 'Workstation action failed or was denied.'
+            : clip(output, call.tool === 'run_command' ? 30100 : 24000)
         },
         96000
       )

@@ -104,6 +104,35 @@ function nonce({ prompt }: Input) {
 function action(input: Input, tool = 'list_files', args: Record<string, unknown> = { path: '.' }) {
   return JSON.stringify({ bridge: nonce(input), tool, args })
 }
+
+test('文本回退保留 30000 字节命令结果，允许只读分页，继续拒绝写入虚拟路径', async () => {
+  const path = '.bridge-output/12345678-1234-4321-8123-0123456789ab/0.txt'
+  const { session, inputs, calls, events } = fixture(
+    (input, i) => {
+      if (i === 0) return action(input, 'run_command', { command: 'demo' })
+      if (i === 1) return action(input, 'read_file', { path })
+      if (i === 2) return action(input, 'write_file', { path, content: 'denied' })
+      return '完成'
+    },
+    (data) => {
+      const output = data.tool === 'run_command' ? 'x'.repeat(29996) + 'TAIL' : 'page data'
+      session.result({ ...data, output })
+    }
+  )
+  try {
+    await session.start()
+    await session.send('test', undefined, undefined, undefined, 'turn')
+    assert.deepEqual(
+      calls.map((c) => c.tool),
+      ['run_command', 'read_file']
+    )
+    assert.match(inputs[1].prompt, /TAIL/)
+    assert.match(inputs[2].prompt, /page data/)
+    assert.equal(events.at(-1)?.type, 'complete')
+  } finally {
+    session.close()
+  }
+})
 function deferred<T>() {
   let resolve!: (v: T) => void
   const promise = new Promise<T>((done) => {

@@ -17,6 +17,7 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WorkTools } from '../src/antigravity/work.ts'
+import { outputLauncher } from './output-launcher.ts'
 import type { CommandEvent } from '../src/core/api.ts'
 import type { Ask } from '../src/core/executor.ts'
 import { probeCodex } from '../src/core/platform.ts'
@@ -37,6 +38,7 @@ function setup(t: TestContext, options: SetupOptions = {}) {
   const asks: { ask: Ask; answer: (ok: boolean) => void }[] = []
   const events: CommandEvent[] = []
   const tools = new WorkTools({
+    outputLauncher: runtime && !options.fullAccess ? outputLauncher() : undefined,
     binary: runtime?.binary ?? '',
     workspace: root,
     fullAccess: options.fullAccess ?? false,

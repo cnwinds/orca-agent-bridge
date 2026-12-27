@@ -169,6 +169,8 @@ func run() error {
 			return piChat(dir, args[1:])
 		case "--orca-image":
 			return shrinkImage(args[1:])
+		case "--orca-capture":
+			return captureCommand(args[1:])
 		case "--orca-cursor", "--orca-antigravity":
 			return errors.New("中心模型已移到 Pi Chat。请在 Orca 设置中恢复此智能体的 Command")
 		case "--orca-workspace":
