@@ -6,7 +6,7 @@ const reply = (id, result) => send({ id, result })
 const request = (id, method, params) => send({ id, method, params })
 let threadId = 'thread-main'
 const environmentId = 'office',
-  cwd = 'D:\\company\\repo'
+  cwd = process.env.TEST_WORKSPACE || 'D:\\company\\repo'
 const credential = 'token-must-not-go-to-ui'
 const image = 'data:image/png;base64,iVBORw0KGgo='
 const childId = 'thread-child'
@@ -87,7 +87,10 @@ for await (const data of createInterface({ input: process.stdin })) {
       }
       threadId = params.threadId
       reply(id, {
-        thread: { id: threadId },
+        thread: {
+          id: threadId,
+          environments: mode === 'resume-bound' ? [{ environmentId, cwd, runtimeWorkspaceRoots: [cwd] }] : []
+        },
         model: 'test-codex',
         modelProvider: params.modelProvider,
         runtimeWorkspaceRoots: [],
@@ -126,7 +129,8 @@ for await (const data of createInterface({ input: process.stdin })) {
           ? { type: 'dangerFullAccess' }
           : { type: mode === 'unsafe' ? 'workspaceWrite' : 'readOnly', networkAccess: false },
         approvalsReviewer: params.approvalsReviewer,
-        approvalPolicy: mode === 'full-ask' ? 'on-request' : params.approvalPolicy
+        approvalPolicy: mode === 'full-ask' ? 'on-request' : params.approvalPolicy,
+        ...JSON.parse(process.env.TEST_THREAD_START || '{}')
       })
       break
     case 'turn/start': {

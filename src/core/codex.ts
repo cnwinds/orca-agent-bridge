@@ -134,6 +134,36 @@ function inRoot(root: string, folder: string, exact = false): boolean {
   )
 }
 
+function confirmedWorkspace(
+  roots: unknown,
+  environments: unknown,
+  opts: Pick<StartOptions, 'workspace' | 'environmentId'>,
+  resumed: boolean
+) {
+  if (!Array.isArray(roots)) return false
+  // 恢复时不绑定执行环境，首条消息再指定工作机。
+  if (resumed)
+    return (
+      roots.length === 0 &&
+      (environments === undefined || (Array.isArray(environments) && !environments.length))
+    )
+
+  const matches = (path: unknown) => inRoot(opts.workspace, text(path), true)
+  const singleRoot = (list: unknown) => Array.isArray(list) && list.length === 1 && matches(list[0])
+  // 顶层只表示中心系统能表示的路径。跨系统时它可能为空，实际绑定见线程环境。
+  // 若同时返回两个视图，两者都必须与请求一致。
+  if (environments === undefined) return singleRoot(roots)
+  if (!Array.isArray(environments) || environments.length !== 1) return false
+  const env = environments[0]
+  return (
+    object(env) &&
+    env.environmentId === opts.environmentId &&
+    matches(env.cwd) &&
+    singleRoot(env.runtimeWorkspaceRoots) &&
+    (roots.length === 0 || singleRoot(roots))
+  )
+}
+
 function errorCode(value: unknown): Code {
   const hint = object(value) ? text(value.message) : ''
   if (/401|unauthori[sz]ed|sign.?in|login required/i.test(hint)) return 'AUTH_FAILED'
@@ -371,16 +401,11 @@ export class CodexSession implements AgentSession {
         config: { mcp_servers: mcpServers, web_search: full ? 'live' : 'disabled' }
       }
       const confirmed = (reply: JsonObject, resumed: boolean) => {
-        const roots = reply.runtimeWorkspaceRoots
         return (
           object(reply.thread) &&
           !!text(reply.thread.id) &&
           reply.modelProvider === provider &&
-          Array.isArray(roots) &&
-          // 恢复后还没有任何执行环境，发送首条消息时才绑定所选工作机。
-          (resumed
-            ? roots.length === 0
-            : roots.length === 1 && inRoot(opts.workspace, text(roots[0]), true)) &&
+          confirmedWorkspace(reply.runtimeWorkspaceRoots, reply.thread.environments, opts, resumed) &&
           object(reply.sandbox) &&
           (full
             ? reply.sandbox.type === 'dangerFullAccess' && reply.approvalPolicy === 'never'

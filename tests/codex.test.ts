@@ -148,6 +148,60 @@ test('拒绝 API Key、第三方、中心目录回落与不安全沙箱', async 
   }
 })
 
+const linuxRoot = '/srv/bridge-lab'
+const remoteEnv = { environmentId: 'office', cwd: linuxRoot, runtimeWorkspaceRoots: [linuxRoot] }
+
+function remoteStart(t: TestContext, response: Record<string, unknown>, fullAccess = false) {
+  const mode = fullAccess ? 'full' : 'test'
+  return fixture(t, mode, {
+    workspace: linuxRoot,
+    fullAccess,
+    env: { SCENARIO: mode, TEST_WORKSPACE: linuxRoot, TEST_THREAD_START: JSON.stringify(response) }
+  })
+}
+
+test('跨系统 Codex 在顶层根目录为空时用线程中的唯一工作机环境确认项目', async (t) => {
+  for (const full of [true, false]) {
+    const { agent, next } = remoteStart(
+      t,
+      {
+        runtimeWorkspaceRoots: [],
+        thread: { id: 'thread-main', environments: [remoteEnv] }
+      },
+      full
+    )
+    await agent.start()
+    assert.equal(!!(await next('ready')).fullAccess, full)
+  }
+})
+
+test('跨系统 Codex 拒绝缺失、冲突或越界的环境，以及错误的权限和模型来源', async (t) => {
+  const env = (value: unknown) => ({ id: 'thread-main', environments: value })
+  const valid = { runtimeWorkspaceRoots: [], thread: env([remoteEnv]) }
+  for (const response of [
+    { runtimeWorkspaceRoots: [] },
+    { ...valid, thread: env([]) },
+    { ...valid, thread: env([remoteEnv, remoteEnv]) },
+    { ...valid, thread: env([{ ...remoteEnv, environmentId: 'local' }]) },
+    { ...valid, thread: env([{ ...remoteEnv, cwd: '/srv/other' }]) },
+    { ...valid, thread: env([{ ...remoteEnv, runtimeWorkspaceRoots: ['/srv'] }]) },
+    { ...valid, thread: env([{ ...remoteEnv, runtimeWorkspaceRoots: [linuxRoot, '/srv'] }]) },
+    { ...valid, runtimeWorkspaceRoots: ['/srv/other'] },
+    {
+      ...valid,
+      runtimeWorkspaceRoots: [linuxRoot],
+      thread: env([{ ...remoteEnv, environmentId: 'other' }])
+    },
+    { ...valid, modelProvider: 'other' },
+    { ...valid, sandbox: { type: 'readOnly' } },
+    { ...valid, approvalPolicy: 'on-request' }
+  ]) {
+    const { agent, events } = remoteStart(t, response, true)
+    await assert.rejects(agent.start(), /未确认/)
+    assert.ok(!events.some((event) => event.type === 'ready'))
+  }
+})
+
 test('关闭和格式错误都应停止当前会话', async (t) => {
   for (const message of ['exit', 'bad-frame', 'disconnect']) {
     const { agent, next } = fixture(t)
@@ -273,7 +327,7 @@ test('恢复会话时重新核对权限并绑定工作机，无法恢复时新�
   await agent.send('继续')
   await next('complete')
   await agent.send('再继续')
-  for (const mode of ['resume-missing', 'resume-unsafe']) {
+  for (const mode of ['resume-missing', 'resume-unsafe', 'resume-bound']) {
     const other = fixture(t, mode, options)
     await other.agent.start()
     const ready = await other.next('ready')
