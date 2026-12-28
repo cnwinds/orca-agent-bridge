@@ -105,6 +105,7 @@ test('固定宿主 CLI、本机实例和参数，仅返回允许的字段与剩�
       id,
       email: managed.email,
       home: f.home,
+      active: true,
       updatedAt: f.updatedAt,
       weekly: 50,
       session: 80,
@@ -146,7 +147,7 @@ test('系统默认作为当前账号，非当前托管账号按宿主 ID 对齐�
 test('归属错误、时间失效、过期窗口、错误或缺失的快照只保留账号', async (t) => {
   const f = fixture(t)
   const ok = f.reading(id)
-  const unknown = [{ id, email: managed.email, home: f.home, updatedAt: 0 }]
+  const unknown = [{ id, email: managed.email, home: f.home, active: true, updatedAt: 0 }]
   for (const change of [
     f.reading(other),
     f.reading(null),

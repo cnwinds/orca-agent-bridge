@@ -6,7 +6,7 @@ import { prepareRuntime, runtimeDirectory } from '../core/runtime.ts'
 import { newer } from '../update/release.ts'
 import { versions } from './versions.ts'
 import { selectedCli, stageCli, useCli, type Executable } from './active.ts'
-import { external, localCli, logins, managedCli, probe } from './probe.ts'
+import { codexLoginHint, external, localCli, logins, managedCli, probe } from './probe.ts'
 import { installRelease } from './packages.ts'
 import type { CliRelease } from './feed.ts'
 import { parseCatalog, fetchFeed, chooseRelease } from './catalog.ts'
@@ -459,6 +459,7 @@ function loginCommand(id: CliId, cli: Executable) {
   const node = cli.entry && selectedCli('node')
   const program = node && node.source === 'system' ? 'node' : quoted(node ? node.binary : cli.binary)
   return (
+    (id === 'codex' ? codexLoginHint : '') +
     (win ? '在 PowerShell 执行 & ' : '在终端执行 ') +
     program +
     (cli.entry

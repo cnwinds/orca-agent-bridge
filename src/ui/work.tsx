@@ -405,9 +405,12 @@ function options(s: State) {
           {guarded(
             'forget',
             '移除中心',
-            s.client.chats
-              ? '再次使用需要重新配对。聊天记录仍留在这台电脑上，不需要的话请先清除。'
-              : '再次使用需要重新配对。',
+            '从本机移除「' +
+              displayName(s.client) +
+              '」的配对。' +
+              (online ? '' : '无需连接中心。') +
+              '再次使用需要重新配对。' +
+              (s.client.chats ? '聊天记录仍留在这台电脑上，不需要的话请先清除。' : ''),
             { type: 'forget', ...centerAction(s) },
             {
               beside: online && (
@@ -483,7 +486,7 @@ export function work(s: State) {
       {online && s.nativeCommands?.pi !== 'changed' && permission(s)}
       {ownUsage(s)}
       {updating(s)}
-      {saved && (online || link === 'offline' || link === 'idle') && (
+      {saved && link !== 'pending' && (
         <Stack gap="xs">
           <Separator />
           {options(s)}

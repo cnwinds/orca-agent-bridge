@@ -215,9 +215,16 @@ export function receive(s: State, force = false) {
   }
   if (s.host.pending.length || !same(old?.host.listening, s.host.listening)) set(inviteDraft, '')
   if (old?.host.running && !s.host.running) set(resume, null)
+  // 同一已保存中心的自动重试不能打断本机移除。上线或切换中心后仍需重新确认。
+  const retrying =
+    old?.client.saved &&
+    s.client.saved &&
+    read(confirm) === 'forget' &&
+    ((old.client.status === 'offline' && s.client.status === 'connecting') ||
+      (old.client.status === 'connecting' && s.client.status === 'offline'))
   if (
     old &&
-    (s.client.status !== old.client.status ||
+    ((!retrying && s.client.status !== old.client.status) ||
       s.client.id !== old.client.id ||
       s.host.running !== old.host.running ||
       s.native.grantId !== old.native.grantId ||

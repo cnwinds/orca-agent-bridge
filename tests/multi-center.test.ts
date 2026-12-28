@@ -551,6 +551,45 @@ test(
   }
 )
 
+test('旧中心证书指纹不匹配后可仅移除本机配对，其他中心不断线，重启后不再恢复', async (t) => {
+  const f = await fixture(t, [{ name: '旧中心' }, { name: '可用中心' }])
+  const [old, current] = f.centers
+  await f.init()
+  const oldId = await f.pair(old)
+  const currentId = await f.pair(current)
+  const link = current.link()
+  const secrets = f.services.secrets
+  const saved = JSON.parse((await secrets.get('pair'))!)
+  const other = await secrets.get('pair-' + currentId)
+  assert.ok(other)
+  // 旧地址上的服务已换证。用另一个回环中心的端口复现，不接受新证书。
+  await secrets.set('pair', JSON.stringify({ ...saved, port: JSON.parse(other).port }))
+  await f.act({ type: 'selectCenter', id: oldId })
+  old.link().close()
+  await f.until((s) => s.client.status === 'offline')
+  await f.act({ type: 'reconnect', centerId: oldId })
+  await f.until((s) => s.client.status === 'offline' && s.error.includes('证书指纹不匹配'))
+
+  const s = await f.act({ type: 'forget', centerId: oldId })
+  assert.equal(s.client.id, currentId)
+  assert.equal(s.client.status, 'online')
+  assert.deepEqual(
+    s.centers.map((c) => c.id),
+    [currentId]
+  )
+  assert.equal(current.link(), link)
+  assert.equal(current.connections(), 1)
+  assert.equal(await secrets.get('pair'), null)
+  assert.ok((await secrets.get('pair-' + currentId)) === other)
+  await f.restart()
+  const restored = await f.settled([currentId])
+  assert.deepEqual(
+    restored.centers.map((c) => c.id),
+    [currentId]
+  )
+  assert.equal(restored.error, '')
+})
+
 test('项目完全访问按中心隔离，切换中心和重启后互不影响', { timeout: 45000 }, async (t) => {
   const f = await fixture(t, [
     { name: '中心', models: ['team/same', 'team/next'], reply: '甲回复' },

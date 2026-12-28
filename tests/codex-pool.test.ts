@@ -43,6 +43,57 @@ async function poolOf(rows: AccountRow[], probe = models) {
   return { pool, ids, events }
 }
 
+test('系统未登录时仅使用 Orca 当前托管账号，额度未知不妨碍默认登录', async () => {
+  const current = { ...account('current'), active: true }
+  const rows = [account('other', 95), current]
+  const pool = new CodexPool(
+    async () => rows,
+    models,
+    () => {},
+    signal
+  )
+  assert.equal(await pool.defaultLogin(signal), current)
+  assert.deepEqual(pool.preferences, { enabled: false, ids: [] })
+  assert.doesNotMatch(JSON.stringify(pool.snapshot()), /active|fixture|current@/)
+  rows.push(account('system'))
+  assert.equal(await pool.defaultLogin(signal), undefined)
+  rows.pop()
+  current.active = false
+  assert.equal(await pool.defaultLogin(signal), undefined)
+  rows.length = 0
+  assert.equal(await pool.defaultLogin(signal), undefined)
+})
+
+test('默认登录读取失败时沿用系统，读取期间启用分配或取消则中止', async () => {
+  const failed = new CodexPool(
+    async () => {
+      throw Error('private')
+    },
+    models,
+    () => {},
+    signal
+  )
+  assert.equal(await failed.defaultLogin(signal), undefined)
+  for (const cancel of [true, false]) {
+    const gate = deferred()
+    const ctrl = new AbortController()
+    const pool = new CodexPool(
+      async () => {
+        await gate.promise
+        return [{ ...account('current'), active: true }]
+      },
+      models,
+      () => {},
+      signal
+    )
+    const result = pool.defaultLogin(ctrl.signal)
+    if (cancel) ctrl.abort()
+    else pool.configure({ enabled: true, ids: [] })
+    gate.resolve()
+    await assert.rejects(result)
+  }
+})
+
 test('按最紧的已知额度窗口排序，只有周额度的套餐仍可用，型号必须匹配', async () => {
   const rows = [account('system', 94, 12), account('weekly', 28), account('high', 0, 99)]
   const { pool } = await poolOf(rows)

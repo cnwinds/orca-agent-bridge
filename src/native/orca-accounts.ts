@@ -8,6 +8,7 @@ export type AccountRow = {
   id: string
   email: string
   home?: string
+  active?: boolean
   session?: number
   weekly?: number
   updatedAt: number
@@ -188,7 +189,14 @@ export async function readOrcaAccounts(): Promise<AccountRow[]> {
         if (!validEmail(email) || account.signedOutAt != null) continue
         const dir = join(base, id)
         const home = join(dir, 'home')
-        if (localPath(dir) && localPath(home)) rows.set(id, { id, email, home, updatedAt: 0 })
+        if (localPath(dir) && localPath(home))
+          rows.set(id, {
+            id,
+            email,
+            home,
+            updatedAt: 0,
+            ...(id === codex.activeAccountId && { active: true })
+          })
       }
     }
     if (record(rateLimits)) applySnapshot(rows, codex.activeAccountId, rateLimits)

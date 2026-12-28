@@ -23,8 +23,9 @@ export const external: Partial<Record<CliId, string>> = {
   antigravity: '请用官方渠道安装匹配的 agy，再检查版本。',
   kiro: '请用官方渠道安装匹配的 Kiro CLI，再检查版本。'
 }
+export const codexLoginHint = '系统未登录时可在 Orca 中选用已登录的 Codex 账号，或'
 export const logins: Partial<Record<CliId, string>> = {
-  codex: '执行 codex login',
+  codex: codexLoginHint + '执行 codex login',
   pi: '启动 Pi 后输入 /login',
   opencode: '执行 opencode auth login',
   claude: '执行 claude auth login',

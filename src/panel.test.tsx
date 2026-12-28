@@ -418,6 +418,53 @@ test('断开和移除中心收在更多里，移除需要确认', async () => {
   await clean(view)
 })
 
+test('旧中心证书不匹配时可以在自动重连期间确认移除，操作只发给选中的中心', async () => {
+  const s = sample()
+  s.client = { id: 'old', host: '旧中心', status: 'offline', code: '', saved: true }
+  s.centers = [s.client, { ...online().client, id: 'other' }]
+  s.error = '中心证书指纹不匹配，请重新核对设备'
+  const { view, actions, post } = await render(s)
+  await view.toggle(more)
+  await view.press({ text: '移除中心' })
+  const remove = { text: '确认移除中心' }
+  assert.ok(view.find({ text: /旧中心.*无需连接中心/ }))
+  for (const status of ['connecting', 'offline', 'connecting'] as const) {
+    s.client.status = status
+    await post()
+    assert.equal(view.find(remove)?.disabled, false)
+  }
+  assert.deepEqual(actions, [])
+  s.error = ''
+  s.client = s.centers[1]
+  s.centers = [s.client]
+  await view.press(remove)
+  assert.deepEqual(actions, [{ type: 'forget', centerId: 'old' }])
+  assert.ok(!view.find({ text: /旧中心|证书指纹/ }))
+  await clean(view)
+})
+
+test('重连成功或切换中心后，旧的移除确认失效', async () => {
+  const s = sample()
+  s.client = { id: 'a', host: '甲', status: 'connecting', code: '', saved: true }
+  s.centers = [s.client, { ...s.client, id: 'b', host: '乙', status: 'offline' }]
+  const { view, actions, post } = await render(s)
+  await view.toggle(more)
+  await view.press({ text: '移除中心' })
+  s.client.status = 'online'
+  await post()
+  assert.ok(!view.find({ text: '确认移除中心' }))
+  s.client.status = 'connecting'
+  await post()
+  await view.press({ text: '移除中心' })
+  s.client = s.centers[1]
+  await post()
+  await view.toggle(more)
+  assert.ok(!view.find({ text: '确认移除中心' }))
+  assert.ok(view.find({ text: '移除中心' }))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
 test('有聊天记录时才显示清除，确认后执行，移除中心时提示记录仍会保留', async () => {
   const s = ready()
   const { view, actions, post } = await render(s)

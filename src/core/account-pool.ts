@@ -94,7 +94,7 @@ export class AccountPool<R, B extends Bound> {
       })
     }
   }
-  private load(force: boolean): Promise<Entry<R>[]> {
+  protected load(force: boolean): Promise<Entry<R>[]> {
     if (this.loading) return this.loading
     if (!force && this.rows && !this.error && Date.now() - this.loadedAt < 20_000)
       return Promise.resolve(this.rows)

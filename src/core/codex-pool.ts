@@ -44,6 +44,17 @@ function windows(row: AccountRow, now: number) {
   }
 }
 export class CodexPool extends AccountPool<AccountRow, Login> {
+  // 未启用分配时沿用系统登录。系统未登录才使用 Orca 当前的本机登录，不轮选其他账号。
+  async defaultLogin(signal: AbortSignal) {
+    signal.throwIfAborted()
+    const revision = this.revision
+    const rows = await this.load(true).catch(() => [])
+    signal.throwIfAborted()
+    if (this.enabled || this.revision !== revision) throw Error('中心的分配设置已变化，请重新连接。')
+    if (rows.some(({ value }) => value.id === 'system')) return
+    return rows.find(({ value }) => value.active && value.home)?.value
+  }
+
   constructor(read: AccountReader, probe: AccountProbe, notify: () => void, lifetime: AbortSignal) {
     super(
       {

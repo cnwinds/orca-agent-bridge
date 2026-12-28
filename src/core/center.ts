@@ -107,7 +107,7 @@ export async function hostCatalog(
   if (pool?.enabled) return pool.catalog(signal)
   if (extraAgent(id)) return adapter(config, id).models(signal)
   if (id === 'antigravity') return agyCatalog(signal)
-  return codexCatalog(config, signal)
+  return codexCatalog(config, signal, await config.codexPool?.defaultLogin(signal))
 }
 
 function login(config: Runtime, row?: Pick<AccountRow, 'home' | 'email'>) {
@@ -262,7 +262,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
     try {
       let entry = cached(id)
       const pool = poolFor(config, id)
-      if (!entry || Date.now() - entry.at > 60000 || pool?.enabled) {
+      // Orca 当前登录可能在连接期间切换，不能跨登录复用模型列表。
+      if (!entry || Date.now() - entry.at > 60000 || pool?.enabled || (id === 'codex' && pool)) {
         const revision = pool?.revision
         if (extraAgent(id)) config.adapters![id] ??= adapter(config, id)
         const value = await hostCatalog(config, id, controller.signal)
@@ -478,6 +479,7 @@ class Central {
   private dir?: string
   private ended = false
   private account?: AccountLease | ProfileLease
+  private codexLogin?: Pick<AccountRow, 'email' | 'home'>
   private abort = new AbortController()
   private state: 'starting' | 'ready' | 'busy' = 'starting'
   private usage?: Usage
@@ -519,8 +521,7 @@ class Central {
   private gotQuota(snapshot: QuotaSnapshot) {
     if (this.ended || !this.usage?.needsQuota) return
     this.quotaSnapshot = snapshot
-    const email = this.account && 'email' in this.account ? this.account.email : ''
-    this.usage.quota(snapshot, codexEmailOwner(email))
+    this.usage.quota(snapshot, codexEmailOwner(this.codexLogin?.email ?? ''))
   }
   private async quota() {
     if (!(this.agent instanceof CodexSession)) return
@@ -758,12 +759,17 @@ class Central {
         throw Error(denied)
       }
       this.account = account
+      this.codexLogin = account
       accountKey = codexQuotaKey(account)
-      if (limitedAccount || (account.home ?? '') !== original) saved = undefined
       this.catalog = account.catalog
       model ||= account.catalog.model
-    } else if (saved?.home) saved = undefined
-    const home = (this.account && 'home' in this.account && this.account.home) || ''
+    } else if (pool) {
+      this.codexLogin = await pool.defaultLogin(this.abort.signal)
+      if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model))
+        throw Error(denied)
+    }
+    const home = this.codexLogin?.home ?? ''
+    if (limitedAccount || saved?.home !== home) saved = undefined
     // 此临时端口只绑定回环，鉴权材料仅供中心的原生 Codex 进程使用。
     const token = randomBytes(32).toString('base64url')
     const server = new WebSocketServer({
@@ -819,7 +825,7 @@ class Central {
       trace: () => this.trace,
       resume: saved?.id,
       model,
-      ...login(config, this.account && 'email' in this.account ? this.account : undefined),
+      ...login(config, this.codexLogin),
       meter: this.meter(),
       onLimited: () => {
         this.account?.limited()

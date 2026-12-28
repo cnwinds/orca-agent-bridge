@@ -1,14 +1,17 @@
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { codexCatalog, serveConnection, type Runtime } from '../src/core/center.ts'
 import { CodexPool } from '../src/core/codex-pool.ts'
+import { Controller } from '../src/core/controller.ts'
 import { Conversation } from '../src/core/conversation.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { piDirectory } from '../src/native/hosted.ts'
@@ -53,7 +56,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       approvalsReviewer: 'user', approvalPolicy: 'on-request' })
   } else if (method === 'thread/resume') {
     appendFileSync(join(home, 'calls'), 'resume\n')
-    reply({})
+    reply({ thread: { id: threadId }, modelProvider: 'fake', model: params.model,
+      runtimeWorkspaceRoots: [], sandbox: { type: 'readOnly', networkAccess: false },
+      approvalsReviewer: 'user', approvalPolicy: 'on-request' })
   } else if (method === 'turn/start') {
     const turnId = String(++n)
     appendFileSync(join(home, 'calls'), 'turn ' + turnId + ' ' + params.input[0].text + '\n')
@@ -88,6 +93,7 @@ async function setup(t: TestContext) {
     return {
       id: randomUUID(),
       home,
+      active: false,
       email: name + '@private.test',
       plan: 'private-plan',
       session: i ? 70 : 90,
@@ -168,6 +174,104 @@ async function setup(t: TestContext) {
   }
   return { runtime, rows, device, busy, calls, root }
 }
+
+test('中心重新读取模型并核对托管身份后，运行环境从需登录恢复为就绪', async (t) => {
+  const { runtime, rows } = await setup(t)
+  rows[1].active = true
+  const email = rows[1].email
+  rows[1].email = 'previous@private.test'
+  const center = new Controller(
+    { binary: '', lab: runtime.lab },
+    {
+      cli: {
+        load: async () => undefined,
+        save: async () => {},
+        acquire: async (r) => ({ binary: process.execPath, version: r.version, source: 'system' })
+      },
+      readAccounts: async () => rows,
+      secrets: { get: async () => null, set: async () => {}, delete: async () => {} },
+      getPrefs: async () => ({}),
+      save: async () => {},
+      focus: async () => null,
+      projects: async () => [],
+      notify: () => {}
+    }
+  )
+  t.after(() => center.shutdown())
+  await center.init('')
+  const address = '127.0.0.1'
+  const server = createServer().listen(0, address)
+  await once(server, 'listening')
+  const bound = server.address()
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  assert.ok(bound && typeof bound !== 'string')
+  const started = await center.act({
+    type: 'startHost',
+    address,
+    port: bound.port,
+    name: '中心',
+    autoStart: false
+  })
+  assert.equal(started.error, '')
+  const read = { type: 'hostModels', agent: 'codex' } as const
+  await center.act(read)
+  const status = () => center.snapshot().cli?.items.find((r) => r.id === 'codex')?.status
+  const until = Date.now() + 5000
+  while (status() !== 'login' && Date.now() < until) await sleep(10)
+  assert.equal(status(), 'login')
+  rows[1].email = email
+  const result = await center.act(read)
+  assert.equal(result.error, '')
+  assert.deepEqual(
+    result.host.catalog?.models.map((r) => r.model),
+    ['shared', 'special-b']
+  )
+  assert.equal(status(), 'ready')
+  assert.equal(result.host.codexPool.enabled, false)
+  assert.doesNotMatch(JSON.stringify(result), /login-b@|bridge-pool-test-/)
+})
+
+test('系统未登录时读取当前托管账号的模型，续聊只恢复同一目录的线程', async (t) => {
+  const { runtime, rows, device, calls } = await setup(t)
+  runtime.codexPool!.configure()
+  rows[1].active = true
+  rows[1].updatedAt = 0
+  const work = device()
+  assert.deepEqual(await work.models(), ['shared', 'special-b'])
+  const { thread } = await work.start('shared', { chat: 1 })
+  assert.ok(thread)
+  assert.equal((await work.prompt('one')).type, 'complete')
+  work.stop()
+  assert.equal((await work.start('shared', { chat: 1, thread })).resumed, true)
+  work.stop()
+  rows[1].active = false
+  rows[0].active = true
+  assert.deepEqual(await work.models(), ['shared', 'special-a'])
+  assert.equal((await work.start('shared', { chat: 1, thread })).resumed, false)
+  assert.deepEqual(calls(1), ['start shared', 'turn 1 one', 'resume'])
+  assert.deepEqual(calls(0), ['start shared'])
+  work.stop()
+})
+
+test('默认托管登录支持直接启动，仍核对授权和实际身份，显式分配不借用当前登录', async (t) => {
+  const { runtime, rows, device, calls } = await setup(t)
+  const pool = runtime.codexPool!
+  const [first] = pool.preferences.ids
+  rows[1].active = true
+  const work = device(['special-b'])
+  pool.configure({ enabled: true, ids: [first] })
+  assert.equal((await work.start('special-b')).type, 'closed')
+  pool.configure()
+  assert.equal((await work.start('shared')).type, 'closed')
+  assert.equal((await work.start('special-b')).type, 'ready')
+  work.stop()
+  writeFileSync(join(rows[1].home, 'changed'), '')
+  const failed = await work.start('special-b')
+  assert.equal(failed.type, 'closed')
+  assert.match(failed.text, /登录/)
+  assert.deepEqual(calls(0), [''])
+  assert.deepEqual(calls(1), ['start special-b'])
+})
 
 test('两台工作机共享调度，跨轮固定原进程和登录，停止与断线释放各自占用', async (t) => {
   const { device, busy, calls, rows } = await setup(t)
