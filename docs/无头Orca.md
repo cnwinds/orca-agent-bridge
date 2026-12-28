@@ -48,7 +48,19 @@ hostcli plugin list
 bridge status
 ```
 
-`init` 只启用命令行管理。状态中 `host.running` 表示中心是否已启动，`host.addresses` 列出可选地址。控制通道只在同机使用，独立于中心服务。保持配置目录仅本人可写，保护其中的管理凭据。不要让不受信任的进程共用这个系统用户。
+`init` 只启用命令行管理。状态中 `host.running` 表示中心是否已启动，`host.interfaces` 列出网卡名和 IP，`host.addresses` 列出可选地址，`host.listening` 列出正在监听的 IP。控制通道只在同机使用，独立于中心服务。保持配置目录仅本人可写，保护其中的管理凭据。不要让不受信任的进程共用这个系统用户。
+
+### 同时接入多个私网
+
+启动时用 `bridge host start all 47681 书房`。已运行的中心可以直接切换，端口保持不变。以下示例的邀请地址应替换为 `host.listening` 中工作机可以访问的 IP。
+
+```bash
+bridge host listen all
+bridge status
+bridge host invite 192.168.1.20 --raw
+```
+
+`all` 仅包括本机局域网、Tailscale 范围和回环 IPv4。网卡改变后运行 `bridge refresh` 重新枚举。用 `bridge host listen 192.168.1.20` 可恢复单地址。连接占用或绑定失败时会保留原监听。工作机仍通过配对时保存的 IP 重连，移除前请确认这个地址不再需要。
 
 ## 2. 配对并按设备开放模型
 

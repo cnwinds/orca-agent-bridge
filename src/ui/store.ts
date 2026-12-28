@@ -32,6 +32,8 @@ export const confirm = atom('')
 export const invitation = atom('')
 export const deviceName = atom<string | null>(null)
 export const address = atom('')
+export const listenDraft = atom('')
+export const inviteDraft = atom('')
 export const port = atom<string | null>(null)
 export const resume = atom<boolean | null>(null)
 export const listening = atom(false)
@@ -89,6 +91,8 @@ export function go(next: View) {
   set(view, next)
   set(confirm, '')
   set(revealed, '')
+  set(inviteDraft, '')
+  set(listenDraft, '')
   set(limit, null)
   set(usageExpanded, false)
   set(usage, null)
@@ -205,6 +209,11 @@ export function receive(s: State, force = false) {
     go({ at: 'home' })
   }
   if (s.host.pending.length || s.host.invitation !== read(revealed)) set(revealed, '')
+  if (old?.host.address !== s.host.address || old?.host.running !== s.host.running) {
+    set(address, '')
+    set(listenDraft, '')
+  }
+  if (s.host.pending.length || !same(old?.host.listening, s.host.listening)) set(inviteDraft, '')
   if (old?.host.running && !s.host.running) set(resume, null)
   if (
     old &&

@@ -6,15 +6,29 @@ import { homedir, networkInterfaces, tmpdir } from 'node:os'
 import { CODEX_VERSION } from './releases.ts'
 import { isPrivateAddress } from './transport.ts'
 
+export function privateInterfaces(network = networkInterfaces()) {
+  const seen = new Set<string>()
+  const rows: { name: string; address: string }[] = []
+  for (const [name, items] of Object.entries(network)) {
+    for (const { family, address } of items ?? []) {
+      if (family !== 'IPv4' || !isPrivateAddress(address) || seen.has(address)) continue
+      seen.add(address)
+      const label = name.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '').trim()
+      rows.push({ name: label.slice(0, 80), address })
+    }
+  }
+  // 保留系统顺序。回环只供本机使用，默认邀请优先选其他网卡。
+  return rows.sort((a, b) => Number(a.address === '127.0.0.1') - Number(b.address === '127.0.0.1'))
+}
 export function addresses(): string[] {
-  return Array.from(
-    new Set(
-      Object.values(networkInterfaces())
-        .flatMap((xs) => xs ?? [])
-        .filter((x) => x.family === 'IPv4' && isPrivateAddress(x.address))
-        .map((x) => x.address)
-    )
-  ).sort((a, b) => Number(a.startsWith('127.')) - Number(b.startsWith('127.')))
+  return privateInterfaces().map((row) => row.address)
+}
+
+// “全部”是本机私网地址的集合，不把通配地址交给操作系统或配对协议。
+export function listenAddresses(selection: string, available = addresses()) {
+  if (selection === 'all' && available.length) return available
+  if (available.includes(selection)) return [selection]
+  throw Error('请确认本机私网地址和端口。')
 }
 export function usableRoot(dir: string): string {
   if (!dir || !isAbsolute(dir) || /^[\\/]{2}|[\x00-\x1f]/.test(dir))

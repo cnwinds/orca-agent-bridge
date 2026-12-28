@@ -344,7 +344,9 @@ export class Hub {
   private readonly store: SecretStore
   private readonly changed: () => void
   private readonly connected: (link: Link) => void
-  private server?: tls.Server
+  private servers = new Map<string, tls.Server>()
+  private retiring = new Set<string>()
+  private identity?: Identity
   private endpoint?: Endpoint
   private name = ''
   private sockets = new Set<Socket>()
@@ -407,11 +409,18 @@ export class Hub {
     this.approved = approved
   }
 
-  async start(address: string, port: number, name: string, legacyAgy = false) {
-    if (this.server || this.starting) throw new Error('中心已启动')
-    if (!isPrivateAddress(address) || (port !== 0 && !allowedPort(port))) {
-      throw new Error('仅支持私网 IPv4 或 127.0.0.1，端口范围为 1024–65535')
-    }
+  get listening() {
+    return [...this.servers.keys()]
+  }
+
+  get inviteAddress() {
+    return this.request?.address ?? ''
+  }
+
+  async start(address: string | string[], port: number, name: string, legacyAgy = false) {
+    if (this.endpoint || this.starting) throw new Error('中心已启动')
+    const targets = this.targets(address)
+    if (port !== 0 && !allowedPort(port)) throw new Error('端口范围为 1024–65535')
     this.name = deviceName(name)
     this.starting = true
     const current = ++this.revision
@@ -424,66 +433,148 @@ export class Hub {
       if (!stored) await this.store.set(KEY_DEVICE, JSON.stringify(identity))
       this.revoked.clear()
       if (this.revision !== current) throw new Error('已取消启动')
-      const server = tls.createServer(
-        {
-          cert: identity.cert,
-          key: identity.key,
-          minVersion: 'TLSv1.3',
-          requestCert: true,
-          rejectUnauthorized: false,
-          ALPNProtocols: [PROTOCOL],
-          handshakeTimeout: HELLO_MS
-        },
-        (socket) => {
-          try {
-            if (this.server !== server || !this.endpoint) return socket.destroy()
-            const id = peer(socket)
-            const channel = new Channel(socket)
-            channel.handshake = (packet) => this.hello(id, channel, packet)
-          } catch {
-            socket.destroy()
-          }
-        }
-      )
-      server.maxConnections = 32
-      server.on('connection', (socket) => {
-        if (!socket.remoteAddress || !isPrivateAddress(socket.remoteAddress)) return socket.destroy()
-        this.sockets.add(socket)
-        socket.once('close', () => this.sockets.delete(socket))
-      })
-      this.server = server
-      await new Promise<void>((resolve, reject) => {
-        server.on('error', () => {
-          if (this.server !== server) return
-          if (!this.endpoint) {
-            this.server = undefined
-            reject(new Error('中心无法监听该地址，请检查本机私网地址及端口占用'))
-          } else {
-            void this.stop()
-          }
-        })
-        server.once('close', () => reject(new Error('中心已关闭')))
-        server.listen({ host: address, port, exclusive: true }, resolve)
-      })
-      const bound = server.address()
-      if (this.server !== server || !bound || typeof bound === 'string') throw new Error('中心启动失败')
-      this.endpoint = { address, port: bound.port, pin }
+      await this.bind(targets, port, identity, pin, current)
     } finally {
       this.starting = false
     }
   }
 
+  private targets(address: string | string[]) {
+    const targets = [...new Set(Array.isArray(address) ? address : [address])]
+    if (!targets.length || targets.some((ip) => !isPrivateAddress(ip)))
+      throw new Error('仅支持私网 IPv4 或 127.0.0.1')
+    return targets
+  }
+
+  async listen(address: string[], save?: () => Promise<void>) {
+    if (!this.endpoint || !this.identity || this.starting) throw Error('请先启动中心。')
+    this.starting = true
+    try {
+      await this.bind(
+        this.targets(address),
+        this.endpoint.port,
+        this.identity,
+        this.endpoint.pin,
+        this.revision,
+        save
+      )
+    } finally {
+      this.starting = false
+    }
+  }
+
+  // 先尝试打开新增的地址。全部成功且配置写入后才接入新连接，原网卡上的会话不重启。
+  private async bind(
+    targets: string[],
+    port: number,
+    identity: Identity,
+    pin: string,
+    revision: number,
+    save?: () => Promise<void>
+  ) {
+    const next = new Map<string, tls.Server>()
+    const added: tls.Server[] = []
+    const removed = [...this.servers].filter(([ip]) => !targets.includes(ip))
+    try {
+      for (const ip of targets) {
+        const existing = this.servers.get(ip)
+        const server = existing ?? this.createListener(ip, identity)
+        if (!existing) {
+          added.push(server)
+          await new Promise<void>((resolve, reject) => {
+            server.once('error', () =>
+              reject(Error('中心无法监听所选网卡，请检查本机私网地址及端口占用。'))
+            )
+            server.once('close', () => reject(Error('中心已关闭')))
+            server.listen({ host: ip, port, exclusive: true }, resolve)
+          })
+          const bound = server.address()
+          if (revision !== this.revision || !bound || typeof bound === 'string')
+            throw Error('中心启动失败')
+          port = bound.port
+        }
+        next.set(ip, server)
+      }
+      // 禁止在检查连接与保存偏好之间接收已移除地址的新连接。
+      for (const [ip] of removed) this.retiring.add(ip)
+      for (const socket of this.sockets) {
+        if (!socket.destroyed && this.retiring.has(socket.localAddress ?? ''))
+          throw Error('该网卡仍有工作机连接。请先断开对应工作机，或选择全部私网网卡。')
+      }
+      await save?.()
+      if (revision !== this.revision || added.some((server) => !server.listening))
+        throw Error('中心已关闭')
+      this.servers = next
+      this.identity = identity
+      this.endpoint = { address: targets[0], port, pin }
+      if (this.request && !next.has(this.request.address)) {
+        clearTimeout(this.timer)
+        this.request = undefined
+      }
+      for (const [, server] of removed) server.close()
+    } catch (e) {
+      for (const server of added) server.close()
+      throw e
+    } finally {
+      this.retiring.clear()
+    }
+  }
+
+  private createListener(address: string, identity: Identity) {
+    const server = tls.createServer(
+      {
+        cert: identity.cert,
+        key: identity.key,
+        minVersion: 'TLSv1.3',
+        requestCert: true,
+        rejectUnauthorized: false,
+        ALPNProtocols: [PROTOCOL],
+        handshakeTimeout: HELLO_MS
+      },
+      (socket) => {
+        try {
+          if (this.servers.get(address) !== server || !this.endpoint) return socket.destroy()
+          const id = peer(socket)
+          const channel = new Channel(socket)
+          channel.handshake = (packet) => this.hello(id, channel, packet)
+        } catch {
+          socket.destroy()
+        }
+      }
+    )
+    server.maxConnections = 32
+    server.on('connection', (socket) => {
+      if (
+        this.servers.get(address) !== server ||
+        this.retiring.has(address) ||
+        this.sockets.size >= 32 ||
+        !socket.remoteAddress ||
+        !isPrivateAddress(socket.remoteAddress)
+      )
+        return socket.destroy()
+      this.sockets.add(socket)
+      socket.once('close', () => this.sockets.delete(socket))
+    })
+    server.on('error', () => {
+      if (this.servers.get(address) === server) void this.stop()
+    })
+    return server
+  }
+
   async stop() {
     this.revision++
-    const server = this.server
-    this.server = undefined
+    const servers = [...this.servers.values()]
+    this.servers.clear()
+    this.identity = undefined
     this.endpoint = undefined
     this.request = undefined
     clearTimeout(this.timer)
     for (const { channel } of this.waiting.values()) channel.close()
     for (const link of this.online.values()) link.close()
     for (const socket of this.sockets) socket.destroy()
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()))
+    await Promise.all(
+      servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve())))
+    )
     await this.writes
     this.changed()
   }
@@ -496,11 +587,18 @@ export class Hub {
     }
   }
 
-  invite() {
+  invite(address?: string) {
     if (!this.endpoint) throw new Error('请先启动中心')
+    if (address === undefined) {
+      const external = this.listening.filter((ip) => ip !== '127.0.0.1')
+      if (external.length > 1) throw Error('有多张网卡可用，请指定工作机能访问的邀请地址。')
+      address = external[0] ?? this.endpoint.address
+    }
+    if (!address || !this.servers.has(address)) throw Error('请选择中心正在监听的私网地址。')
     clearTimeout(this.timer)
     this.request = {
       ...this.endpoint,
+      address,
       token: randomBytes(32).toString('base64url'),
       expires: Date.now() + 300_000
     }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { CommandError, type Context } from '../src/control/common.ts'
+import { createDispatch } from '../src/control/dispatch.ts'
 import { HOST_HELP, hostCommand } from '../src/control/host.ts'
 import { initialState, type Action, type State, type UsageSummary } from '../src/protocol.ts'
 
@@ -42,6 +43,12 @@ function baseState(): State {
   const state = initialState()
   state.name = '测试中心'
   state.host.addresses = ['127.0.0.1', '192.168.1.10']
+  state.host.interfaces = [
+    { name: '以太网', address: '192.168.1.10' },
+    { name: '回环', address: '127.0.0.1' }
+  ]
+  state.host.listening = ['192.168.1.10']
+  state.host.address = '192.168.1.10'
   state.host.port = 47681
   state.host.running = true
   state.host.devices = [
@@ -86,8 +93,29 @@ function applyAction(base: State, action: Action): State {
       state.name = action.name
       host.running = true
       host.address = action.address
+      host.listening =
+        action.address === 'all'
+          ? [
+              ...new Set([
+                ...(host.addresses ?? []),
+                ...(host.interfaces ?? []).map((row) => row.address)
+              ])
+            ]
+          : [action.address]
       host.port = action.port
       host.autoStart = action.autoStart
+      break
+    case 'listenHost':
+      host.address = action.address
+      host.listening =
+        action.address === 'all'
+          ? [
+              ...new Set([
+                ...(host.addresses ?? []),
+                ...(host.interfaces ?? []).map((row) => row.address)
+              ])
+            ]
+          : [action.address]
       break
     case 'stopHost':
       host.running = false
@@ -207,7 +235,9 @@ test('中心帮助与未知命令不泄露输入', async () => {
   const state = baseState()
   assert.equal((await call(state, [])).result, HOST_HELP)
   assert.equal((await call(state, ['help'])).result, HOST_HELP)
-  assert.match(HOST_HELP, /host start <监听地址>/)
+  assert.match(HOST_HELP, /host start <IP\|all>/)
+  assert.match(HOST_HELP, /host listen <IP\|all>/)
+  assert.match(HOST_HELP, /host invite \[<已监听的IP>\]/)
   const commandLines = HOST_HELP.split('\n').filter((line) => line.startsWith('  '))
   assert.ok(commandLines.length > 10)
   assert.ok(commandLines.every((line) => line.startsWith('  host ')))
@@ -254,6 +284,11 @@ test('host start 默认自动启动并校验地址、端口与名称', async () 
   assert.equal(duplicateAuto.length, 0)
   await rejects(state, ['start', 'auto=on', '127.0.0.1', 'auto=on'], /重复/)
   await rejects(state, ['start', '127.0.0.1', 'auto=off', 'auto=on'], /重复/)
+  await rejects(state, ['start', '0.0.0.0'], /私网地址/)
+  const all = await call(state, ['start', 'all'])
+  assert.deepEqual(all.actions, [
+    { type: 'startHost', address: 'all', port: 47681, name: '测试中心', autoStart: true }
+  ])
   await rejects(state, ['start', '127.0.0.1', '--bad'], /不接受该选项/)
   await rejects(state, ['start', '127.0.0.1', '5000', 'a'.repeat(41)], /1 到 40/)
   const running = baseState()
@@ -261,7 +296,66 @@ test('host start 默认自动启动并校验地址、端口与名称', async () 
   const noAddress = baseState()
   noAddress.host.running = false
   noAddress.host.addresses = []
+  noAddress.host.interfaces = []
   await rejects(noAddress, ['start', '127.0.0.1'], /私网地址/)
+})
+
+test('host listen 与 all 按网卡地址运行时切换监听', async () => {
+  const legacy = baseState()
+  legacy.host.running = false
+  legacy.host.addresses = []
+  legacy.host.interfaces = [
+    { name: '以太网', address: '192.168.1.10' },
+    { name: '回环', address: '127.0.0.1' }
+  ]
+  const picked = await call(legacy, ['start', '192.168.1.10'])
+  assert.deepEqual(picked.actions, [
+    { type: 'startHost', address: '192.168.1.10', port: 47681, name: '测试中心', autoStart: true }
+  ])
+  const allStart = await call(legacy, ['start', 'all'])
+  assert.equal(allStart.actions[0].type, 'startHost')
+  await rejects(legacy, ['start', '10.0.0.1'], /私网地址/)
+
+  const state = baseState()
+  const one = await call(state, ['listen', '127.0.0.1'])
+  assert.deepEqual(one.actions, [{ type: 'listenHost', address: '127.0.0.1' }])
+  assert.deepEqual(one.result, { running: true, address: '127.0.0.1', listening: ['127.0.0.1'] })
+  serializable(one.result)
+  const all = await call(state, ['listen', 'all'])
+  assert.deepEqual(all.actions, [{ type: 'listenHost', address: 'all' }])
+  assert.deepEqual(all.result, {
+    running: true,
+    address: 'all',
+    listening: ['127.0.0.1', '192.168.1.10']
+  })
+  await rejects(state, ['listen', '0.0.0.0'], /私网地址/)
+  await rejects(state, ['listen', '8.8.8.8'], /私网地址/)
+  await rejects(state, ['listen'], /监听地址/)
+  await rejects(state, ['listen', '127.0.0.1', 'extra'], /监听地址/)
+  const stopped = baseState()
+  stopped.host.running = false
+  await rejects(stopped, ['listen', '127.0.0.1'], /先启动中心/)
+  const empty = baseState()
+  empty.host.addresses = []
+  empty.host.interfaces = []
+  await rejects(empty, ['listen', 'all'], /私网地址/)
+})
+
+test('status 返回网卡列表和实际监听地址', async () => {
+  const state = baseState()
+  const dispatch = createDispatch({
+    controller: { snapshot: () => state },
+    projects: async () => [],
+    selectProject: () => {}
+  } as never)
+  const result = (await dispatch({ args: ['status'] } as never)) as {
+    host: { interfaces: { name: string; address: string }[]; listening: string[] }
+  }
+  assert.deepEqual(result.host.interfaces, [
+    { name: '以太网', address: '192.168.1.10' },
+    { name: '回环', address: '127.0.0.1' }
+  ])
+  assert.deepEqual(result.host.listening, ['192.168.1.10'])
 })
 
 test('host stop、invite、pending 与 auto-update', async () => {
@@ -273,10 +367,16 @@ test('host stop、invite、pending 与 auto-update', async () => {
   const invited = await call(state, ['invite'])
   assert.deepEqual(invited.actions, [{ type: 'invite' }])
   assert.deepEqual(invited.result, { invitation: 'DB1.test-invitation', expires: 1234567890 })
+  const chosen = await call(state, ['invite', '192.168.1.10'])
+  assert.deepEqual(chosen.actions, [{ type: 'invite', address: '192.168.1.10' }])
+  assert.deepEqual(chosen.result, { invitation: 'DB1.test-invitation', expires: 1234567890 })
+  await rejects(state, ['invite', '127.0.0.1'], /实际监听/)
+  await rejects(state, ['invite', '0.0.0.0'], /实际监听/)
   const stoppedHost = baseState()
   stoppedHost.host.running = false
   await rejects(stoppedHost, ['invite'], /先启动中心/)
-  await rejects(state, ['invite', 'extra'], /不接受额外参数/)
+  await rejects(stoppedHost, ['invite', '192.168.1.10'], /先启动中心/)
+  await rejects(state, ['invite', '192.168.1.10', 'extra'], /仅接受|参数/)
   const pending = await call(state, ['pending'])
   assert.deepEqual(pending.result, {
     pending: [{ id: pendingId, name: '新工作机', code: '123456' }]
@@ -725,7 +825,7 @@ test('host 拒绝多余参数且不调用 act', async () => {
   for (const args of [
     ['start', '127.0.0.1', '5000', '名称', 'extra'],
     ['stop', 'extra'],
-    ['invite', 'extra'],
+    ['invite', '192.168.1.10', 'extra'],
     ['pending', 'extra'],
     ['approve', pendingId, '123456', 'extra'],
     ['deny', pendingId, 'extra'],

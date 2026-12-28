@@ -255,6 +255,9 @@ export type State = {
     address: string
     port: number
     addresses: string[]
+    interfaces: { name: string; address: string }[]
+    listening: string[]
+    inviteAddress: string
     invitation: string
     expires: number
     pending: Pending[]
@@ -303,8 +306,10 @@ export type Action =
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
+  | { type: 'listenHost'; address: string }
+  | { type: 'invite'; address?: string }
   | {
-      type: 'stopHost' | 'invite' | 'refresh' | 'clearError' | 'clearHistory'
+      type: 'stopHost' | 'refresh' | 'clearError' | 'clearHistory'
     }
   | { type: 'cancel'; id: string }
   | { type: 'decide'; id: string; accept: boolean; code?: string }
@@ -337,6 +342,9 @@ export function initialState(): State {
       address: '',
       port: 47681,
       addresses: [],
+      interfaces: [],
+      listening: [],
+      inviteAddress: '',
       invitation: '',
       expires: 0,
       pending: [],

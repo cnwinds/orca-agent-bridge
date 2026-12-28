@@ -11,7 +11,7 @@ import type {
   Provider
 } from '../protocol.ts'
 import { initialState } from '../protocol.ts'
-import { addresses, usableRoot } from './platform.ts'
+import { listenAddresses, privateInterfaces, usableRoot } from './platform.ts'
 import { connect, Hub, invitationPin, type SecretStore } from './transport.ts'
 import { provider, grant } from './access.ts'
 import { serveConnection, hostCatalog, codexCatalog, type Runtime } from './center.ts'
@@ -189,10 +189,11 @@ export class Controller {
     this.s.host.autoUpdate = old.autoUpdate !== false
     this.hub.setAutoUpdate(this.s.host.autoUpdate)
     this.s.name = old.name || hostname().slice(0, 40) || '本机'
-    this.s.host.addresses = addresses()
-    this.s.host.address = this.s.host.addresses.includes(old.address || '')
-      ? old.address!
-      : this.s.host.addresses[0] || ''
+    this.scanInterfaces()
+    this.s.host.address =
+      old.address === 'all' || this.s.host.addresses.includes(old.address || '')
+        ? old.address!
+        : this.s.host.addresses[0] || ''
     this.s.host.port = old.port || 47681
     const saved = Array.isArray(old.centers) ? old.centers : []
     const primary = {
@@ -327,10 +328,10 @@ export class Controller {
       if (this.closed) return
     }
     if (old.autoStart === true) {
-      // 仅在用户选过的同一地址恢复服务，网卡变化时不切换到其他接口。
+      // 单地址配置不切换网卡。只有用户明确选过全部时才重新枚举私网。
       if (old.address && old.address === this.s.host.address && old.port) {
         try {
-          await this.hub.start(old.address, old.port, this.s.name, this.legacyAgy)
+          await this.hub.start(this.scanInterfaces(old.address), old.port, this.s.name, this.legacyAgy)
           this.legacyAgy = false
           Object.assign(this.s.host, { running: true, autoStart: true })
         } catch (e) {
@@ -349,13 +350,25 @@ export class Controller {
     this.s.client.chats = this.chats.count()
     return this.installed
   }
-  private save(autoUpdate?: boolean, change?: { agent: 'codex' | ProfileAgent; choice: PoolChoice }) {
+  private scanInterfaces(selection?: string) {
+    const h = this.s.host
+    h.interfaces = privateInterfaces()
+    h.addresses = h.interfaces.map((row) => row.address)
+    return selection === undefined ? h.addresses : listenAddresses(selection, h.addresses)
+  }
+  private save(
+    options: {
+      autoUpdate?: boolean
+      change?: { agent: 'codex' | ProfileAgent; choice: PoolChoice }
+      address?: string
+    } = {}
+  ) {
+    const { autoUpdate, change, address } = options
     const { name, host } = this.s
     const primary = this.peers.find((p) => p.id === 'primary')
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
       name,
-      address: host.address,
       port: host.port,
       auto: primary?.auto ?? false,
       host: primary?.view.host ?? '',
@@ -374,6 +387,7 @@ export class Controller {
       }
       await this.svc.save({
         ...prefs,
+        address: address ?? host.address,
         trust: primary?.trust ?? emptyTrust(),
         centers: this.peers.filter((p) => p.id !== 'primary' && p.view.saved).map((p) => p.saved()),
         autoUpdate: autoUpdate ?? host.autoUpdate,
@@ -400,6 +414,9 @@ export class Controller {
     if (this.closed) return
     const h = this.s.host
     const iv = this.hub.currentInvite()
+    h.listening = this.hub.listening
+    h.running = h.listening.length > 0
+    h.inviteAddress = iv ? this.hub.inviteAddress : ''
     h.invitation = iv?.invitation || ''
     h.expires = iv?.expires || 0
     h.pending = this.hub.pending()
@@ -1072,6 +1089,7 @@ export class Controller {
       this.s.updates.status === 'installing' &&
       [
         'startHost',
+        'listenHost',
         'invite',
         'keepCommand',
         'setUsage',
@@ -1177,7 +1195,7 @@ export class Controller {
         const pool = agent === 'codex' ? this.cfg.codexPool : this.cfg.profilePools?.[agent]
         if (!pool) throw Error('请在桌面中心设置账号分配。')
         if (a.type === 'loadCodexAccounts' || a.type === 'loadProfiles') await pool.refresh()
-        else await this.save(undefined, { agent, choice: await pool.validate(a.enabled, a.ids) })
+        else await this.save({ change: { agent, choice: await pool.validate(a.enabled, a.ids) } })
         break
       }
       case 'setUsage':
@@ -1189,7 +1207,7 @@ export class Controller {
         break
       case 'setAutoUpdate':
         if (typeof a.enabled !== 'boolean') throw Error('请选择是否自动更新工作机。')
-        if (h.autoUpdate !== a.enabled) await this.save(a.enabled)
+        if (h.autoUpdate !== a.enabled) await this.save({ autoUpdate: a.enabled })
         break
       case 'retryRuntime':
         if (this.cli) void this.cli.ensure('codex', true).catch(() => {})
@@ -1198,14 +1216,16 @@ export class Controller {
       case 'startHost': {
         if (
           h.running ||
-          !addresses().includes(a.address) ||
+          typeof a.address !== 'string' ||
           !Number.isInteger(a.port) ||
           a.port < 1024 ||
           a.port > 65535
         )
           throw Error('请确认本机私网地址和端口。')
-        this.s.name = label(a.name)
-        await this.hub.start(a.address, a.port, this.s.name, this.legacyAgy)
+        const targets = this.scanInterfaces(a.address)
+        const name = label(a.name)
+        await this.hub.start(targets, a.port, name, this.legacyAgy)
+        this.s.name = name
         this.legacyAgy = false
         Object.assign(h, {
           running: true,
@@ -1213,7 +1233,21 @@ export class Controller {
           port: a.port,
           autoStart: a.autoStart === true
         })
-        await this.save()
+        try {
+          await this.save()
+        } catch (error) {
+          await this.hub.stop()
+          h.autoStart = false
+          throw error
+        }
+        break
+      }
+      case 'listenHost': {
+        if (!h.running) throw Error('请先启动中心。')
+        if (typeof a.address !== 'string') throw Error('请确认本机私网地址和端口。')
+        const targets = this.scanInterfaces(a.address)
+        await this.hub.listen(targets, () => this.save({ address: a.address }))
+        h.address = a.address
         break
       }
       case 'stopHost':
@@ -1223,7 +1257,7 @@ export class Controller {
         await this.save()
         break
       case 'invite':
-        this.hub.invite()
+        this.hub.invite(a.address)
         break
       case 'decide':
         // 排队期间同一设备可能发起新申请，命令行核对码必须仍匹配。
@@ -1235,7 +1269,8 @@ export class Controller {
         await this.hub.revoke(a.id)
         break
       case 'refresh':
-        h.addresses = addresses()
+        this.scanInterfaces()
+        if (h.running && h.address === 'all') await this.hub.listen(listenAddresses('all', h.addresses))
         await this.focus()
         for (const p of this.peers) {
           p.center?.refreshUsage()

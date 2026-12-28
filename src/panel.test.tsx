@@ -563,6 +563,75 @@ test('监听设置默认收起，端口错误时保持展开并阻止启动', as
   await clean(view)
 })
 
+test('启动时按网卡名称选择，全部私网可随插件恢复', async () => {
+  const s = sample()
+  s.host.interfaces = [{ name: '家庭网络', address: '192.168.10.2' }]
+  const { view, actions } = await render(s)
+  await view.select(tabs, 'center')
+  await view.toggle({ type: 'Collapsible', label: /^监听/ })
+  const select = { label: '监听网卡' }
+  assert.ok(JSON.stringify(view.find(select)?.props.options).includes('家庭网络 · 192.168.10.2'))
+  assert.equal(view.valueOf(select), '192.168.10.2')
+  await view.select(select, 'all')
+  await view.toggle({ label: '随插件自动启动' })
+  await view.press({ text: '启动中心' })
+  assert.deepEqual(actions, [
+    { type: 'startHost', address: 'all', port: 47681, name: s.name, autoStart: true }
+  ])
+  await clean(view)
+})
+
+test('点击运行地址选择监听范围，草稿可放弃，切换不停止中心', async () => {
+  const s = running()
+  s.host.listening = [s.host.address]
+  const { view, actions } = await render(s)
+  await view.press({ text: '192.168.10.2:47681' })
+  const select = { label: '监听网卡' }
+  await view.select(select, 'all')
+  assert.ok(view.find({ text: /所有接入的私网/ }))
+  await view.press({ text: '取消' })
+  assert.equal(view.valueOf(select), '192.168.10.2')
+  await view.select(select, 'all')
+  s.host.address = 'all'
+  s.host.listening = ['192.168.10.2', '127.0.0.1']
+  await view.press({ text: '应用监听' })
+  assert.ok(!view.find({ text: '应用监听' }))
+  assert.deepEqual(actions, [{ type: 'listenHost', address: 'all' }])
+  await view.press({ text: '‹ 返回' })
+  assert.ok(view.find({ text: '全部私网 · 47681' }))
+  await clean(view)
+})
+
+test('多网卡可选择邀请 IP，重新生成前保留原邀请，退出后清空选择', async () => {
+  const s = running()
+  s.host.address = 'all'
+  s.host.interfaces = [{ name: '隧道', address: '100.80.1.2' }]
+  s.host.listening = ['192.168.10.2', '100.80.1.2', '127.0.0.1']
+  const { view, actions } = await render(s)
+  await view.press({ text: '添加' })
+  assert.equal(view.valueOf({ label: '邀请地址' }), '192.168.10.2')
+  await view.select({ label: '邀请地址' }, '100.80.1.2')
+  assert.deepEqual(actions, [])
+  s.host.invitation = 'sample-invite'
+  s.host.expires = Date.now() + 300000
+  s.host.inviteAddress = '100.80.1.2'
+  await view.press({ text: '生成邀请' })
+  assert.deepEqual(actions, [{ type: 'invite', address: '100.80.1.2' }])
+  assert.ok(view.find({ text: '隧道 · 100.80.1.2' }))
+  await view.press({ text: '重新生成' })
+  assert.equal(view.valueOf({ label: '邀请地址' }), '100.80.1.2')
+  await view.select({ label: '邀请地址' }, '127.0.0.1')
+  assert.ok(view.find({ text: /仅同一台电脑/ }))
+  await view.press({ text: '取消' })
+  assert.ok(JSON.stringify(view.tree()).includes('sample-invite'))
+  await view.press(settings)
+  await view.press({ text: '‹ 返回' })
+  assert.ok(!JSON.stringify(view.tree()).includes('sample-invite'))
+  assert.ok(!view.find({ label: '邀请地址' }))
+  assert.equal(actions.length, 1)
+  await clean(view)
+})
+
 test('添加工作机后核对号码，允许后直接进入设备页，移除需要确认', async () => {
   const s = running()
   const { view, actions, post } = await render(s)

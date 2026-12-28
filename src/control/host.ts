@@ -6,9 +6,10 @@ import { CommandError } from './common.ts'
 
 export const HOST_HELP = [
   '中心命令',
-  '  start <监听地址> [端口] [名称] [auto=on|off]  启动中心（默认随插件自动启动）',
+  '  start <IP|all> [端口] [名称] [auto=on|off]  启动中心（默认随插件自动启动）',
   '  stop  停止中心',
-  '  invite  生成一次性邀请（仅此命令显示邀请）',
+  '  listen <IP|all>  运行时切换监听。all 仅监听本机全部私网 IPv4 和回环地址',
+  '  invite [<已监听的IP>]  生成一次性邀请（仅此命令显示邀请）',
   '  pending  查看待配对设备和核对码',
   '  approve <设备编号>  从标准输入读取工作机六位核对码，一致后批准配对',
   '  deny <设备编号>  拒绝配对',
@@ -35,6 +36,32 @@ const MODES = ['off', 'observe', 'smart', 'fixed'] as const
 
 function noArgs(name: string, rest: string[]) {
   if (rest.length) throw new CommandError(name + ' 不接受额外参数。')
+}
+
+const ALL_ADDRESSES = 'all'
+
+function availableAddresses(state: State) {
+  return [
+    ...new Set([
+      ...(state.host.addresses ?? []),
+      ...(state.host.interfaces ?? []).map((row) => row.address)
+    ])
+  ]
+}
+
+function listenAddress(state: State, raw: string) {
+  const available = availableAddresses(state)
+  if (raw === ALL_ADDRESSES) {
+    if (!available.length) throw new CommandError('请确认本机私网地址，仅支持当前可用的本机私网地址。')
+    return raw
+  }
+  if (!available.includes(raw))
+    throw new CommandError('请确认本机私网地址，仅支持当前可用的本机私网地址。')
+  return raw
+}
+
+function listeningAddresses(state: State) {
+  return [...new Set(state.host.listening ?? [])]
 }
 
 function redact(text: string) {
@@ -239,9 +266,8 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
       }
       if (!positional.length) throw new CommandError('请指定本机私网监听地址。')
       if (positional.length > 3) throw new CommandError('start 参数过多，请查看 host help。')
-      const [address, rawPort, rawName] = positional
-      if (!ctx.state.host.addresses.includes(address))
-        throw new CommandError('请确认本机私网地址，仅支持当前可用的本机私网地址。')
+      const [rawAddress, rawPort, rawName] = positional
+      const address = listenAddress(ctx.state, rawAddress)
       const port = rawPort === undefined ? ctx.state.host.port || 47681 : Number(rawPort)
       if (
         (rawPort !== undefined && !/^\d{1,5}$/.test(rawPort)) ||
@@ -275,10 +301,27 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
       const next = await run(ctx, { type: 'stopHost' })
       return { running: next.host.running, autoStart: next.host.autoStart }
     }
-    case 'invite': {
-      noArgs(command, rest)
+    case 'listen': {
+      if (rest.length !== 1) throw new CommandError('listen 需要一个监听地址或 all。')
       if (!ctx.state.host.running) throw new CommandError('请先启动中心。')
-      const next = await run(ctx, { type: 'invite' })
+      const address = listenAddress(ctx.state, rest[0])
+      const next = await run(ctx, { type: 'listenHost', address })
+      return {
+        running: next.host.running,
+        address: next.host.address,
+        listening: listeningAddresses(next)
+      }
+    }
+    case 'invite': {
+      if (rest.length > 1) throw new CommandError('invite 仅接受一个已监听的 IP 作为参数。')
+      if (!ctx.state.host.running) throw new CommandError('请先启动中心。')
+      const address = rest[0]
+      if (address !== undefined && !listeningAddresses(ctx.state).includes(address))
+        throw new CommandError('请选择当前实际监听的地址。')
+      const next = await run(ctx, {
+        type: 'invite',
+        ...(address === undefined ? {} : { address })
+      })
       if (!next.host.invitation) throw new CommandError('邀请生成失败，请重试。')
       return { invitation: next.host.invitation, expires: next.host.expires }
     }

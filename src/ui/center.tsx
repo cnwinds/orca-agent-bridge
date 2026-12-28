@@ -22,6 +22,7 @@ import { providerIds, type Device, type State } from '../protocol'
 import { partialEstimate, priceLabel, tokens } from '../usage-format'
 import { accessPage, devicePage, updatePhase } from './device'
 import { diagnosticsButton } from './diagnostics'
+import { addressSelect, endpoint, interfaceLabel } from './listen'
 import { entry, localName, nameInput, note, refreshButton, withHelp } from './parts'
 import { settingsPage } from './settings'
 import {
@@ -30,6 +31,7 @@ import {
   busy,
   current,
   go,
+  inviteDraft,
   listening,
   locked,
   port,
@@ -92,7 +94,7 @@ function start(s: State) {
   const h = s.host
   const ips = h.addresses
   const selected =
-    [read(address), h.address].find((x) => ips.includes(x)) ||
+    [read(address), h.address].find((x) => ips.length && (x === 'all' || ips.includes(x))) ||
     ips.find((x) => x !== '127.0.0.1') ||
     ips[0] ||
     ''
@@ -125,7 +127,7 @@ function start(s: State) {
         note('没有可用的内网地址。连接局域网或 Tailscale 后刷新。', 'warning')
       ) : (
         <Collapsible
-          title={'监听 ' + selected + ':' + digits}
+          title={'监听 ' + endpoint(selected, digits)}
           open={opened}
           // 内容还不正确时保持展开。否则输入到一半变为有效，输入框会突然消失。
           onChange={(v) => set(listening, v || !valid || !name)}
@@ -133,16 +135,7 @@ function start(s: State) {
           {opened && (
             <Stack gap="sm">
               {nameInput(s, () => set(listening, true))}
-              <Select
-                label="监听地址"
-                value={selected}
-                disabled={busy()}
-                options={ips.map((ip) => ({
-                  value: ip,
-                  label: ip === '127.0.0.1' ? ip + ' · 仅本机' : ip
-                }))}
-                onChange={(v) => set(address, v)}
-              />
+              {addressSelect(h, selected, (v) => set(address, v))}
               <Input
                 label="端口"
                 value={digits}
@@ -183,9 +176,9 @@ function running(s: State) {
     <Row justify="between" gap="xs">
       <Row gap="xs">
         <Badge tone="success">运行中</Badge>
-        <Text size="xs" muted truncate>
-          {h.address + ':' + h.port}
-        </Text>
+        <Button variant="ghost" size="sm" onPress={() => go({ at: 'settings' })}>
+          {endpoint(h.address, h.port)}
+        </Button>
       </Row>
       <Row gap="none">
         {refreshButton()}
@@ -196,11 +189,47 @@ function running(s: State) {
 }
 
 function invite(s: State) {
-  const { invitation, expires, pending } = s.host
+  const { invitation, expires, pending, listening, inviteAddress } = s.host
+  const selected = read(inviteDraft)
+  if (!pending.length && listening.includes(selected)) {
+    return (
+      <Stack gap="xs">
+        {withHelp(
+          '邀请地址',
+          '选择工作机可以连接的地址。生成新邀请后，上一份邀请立即失效。',
+          <Select
+            label="邀请地址"
+            value={selected}
+            disabled={busy()}
+            options={listening.map((ip) => ({ value: ip, label: interfaceLabel(s.host, ip) }))}
+            onChange={(v) => set(inviteDraft, v)}
+          />
+        )}
+        {selected === '127.0.0.1' && note('仅同一台电脑可连接。', 'warning')}
+        <Row gap="xs">
+          <Button
+            size="sm"
+            variant="solid"
+            tone="accent"
+            disabled={locked()}
+            onPress={async () => {
+              if (await act({ type: 'invite', address: selected })) set(inviteDraft, '')
+            }}
+          >
+            生成邀请
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy()} onPress={() => set(inviteDraft, '')}>
+            取消
+          </Button>
+        </Row>
+      </Stack>
+    )
+  }
   if (!invitation || pending.length || read(revealed) !== invitation) return null
   return (
     <Box background="muted" padding="sm" gap="xs" radius="sm">
       {note('一次性邀请，请勿公开。', 'warning')}
+      {listening.length > 1 && inviteAddress && note(interfaceLabel(s.host, inviteAddress))}
       <CodeView label="一次性邀请" code={invitation} wrap maxHeight="sm" />
       <Row justify="between" gap="xs" wrap>
         <Text size="xs" muted>
@@ -208,7 +237,16 @@ function invite(s: State) {
           到期
         </Text>
         <Row gap="xs">
-          <Button size="sm" variant="ghost" disabled={busy()} onPress={() => act({ type: 'invite' })}>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy()}
+            onPress={() =>
+              listening.length > 1
+                ? set(inviteDraft, inviteAddress || listening[0])
+                : act({ type: 'invite' })
+            }
+          >
             重新生成
           </Button>
           <Button size="sm" variant="ghost" onPress={() => set(revealed, '')}>
@@ -276,7 +314,7 @@ function deviceRow(s: State, d: Device) {
 }
 
 function devices(s: State) {
-  const { devices, invitation } = s.host
+  const { devices, invitation, listening } = s.host
   return (
     <Stack gap="xs">
       {withHelp(
@@ -291,9 +329,10 @@ function devices(s: State) {
               size="sm"
               icon="add"
               variant="ghost"
-              disabled={locked() || read(adding)}
+              disabled={locked() || read(adding) || !!read(inviteDraft) || !!s.host.pending.length}
               onPress={async () => {
                 if (invitation) return set(revealed, invitation)
+                if (listening.length > 1) return set(inviteDraft, listening[0])
                 set(adding, true)
                 await act({ type: 'invite' })
                 set(adding, false)
@@ -307,6 +346,7 @@ function devices(s: State) {
       {invite(s)}
       {!devices.length &&
         !read(revealed) &&
+        !read(inviteDraft) &&
         note(s.host.running ? '尚未配对工作机' : '启动中心后可以添加。')}
       {devices.length > 0 && <Stack gap="xs">{devices.map((d) => deviceRow(s, d))}</Stack>}
     </Stack>

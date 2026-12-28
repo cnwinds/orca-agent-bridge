@@ -24,14 +24,27 @@ function safeError(message: string) {
 }
 
 function status(s: State) {
-  const { running, address, addresses, port, autoStart, autoUpdate, devices, pending } = s.host
+  const {
+    running,
+    address,
+    addresses,
+    interfaces,
+    listening,
+    port,
+    autoStart,
+    autoUpdate,
+    devices,
+    pending
+  } = s.host
   return {
     version: s.updates.current,
     name: s.name,
     host: {
       running,
       address,
-      addresses,
+      addresses: [...(addresses ?? [])],
+      interfaces: (interfaces ?? []).map(({ name, address }) => ({ name, address })),
+      listening: [...(listening ?? [])],
       port,
       autoStart,
       autoUpdate,

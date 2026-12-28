@@ -11,8 +11,8 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { Hub, isPrivateAddress, type SecretStore } from '../src/core/transport.ts'
-import { addresses, probeCodex, probeBinary } from '../src/core/platform.ts'
+import { Hub, type SecretStore } from '../src/core/transport.ts'
+import { listenAddresses, privateInterfaces, probeCodex, probeBinary } from '../src/core/platform.ts'
 import { CliManager } from '../src/cli/manager.ts'
 import { selectedCli } from '../src/cli/active.ts'
 import { versions } from '../src/cli/versions.ts'
@@ -31,7 +31,8 @@ const HELP = [
   '管理已安装在无头 Orca 中的插件  node headless.mjs orca --help（Windows、Linux、macOS）',
   '',
   '个人设备桥 · 无界面中心（仅限本人使用）',
-  '用法  node headless.mjs --address <本机私网 IPv4> [--port 47681] [--dir <独立绝对目录>] [--name <设备名>] [--antigravity]',
+  '用法  node headless.mjs --address <本机私网 IPv4|all> [--port 47681] [--dir <独立绝对目录>] [--name <设备名>] [--antigravity]',
+  'all 监听全部本机私网 IPv4 和回环地址。多网卡配对请用 invite <工作机可达的IP>。',
   '--antigravity 仅用于首次迁移开启过该服务的旧中心。此后仅按设备权限提供服务。',
   '      node headless.mjs --check    仅检查系统和 Codex CLI，不监听网络、不检测账号',
   '      node headless.mjs --prepare codex|pi|node|claude|opencode    准备固定版本后退出',
@@ -44,6 +45,7 @@ const HELP = [
     USAGE_HELP
 ].join('\n')
 const COMMANDS =
+  'listen 查看网卡和监听地址  ·  listen <IP|all> 切换本次监听  ·  invite [IP] 指定邀请地址\n' +
   'invite 生成邀请  ·  list 查看设备、插件版本和核对码  ·  auto-update on|off 切换工作机自动更新  ·  update <编号> 请求工作机空闲时更新  ·  approve <编号> <六位码> 批准  ·  deny <编号> 拒绝  ·  revoke <编号> 撤销  ·  stop 停止\naccess <编号> <' +
   providerIds.join('|') +
   '> <off|*|逗号分隔的模型ID> 设置权限，新设备默认关闭\n' +
@@ -228,8 +230,27 @@ async function command(hub: Hub, store: SecretStore, usage: Usage, line: string)
     else return console.log(COMMANDS)
     return list(hub)
   }
-  if (verb === 'invite' && !prefix) {
-    const invite = hub.invite()
+  if (verb === 'listen' && !code) {
+    const rows = privateInterfaces()
+    if (prefix)
+      await hub.listen(
+        listenAddresses(
+          prefix,
+          rows.map((row) => row.address)
+        )
+      )
+    for (const row of rows)
+      console.log(hub.listening.includes(row.address) ? '监听中' : '可用', row.name, row.address)
+    return
+  }
+  if (verb === 'invite' && !code) {
+    if (
+      prefix
+        ? !hub.listening.includes(prefix)
+        : hub.listening.filter((a) => a !== '127.0.0.1').length > 1
+    )
+      return console.log('请用 listen 查看监听地址，再用 invite <IP> 指定工作机可达的地址。')
+    const invite = hub.invite(prefix)
     console.log('一次性邀请，5 分钟内有效。仅发送给自己的工作机。')
     console.log(invite.invitation)
     return
@@ -325,15 +346,13 @@ async function main() {
       await manager.close()
     }
   }
-  if (
-    !address ||
-    !isPrivateAddress(address) ||
-    !addresses().includes(address) ||
-    !Number.isInteger(port) ||
-    port < 1024 ||
-    port > 65535
-  )
+  if (!address || !Number.isInteger(port) || port < 1024 || port > 65535) throw new UserError(HELP)
+  let targets: string[]
+  try {
+    targets = listenAddresses(address)
+  } catch {
     throw new UserError(HELP)
+  }
   const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY)
   await prepareDirectory(dir, interactive)
   const store = directoryStore(dir)
@@ -404,7 +423,7 @@ async function main() {
     if (policy !== null && policy !== 'on' && policy !== 'off')
       throw new UserError('自动更新设置损坏，请检查私有目录。')
     hub.setAutoUpdate(policy !== 'off')
-    await hub.start(address, port, name, values.antigravity === true)
+    await hub.start(targets, port, name, values.antigravity === true)
     console.log('个人设备桥中心已启动，仅限本人设备。')
     if (stopped.signal.aborted) return
     if (!interactive) {

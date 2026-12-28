@@ -20,6 +20,7 @@ import {
 } from 'orca'
 import { agentNames, type State, type UsageGroup, type UsageSettings } from '../protocol'
 import { back, guarded, note, withHelp } from './parts'
+import { networkSettings } from './listen'
 import { act, busy, go, installing, locked, pool, poolOf, pooled, usage, type PoolAgent } from './store'
 
 const advanced = atom(false)
@@ -336,6 +337,7 @@ export function settingsPage(s: State) {
   return (
     <Stack gap="md">
       {back('中心设置', { at: 'home' })}
+      {s.host.running && networkSettings(s)}
       <Switch
         label="自动更新工作机"
         checked={s.host.autoUpdate}

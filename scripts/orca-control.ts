@@ -84,7 +84,7 @@ export async function orcaControl(argv: string[]) {
     const raw = argv.includes('--raw')
     const args = argv.filter((a) => a !== '--json' && a !== '--raw')
     const [group, verb] = args
-    const invite = group === 'host' && verb === 'invite' && args.length === 2
+    const invite = group === 'host' && verb === 'invite' && (args.length === 2 || args.length === 3)
     if ((raw && (!invite || compact)) || argv.length - args.length > 1)
       throw new CommandError('输出参数无效。')
     if (!args.length || (args.length === 1 && ['-h', '--help', 'help'].includes(group)))
