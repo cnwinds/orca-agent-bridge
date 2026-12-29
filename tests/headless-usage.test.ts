@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { mkdtempSync, realpathSync, rmSync, existsSync, statSync } from 'node:fs'
+import { chmodSync, mkdtempSync, realpathSync, rmSync, existsSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Usage } from '../src/core/usage.ts'
@@ -68,7 +68,10 @@ test('无界面中心默认仅统计，重启后沿用模式、设备限额和�
   assert.doesNotMatch(summary, /demo\/local/)
   run(usage, 'limit ' + key + ' paused=on')
   usage.close()
+  // 模拟旧版 SQLite 在默认 umask 下生成的库，重开后仍须保留策略与历史。
+  if (process.platform !== 'win32') chmodSync(path, 0o644)
   usage = new Usage(path)
+  if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o7777, 0o600)
   const details = run(usage, 'usage ' + key)
   assert.match(details, /日限 1 · 权重 3 · 已设置暂停/)
   assert.match(details, /昨日 · 0 轮/)

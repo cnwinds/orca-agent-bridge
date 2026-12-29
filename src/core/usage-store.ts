@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { basename, dirname, join, relative, isAbsolute } from 'node:path'
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { runtimeDirectory } from './runtime.ts'
 import { usagePeriods } from '../protocol.ts'
 import type {
@@ -42,7 +42,7 @@ export function midnight(now: number, offset = 0) {
   return d.getTime()
 }
 
-function folder(file: string) {
+function prepareDatabase(file: string) {
   const parent = dirname(file)
   if (!isAbsolute(file) || /^[\\/]{2}/.test(file) || parent === dirname(parent))
     throw Error(storageError)
@@ -54,10 +54,17 @@ function folder(file: string) {
     (process.platform !== 'win32' && (dir.uid !== process.getuid?.() || (dir.mode & 0o077) !== 0))
   )
     throw Error(storageError)
-  for (const suffix of ['', '-journal', '-wal', '-shm']) {
+  for (const suffix of ['-journal', '-wal', '-shm']) {
     const entry = lstatSync(file + suffix, { throwIfNoEntry: false })
     if (entry && (!entry.isFile() || entry.nlink !== 1)) throw Error(storageError)
   }
+  const main = lstatSync(file, { throwIfNoEntry: false })
+  if (main && (!main.isFile() || main.nlink !== 1)) throw Error(storageError)
+  if (process.platform === 'win32') return
+  // SQLite 自行建库可能采用 0644。先独占创建空文件，旧库只收紧权限。
+  if (!main) closeSync(openSync(file, 'wx', 0o600))
+  else if (main.mode & 0o077) chmodSync(file, main.mode & 0o600)
+  if (lstatSync(file).mode & 0o077) throw Error(storageError)
 }
 
 function totals(): UsageTotals {
@@ -77,7 +84,7 @@ function summary(): UsageSummary {
   return { ...totals(), blocked: 0, models: [] }
 }
 
-// 只有开启用量记录后才创建数据库。每条记录只包含计量字段，禁止传入整条消息。
+// 首次统计或保存策略时创建数据库。每条记录只包含计量字段，禁止传入整条消息。
 export class Ledger {
   private db: DatabaseSync
   private cleaned = 0
@@ -86,9 +93,9 @@ export class Ledger {
   }
   readonly recovered: number
   constructor(path: string, initialPolicy?: UsageSettings) {
-    if (path !== ':memory:') folder(path)
     const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
     if (!sqlite) throw Error('当前 Orca 不支持本地用量数据库。')
+    if (path !== ':memory:') prepareDatabase(path)
     const db = (this.db = new sqlite.DatabaseSync(path, { allowExtension: false }))
     try {
       db.exec(`
