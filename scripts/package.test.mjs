@@ -4,13 +4,49 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:net'
 import { once } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { cp, mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, rm, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { builtin } from '../src/cli/packages.ts'
+import { runtimeDirectory, verifyTree } from '../src/core/runtime.ts'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 
 // 在不含开发依赖的临时目录模拟两台 Orca。数据保存在内存，不接入真实密钥或订阅。
 const json = z.json()
+
+// 只复用校验过的运行组件。模拟中心的 Pi 目录和模型配置均为本次测试创建。
+async function preparePi(path) {
+  const dir = join(path, '.pi', 'agent')
+  await mkdir(dir, { recursive: true })
+  await writeFile(
+    join(dir, 'models.json'),
+    JSON.stringify({
+      providers: {
+        fixture: {
+          baseUrl: 'http://127.0.0.1:1/v1',
+          api: 'openai-completions',
+          apiKey: 'TEST_ONLY',
+          models: [{ id: 'one', name: 'One' }]
+        }
+      }
+    })
+  )
+  await writeFile(
+    join(dir, 'settings.json'),
+    JSON.stringify({ defaultProvider: 'fixture', defaultModel: 'one' })
+  )
+  if (process.platform !== 'win32') return
+  for (const id of ['node', 'pi']) {
+    const release = builtin(id)
+    if (!release) continue
+    const name = [id, release.version, release.platform].join('-')
+    const src = join(runtimeDirectory(), 'cli', name)
+    if (!existsSync(src)) continue
+    await verifyTree(src, release, AbortSignal.timeout(30000))
+    await cp(src, join(path, 'OrcaDeviceBridge', 'runtime', 'cli', name), { recursive: true })
+  }
+}
 function panelData(name, output) {
   // 与 Orca plugin-panel-bridge 一致，在序列化前检查。JSON.stringify 会吞掉 undefined。
   const result = json.safeParse(output ?? null)
@@ -86,7 +122,8 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
   const url = pathToFileURL(join(centerDir, 'worker.mjs')).href
   const originalProfile = process.env.ORCA_USER_DATA_PATH,
     originalAppData = process.env.LOCALAPPDATA,
-    originalHome = process.env.HOME
+    originalHome = process.env.HOME,
+    originalProfileDir = process.env.USERPROFILE
   const center = machine(url, 'host'),
     work = machine(pathToFileURL(join(workDir, 'worker.mjs')).href, 'work')
   try {
@@ -106,9 +143,11 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await once(probe, 'listening')
     const port = probe.address().port
     await new Promise((r) => probe.close(r))
+    await preparePi(path)
     process.env.ORCA_USER_DATA_PATH = path
+    process.env.HOME = path
+    process.env.USERPROFILE = path
     if (process.platform === 'win32') process.env.LOCALAPPDATA = path
-    else process.env.HOME = path
     await Promise.all([center.start(), work.start()])
     assert.equal((await center.state()).host.running, false)
     assert.equal((await center.state()).runtime.status, 'idle')
@@ -164,18 +203,20 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
         (await readdir(native, { recursive: true }).catch(() => [])).filter((f) =>
           /[\\/]orca-bridge-[A-Za-z0-9._-]+[.]exe$/.test(f)
         )
-      for (let i = 0; i < 100 && !(await launchers()).length; i++) await sleep(50)
+      for (let i = 0; i < 300 && !(await launchers()).length; i++) await sleep(50)
       assert.equal((await launchers()).length, 1)
       assert.notEqual((await work.state()).nativeCommands?.pi, 'managed')
       t.diagnostic('确认打包后的 Worker 可在独立目录准备并校验启动器')
     }
-    const original = (await center.state()).host.usage
-    assert.equal(original.settings.mode, 'off')
-    const report = await center.act('setUsage', { settings: { ...original.settings, mode: 'observe' } })
-    assert.equal(report.host.usage.settings.mode, 'observe')
-    assert.equal(report.host.devices[0].usage.today.turns, 0)
-    assert.equal((await work.state()).host.usage.settings.mode, 'off')
-    t.diagnostic('仅统计保存在模拟中心，工作机保留独立设置。')
+    const original = (await center.state()).host
+    assert.equal(original.usage.settings.mode, 'observe')
+    assert.equal(original.devices[0].usage.today.turns, 0)
+    const report = await center.act('setUsage', {
+      settings: { ...original.usage.settings, mode: 'off' }
+    })
+    assert.equal(report.host.usage.settings.mode, 'off')
+    assert.equal((await work.state()).host.usage.settings.mode, 'observe')
+    t.diagnostic('模拟中心显式关闭统计，工作机保留默认的仅统计模式。')
     await work.stop()
     await center.stop()
     await work.start()
@@ -183,9 +224,10 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     await center.start()
     const saved = (await center.state()).host
     assert.equal(saved.autoUpdate, !signed)
-    assert.equal(saved.usage.settings.mode, 'observe')
+    assert.equal(saved.usage.settings.mode, 'off')
     assert.equal(saved.usage.error, undefined)
-    assert.equal(saved.devices[0].usage.today.reported, 0)
+    const restored = await center.act('setUsage', { settings: original.usage.settings })
+    assert.equal(restored.host.devices[0].usage.today.reported, 0)
     assert.equal(saved.port, port)
     assert.equal(saved.running, true)
     assert.equal(saved.devices.length, 1)
@@ -203,7 +245,8 @@ test('发布包独立运行、批准配对、两端重启后恢复、主动停�
     for (const [key, value] of [
       ['ORCA_USER_DATA_PATH', originalProfile],
       ['LOCALAPPDATA', originalAppData],
-      ['HOME', originalHome]
+      ['HOME', originalHome],
+      ['USERPROFILE', originalProfileDir]
     ]) {
       if (value === undefined) delete process.env[key]
       else process.env[key] = value

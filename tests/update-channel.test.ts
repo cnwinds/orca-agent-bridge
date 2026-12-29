@@ -37,9 +37,10 @@ const bundle = await build({
     }
   ]
 })
-const { UpdateClient, publishRelease }: typeof import('../src/update/channel.ts') = await import(
-  'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
-)
+const { UpdateClient, UpdateQueue, publishRelease }: typeof import('../src/update/channel.ts') =
+  await import(
+    'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
+  )
 
 type Frame = Record<string, unknown>
 function link(deliver: (frame: Frame) => void): Link {
@@ -65,11 +66,12 @@ function link(deliver: (frame: Frame) => void): Link {
   }
 }
 
-function setup(t: TestContext) {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, contents = signed) {
+  if (!shared) t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() })
+  const queue = shared ?? new UpdateQueue()
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'device-bridge-channel-')))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  for (const [name, bytes] of signed) {
+  for (const [name, bytes] of contents) {
     const path = join(dir, name)
     mkdirSync(dirname(path), { recursive: true })
     writeFileSync(path, bytes, { flag: 'wx' })
@@ -87,6 +89,7 @@ function setup(t: TestContext) {
   const installs: { data: Map<string, Buffer>; dir: string; idle: () => boolean }[] = []
   const options = {
     idle: true,
+    installing: undefined as Promise<void> | undefined,
     receive(frame: Frame) {
       client.receive(frame)
     },
@@ -106,17 +109,143 @@ function setup(t: TestContext) {
     'workstation',
     async (data, dir, idle) => {
       installs.push({ data, dir, idle })
+      if (options.installing) await options.installing
     },
     state,
     () => options.idle,
-    () => {}
+    () => {},
+    undefined,
+    queue
   )
   t.after(() => {
     worker.close()
     center.close()
   })
-  return { dir, state, options, publisher, worker, requests, reports, client, installs }
+  return { dir, state, options, publisher, worker, requests, reports, client, installs, queue }
 }
+
+test('两中心同时推送同一版只下载和安装一次，重载前拒绝再次安装', async (t) => {
+  const a = setup(t)
+  const b = setup(t, a.queue)
+  a.client.offer(version, true, true)
+  b.client.offer(version, true, true)
+  await flush()
+  assert.equal(a.state.status, 'ready')
+  assert.equal(b.requests.length, 0)
+  assert.equal(b.reports.at(-1)?.managed, true)
+  assert.equal(b.reports.at(-1)?.percent, 0)
+  b.client.offer(version, true, false)
+  b.client.request(b.state.current, version, 'manual')
+  t.mock.timers.tick(3000)
+  await flush()
+  a.worker.close()
+  b.client.offer(version, true, true)
+  await flush()
+  t.mock.timers.tick(3000)
+  assert.equal(a.installs.length, 1)
+  assert.equal(b.installs.length, 0)
+  assert.equal(b.requests.length, 0)
+})
+
+test('一个中心断线或关闭自动更新，另一个中心独立接管且拒绝旧连接分片', async (t) => {
+  const a = setup(t)
+  const b = setup(t, a.queue)
+  const c = setup(t, a.queue)
+  a.client.offer(version, true, true)
+  b.client.offer(version, true, true)
+  c.client.offer(version, true, false)
+  await flush()
+  t.mock.timers.tick(2500)
+  a.worker.close()
+  await flush()
+  assert.equal(b.state.status, 'ready')
+  t.mock.timers.tick(500)
+  assert.equal(a.installs.length + b.installs.length, 0)
+  c.publisher.setAutoUpdate(false)
+  c.publisher.permit('once', true)
+  c.client.request(c.state.current, version, 'once')
+  b.client.offer(version, true, false)
+  c.client.receive({ sid: b.requests[0].sid, error: true })
+  await flush()
+  assert.equal(c.requests[0].sid, 'once')
+  assert.equal(c.state.status, 'ready')
+  t.mock.timers.tick(3000)
+  assert.equal(c.installs.length, 1)
+  assert.equal(b.installs.length, 0)
+})
+
+test('优先新版，验签失败后原中心重新下载，不混用两端数据或诊断', async (t) => {
+  const a = setup(t)
+  const b = setup(t, a.queue, release.signed('0.11.0'))
+  a.client.offer(version, true, true)
+  await flush()
+  const sid = a.requests[0].sid
+  b.options.receive = (p) =>
+    b.client.receive(p.index === 1 ? { ...p, body: Buffer.from('bad').toString('base64') } : p)
+  b.client.offer('0.11.0', true, true)
+  await flush()
+  assert.equal(b.state.status, 'error')
+  assert.equal(a.queue.current, a.state)
+  t.mock.timers.tick(2000)
+  await flush()
+  assert.equal(a.state.status, 'ready')
+  assert.notEqual(a.requests.at(-1)?.sid, sid)
+  assert.ok(!a.reports.some((r) => r.status === 'error'))
+  t.mock.timers.tick(3000)
+  assert.deepEqual(a.installs[0].data, signed)
+  assert.equal(b.installs.length, 0)
+})
+
+test('排队的手动许可超时后不再下载，必须用新的单次许可重试', async (t) => {
+  const a = setup(t)
+  const b = setup(t, a.queue)
+  a.options.idle = false
+  a.client.offer(version, true, true)
+  b.publisher.setAutoUpdate(false)
+  b.client.offer(version, true, false)
+  b.publisher.permit('old', true)
+  b.client.request(b.state.current, version, 'old')
+  await flush()
+  t.mock.timers.tick(12000)
+  a.worker.close()
+  await flush()
+  assert.equal(b.requests.length, 0)
+  assert.equal(b.state.status, 'error')
+  b.publisher.permit('new', true)
+  b.client.request(b.state.current, version, 'new')
+  await flush()
+  assert.equal(b.requests[0].sid, 'new')
+  t.mock.timers.tick(3000)
+  assert.equal(b.installs.length, 1)
+})
+
+test('较新签名包取代等待中的版本，安装中来源断开也须等安装器返回才可重试', async (t) => {
+  const a = setup(t)
+  const higher = release.signed('0.11.0')
+  const b = setup(t, a.queue, higher)
+  a.client.offer(version, true, true)
+  await flush()
+  let rejectInstall!: (err: Error) => void
+  b.options.installing = new Promise<void>((_, reject) => {
+    rejectInstall = reject
+  })
+  b.client.offer('0.11.0', true, true)
+  await flush()
+  t.mock.timers.tick(3000)
+  assert.equal(a.installs.length, 0)
+  assert.deepEqual(b.installs[0].data, higher)
+  b.worker.close()
+  assert.equal(b.installs[0].idle(), false)
+  t.mock.timers.tick(6000)
+  await flush()
+  assert.equal(a.queue.current, b.state)
+  assert.equal(a.installs.length, 0)
+  rejectInstall(Error('安装中止'))
+  await flush()
+  assert.equal(a.state.status, 'ready')
+  t.mock.timers.tick(3000)
+  assert.equal(a.installs.length, 1)
+})
 
 test('中心关闭自动更新后，仅在收到单台指令时下载并等空闲三秒安装', async (t) => {
   const { state, client, publisher, options, requests, installs } = setup(t)

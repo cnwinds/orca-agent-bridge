@@ -3,6 +3,7 @@ import { initialState, type Provider } from '../protocol.ts'
 import { emptyTrust, restoreTrust, type Trust } from './trust.ts'
 import type { Link, SecretStore } from './transport.ts'
 import type { CenterClient } from './client.ts'
+import type { UpdateClient } from '../update/channel.ts'
 import type { Sessions } from './sessions.ts'
 import type { Windows } from './native-catalog.ts'
 import { isRelay } from './models.ts'
@@ -30,6 +31,7 @@ export class Peer {
   forgetChats: boolean
   link?: Link
   center?: CenterClient
+  updater?: UpdateClient
   sessions?: Sessions
   attempt?: AbortController
   retry?: NodeJS.Timeout
@@ -128,6 +130,8 @@ export class Peer {
     this.deferred = false
     const { attempt, link, center, sessions } = this
     this.attempt = this.link = this.center = this.sessions = undefined
+    this.updater?.close()
+    this.updater = undefined
     this.catalog({})
     delete this.view.configuring
     delete this.view.agents

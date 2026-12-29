@@ -288,7 +288,8 @@ export type Action =
   | { type: 'renameCenter' | 'renameDevice'; id: string; alias: string }
   | { type: 'setRelay'; id: string; enabled: boolean }
   | { type: 'setRelays'; id: string; models: string[] }
-  | { type: 'disconnect' | 'forget' | 'reconnect'; centerId?: string }
+  | { type: 'disconnect' | 'reconnect'; centerId?: string }
+  | { type: 'forget'; centerId?: string; offlineOnly?: boolean }
   | { type: 'diagnostics'; query: DiagnosticQuery }
   | { type: 'clearDiagnostics' }
   | { type: 'copyDiagnostics'; rows: Pick<Diagnostic, 'at' | 'code' | 'ref'>[] }

@@ -1,5 +1,5 @@
 import { emptyTrust, trusted, withTrust, type Trust } from './trust.ts'
-import { installedVersion, UpdateClient, type Install } from '../update/channel.ts'
+import { installedVersion, UpdateClient, UpdateQueue, type Install } from '../update/channel.ts'
 import { randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import type {
@@ -121,7 +121,8 @@ export class Controller {
   private shutdownSignal = new AbortController()
   private restore: Partial<Prefs> = {}
   private saveQueue = Promise.resolve()
-  private updater?: UpdateClient
+  private readonly updateQueue = new UpdateQueue()
+  private readonly noUpdate = this.s.updates
   private configuring = false
   private commands: CommandBackups
   // 仅供尚未迁移的旧设备首次启动中心时恢复实际权限。
@@ -427,7 +428,12 @@ export class Controller {
       const pool = this.cfg.profilePools?.[id]
       if (pool) h.profilePools[id] = pool.snapshot()
     }
-    this.updater?.idleChanged()
+    this.s.updates =
+      this.updateQueue.current ??
+      this.peers.find((p) => p.link && p.state.updates.status === 'error')?.state.updates ??
+      this.peers.find((p) => p.link && p.state.updates.mode !== 'off')?.state.updates ??
+      this.noUpdate
+    this.updateQueue.idleChanged()
     this.s.centers = this.peers.map((p) => {
       p.view.title = this.title(p)
       p.view.ready = !!this.lease && !!Object.keys(p.windows).length
@@ -704,11 +710,6 @@ export class Controller {
           this.sync(p)
   }
   private offline(p: Peer, reason = '') {
-    if (p.id === 'primary') {
-      this.updater?.close()
-      this.updater = undefined
-      this.s.updates = { ...initialState().updates, current: this.s.updates.current }
-    }
     p.release(reason || '设备已断开。')
     if (p.auto && !this.closed && p.view.saved) {
       p.retry = setTimeout(() => this.dial(p, null), p.delay)
@@ -749,16 +750,18 @@ export class Controller {
         // 配对和模型同步可先完成。工作机只需要本机执行器，不安装上游的其他 CLI。
         if (this.cli && !this.cfg.binary) void this.cli.ensure('codex').catch(() => {})
         this.s.error = ''
-        // 只有原主配对管理插件更新，多个中心不能竞争安装。
-        if (p.id === 'primary' && this.cfg.pluginDir && this.svc.installUpdate) {
-          this.updater = new UpdateClient(
+        // 每次已认证连接都有独立的更新策略和传输状态，共用本机安装队列。
+        p.state.updates = { ...this.noUpdate }
+        if (this.cfg.pluginDir && this.svc.installUpdate) {
+          p.updater = new UpdateClient(
             link,
             this.cfg.pluginDir,
             this.svc.installUpdate,
-            this.s.updates,
+            p.state.updates,
             () => p.link === link && this.idleForUpdate(),
             () => this.update(),
-            this.diagnostics
+            this.diagnostics,
+            this.updateQueue
           )
         }
         const runtime = this.cfg
@@ -771,8 +774,8 @@ export class Controller {
             if (cli && !cli.available('codex')) return ''
             return runtime.binary
           },
-          updates: p.id === 'primary' ? this.updater : undefined,
-          secondaryVersion: p.id !== 'primary' ? this.s.updates.current : undefined,
+          updates: p.updater,
+          secondaryVersion: this.noUpdate.current,
           changed: () => {
             if (p.state.error) {
               this.s.error = p.state.error
@@ -882,13 +885,13 @@ export class Controller {
     if (!open) throw Error('当前环境不支持修改启动设置。')
     await this.syncing
     this.configuring = true
-    this.updater?.idleChanged()
+    this.updateQueue.idleChanged()
     try {
       await keepCommand(open(), this.commands, target)
       if (this.s.nativeCommands) delete this.s.nativeCommands[target]
     } finally {
       this.configuring = false
-      this.updater?.idleChanged()
+      this.updateQueue.idleChanged()
     }
     for (const p of this.peers) this.sync(p)
   }
@@ -969,7 +972,7 @@ export class Controller {
     if (!lease || !w || !current() || this.changing.size || this.s.updates.status === 'installing')
       throw Error('授权已变化，请核对后重试。')
     this.changing.add(p.id)
-    this.updater?.idleChanged()
+    this.updateQueue.idleChanged()
     try {
       await this.focus(true)
       if (!current()) throw Error('授权或项目已变化，请核对后重试。')
@@ -990,13 +993,13 @@ export class Controller {
       this.applyAccess(w)
     } finally {
       this.changing.delete(p.id)
-      this.updater?.idleChanged()
+      this.updateQueue.idleChanged()
     }
   }
   async act(action: Action) {
     if (this.closed) return { ...this.snapshot(), error: '插件正在停止。' }
     // 手动断开先终止该中心的目录读取或会话，再排队完成命令恢复与持久化。
-    if (action.type === 'disconnect' || action.type === 'forget') {
+    if (action.type === 'disconnect' || (action.type === 'forget' && !action.offlineOnly)) {
       const p = this.peers.find((peer) => peer.id === (action.centerId ?? this.chosen?.id))
       if (p?.view.configuring) {
         p.auto = false
@@ -1302,9 +1305,18 @@ export class Controller {
         await this.clearHistory()
         break
       case 'disconnect':
-      case 'forget':
-        await this.disconnectManually(this.findPeer(a.centerId), a.type === 'forget')
+      case 'forget': {
+        const peer = this.findPeer(a.centerId)
+        // 列表确认后、动作出队前可能已经自动重连，不能凭离线确认中断新会话。
+        if (
+          a.type === 'forget' &&
+          a.offlineOnly &&
+          (!a.centerId || !peer.view.saved || peer.link || peer.view.status === 'pending')
+        )
+          throw Error('中心连接状态已变化，请重新确认移除。')
+        await this.disconnectManually(peer, a.type === 'forget')
         break
+      }
       case 'keepCommand':
         await this.keepCommand(a.target)
         break
@@ -1338,7 +1350,7 @@ export class Controller {
     this.shutdownSignal.abort()
     const stopping = this.cli?.close()
     clearTimeout(this.timer)
-    this.updater?.close()
+    this.updateQueue.stop()
     this.lease?.close()
     for (const p of this.peers) p.release('插件正在停止。')
     // 停用只有两秒，不能排在模型准备、网络收尾或无关的面板操作之后。

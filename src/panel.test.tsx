@@ -908,7 +908,7 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
   assert.ok(!view.find({ text: '更新' }))
   d.online = true
   for (const [phase, text] of [
-    ['disabled', '需先在工作机手动更新'],
+    ['disabled', '需从原主中心或工作机本机更新'],
     ['newer', '高于中心版本'],
     ['unavailable', '中心没有可用的更新包'],
     ['error', '更新失败']
@@ -1041,6 +1041,86 @@ function usageSample() {
   return s
 }
 
+test('离线中心和重启后手动断开的中心可在列表直接确认移除，在线中心不显示列表删除按钮', async () => {
+  const s = ready()
+  s.client.id = 'a'
+  s.client.alias = '甲'
+  s.centers = [
+    s.client,
+    { id: 'b', alias: '乙', host: '备用', status: 'offline', code: '', saved: true },
+    { id: 'c', host: '丙', status: 'connecting', code: '', saved: true },
+    { id: 'd', alias: '丁', host: '', status: 'idle', code: '', saved: true },
+    { id: 'e', alias: '戊', host: '', status: 'idle', code: '', saved: false }
+  ]
+  const { view, actions, post } = await render(s)
+  assert.ok(!view.find({ label: '移除「甲」' }))
+  assert.ok(view.find({ label: '移除「乙」' }))
+  assert.ok(view.find({ label: '移除「丙」' }))
+  assert.ok(view.find({ label: '移除「丁」' }), '已保存的 idle 行与 offline 一致')
+  assert.ok(!view.find({ label: '移除「戊」' }), '未保存的 idle 行不提供移除')
+  await view.press({ label: '移除「乙」' })
+  assert.ok(view.find({ text: /移除「乙」的配对.*无需连接中心/ }))
+  assert.deepEqual(actions, [])
+  await view.press({ text: '取消' })
+  assert.ok(!view.find({ text: '确认移除中心' }))
+  await view.press({ label: '移除「丁」' })
+  assert.ok(view.find({ text: /移除「丁」的配对.*无需连接中心/ }))
+  await view.press({ text: '取消' })
+  assert.deepEqual(actions, [])
+  await view.press({ label: '移除「丙」' })
+  await view.press({ text: '确认移除中心' })
+  assert.deepEqual(actions, [{ type: 'forget', centerId: 'c', offlineOnly: true }])
+  s.client.status = 'offline'
+  await post()
+  await view.toggle(more)
+  assert.ok(view.find({ text: '移除中心' }), '原来的更多入口仍保留')
+  await view.toggle(more)
+  await clean(view)
+})
+
+test('列表移除确认在自动重连间保留，上线、切换中心或目标消失后失效', async () => {
+  const s = ready()
+  s.client.id = 'a'
+  s.client.alias = '甲'
+  s.centers = [
+    s.client,
+    { id: 'b', alias: '乙', host: '', status: 'offline', code: '', saved: true },
+    { id: 'c', alias: '丙', host: '', status: 'offline', code: '', saved: true }
+  ]
+  const { view, actions, post } = await render(s)
+  const remove = { text: '确认移除中心' }
+  await view.press({ label: '移除「乙」' })
+  assert.ok(view.find(remove))
+  for (const status of ['connecting', 'offline', 'connecting'] as const) {
+    s.centers[1].status = status
+    await post()
+    assert.ok(view.find(remove), status)
+  }
+  s.centers[1].status = 'online'
+  await post()
+  assert.ok(!view.find(remove))
+  s.centers[1].status = 'offline'
+  await post()
+  await view.press({ label: '移除「乙」' })
+  assert.ok(view.find(remove))
+  s.centers = [s.centers[0], s.centers[2]]
+  await post()
+  assert.ok(!view.find(remove), '目标消失后确认失效')
+  assert.ok(view.find({ label: '移除「丙」' }))
+  await view.press({ label: '移除「丙」' })
+  assert.ok(view.find(remove))
+  s.client = s.centers[1]
+  await post()
+  assert.ok(!view.find(remove), '切换中心后需重新确认')
+  s.centers = [s.client]
+  await post()
+  await view.press({ label: '移除「丙」' })
+  assert.ok(view.find(remove))
+  await view.press({ text: '取消' })
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
 test('工作机按中心切换只读统计和备注，选中离线中心仍能批准其他中心的操作', async () => {
   const s = active()
   const { today, yesterday, week, seven, month } = usageSample().host.devices[0].usage!
@@ -1078,6 +1158,9 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.18.8', percent: 42 }
+  await post()
+  assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)
 })
 

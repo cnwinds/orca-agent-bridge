@@ -338,12 +338,16 @@ export function settingsPage(s: State) {
     <Stack gap="md">
       {back('中心设置', { at: 'home' })}
       {s.host.running && networkSettings(s)}
-      <Switch
-        label="自动更新工作机"
-        checked={s.host.autoUpdate}
-        disabled={busy() || installing(s)}
-        onChange={(enabled) => act({ type: 'setAutoUpdate', enabled })}
-      />
+      {withHelp(
+        '自动更新工作机',
+        '只控制本中心。工作机升级到 0.18.8 后，其他已配对中心也能提供更新。工作机验签通过后会在空闲时安装。',
+        <Switch
+          label="自动更新工作机"
+          checked={s.host.autoUpdate}
+          disabled={busy() || installing(s)}
+          onChange={(enabled) => act({ type: 'setAutoUpdate', enabled })}
+        />
+      )}
       {available.length > 0 && (
         <Stack gap="xs">
           {withHelp('账号分配', '有多个登录时，新会话优先选空闲的。', title('账号分配'))}

@@ -157,8 +157,49 @@ async function setup(t: TestContext) {
     const status = () => device(id).update!
     return { ...pc, id, work, status }
   }
-  return { center, server, pair, device, installs, machines }
+  return { center, server, pair, profile, device, installs, machines }
 }
+
+test('两个签名中心同时在线，断开并移除首个配对后仍可由另一个中心手动安装', async (t) => {
+  const { center, pair, profile, installs } = await setup(t)
+  const other = await profile('second').boot(target)
+  await start(other, '第二中心')
+  await act(other, { type: 'setAutoUpdate', enabled: false })
+  const current = '0.9.9'
+  const { work, status, pluginDir } = await pair('multi', current)
+  await start(work, name)
+  await act(work, { type: 'invite' })
+  const { invitation } = (await act(other, { type: 'invite' })).host
+  await act(work, { type: 'pair', name, invitation })
+  await until('第二中心待配对', () => work.snapshot().client.status === 'pending')
+  const [pending] = other.snapshot().host.pending
+  assert.equal(pending.code, work.snapshot().client.code)
+  await act(other, { type: 'decide', id: pending.id, accept: true })
+  const device = () => other.snapshot().host.devices[0]
+  await until(
+    '两端分别显示更新策略',
+    () => status().phase === 'waiting' && device()?.update?.canUpdate === true
+  )
+  assert.ok(status().managed && device().update?.managed)
+  const selected = work.snapshot().client.id
+  assert.notEqual(selected, 'primary')
+  const remove: Action = { type: 'forget', centerId: 'primary', offlineOnly: true }
+  assert.match((await work.act(remove)).error, /重新确认移除/)
+  assert.equal(work.snapshot().centers.find((c) => c.id === 'primary')?.status, 'online')
+  await act(work, { type: 'disconnect', centerId: 'primary' })
+  await act(work, remove)
+  assert.equal(work.snapshot().client.id, selected)
+  assert.equal(work.snapshot().centers.length, 1)
+  assert.equal(work.snapshot().updates.mode, 'center')
+  await act(other, request(pending.id, current))
+  await until('第二中心签名包就绪', () => device().update?.phase === 'waiting')
+  assert.equal(work.snapshot().updates.status, 'ready')
+  assert.equal(installs.length, 0)
+  assert.equal(center.snapshot().host.devices[0].online, false)
+  await act(work, { type: 'stopHost' })
+  await until('手动升级完成', () => installs.length > 0)
+  assert.deepEqual(installs, [{ data: release, dir: pluginDir, idle: true }])
+})
 
 test(
   '同名工作机仅更新目标，拒绝过期按钮，繁忙时保留已验签的包，离线禁用并在重连后核实新版本',

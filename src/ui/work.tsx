@@ -5,6 +5,7 @@ import {
   Callout,
   Collapsible,
   Heading,
+  IconButton,
   Input,
   Progress,
   read,
@@ -38,6 +39,40 @@ import {
 
 const displayName = (c: ClientState) => c.title || c.alias || c.host || '中心'
 const originalName = (c: ClientState) => (c.alias && c.host && c.alias !== c.host ? c.host : '')
+const forgetKey = (id: string) => 'forget:' + id
+const removable = (c: ClientState) =>
+  !!c.id && c.saved && (c.status === 'offline' || c.status === 'connecting' || c.status === 'idle')
+const forgetImpact = (c: ClientState, online: boolean) =>
+  '从本机移除「' +
+  displayName(c) +
+  '」的配对。' +
+  (online ? '' : '无需连接中心。') +
+  '再次使用需要重新配对。' +
+  (c.chats ? '聊天记录仍留在这台电脑上，不需要的话请先清除。' : '')
+
+function removeButton(c: ClientState) {
+  const id = c.id
+  if (!id || !removable(c)) return null
+  return (
+    <IconButton
+      icon="delete"
+      size="sm"
+      variant="ghost"
+      label={'移除「' + displayName(c) + '」'}
+      tooltip="从此电脑移除这个中心"
+      disabled={locked()}
+      onPress={() => set(confirm, forgetKey(id))}
+    />
+  )
+}
+
+function confirmRemoval(c: ClientState) {
+  const centerId = c.id
+  if (!centerId || !removable(c)) return null
+  return confirming(forgetKey(centerId), '移除中心', forgetImpact(c, false), () =>
+    act({ type: 'forget', centerId, offlineOnly: true })
+  )
+}
 
 // 多中心时每个中心自己的操作带上编号；旧单中心状态没有编号时保持原动作。
 function centerAction(s: State) {
@@ -111,6 +146,7 @@ function linkStatus(c: ClientState): [string, Tone] {
 }
 
 function header(s: State) {
+  const single = centersOf(s).length === 1
   const [label, tone] = status(s)
   const name = displayName(s.client)
   const original = originalName(s.client)
@@ -125,6 +161,7 @@ function header(s: State) {
           <Badge tone={tone}>{label}</Badge>
         </Row>
         <Row gap="none">
+          {single && removeButton(s.client)}
           <Button
             size="sm"
             variant="ghost"
@@ -138,6 +175,7 @@ function header(s: State) {
         </Row>
       </Row>
       {original && note('原名 ' + original)}
+      {single && confirmRemoval(s.client)}
     </Stack>
   )
 }
@@ -157,12 +195,20 @@ function centerList(s: State) {
           const original = originalName(c)
           const selected = c.id ? c.id === currentId : c === s.client
           const [label, tone] = selected ? status(s) : linkStatus(c)
-          return entry(
-            c.id || 'center-' + index,
-            name,
-            !selected && c.id ? () => act({ type: 'selectCenter', id: c.id! }) : undefined,
-            <Badge tone={tone}>{label}</Badge>,
-            original ? '原名 ' + original : undefined
+          return (
+            <Stack key={c.id || 'center-' + index} gap="xs">
+              {entry(
+                c.id || 'center-' + index,
+                name,
+                !selected && c.id ? () => act({ type: 'selectCenter', id: c.id! }) : undefined,
+                <Row gap="xs" align="center">
+                  <Badge tone={tone}>{label}</Badge>
+                  {removeButton(c)}
+                </Row>,
+                original ? '原名 ' + original : undefined
+              )}
+              {confirmRemoval(c)}
+            </Stack>
           )
         })}
       </Stack>
@@ -340,7 +386,7 @@ function session(s: State) {
 // 更新策略只在中心配置。这里仅在有进度或需要处理时显示。
 function updating(s: State) {
   const u = s.updates
-  if (u.status === 'idle' || s.client.status !== 'online') return null
+  if (u.status === 'idle') return null
   if (u.status === 'downloading')
     return <Progress label={'正在下载插件 ' + u.offered} value={u.percent} />
   if (u.status === 'installing') return <Spinner label="正在更新插件" />
@@ -405,12 +451,7 @@ function options(s: State) {
           {guarded(
             'forget',
             '移除中心',
-            '从本机移除「' +
-              displayName(s.client) +
-              '」的配对。' +
-              (online ? '' : '无需连接中心。') +
-              '再次使用需要重新配对。' +
-              (s.client.chats ? '聊天记录仍留在这台电脑上，不需要的话请先清除。' : ''),
+            forgetImpact(s.client, online),
             { type: 'forget', ...centerAction(s) },
             {
               beside: online && (

@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
+import { build } from 'esbuild'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { connect, Hub, invitationPin, type Link } from '../src/core/transport.ts'
 import type { Overrides } from '../src/native/orca-commands.ts'
-import type { Action, Provider, State } from '../src/protocol.ts'
+import type { Action, DeviceUpdate, Provider, State } from '../src/protocol.ts'
+import { releaseKey } from '../src/update/release.ts'
+import { fixture as releaseFixture } from './release-fixture.ts'
 import { memory, openPi, type Packet } from './pi-fixture.ts'
 
 type ModelRow = { provider: string; id: string; name: string }
@@ -724,3 +729,281 @@ test('项目完全访问按中心隔离，切换中心和重启后互不影响',
   )
   assert.equal(restoredB.native.fullAccess, false)
 })
+
+// ─── 多中心更新：真实中心与真实工作机的隔离回环 ─────────────────────────
+
+const updateTarget = '0.19.0'
+const updateCurrent = '0.18.6'
+const updateKey = releaseFixture()
+const manageable = (u?: DeviceUpdate) =>
+  !!u &&
+  u.version === updateCurrent &&
+  u.phase === 'available' &&
+  u.managed === true &&
+  u.canUpdate === true
+
+// 工作机只信任随包公钥。与 device-update 相同，仅在本次测试的内存构建里换成临时公钥。
+let bundled: Promise<typeof Controller> | undefined
+function realController() {
+  return (bundled ??= (async () => {
+    const bundle = await build({
+      entryPoints: [join(import.meta.dirname, '../src/core/controller.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      write: false,
+      banner: {
+        js:
+          "import { createRequire } from 'node:module';const require=createRequire(" +
+          JSON.stringify(import.meta.url) +
+          ');'
+      },
+      plugins: [
+        {
+          name: 'temporary-release',
+          setup(b) {
+            b.onLoad({ filter: /[\\/]update[\\/]release\.ts$/ }, ({ path }) => ({
+              loader: 'ts',
+              contents: readFileSync(path, 'utf8').replace(releaseKey, updateKey.publicKey)
+            }))
+          }
+        }
+      ]
+    })
+    const mod = (await import(
+      'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
+    )) as typeof import('../src/core/controller.ts')
+    return mod.Controller
+  })())
+}
+
+type UpdateInstall = { dir: string; data: Map<string, Buffer>; idle: boolean }
+
+// 每台设备独立临时目录，中心只监听回环端口；配对、上报、下载和安装全部走真实 Controller。
+async function updateFixture(t: TestContext) {
+  const Real = await realController()
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-multi-update-')))
+  const machines = new Set<Controller>()
+  t.after(async () => {
+    await Promise.all([...machines].map((m) => m.shutdown()))
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+  })
+  const base = (): Services => ({
+    secrets: memory(),
+    getPrefs: async () => ({}),
+    save: async () => {},
+    focus: async () => null,
+    projects: async () => [],
+    notify: () => {}
+  })
+  async function act(controller: Controller, action: Action) {
+    const state = await controller.act(action)
+    assert.equal(state.error, '', action.type + ' ' + state.error)
+    return state
+  }
+  async function listenLoopback(controller: Controller, name: string) {
+    const probe = createServer()
+    probe.listen(0, '127.0.0.1')
+    await once(probe, 'listening')
+    const endpoint = probe.address()
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
+    assert.ok(endpoint && typeof endpoint === 'object')
+    await act(controller, {
+      type: 'startHost',
+      address: '127.0.0.1',
+      port: endpoint.port,
+      name,
+      autoStart: false
+    })
+    return { address: '127.0.0.1', port: endpoint.port, name }
+  }
+  async function bootCenter(folder: string, name: string) {
+    const pluginDir = join(root, folder)
+    mkdirSync(pluginDir, { recursive: true })
+    for (const [file, content] of updateKey.signed(updateTarget)) {
+      const path = join(pluginDir, file)
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, content)
+    }
+    // 中心也要用临时公钥构建：发布器在提供分片前会先验签整个发行目录。
+    const controller = new Real({ binary: 'unused', pluginDir }, base())
+    machines.add(controller)
+    await controller.init('test-center')
+    // 先固定为手动模式，自动更新权由用例按中心单独开启。
+    await act(controller, { type: 'setAutoUpdate', enabled: false })
+    return { controller, endpoint: await listenLoopback(controller, name) }
+  }
+  // 工作机凭据与偏好保存在同一份内存存储里，重启后可恢复配对。
+  const workData = new Map<string, string>()
+  let workPrefs: Parameters<Services['save']>[0] | undefined
+  const installs: UpdateInstall[] = []
+  const workServices: Services = {
+    ...base(),
+    secrets: {
+      get: async (key) => workData.get(key) ?? null,
+      set: async (key, value) => {
+        workData.set(key, value)
+      },
+      delete: async (key) => {
+        workData.delete(key)
+      }
+    },
+    getPrefs: async () => workPrefs ?? {},
+    save: async (prefs) => {
+      workPrefs = prefs
+    },
+    installUpdate: async (data, dir, idle) => {
+      installs.push({ dir, data, idle: idle() })
+    }
+  }
+  async function bootWork() {
+    const pluginDir = join(root, 'work')
+    mkdirSync(pluginDir, { recursive: true })
+    writeFileSync(
+      join(pluginDir, 'orca-plugin.json'),
+      JSON.stringify({ id: 'device-bridge', version: updateCurrent })
+    )
+    const controller = new Real({ binary: 'unused', pluginDir }, workServices)
+    machines.add(controller)
+    await controller.init('test')
+    return { controller, pluginDir }
+  }
+  const a = await bootCenter('center-a', '更新中心甲')
+  const b = await bootCenter('center-b', '更新中心乙')
+  const work = await bootWork()
+  async function pair(center: { controller: Controller }) {
+    const { invitation } = (await act(center.controller, { type: 'invite' })).host
+    await act(work.controller, { type: 'pair', invitation, name: '测试工作机' })
+    await untilWork((s) => s.client.status === 'pending', '等待配对确认')
+    const queue = center.controller.snapshot().host.pending
+    assert.equal(queue.length, 1, '中心未收到配对申请')
+    const id = queue[0].id
+    await act(center.controller, { type: 'decide', id, accept: true })
+    await untilDevice(center.controller, id, (u) => u?.version === updateCurrent, '等待版本上报')
+    return id
+  }
+  function deviceOf(center: Controller, id: string) {
+    const device = center.snapshot().host.devices.find((d) => d.id === id)
+    assert.ok(device, '中心设备清单缺少工作机')
+    return device
+  }
+  async function until(label: string, poll: () => boolean, deadline = 15000) {
+    for (let end = Date.now() + deadline; Date.now() < end;) {
+      if (poll()) return
+      await wait(20)
+    }
+    assert.fail('等待超时 ' + label)
+  }
+  function untilWork(ready: (s: State) => boolean, label: string) {
+    return until(label, () => ready(work.controller.snapshot()))
+  }
+  function untilDevice(
+    center: Controller,
+    id: string,
+    ready: (u?: DeviceUpdate) => boolean,
+    label = '等待设备更新状态'
+  ) {
+    return until(label, () => {
+      const device = center.snapshot().host.devices.find((d) => d.id === id)
+      return !!device && ready(device.update)
+    })
+  }
+  function untilInstalls(label: string) {
+    return until(label, () => installs.length > 0)
+  }
+  return { a, b, work, installs, pair, deviceOf, act, untilWork, untilDevice, untilInstalls }
+}
+
+test(
+  '主中心离线时副中心仍能自动更新，主中心重连后恢复更新权且不重复安装',
+  { timeout: 90000 },
+  async (t) => {
+    const f = await updateFixture(t)
+    const { a, b, work, installs } = f
+    const idA = await f.pair(a)
+    const idB = await f.pair(b)
+    assert.notEqual(idA, idB)
+    // 工作机侧的中心编号与中心侧设备编号不同，取配对后选中的编号。
+    const peerB = work.controller.snapshot().client.id
+    assert.ok(peerB && peerB !== 'primary', '副中心缺少工作机侧编号')
+    await f.untilDevice(a.controller, idA, manageable, '主中心未看到可管理的更新状态')
+    await f.untilDevice(b.controller, idB, manageable, '副中心未看到可管理的更新状态')
+    assert.equal(work.controller.snapshot().updates.offered, updateTarget)
+
+    // 主中心下线，副中心的更新权不受影响。
+    await f.act(a.controller, { type: 'stopHost' })
+    await f.untilWork(
+      (s) =>
+        s.centers.some((c) => c.id === 'primary' && c.status === 'offline') &&
+        s.centers.some((c) => c.id === peerB && c.status === 'online'),
+      '等待主中心离线且副中心在线'
+    )
+    await f.untilDevice(
+      a.controller,
+      idA,
+      (u) => u?.phase === 'offline' && u.canUpdate === false,
+      '主中心设备未标记离线'
+    )
+
+    // 副中心开启自动更新即可独立完成下载和安装。
+    await f.act(b.controller, { type: 'setAutoUpdate', enabled: true })
+    await f.untilDevice(b.controller, idB, (u) => u?.phase === 'waiting', '副中心自动更新未进入等待')
+    await f.untilInstalls('副中心自动安装')
+    assert.deepEqual([installs[0].dir, installs[0].idle], [work.pluginDir, true])
+    assert.ok(installs[0].data.get('orca-plugin.json')!.toString().includes(updateTarget))
+    await f.untilDevice(b.controller, idB, (u) => u?.phase === 'available', '副中心自动更新未完成')
+
+    // 主中心恢复监听并自动重连，重新看到真实状态和手动更新权。
+    await f.act(a.controller, {
+      type: 'startHost',
+      address: a.endpoint.address,
+      port: a.endpoint.port,
+      name: a.endpoint.name,
+      autoStart: false
+    })
+    await f.untilWork(
+      (s) => s.centers.some((c) => c.id === 'primary' && c.status === 'online'),
+      '主中心重连超时'
+    )
+    await f.untilDevice(a.controller, idA, manageable, '主中心重连后未恢复更新权')
+    assert.equal(f.deviceOf(b.controller, idB).online, true)
+    assert.equal(installs.length, 1)
+    await wait(4500)
+    assert.equal(installs.length, 1, '重连后不得重复安装')
+  }
+)
+
+test(
+  '副中心手动更新与主中心策略互不影响，主中心在线状态和权限保持不变',
+  { timeout: 60000 },
+  async (t) => {
+    const f = await updateFixture(t)
+    const { a, b, work, installs } = f
+    const idA = await f.pair(a)
+    const idB = await f.pair(b)
+    await f.untilDevice(a.controller, idA, manageable, '主中心未看到可管理的更新状态')
+    await f.untilDevice(b.controller, idB, manageable, '副中心未看到可管理的更新状态')
+
+    // 主中心保持手动策略，副中心独立触发一次完整安装。
+    await f.act(b.controller, {
+      type: 'updateDevice',
+      id: idB,
+      current: updateCurrent,
+      target: updateTarget
+    })
+    await f.untilDevice(b.controller, idB, (u) => u?.phase === 'waiting', '副中心手动更新未进入等待')
+    assert.equal(work.controller.snapshot().updates.status, 'ready')
+    await f.untilInstalls('副中心手动安装')
+    assert.deepEqual([installs[0].dir, installs[0].idle], [work.pluginDir, true])
+    await f.untilDevice(b.controller, idB, (u) => u?.phase === 'available', '副中心手动更新未完成')
+
+    // 主中心的连接、状态和策略不受副中心安装影响。
+    assert.equal(f.deviceOf(a.controller, idA).online, true)
+    await f.untilDevice(a.controller, idA, manageable, '主中心状态应保持可用')
+    assert.equal(work.controller.snapshot().updates.mode, 'center')
+    assert.equal(installs.length, 1)
+    await wait(4500)
+    assert.equal(installs.length, 1, '一次许可只安装一次')
+  }
+)

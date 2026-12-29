@@ -213,7 +213,7 @@ export class CenterClient {
           packet.autoUpdate
         )
       } else if (packet.deviceUpdates === 1 && !this.reportedVersion) {
-        // 副中心只接收已安装版本。更新策略、进度和诊断始终属于主配对。
+        // 未提供安装器的宿主仍可上报版本，不接收安装指令。
         const version = this.options.secondaryVersion
         if (version && versionPattern.test(version)) {
           this.reportedVersion = true

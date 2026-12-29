@@ -138,7 +138,7 @@ bridge work approve "$approvalId"
 | 用量 | 中心 `host usage observe` 开启统计，`host usage [设备]` 查看。工作机 `work usage [中心]` 查看本机五个周期 |
 | 限额 | `host usage smart reserve=20 weekend=25 auto=on hourly=60 steps=13`、`host limit <设备> daily=80 weight=2 paused=off`。仅统计模式不拦截请求 |
 | 版本维护 | `runtime refresh`、`runtime check <程序>`、`runtime policy <程序> stable\|pinned\|beta`、`runtime cancel <程序>`、`runtime rollback <程序>` |
-| 工作机更新 | `host auto-update on`、`host update <设备>`。插件更新后也应同步管理脚本与文档 |
+| 工作机更新 | `host auto-update on`、`host update <设备>`。工作机从 0.18.8 起允许所有已配对中心独立管理更新。首次升级需使用原主中心或本机。插件更新后也应同步管理脚本与文档 |
 | 排错 | `refresh`、`status`、`diagnostics`、`diagnostics agent=pi offset=20`。检查同一用户、同一配置、插件是否处于 running、管理脚本和插件是否匹配。插件停在 idle 时可在维护窗口重新启动 serve |
 | 停用 | `host revoke <设备>` 撤销设备。`host stop` 停止中心并关闭自动启动。`disable confirm` 只关闭本机管理入口，重新执行 `init` 可恢复 |
 

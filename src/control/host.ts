@@ -484,9 +484,12 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
       if (info.phase === 'current') throw new CommandError('工作机已是最新版本。')
       if (info.phase === 'newer') throw new CommandError('工作机版本高于中心版本。')
       if (info.phase === 'unavailable') throw new CommandError('中心没有可用的更新包。')
+      if (info.phase === 'disabled')
+        throw new CommandError(
+          '该工作机当前不支持中心更新。旧版需先通过原主中心或在工作机本机升级到 0.18.8。'
+        )
       if (!info.canUpdate) throw new CommandError('该工作机当前不支持中心更新，请先在工作机手动更新。')
       if (!target) throw new CommandError('当前没有可安装的更新版本。')
-      if (info.phase === 'disabled') throw new CommandError('需先在工作机手动更新。')
       if (['requesting', 'downloading', 'waiting', 'installing'].includes(info.phase))
         throw new CommandError('更新已在进行中。')
       if (info.phase !== 'available' && info.phase !== 'error')

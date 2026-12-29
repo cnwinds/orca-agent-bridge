@@ -108,7 +108,7 @@ function deviceInfo(s: State, d: Device) {
   const label = {
     current: '已是最新',
     available: target && '可更新到 ' + target,
-    disabled: '需先在工作机手动更新',
+    disabled: '需从原主中心或工作机本机更新',
     newer: '高于中心版本',
     unavailable: '中心没有可用的更新包',
     requesting: '已请求更新',

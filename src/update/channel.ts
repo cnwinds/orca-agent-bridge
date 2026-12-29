@@ -10,6 +10,8 @@ import { files, verifyRelease, readRelease, newer } from './release.ts'
 const chunkSize = 512 * 1024
 const maxFile = 8 * 1024 * 1024
 const maxTotal = 48 * 1024 * 1024
+const manualLifetime = 12000
+const requestInterval = 2000
 export type Install = (
   data: Map<string, Buffer>,
   currentDir: string,
@@ -53,7 +55,7 @@ export function publishRelease(link: Link, dir?: string) {
   }
   function permit(sid: string, managed: boolean) {
     // 手动指令仅允许当前设备开始一次传输。0.9.1 自选分片请求编号。
-    if (!automatic) manual = { sid: managed ? sid : '', expires: Date.now() + 12000 }
+    if (!automatic) manual = { sid: managed ? sid : '', expires: Date.now() + manualLifetime }
     last = 0
   }
   function serve(p: Record<string, unknown>) {
@@ -62,7 +64,7 @@ export function publishRelease(link: Link, dir?: string) {
     try {
       if (!version || !dir || p.version !== version || typeof sid !== 'string') throw Error()
       if (sid !== request) {
-        if (p.index !== 0 || p.offset !== 0 || Date.now() - last < 2000) throw Error()
+        if (p.index !== 0 || p.offset !== 0 || Date.now() - last < requestInterval) throw Error()
         if (!automatic) {
           if (!manual || Date.now() >= manual.expires || (manual.sid && manual.sid !== sid))
             throw Error()
@@ -105,8 +107,60 @@ export function publishRelease(link: Link, dir?: string) {
   return { version, serve, setAutoUpdate, permit }
 }
 
+type Candidate = {
+  state: UpdateState
+  start: () => void
+  pause: () => boolean
+  idleChanged: () => void
+}
+
+// 一台工作机只保留一份下载。各连接独立授权、上报和验签，不跨连接复用分片。
+export class UpdateQueue {
+  private waiting = new Map<UpdateState, Candidate>()
+  private active?: Candidate
+  private stopped = false
+
+  get current() {
+    return this.active?.state
+  }
+  idleChanged() {
+    this.active?.idleChanged()
+  }
+  enqueue(job: Candidate) {
+    if (this.stopped) return
+    this.waiting.set(job.state, job)
+    this.schedule()
+  }
+  remove(state: UpdateState) {
+    this.waiting.delete(state)
+    if (this.active?.state !== state) return
+    this.active = undefined
+    this.schedule()
+  }
+  stop() {
+    // Orca 可能先确认安装再重载。旧进程不能继续安装排队的旧版本。
+    this.stopped = true
+    this.active = undefined
+    this.waiting.clear()
+  }
+  private schedule() {
+    const old = this.active
+    if (this.stopped || old?.state.status === 'installing') return
+    let next = old
+    for (const job of this.waiting.values())
+      if (!next || newer(job.state.offered, next.state.offered)) next = job
+    if (!next || next === old) return
+    this.waiting.delete(next.state)
+    this.active = next
+    // 自动下载可在新来源撤销、断开或验签失败后重新拉取。手动许可只能用一次。
+    if (old?.pause()) this.waiting.set(old.state, old)
+    if (this.active === next) next.start()
+  }
+}
+
 // 每次只拉一片，使用固定的文件顺序。只在整包通过签名和版本校验后交给安装器。
 export class UpdateClient {
+  private queue: UpdateQueue
   private diagnostics?: Diagnostics
   private trace?: Trace
   private failed?: { ref: string; code: Code }
@@ -136,8 +190,10 @@ export class UpdateClient {
     state: UpdateState,
     live: () => boolean,
     changed: () => void,
-    diagnostics?: Diagnostics
+    diagnostics?: Diagnostics,
+    queue = new UpdateQueue()
   ) {
+    this.queue = queue
     this.diagnostics = diagnostics
     this.link = link
     this.dir = dir
@@ -160,12 +216,18 @@ export class UpdateClient {
     this.sid = ''
   }
   close() {
+    if (this.closed) return
     if (this.state.status === 'downloading') this.trace?.fail('UPDATE_DOWNLOAD', { stoppedBy: 'peer' })
     this.closed = true
+    if (this.state.status !== 'installing') this.queue.remove(this.state)
     this.reset()
   }
   private fail(message: string, code: Code = 'UPDATE_DOWNLOAD') {
-    if (this.closed) return
+    this.queue.remove(this.state)
+    if (this.closed) {
+      this.changed()
+      return
+    }
     this.failed = this.trace?.fail(code, {
       stage:
         code === 'UPDATE_ROLLBACK'
@@ -225,9 +287,10 @@ export class UpdateClient {
       this.idleChanged()
       return
     }
+    this.queue.remove(s)
     this.reset()
     Object.assign(s, { status: 'idle', percent: 0, message: '' })
-    if (mode === 'auto' && newer(version, s.current)) this.start(randomUUID())
+    if (mode === 'auto' && newer(version, s.current)) this.enqueue('')
     else this.changed()
   }
   request(current: unknown, target: unknown, sid: string) {
@@ -244,7 +307,42 @@ export class UpdateClient {
       return
     }
     this.requested = s.mode === 'center'
-    this.start(sid)
+    this.enqueue(sid)
+  }
+  private enqueue(sid: string) {
+    const s = this.state
+    const expires = Date.now() + manualLifetime
+    Object.assign(s, { status: 'idle', percent: 0, message: '' })
+    let retryAt = 0
+    this.queue.enqueue({
+      state: s,
+      idleChanged: () => this.idleChanged(),
+      start: () => {
+        if (s.mode === 'center' && Date.now() >= expires) {
+          this.fail('中心的单次更新许可已过期，请在中心重试。')
+          return
+        }
+        // 发布端限制两次首片请求的间隔。切回被抢占的连接时换新编号，忽略旧分片。
+        const pull = () => {
+          retryAt = Date.now() + requestInterval
+          this.start(s.mode === 'auto' ? randomUUID() : sid)
+        }
+        if (retryAt <= Date.now()) pull()
+        else {
+          s.status = 'downloading'
+          this.timer = setTimeout(pull, retryAt - Date.now())
+          this.timer.unref()
+          this.changed()
+        }
+      },
+      pause: () => {
+        this.reset()
+        Object.assign(s, { status: 'idle', percent: 0, message: '' })
+        this.changed()
+        return s.mode === 'auto' && !this.closed
+      }
+    })
+    if (this.queue.current !== s) this.changed()
   }
   private start(sid: string) {
     this.trace = this.diagnostics?.begin('work', 'download', { target: this.state.offered })
@@ -352,11 +450,10 @@ export class UpdateClient {
     this.changed()
     void this.install(this.data, this.dir, () => !this.closed && this.allowInstall() && this.live())
       .then(() => {
-        if (!this.closed) {
-          this.reset()
-          Object.assign(this.state, { status: 'idle', message: 'Orca 已完成更新，请刷新核对版本。' })
-          this.changed()
-        }
+        this.queue.stop()
+        this.reset()
+        Object.assign(this.state, { status: 'idle', message: 'Orca 已完成更新，请刷新核对版本。' })
+        this.changed()
       })
       .catch((e: unknown) => {
         this.fail(

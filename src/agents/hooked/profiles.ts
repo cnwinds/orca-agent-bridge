@@ -110,7 +110,15 @@ const comate313: Profile = {
         'async function Ws(e={}){return;const t=e.dest??Rs()'
       ]
     ],
-    [comateChunk]: dshProfile.edits[originalChunk]
+    [comateChunk]: [
+      ...dshProfile.edits[originalChunk],
+      // 新版 Node 在权限模式下拒绝 fsync。仅容忍本次会话临时文件的这项限制，
+      // 保留支持同步的环境和其他写入错误，不扩大 CLI 权限。
+      [
+        'await i.writeFile(t),await i.sync(),await i.close()',
+        'await i.writeFile(t),await i.sync().catch(e=>{if(e?.code!=="ERR_ACCESS_DENIED"||e.message!=="fsync API is disabled when Permission Model is enabled.")throw e}),await i.close()'
+      ]
+    ]
   },
   blocked: dshProfile.blocked
 }
