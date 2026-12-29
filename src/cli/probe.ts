@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { probeBinary, probeCodex } from '../core/platform.ts'
@@ -142,7 +142,8 @@ export function managedCli(id: CliId, version: string, path: string): Executable
   if (id === 'pi') {
     const node = selectedCli('node')
     if (!node) throw Error('Pi 需要专用 Node.js。')
-    return { binary: node.binary, entry: path, version, source: 'managed' }
+    const sdk = join(dirname(path), 'index.js')
+    return { binary: node.binary, entry: path, sdk, version, source: 'managed' }
   }
   return { binary: path, version, source: 'managed' }
 }

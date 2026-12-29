@@ -5,6 +5,7 @@ import type { CliId } from '../protocol.ts'
 export type Executable = {
   binary: string
   entry?: string
+  sdk?: string
   version: string
   source: 'managed' | 'system'
 }
@@ -12,7 +13,7 @@ export type Executable = {
 // 每个插件 Worker 只启用一套经过本机验证的入口，面板和网络都不能提供执行路径。
 const active = new Map<CliId, { value: Executable; stamp: string }>()
 function stamp(value: Executable) {
-  return [value.binary, value.entry]
+  return [value.binary, value.entry, value.sdk]
     .filter(Boolean)
     .map((file) => {
       const stat = lstatSync(file!, { bigint: true })

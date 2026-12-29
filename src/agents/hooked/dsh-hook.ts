@@ -26,7 +26,7 @@ registerHooks({
     const file = pinned.get(filename)
     if (!file) return value
     const code = patch(filename, value.source)
-    if (file === 'bundle/chunk-B4WofCrq.js') factory = true
+    if (file === profile.factoryChunk) factory = true
     return {
       ...value,
       source: file === 'bundle/index.js' ? 'await globalThis.__bridgeReady();' + code : code

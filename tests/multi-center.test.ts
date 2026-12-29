@@ -90,8 +90,13 @@ async function makeCenter(input: CenterInput): Promise<Center> {
 }
 
 // 真实工作机 Controller 与回环 TLS，中心侧复用 Hub 配对和模拟目录/会话协议。
-async function fixture(t: TestContext, inputs: CenterInput[]) {
+async function fixture(t: TestContext, inputs: CenterInput[], pluginVersion?: string) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-multi-')))
+  if (pluginVersion)
+    writeFileSync(
+      join(root, 'orca-plugin.json'),
+      JSON.stringify({ id: 'device-bridge', version: pluginVersion })
+    )
   const project = (id: string) => {
     const path = join(root, id)
     mkdirSync(path)
@@ -550,6 +555,39 @@ test(
     assert.deepEqual(f.commands, f.original)
   }
 )
+
+test('主配对离线时副中心能读取工作机版本，重启后配对角色不变', async (t) => {
+  const f = await fixture(t, [{ name: '主中心' }, { name: '副中心' }], '0.18.5')
+  const [primary, second] = f.centers
+  await f.init()
+  const firstId = await f.pair(primary)
+  const secondId = await f.pair(second)
+  await f.act({ type: 'renameCenter', id: secondId, alias: '副机' })
+  await f.act({ type: 'disconnect', centerId: firstId })
+  const reports = () => second.received.filter((p) => p.kind === 'deviceStatus')
+  for (const count of [1, 2]) {
+    if (count === 2) await f.restart()
+    await f.settled([secondId])
+    const saved = f.centerOf(f.state(), 'primary')
+    assert.ok(saved?.saved && (saved.status === 'idle' || saved.status === 'offline'))
+    assert.equal(f.centerOf(f.state(), secondId)?.alias, '副机')
+    second.link().send({
+      kind: 'nativeFeatures',
+      version: 1,
+      policyOnly: true,
+      deviceUpdates: 1,
+      autoUpdate: true,
+      release: '0.19.0'
+    })
+    await f.until(() => reports().length === count)
+    const report = reports().at(-1)!
+    assert.equal(report.version, '0.18.5')
+    assert.equal(report.enabled, false)
+    assert.equal(report.managed, false)
+    assert.equal(f.state().updates.offered, '')
+    assert.ok(!second.received.some((p) => p.kind === 'releaseGet'))
+  }
+})
 
 test('旧中心证书指纹不匹配后可仅移除本机配对，其他中心不断线，重启后不再恢复', async (t) => {
   const f = await fixture(t, [{ name: '旧中心' }, { name: '可用中心' }])

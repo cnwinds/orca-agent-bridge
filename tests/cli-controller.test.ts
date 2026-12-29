@@ -41,7 +41,8 @@ function release(id: CliRelease['id'], version: string): CliRelease {
     id === 'pi'
       ? [
           { path: 'package.json', offset: 0, size: 64, sha256: digest(1) },
-          { path: 'dist/bundle/cli.js', offset: 512, size: 512, sha256: digest(2) }
+          { path: 'dist/bundle/cli.js', offset: 512, size: 512, sha256: digest(2) },
+          { path: 'dist/bundle/index.js', offset: 1536, size: 512, sha256: digest(3) }
         ]
       : id === 'codex'
         ? [

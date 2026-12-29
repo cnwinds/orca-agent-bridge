@@ -15,7 +15,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { HookedChat } from './hooked/chat.ts'
-import { dshProfile, verified } from './hooked/profiles.ts'
+import { dshProfile, verifiedDshProfile } from './hooked/profiles.ts'
 import { selectedCli } from '../cli/active.ts'
 import { dshHook } from './hooked/dsh-hook.ts'
 import { dshOperation, dshNames } from './hooked/dsh-tools.ts'
@@ -23,7 +23,7 @@ import type { Input as NativeInput } from './process-chat.ts'
 import type { HookChannel } from './hooked/channel.ts'
 import { cleanCatalog, safeModel, type BridgeModel, type ModelCatalog } from '../core/models.ts'
 import type { Counts } from '../core/meter.ts'
-import { ToolRefused, type TextAgent } from './types.ts'
+import { HookUnavailable, ToolRefused, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
@@ -583,7 +583,7 @@ export function hookSupport(environment: NodeJS.ProcessEnv) {
   try {
     const { binary, script } = launcher(environment)
     const dir = dirname(dirname(script))
-    if (!verified(dir, dshProfile)) return false
+    if (!verifiedDshProfile(dir)) return false
     execFileSync(
       binary,
       ['--permission', '-e', "if(!require('node:module').registerHooks)process.exit(1)"],
@@ -627,10 +627,12 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
       if (!catalog) throw Error(mismatch)
       const { binary, script } = launcher(environment)
       const dir = dirname(dirname(script))
+      const profile = verifiedDshProfile(dir)
+      if (!profile) throw new HookUnavailable()
       const history: string[] = []
       return new HookedChat(host, {
         dir,
-        profile: dshProfile,
+        profile,
         source: dshHook,
         dispatch: dshOperation,
         launch(root, cwd, preload, channel, input) {

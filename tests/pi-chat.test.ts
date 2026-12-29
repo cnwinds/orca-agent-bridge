@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
+import { cp, rm } from 'node:fs/promises'
 import { createServer, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { test, type TestContext } from 'node:test'
+import { after, before, test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createPi } from '../src/agents/pi.ts'
 import { TextSession } from '../src/agents/session.ts'
+import { useCli } from '../src/cli/active.ts'
+import { builtin, entryOf } from '../src/cli/packages.ts'
+import { managedCli } from '../src/cli/probe.ts'
+import { runtimeDirectory, verifyTree } from '../src/core/runtime.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { Counts, Meter } from '../src/core/meter.ts'
 
@@ -26,6 +30,27 @@ type Reply = {
   hold?: boolean
 }
 type Tool = Parameters<ConstructorParameters<typeof TextSession>[0]['tool']>[0]
+
+// 仅复制核验过的托管包，避开原安装目录上层可能存在的 jiti。未安装时仍测试全局 Pi。
+let isolated = ''
+before(async () => {
+  const release = builtin('pi')!
+  const source = join(runtimeDirectory(), 'cli', 'pi-' + release.version + '-any')
+  if (!existsSync(source)) return
+  const signal = AbortSignal.timeout(30000)
+  await verifyTree(source, release, signal)
+  isolated = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-bundle-')))
+  await cp(source, isolated, { recursive: true })
+  await verifyTree(isolated, release, signal)
+  useCli('node', { binary: process.execPath, version: process.versions.node, source: 'system' })
+  useCli('pi', managedCli('pi', release.version, join(isolated, entryOf(release))))
+})
+after(async () => {
+  if (!isolated) return
+  useCli('pi')
+  useCli('node')
+  await rm(isolated, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 })
+})
 
 const model = 'fixture/one'
 const dsml =

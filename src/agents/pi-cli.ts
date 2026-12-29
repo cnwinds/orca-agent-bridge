@@ -25,9 +25,10 @@ export const profileChanged = '中心 Pi 配置已变化，请在中心刷新账
 export const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
 
 // 直接运行核验过的官方包，避免解释项目目录里的 pi.cmd、脚本包装器或工作机传来的路径。
-export function launcher() {
+export function launcher(): { binary: string; entry: string; sdk?: string } {
   const cli = selectedCli('pi')
-  if (cli?.entry) return { binary: selectedCli('node')?.binary ?? cli.binary, entry: cli.entry }
+  if (cli?.entry)
+    return { binary: selectedCli('node')?.binary ?? cli.binary, entry: cli.entry, sdk: cli.sdk }
   return systemPi()
 }
 export function systemPi() {

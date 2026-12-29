@@ -11,6 +11,7 @@ test(
   async (t) => {
     const f = await setup(t)
     if (!f) return
+    assert.equal(f.catalog.toolMode, 'native', '当前 DSH 构建未通过整组校验或缺少原生运行环境')
     const calls: string[] = []
     const workspace = 'W:\\fixture'
     const chat = await f.agent.open!({

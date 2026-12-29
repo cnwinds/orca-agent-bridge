@@ -98,7 +98,11 @@ export function validateRelease(r: CliRelease) {
     end = offset + size
   }
   if (r.id === 'codex') checkPlan(r, entryOf(r))
-  if (!r.files.some((f) => f.path === entryOf(r)) || (r.id === 'pi' && !names.has('package.json')))
+  if (
+    !r.files.some((f) => f.path === entryOf(r)) ||
+    (r.id === 'pi' &&
+      (!names.has('package.json') || !r.files.some((f) => f.path === 'dist/bundle/index.js')))
+  )
     throw Error('CLI 缺少入口。')
   if (
     r.id === 'node' &&

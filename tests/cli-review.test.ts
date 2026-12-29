@@ -226,6 +226,15 @@ test('拒绝错误包名、平台、版本和字段边界的清单', () => {
   )
   rejects(clone(pi, { files: pi.files.filter((f) => f.path !== 'package.json') }), /缺少入口/)
   rejects(clone(pi, { files: pi.files.filter((f) => f.path !== 'dist/bundle/cli.js') }), /缺少入口/)
+  rejects(clone(pi, { files: pi.files.filter((f) => f.path !== 'dist/bundle/index.js') }), /缺少入口/)
+  rejects(
+    clone(pi, {
+      files: pi.files.map((f) =>
+        f.path === 'dist/bundle/index.js' ? { ...f, path: 'dist/bundle/Index.js' } : f
+      )
+    }),
+    /缺少入口/
+  )
   rejects(
     clone(opencode, { files: [{ ...opencode.files[0], path: 'bin/other' }] }),
     /不允许的文件|清单无效/

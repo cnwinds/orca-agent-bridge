@@ -1,5 +1,6 @@
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { nativePrompt, toolSchemas } from '../antigravity/mcp.ts'
 import { textUsage } from '../core/meter.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
@@ -52,7 +53,7 @@ function call(name, args, signal) {
     )
   })
 }
-export default function (pi) {
+export default function bridge(pi) {
   for (const tool of ${JSON.stringify(toolSchemas)})
     pi.registerTool({
       ...tool,
@@ -97,20 +98,29 @@ class PiChat extends ProcessChat {
   async start() {
     const { model, effort, windows } = this.host
     if (this.directory && !this.directory.current()) throw Error(profileChanged)
-    const { binary, entry } = launcher()
+    const { binary, entry, sdk } = launcher()
     const slash = model.indexOf('/')
     if (slash <= 0 || !safeModel(model) || !safeModel(model.slice(slash + 1)) || !model.slice(slash + 1))
       throw Error(mismatch)
     const script = join(this.root, 'bridge.mjs')
-    writeFileSync(script, extension, { mode: 0o600, flag: 'wx' })
+    // 托管包仅含核验过的 bundle。直接注册内联扩展，避免文件扩展加载器额外解析 jiti。
+    const source = sdk
+      ? extension +
+        `
+process.env.PI_CODING_AGENT = 'true'
+process.env.AI_AGENT = 'pi'
+const { main } = await import(${JSON.stringify(pathToFileURL(sdk).href)})
+await main(process.argv.slice(2), { extensionFactories: [bridge] })
+`
+      : extension
+    writeFileSync(script, source, { mode: 0o600, flag: 'wx' })
     const url = await this.server.listen()
     this.launch(
       binary,
       [
-        entry,
+        sdk ? script : entry,
         ...flags,
-        '--extension',
-        script,
+        ...(sdk ? [] : ['--extension', script]),
         // --no-context-files 不屏蔽全局 SYSTEM.md 和 APPEND_SYSTEM.md，必须分别覆盖。
         '--system-prompt',
         nativePrompt(windows),

@@ -6,6 +6,7 @@ import type { Identity } from './channel.ts'
 export type Profile = Identity & {
   edits: Record<string, [string, string][]>
   blocked: string
+  factoryChunk?: string
 }
 const entry = 'var __webpack_exports__=__webpack_require__("./src/main.tsx")'
 export const cursorProfile: Profile = {
@@ -40,26 +41,29 @@ export const cursorProfile: Profile = {
   },
   blocked: 'connect-pool-worker.js'
 }
+const originalChunk = 'bundle/chunk-B4WofCrq.js'
+const disableLocalSearch: [string, string] = [
+  'resolveRipgrepPath(){const e=this.ripgrep?',
+  'resolveRipgrepPath(){return "";const e=this.ripgrep?'
+]
 export const dshProfile: Profile = {
   version: '1.8.1',
+  factoryChunk: originalChunk,
   hashes: {
     'bin/zulu': '2045035107b76e486c46db03b6699b96358c149ba92f907fe2fa39d6428f985a',
     'bundle/index.js': 'd54189eb5a79764108961952c05293f35d42ede9cf7ae8afc43d9dd4a90c4229',
-    'bundle/chunk-B4WofCrq.js': '180a0ecc7885f789ae64911132bbcfce17cae6ef5fa7028cdf73a906008ea310',
+    [originalChunk]: '180a0ecc7885f789ae64911132bbcfce17cae6ef5fa7028cdf73a906008ea310',
     'bundle/agentWorker.js': 'b18ef0391cfa0b5603b1e667ad062a24474a763374f1c565b74fc2b6c7a0507d'
   },
   edits: {
     'bundle/index.js': [
-      [
-        'resolveRipgrepPath(){const e=this.ripgrep?',
-        'resolveRipgrepPath(){return "";const e=this.ripgrep?'
-      ],
+      disableLocalSearch,
       [
         'async function js(e={}){const t=e.dest??$s()',
         'async function js(e={}){return;const t=e.dest??$s()'
       ]
     ],
-    'bundle/chunk-B4WofCrq.js': [
+    [originalChunk]: [
       ['localIndex:b,contexts:Q,signal:w.signal', 'localIndex:false,contexts:[],signal:w.signal'],
       [
         'async exists(e,t={}){try{return await this._stat(e),!0}',
@@ -85,6 +89,34 @@ export const dshProfile: Profile = {
     ]
   },
   blocked: 'bundle/agentWorker.js'
+}
+
+// Comate 3.13.0 也使用 Zulu 1.8.1，但重新构建了入口和分块。整组核对，禁止跨构建混用。
+const comateChunk = 'bundle/chunk-BDscRM5M.js'
+const comate313: Profile = {
+  version: dshProfile.version,
+  factoryChunk: comateChunk,
+  hashes: {
+    'bin/zulu': dshProfile.hashes['bin/zulu'],
+    'bundle/index.js': '25f271723c332b1baa24bb6f711464dd50c81712d2270874bac331cdee3fa6e3',
+    [comateChunk]: '9a28bb4faa73210632e2ec13ec7ad89bb545d39a5ef763b231e084aa8d272cb2',
+    'bundle/agentWorker.js': '5cc97448a9e96f9a133b18cb56dcad51f29ae21641ee77228c7483033a481129'
+  },
+  edits: {
+    'bundle/index.js': [
+      disableLocalSearch,
+      [
+        'async function Ws(e={}){const t=e.dest??Rs()',
+        'async function Ws(e={}){return;const t=e.dest??Rs()'
+      ]
+    ],
+    [comateChunk]: dshProfile.edits[originalChunk]
+  },
+  blocked: dshProfile.blocked
+}
+
+export function verifiedDshProfile(dir: string) {
+  return [dshProfile, comate313].find((profile) => verified(dir, profile))
 }
 
 export function inspectProfile(dir: string, profile: Profile) {

@@ -772,6 +772,7 @@ export class Controller {
             return runtime.binary
           },
           updates: p.id === 'primary' ? this.updater : undefined,
+          secondaryVersion: p.id !== 'primary' ? this.s.updates.current : undefined,
           changed: () => {
             if (p.state.error) {
               this.s.error = p.state.error

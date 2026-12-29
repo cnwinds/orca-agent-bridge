@@ -3,6 +3,7 @@ import type { Diagnostics } from './diagnostics.ts'
 import { verifiedAgy } from '../antigravity/catalog.ts'
 import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
+import { versionPattern } from '../update/device.ts'
 import type { Link } from './transport.ts'
 import { provider, denied } from './access.ts'
 import { Conversation, serviceFlag, type ConversationOptions } from './conversation.ts'
@@ -17,6 +18,7 @@ type ClientOptions = {
   binary: string
   changed: () => void
   updates?: UpdateClient
+  secondaryVersion?: string
   permissionsChanged?: () => void
 }
 
@@ -32,6 +34,7 @@ export class CenterClient {
   private ownUsage = false
   private hasAgy = false
   private controls = false
+  private reportedVersion = false
   private featuresReady?: () => void
   private forgetting?: { id: string; finish: (done: boolean) => void }
   private probe?: { id: string; finish: (data?: unknown, packet?: Record<string, unknown>) => void }
@@ -203,11 +206,28 @@ export class CenterClient {
         this.featuresReady?.()
         permissionsChanged?.()
       }
-      updates?.offer(
-        packet.autoUpdate === false ? packet.managedRelease : packet.release,
-        packet.deviceUpdates === 1,
-        packet.autoUpdate
-      )
+      if (updates) {
+        updates.offer(
+          packet.autoUpdate === false ? packet.managedRelease : packet.release,
+          packet.deviceUpdates === 1,
+          packet.autoUpdate
+        )
+      } else if (packet.deviceUpdates === 1 && !this.reportedVersion) {
+        // 副中心只接收已安装版本。更新策略、进度和诊断始终属于主配对。
+        const version = this.options.secondaryVersion
+        if (version && versionPattern.test(version)) {
+          this.reportedVersion = true
+          this.options.link.send({
+            kind: 'deviceStatus',
+            sid: randomUUID(),
+            version,
+            enabled: false,
+            managed: false,
+            status: 'idle',
+            percent: 0
+          })
+        }
+      }
       return
     }
     if (packet.kind === 'requestUpdate') {
