@@ -19,6 +19,12 @@ export const RELEASES = {
         sha256: '3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f'
       },
       {
+        path: 'bin/codex-code-mode-host',
+        offset: 301189120,
+        size: 58927640,
+        sha256: '474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052'
+      },
+      {
         path: 'codex-path/rg',
         offset: 401875968,
         size: 5220648,
@@ -50,6 +56,12 @@ export const RELEASES = {
         sha256: '8258eb0e4ebc1e36afd199f9f043b3b7c81fd3bbd164f497838d5a3c0566c8a5'
       },
       {
+        path: 'bin/codex-code-mode-host',
+        offset: 297289728,
+        size: 61991256,
+        sha256: 'd7103ea32f0af0482bae6e53e8d1f8ba5926c08ec76dd1f44dcb9dabbb1c45f3'
+      },
+      {
         path: 'codex-path/rg',
         offset: 402957824,
         size: 4400648,
@@ -73,6 +85,12 @@ export const RELEASES = {
         offset: 512,
         size: 306394736,
         sha256: 'bad17514757c689e7cec0f0a62af85b6e7fc19890e3f2b6c12a0cebe8b9c91d2'
+      },
+      {
+        path: 'bin/codex-code-mode-host',
+        offset: 306396160,
+        size: 62408864,
+        sha256: 'aae7871d4add57d8d2fc736506b7707c143fb4138b1f32c8bcfed46091221818'
       },
       {
         path: 'codex-path/rg',
@@ -100,6 +118,12 @@ export const RELEASES = {
         sha256: '6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53'
       },
       {
+        path: 'bin/codex-code-mode-host',
+        offset: 287629312,
+        size: 59679344,
+        sha256: '16d0dfeb115d4fbbf1b9a8c99ed212346088289fb77441c7aead25d3ea6b9ad5'
+      },
+      {
         path: 'codex-path/rg',
         offset: 357622272,
         size: 3849760,
@@ -118,6 +142,12 @@ export const RELEASES = {
       'sha512-DYswDG//5F6E1/a5g16ymZV5lx5/zdhiY0tIMGqj2mYOD2/LO3/ymubqjP/HFdMfYv3Lx30mYrz8Fx/YscL+dg==',
     size: 165918406,
     files: [
+      {
+        path: 'bin/codex-code-mode-host.exe',
+        offset: 10255360,
+        size: 67977520,
+        sha256: '62e3c8308cdfdb0bfe300108b10ca33fbd8ca1dc9bd6bf8c9d408501f1a85be6'
+      },
       {
         path: 'codex-resources/codex-command-runner.exe',
         offset: 78233600,
@@ -155,6 +185,12 @@ export const RELEASES = {
       'sha512-c4edkyME8PO+dq1lz5W9KsEqjcnGG3YpOS/lHKqgw0G9N9YMiRkAxHGlXVcA8xpVyl1rO3hYeLrN4vDWHNdAhg==',
     size: 154281269,
     files: [
+      {
+        path: 'bin/codex-code-mode-host.exe',
+        offset: 10392064,
+        size: 63572272,
+        sha256: '5e33eec8896399668e67c6899ee00df7f18df7e1a3bf2241b4e138e0c02eb18a'
+      },
       {
         path: 'codex-resources/codex-command-runner.exe',
         offset: 73965056,

@@ -79,6 +79,14 @@ test('发布包首次下载、禁网重启复用和专用执行器实际会话',
     await worker.deactivate()
     assert.equal(calls, 1)
     const bin = join(root, folder, 'bin')
+    const host = process.platform === 'win32' ? 'codex-code-mode-host.exe' : 'codex-code-mode-host'
+    const help = await promisify(execFile)(join(bin, host), ['--help'], {
+      cwd: temp,
+      env: { ...isolated, CODEX_HOME: temp, SystemRoot: original.SystemRoot },
+      timeout: 5000,
+      windowsHide: true
+    })
+    assert.match(help.stdout, /Usage: codex-code-mode-host(?:\.exe)?\s/)
     // Node 测试进程的标记不能传给第二个独立测试运行器。
     const env = { ...original, ORCA_TEST_EXPECT_BIN: bin }
     delete env.NODE_TEST_CONTEXT

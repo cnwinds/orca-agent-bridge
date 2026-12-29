@@ -16,7 +16,7 @@ import { homedir } from 'node:os'
 import { dirname, join, relative, isAbsolute, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
-import { probeCodex, probeBinary, type NativeRuntime } from './platform.ts'
+import { codeModeHost, probeCodex, probeBinary, type NativeRuntime } from './platform.ts'
 import { CODEX_VERSION, RELEASES } from './releases.ts'
 import { downloadVerified } from './download.ts'
 import type { RuntimeStatus } from '../protocol.ts'
@@ -77,13 +77,25 @@ export async function privateFolder(dir: string) {
 }
 
 export function checkPlan(r: Release, entry = binaryPath) {
+  const windows = entry.endsWith('.exe')
+  const host = 'bin/' + codeModeHost(windows)
+  const allowed = new Set([
+    'codex-package.json',
+    host,
+    ...(windows
+      ? [
+          'bin/codex.exe',
+          'codex-path/rg.exe',
+          'codex-resources/codex-command-runner.exe',
+          'codex-resources/codex-windows-sandbox-setup.exe'
+        ]
+      : ['bin/codex', 'codex-path/rg', 'codex-resources/bwrap'])
+  ])
   let end = 0
   const files = new Set<string>()
   for (const f of r.files) {
     if (
-      !/^(?:codex-package\.json|bin\/codex(?:\.exe)?|codex-path\/rg(?:\.exe)?|codex-resources\/(?:bwrap|codex-command-runner\.exe|codex-windows-sandbox-setup\.exe))$/.test(
-        f.path
-      ) ||
+      !allowed.has(f.path) ||
       !Number.isSafeInteger(f.offset) ||
       !Number.isSafeInteger(f.size) ||
       f.offset < end ||
@@ -97,6 +109,7 @@ export function checkPlan(r: Release, entry = binaryPath) {
     files.add(f.path)
   }
   if (!files.has(entry) || !files.has('codex-package.json')) throw Error('插件的版本清单缺少执行器。')
+  if (!files.has(host)) throw Error('插件的版本清单缺少 ' + host + '。')
 }
 
 // 只按已固定的解压偏移、长度和文件名写入。安装包的路径、链接、权限和脚本均不参与决策。
@@ -284,7 +297,22 @@ export function makePreparer(deps: Dependencies): PrepareRuntime {
           }
           await verifyTree(target, release, signal)
         }
-        return await managed()
+        const result = await managed()
+        if (backup) {
+          // 只清理由本次替换、与旧清单完全一致的副本。未知文件或校验失败时保留现场。
+          const host = 'bin/' + codeModeHost(process.platform === 'win32')
+          try {
+            await verifyTree(
+              backup,
+              { ...release, files: release.files.filter((f) => f.path !== host) },
+              signal
+            )
+            await rm(backup, { recursive: true, maxRetries: 3 })
+          } catch {
+            signal.throwIfAborted()
+          }
+        }
+        return result
       } finally {
         await rm(staging, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
       }

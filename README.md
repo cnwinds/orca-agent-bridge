@@ -209,7 +209,9 @@ Cursor 拒绝网页搜索或网页读取后，模型可以继续回答。日志�
 
 ## Codex 运行环境
 
-插件优先使用本机的 Codex CLI `0.177.4`。没有时，会从 npm 官方源下载 [OpenAI 平台包](https://github.com/openai/codex/blob/rust-v0.177.4/codex-cli/bin/codex.js)到专用目录并校验，不改 PATH，也不影响已安装的版本。Windows x64 约下载 158 MiB，安装后约 386 MiB。工作机用它在沙箱里执行命令，不需要登录。
+插件优先使用本机的 Codex CLI `0.177.4`。没有时，会从 npm 官方源下载 [OpenAI 平台包](https://github.com/openai/codex/blob/rust-v0.177.4/codex-cli/bin/codex.js)到专用目录并校验，不改 PATH，也不影响已安装的版本。Windows x64 约下载 158 MiB，安装后约 451 MiB。工作机用它在沙箱里执行命令，不需要登录。
+
+工作机提示缺少 `codex-code-mode-host.exe` 时，先更新工作机的设备桥插件，再联网打开「个人设备桥 → 运行环境 → Codex」，点「检查修复」。旧缓存缺少组件时会重新下载一次完整平台包。等状态就绪后重新连接，无需重新配对。不要手动往专用目录复制程序，旧插件会把清单外的文件判为异常。
 
 只有要共享 Codex 的中心需要登录。未开启账号分配时，插件优先使用系统登录。系统未登录时，在 Orca 里选中已登录的本机 Codex 账号，再点「读取模型」即可，无需另行登录系统账号。开启账号分配后，只使用勾选的登录。
 

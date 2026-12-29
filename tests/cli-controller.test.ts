@@ -47,6 +47,12 @@ function release(id: CliRelease['id'], version: string): CliRelease {
       : id === 'codex'
         ? [
             { path: entryOf('codex'), offset: 512, size: 1024, sha256: digest(2) },
+            {
+              path: entryOf('codex').replace('codex', 'codex-code-mode-host'),
+              offset: 1536,
+              size: 128,
+              sha256: digest(4)
+            },
             { path: 'codex-package.json', offset: 2048, size: 64, sha256: digest(3) }
           ]
         : [{ path: entryOf(id), offset: 0, size: 2048, sha256: digest(4) }]

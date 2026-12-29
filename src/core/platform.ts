@@ -1,5 +1,5 @@
 import childProcess from 'node:child_process'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
 import { mkdtemp, open, rm } from 'node:fs/promises'
 import { join, resolve, delimiter, isAbsolute, parse, relative, sep, basename, dirname } from 'node:path'
 import { homedir, networkInterfaces, tmpdir } from 'node:os'
@@ -94,6 +94,7 @@ export function toolEnv(input: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
 export type NativeRuntime = { binary: string; version: string }
 const win = process.platform === 'win32'
 const executable = win ? 'codex.exe' : 'codex'
+export const codeModeHost = (windows: boolean) => 'codex-code-mode-host' + (windows ? '.exe' : '')
 const system = win
   ? 'pc-windows-msvc'
   : process.platform === 'darwin'
@@ -162,6 +163,10 @@ export async function probeBinary(
     )
       throw Error()
     await checkFormat(path)
+    // 版本与帮助命令即使缺少同目录的执行组件也能成功。
+    const host = join(dirname(path), codeModeHost(win))
+    if (!lstatSync(host).isFile()) throw Error()
+    await checkFormat(host)
     watch.throwIfAborted()
     cwd = await mkdtemp(join(realpathSync.native(tmpdir()), 'device-probe-'))
     // 工作机不要求登录。探测进程不继承真实主目录、密钥、代理或工作区配置。

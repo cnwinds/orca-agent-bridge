@@ -14,6 +14,8 @@ import type { RuntimeStatus } from '../src/protocol.ts'
 const platform = process.platform + '-' + process.arch
 const version = 'codex-cli ' + CODEX_VERSION
 const binaryPath = process.platform === 'win32' ? 'bin/codex.exe' : 'bin/codex'
+const hostPath =
+  process.platform === 'win32' ? 'bin/codex-code-mode-host.exe' : 'bin/codex-code-mode-host'
 const session = () => new AbortController().signal
 const noop = () => {}
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex')
@@ -27,11 +29,13 @@ async function fixture(t: TestContext) {
   const target = join(root, CODEX_VERSION + '-' + platform)
   const binary = join(target, binaryPath)
   const payload = Buffer.alloc(550000, 44)
+  const host = Buffer.from('code-mode-host')
   const data = Buffer.from('sample')
   const content = Buffer.concat([
     Buffer.alloc(512, 32),
     payload,
-    Buffer.alloc(50, 1),
+    host,
+    Buffer.alloc(50 - host.length, 1),
     data,
     Buffer.alloc(100)
   ])
@@ -41,6 +45,7 @@ async function fixture(t: TestContext) {
     size: archive.length,
     files: [
       { path: binaryPath, offset: 512, size: payload.length, sha256: digest(payload) },
+      { path: hostPath, offset: 512 + payload.length, size: host.length, sha256: digest(host) },
       {
         path: 'codex-package.json',
         offset: 562 + payload.length,
@@ -91,11 +96,12 @@ test('六种官方包均锁定完整包与所需文件的摘要、大小及偏�
     for (const f of key.startsWith('win32')
       ? [
           'bin/codex.exe',
+          'bin/codex-code-mode-host.exe',
           'codex-path/rg.exe',
           'codex-resources/codex-command-runner.exe',
           'codex-resources/codex-windows-sandbox-setup.exe'
         ]
-      : ['bin/codex', 'codex-path/rg'])
+      : ['bin/codex', 'bin/codex-code-mode-host', 'codex-path/rg'])
       assert.ok(names.has(f))
     if (key.startsWith('linux')) assert.ok(names.has('codex-resources/bwrap'))
     assert.ok(names.has('codex-package.json'))
@@ -126,6 +132,30 @@ test('隔离安装只写固定文件，不解释包内路径，离线重启可�
   deps.download = async () => assert.fail('重复联网')
   assert.equal((await run(session(), noop)).binary, binary)
 })
+test('旧版缓存缺少 code mode host 时修复同版本，离线复用完整副本', async (t) => {
+  const { deps, stats, target, binary, root } = await fixture(t)
+  const run = makePreparer(deps)
+  await run(session(), noop)
+  const host = join(target, hostPath)
+  await rm(host)
+  assert.equal((await run(session(), noop)).binary, binary)
+  assert.equal(await readFile(host, 'utf8'), 'code-mode-host')
+  assert.equal(stats.calls, 2)
+  assert.deepEqual(await readdir(root), [CODEX_VERSION + '-' + platform])
+  deps.download = async () => assert.fail('重复联网')
+  assert.equal((await run(session(), noop)).binary, binary)
+})
+test('缺少 host 且夹带未知文件时修复后保留原副本', async (t) => {
+  const { deps, target, root } = await fixture(t)
+  const run = makePreparer(deps)
+  await run(session(), noop)
+  await rm(join(target, hostPath))
+  await writeFile(join(target, 'extra.txt'), '保留')
+  await run(session(), noop)
+  const backup = (await readdir(root)).find((name) => name.startsWith('.damaged-'))
+  assert.ok(backup)
+  assert.equal(await readFile(join(root, backup, 'extra.txt'), 'utf8'), '保留')
+})
 test('同长度文件损坏或混入额外程序时先重校验，再恢复专用版', async (t) => {
   const { deps, stats, target, binary, payload } = await fixture(t)
   const run = makePreparer(deps)
@@ -138,7 +168,10 @@ test('同长度文件损坏或混入额外程序时先重校验，再恢复专�
   await writeFile(join(target, 'bin', 'unknown.dll'), '非安装文件')
   await run(session(), noop)
   assert.equal(stats.calls, 3)
-  assert.deepEqual(await readdir(join(target, 'bin')), [binaryPath.slice(4)])
+  assert.deepEqual(
+    (await readdir(join(target, 'bin'))).sort(),
+    [binaryPath.slice(4), hostPath.slice(4)].sort()
+  )
 })
 test('校验失败不启动任何下载内容、不保留半成品', async (t) => {
   const { deps, stats, release, root } = await fixture(t)

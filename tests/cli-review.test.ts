@@ -253,6 +253,10 @@ test('拒绝错误包名、平台、版本和字段边界的清单', () => {
     /缺少执行器/
   )
   rejects(clone(codex, { files: codex.files.filter((f) => f.path !== entryOf(codex)) }), /缺少执行器/)
+  rejects(
+    clone(codex, { files: codex.files.filter((f) => !f.path.includes('codex-code-mode-host')) }),
+    /缺少 .*codex-code-mode-host/
+  )
   // Node Windows 单文件范围必须覆盖整个包。
   const windows = builtins.find((r) => r.id === 'node' && r.platform === 'win32-x64')!
   rejects(clone(windows, { files: [{ ...windows.files[0], offset: 1 }] }), /Node 文件范围无效/)

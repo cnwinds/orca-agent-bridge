@@ -35,7 +35,8 @@ def pin(version, platform, arch):
         raise ValueError("平台或来源不符 " + key)
     prefix = f"package/vendor/{ARCHES[arch]}-{TARGETS[platform]}/"
     ext = ".exe" if platform == "win32" else ""
-    paths = {"codex-package.json", "bin/codex"+ext, "codex-path/rg"+ext}
+    paths = {"codex-package.json", "bin/codex"+ext, "bin/codex-code-mode-host"+ext,
+             "codex-path/rg"+ext}
     if platform == "win32":
         paths.update({"codex-resources/codex-command-runner.exe",
                       "codex-resources/codex-windows-sandbox-setup.exe"})

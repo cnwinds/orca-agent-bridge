@@ -17,6 +17,7 @@ import { probeBinary, probeCodex, cleanEnv, toolEnv } from '../src/core/platform
 
 const win = process.platform === 'win32'
 const exe = win ? 'codex.exe' : 'codex'
+const host = win ? 'codex-code-mode-host.exe' : 'codex-code-mode-host'
 const version = 'codex-cli ' + CODEX_VERSION
 const triple =
   (process.arch === 'arm64' ? 'aarch64' : 'x86_64') +
@@ -75,6 +76,7 @@ function fixture(t: TestContext, onExecute?: () => void) {
     mkdirSync(dir, { recursive: true })
     const file = join(dir, name)
     writeFileSync(file, contents, { mode: 0o700 })
+    if (name === exe) writeFileSync(join(dir, host), nativeHeader(), { mode: 0o700 })
     return file
   }
   return { root, calls, rules, create }
@@ -103,6 +105,20 @@ test('隔离目录只运行版本和帮助探测，完成后立即清理', async
     assert.equal(opts.env?.NODE_OPTIONS, undefined)
     assert.equal(existsSync(cwd), false)
   }
+})
+
+test('系统安装缺少同目录的 code mode host 或文件无效时跳过，继续寻找完整安装', async (t) => {
+  const { root, create, calls } = fixture(t)
+  const first = join(root, 'first')
+  const last = join(root, 'last')
+  const broken = create(first)
+  const wanted = create(last)
+  process.env.PATH = [first, last].join(delimiter)
+  rmSync(join(first, host))
+  assert.equal((await probeCodex()).binary, wanted)
+  create(first, 'invalid', host)
+  await assert.rejects(probeBinary(broken), /Codex CLI/)
+  assert.ok(calls.every((c) => c.file === wanted))
 })
 
 test('拒绝版本后缀、输出夹带内容、伪造 --listen 和缺失的 app-server', async (t) => {
