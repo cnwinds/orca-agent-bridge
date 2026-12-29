@@ -12,7 +12,7 @@ import { Controller, type Services } from '../src/core/controller.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { Usage } from '../src/core/usage.ts'
 import type { Overrides } from '../src/native/orca-commands.ts'
-import { defaultUsage, type Action, type State } from '../src/protocol.ts'
+import type { Action, State } from '../src/protocol.ts'
 import { openPi } from './pi-fixture.ts'
 
 function services(): Services {
@@ -52,7 +52,7 @@ async function until(c: Controller, ready: (s: State) => boolean) {
 }
 
 test(
-  '已连接的 Pi 原生会话开启仅统计后，GLM 的有报和缺报轮次均计入同一工作机',
+  '已连接的 Pi 原生会话在默认仅统计模式下，GLM 的有报和缺报轮次均计入同一工作机',
   { timeout: 20000 },
   async (t) => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-pi-usage-')))
@@ -136,8 +136,7 @@ test(
     chat = await openPi(JSON.parse(readFileSync(join(directory, 'route.json'), 'utf8')), undefined, cwd)
     const [row] = await chat.models()
     assert.equal(row.name, '🔗 中心 · GLM 5.3 Flash')
-    assert.equal(host.snapshot().host.usage.settings.mode, 'off')
-    await act(host, { type: 'setUsage', settings: { ...defaultUsage(), mode: 'observe' } })
+    assert.equal(host.snapshot().host.usage.settings.mode, 'observe')
     function today() {
       const { devices, usage } = host.snapshot().host
       assert.equal(usage.error, undefined)

@@ -25,7 +25,7 @@ function fixture(t: TestContext, mode: UsageSettings['mode'] = 'fixed', disk = f
     )
   let gate = create()
   const settings = { ...defaultUsage(), mode }
-  if (mode !== 'off') gate.configure(settings)
+  if (mode !== 'observe') gate.configure(settings)
   t.after(() => {
     gate.close()
     rmSync(dir, { recursive: true, force: true })
@@ -79,10 +79,105 @@ function fixture(t: TestContext, mode: UsageSettings['mode'] = 'fixed', disk = f
   }
 }
 
-test('未启用不建库，开启后不落聊天文本、设备名和额外字段，读写错误不静默取消限制', async (t) => {
-  const f = fixture(t, 'off', true)
-  assert.equal((await f.send()).id, undefined)
+test('无配置时按需建库，默认仅统计并跨重启保留，不执行限额', async (t) => {
+  const f = fixture(t, 'observe', true)
+  assert.equal(f.gate.view([]).settings.mode, 'observe')
   assert.ok(!existsSync(f.path))
+  assert.ok((await f.send()).id)
+  f.gate.setLimit('a', { daily: 1, weight: 2, paused: true })
+  f.restart()
+  assert.equal(f.gate.view([]).settings.mode, 'observe')
+  assert.ok((await f.send()).id)
+  assert.equal(f.view().today.turns, 2)
+})
+
+test('首次写入策略失败会回滚建表，重启后可再次初始化', async (t) => {
+  const f = fixture(t, 'observe', true)
+  const write = t.mock.method(Ledger.prototype, 'put', () => {
+    throw Error()
+  })
+  assert.deepEqual(await f.send(), {})
+  write.mock.restore()
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite')
+  const db = new DatabaseSync(f.path, { readOnly: true })
+  try {
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='config'").get(), undefined)
+  } finally {
+    db.close()
+  }
+  f.restart()
+  assert.ok((await f.send()).id)
+})
+
+test('首次建库中断留下的空库能补齐默认策略，已有设备配置时不能擅自取消限速', async (t) => {
+  const empty = fixture(t, 'observe', true)
+  new Ledger(empty.path).close()
+  empty.restart()
+  assert.ok((await empty.send()).id)
+  empty.restart()
+  assert.equal(empty.view().today.turns, 1)
+
+  const partial = fixture(t, 'observe', true)
+  const db = new Ledger(partial.path)
+  db.put('device:a', { daily: 1, weight: 2, paused: true })
+  db.close()
+  partial.restart()
+  assert.match((await partial.send()).error!, /记录读写失败/)
+  assert.equal(partial.gate.own('a'), 'error')
+})
+
+test('默认仅统计首次建库失败不阻断请求，目录可用后自动恢复', async (t) => {
+  const f = fixture(t, 'observe', true)
+  writeFileSync(join(f.path, '..'), '无法作为目录')
+  const decision = await f.send()
+  assert.equal(decision.error, undefined)
+  assert.equal(decision.id, undefined)
+  assert.match(f.gate.view([]).error!, /记录读写失败/)
+  assert.equal(f.gate.own('a'), 'error')
+  rmSync(join(f.path, '..'))
+  assert.ok((await f.send()).id)
+  assert.equal(f.view().today.turns, 1)
+  assert.equal(typeof f.gate.own('a'), 'object')
+})
+
+test('仅统计在下一次汇总读取或记账成功后清除相应故障', async (t) => {
+  const f = fixture(t, 'observe')
+  assert.ok((await f.send()).id)
+  const read = t.mock.method(Ledger.prototype, 'summary', () => {
+    throw Error()
+  })
+  assert.equal(f.gate.own('a'), 'error')
+  assert.ok(f.gate.view([]).error)
+  read.mock.restore()
+  assert.equal(typeof f.gate.own('a'), 'object')
+  assert.equal(f.gate.view([]).error, undefined)
+
+  const write = t.mock.method(Ledger.prototype, 'start', () => {
+    throw Error()
+  })
+  assert.deepEqual(await f.send(), {})
+  assert.equal(f.gate.own('a'), 'error')
+  write.mock.restore()
+  assert.ok((await f.send()).id)
+  assert.equal(f.view().today.turns, 2)
+  assert.equal(typeof f.gate.own('a'), 'object')
+})
+
+test('固定限速模式写入失败后仍阻止新请求', async (t) => {
+  const f = fixture(t, 'fixed')
+  const write = t.mock.method(Ledger.prototype, 'start', () => {
+    throw Error()
+  })
+  assert.match((await f.send()).error!, /记录读写失败/)
+  write.mock.restore()
+  assert.match((await f.send()).error!, /记录读写失败/)
+})
+
+test('显式关闭跨重启保留，开启后不落聊天文本、设备名和额外字段，读写错误不静默取消限制', async (t) => {
+  const f = fixture(t, 'off', true)
+  f.restart()
+  assert.equal(f.gate.view([]).settings.mode, 'off')
+  assert.equal((await f.send()).id, undefined)
   assert.throws(() => f.gate.configure({ ...f.settings, mode: 'fixed', hourly: 0 }))
   f.gate.configure({ ...f.settings, mode: 'observe' })
   await f.gate.admit({ ...f.request(), ...{ prompt: 'dont-write-this-text' } })

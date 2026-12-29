@@ -80,6 +80,7 @@ export class Usage {
   private change: () => void
   private settings = defaultUsage()
   private error = ''
+  private summaryError = false
   private unavailable = false
   private accounts = new Map<string, Account>()
   private limits = new Map<string, DeviceLimit>()
@@ -113,8 +114,10 @@ export class Usage {
     }
     try {
       if (!Ledger.exists(path)) return
-      const db = (this.db = new Ledger(path))
-      this.settings = policy(db.read<UsageSettings>('policy')!)
+      const db = (this.db = new Ledger(path, this.settings))
+      const saved = db.read<UsageSettings>('policy')
+      if (!saved) throw Error(storageError)
+      this.settings = policy(saved)
       for (const [id, v] of db.entries('device:')) this.limits.set(id, checkLimit(v))
       for (const [key, v] of db.entries('account:')) {
         if (!v?.view || v.snapshot?.owner !== key || !validPaceState(v.state)) throw Error()
@@ -151,17 +154,24 @@ export class Usage {
   get relaySteps() {
     return this.enforce ? this.settings.steps : undefined
   }
+  // 纯工作机不建中心用量库。首次统计或显式设置模式时保存策略，重启时按原值恢复。
+  private ledger(settings = this.settings) {
+    if (this.db) return this.db
+    this.db = new Ledger(this.path, settings)
+    this.error = ''
+    return this.db
+  }
   configure(raw: UsageSettings) {
     const settings = policy(raw)
     if (this.unavailable) throw Error(storageError)
-    if (!this.db && settings.mode === 'off') return
     try {
-      const db = (this.db ??= new Ledger(this.path))
-      db.put('policy', settings)
+      if (this.db) this.db.put('policy', settings)
+      else this.ledger(settings)
       this.settings = settings
       this.cache.clear()
       this.status.clear()
       this.error = ''
+      this.summaryError = false
       if (this.needsQuota) {
         for (const record of [...this.accounts.values()]) this.quota(record.snapshot, record.alias)
       }
@@ -173,9 +183,9 @@ export class Usage {
   }
   setLimit(id: string, raw: DeviceLimit) {
     const value = checkLimit(raw)
-    if (!this.db || this.unavailable || !this.enabled) throw Error('请先开启用量管理。')
+    if (this.unavailable || !this.enabled) throw Error('请先开启用量管理。')
     try {
-      this.db.put('device:' + id, value)
+      this.ledger().put('device:' + id, value)
     } catch {
       throw Error(storageError)
     }
@@ -197,13 +207,17 @@ export class Usage {
       this.change()
     }
   }
+  private recorded() {
+    if (this.observing) this.error = ''
+  }
   private summaryFor(id: string, now: number) {
     const old = this.cache.get(id),
       day = midnight(now)
-    if (!old || old.day !== day) {
+    if (!old || old.day !== day || this.summaryError) {
       const s = this.status.get(id)
-      const value = this.db!.summary(id, now, this.limit(id), s && s.at >= day ? s.message : '')
+      const value = this.ledger().summary(id, now, this.limit(id), s && s.at >= day ? s.message : '')
       this.cache.set(id, { day, value })
+      this.summaryError = false
     }
     return this.cache.get(id)!.value
   }
@@ -215,18 +229,23 @@ export class Usage {
         if (now - a.snapshot.at > 7 * 24 * hour) continue
         groups.push(fresh(a.snapshot, now) ? a.view : { ...a.view, rate: 0, reason: '待刷新' })
       }
-    if (this.db && this.enabled && !this.unavailable) {
+    if (!this.closed && this.enabled && !this.unavailable) {
       try {
         for (const d of devices) d.usage = this.summaryFor(d.id, now)
       } catch {
-        this.error = storageError
+        if (this.observing) this.summaryError = true
+        else this.error = storageError
       }
     }
-    return { settings: this.settings, groups, ...(this.error && { error: this.error }) }
+    return {
+      settings: this.settings,
+      groups,
+      ...((this.error || this.summaryError) && { error: storageError })
+    }
   }
   own(id: string): OwnUsage {
     if (this.closed || !this.enabled) return 'off'
-    if (this.unavailable || this.error || !this.db) return 'error'
+    if (this.unavailable || (this.error && this.db)) return 'error'
     try {
       const value = this.summaryFor(id, this.clock())
       return {
@@ -237,7 +256,8 @@ export class Usage {
         month: value.month
       }
     } catch {
-      this.error = storageError
+      if (this.observing) this.summaryError = true
+      else this.error = storageError
       return 'error'
     }
   }
@@ -299,12 +319,13 @@ export class Usage {
     return record
   }
   quota(q: QuotaSnapshot, alias?: string) {
-    if (!this.db || !this.needsQuota || this.closed || this.unavailable) return
+    if (!this.needsQuota || this.closed || this.unavailable) return
     const now = this.clock()
     if (!fresh(q, now) || q.at < (this.accounts.get(q.owner)?.snapshot.at ?? 0)) return
     try {
-      const db = this.db
+      const db = this.ledger()
       const record = db.atomic(() => this.calculate(db, q, now, alias))
+      this.recorded()
       this.accounts.set(q.owner, record)
       this.change()
     } catch {
@@ -347,8 +368,7 @@ export class Usage {
   private decide(r: Admission, q: QuotaSnapshot | undefined, now: number, allowWait: boolean): Decision {
     if (this.closed || r.signal.aborted || !r.allowed()) return { error: '本轮授权已失效。' }
     if (this.unavailable) return { error: storageError }
-    const db = this.db
-    if (!db || !this.enabled) return {}
+    if (!this.enabled) return {}
     if (this.enforce && this.error) return { error: storageError }
     // 中转不持有上游的账号额度。智能配速由上游执行，本机按小时限速与设备限额执行。
     const smart = this.settings.mode === 'smart' && r.agent === 'codex' && !r.relayed
@@ -358,6 +378,7 @@ export class Usage {
     const owner = this.needsQuota ? (q?.owner ?? r.agent) : r.agent
     let account: Account | undefined
     try {
+      const db = this.ledger()
       const result = db.atomic<Decision>(() => {
         if (q && this.needsQuota && fresh(q, now)) account = this.calculate(db, q, now)
         const block = (error: string): Decision => {
@@ -393,6 +414,7 @@ export class Usage {
         const billed = this.enforce
         return { id, releaseUnsent: () => this.releaseUnsent(id, r.device, billed ? owner : '') }
       })
+      this.recorded()
       if (account) this.accounts.set(owner, account)
       this.status.set(r.device, { at: now, message: result.error ?? (result.wait ? '等待发送' : '') })
       this.dirty(r.device)

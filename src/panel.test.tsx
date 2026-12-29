@@ -1114,8 +1114,9 @@ test('用量设置需要保存，按模式只显示相关参数，刷新时保�
   const reserve = { label: '本人保留（%）' }
   const limits = { type: 'Collapsible', label: '限速设置' }
   await view.press(settings)
-  assert.equal(view.valueOf(usageMode), 'off')
-  await view.select(usageMode, 'observe')
+  assert.equal(view.valueOf(usageMode), 'observe')
+  assert.ok(!view.find(limits))
+  await view.select(usageMode, 'off')
   assert.ok(!view.find(limits))
   await view.select(usageMode, 'fixed')
   assert.ok(!view.find(reserve))

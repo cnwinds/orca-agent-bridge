@@ -32,7 +32,7 @@ function submit(usage: Usage, device: string) {
   })
 }
 
-test('无界面中心仅在开启用量时创建私有子目录，重启后沿用模式、设备限额和统计', async (t) => {
+test('无界面中心默认仅统计，重启后沿用模式、设备限额和统计', async (t) => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-headless-usage-')))
   const dir = join(root, 'usage')
   const path = join(dir, 'usage.sqlite')
@@ -41,11 +41,11 @@ test('无界面中心仅在开启用量时创建私有子目录，重启后沿�
     usage.close()
     rmSync(root, { force: true, recursive: true, maxRetries: 3 })
   })
-  assert.match(run(usage, 'usage'), /已关闭/)
+  assert.equal(existsSync(dir), false)
+  assert.match(run(usage, 'usage'), /仅统计，不拦截/)
   assert.match(run(usage, 'usage off'), /已关闭/)
   assert.match(run(usage, 'limit ' + key + ' daily=2'), /请先开启/)
   assert.match(run(usage, 'usage smart hourly=0'), /未保存/)
-  assert.equal(existsSync(dir), false)
   assert.match(run(usage, 'usage smart reserve=30 weekend=35 hourly=48 steps=7 auto=off'), /自动学习 关/)
   assert.ok(existsSync(path))
   if (process.platform !== 'win32') {

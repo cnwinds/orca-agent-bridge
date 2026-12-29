@@ -9,6 +9,7 @@ import type {
   DeviceLimit,
   ModelSummary,
   Provider,
+  UsageSettings,
   UsageSummary,
   UsageTotals
 } from '../protocol.ts'
@@ -84,7 +85,7 @@ export class Ledger {
     return path !== ':memory:' && !!lstatSync(path, { throwIfNoEntry: false })
   }
   readonly recovered: number
-  constructor(path: string) {
+  constructor(path: string, initialPolicy?: UsageSettings) {
     if (path !== ':memory:') folder(path)
     const sqlite = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite') | undefined
     if (!sqlite) throw Error('当前 Orca 不支持本地用量数据库。')
@@ -95,6 +96,7 @@ export class Ledger {
         PRAGMA trusted_schema = OFF;
         PRAGMA locking_mode = EXCLUSIVE;
         PRAGMA synchronous = FULL;
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turns(
           id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, device TEXT NOT NULL,
@@ -110,10 +112,18 @@ export class Ledger {
         CREATE INDEX IF NOT EXISTS usage_status ON turns(status);
       `)
       if (!db.prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='uncached'").get())
-        this.atomic(() => this.upgradePricing())
+        this.upgradePricing()
+      // 首次建表与写入策略一并提交。旧版中断留下的空库可恢复，有记录的库不能补默认策略。
+      if (
+        initialPolicy &&
+        !db.prepare('SELECT 1 FROM config LIMIT 1').get() &&
+        !db.prepare('SELECT 1 FROM turns LIMIT 1').get()
+      )
+        this.put('policy', initialPolicy)
       this.recovered = Number(
         db.prepare("UPDATE turns SET status='interrupted' WHERE status='running'").run().changes
       )
+      db.exec('COMMIT')
     } catch (e) {
       db.close()
       throw e

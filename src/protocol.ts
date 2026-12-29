@@ -135,7 +135,7 @@ export type DeviceUsage = Record<UsagePeriod, UsageSummary> & {
 }
 export type UsageView = { settings: UsageSettings; error?: string; groups: UsageGroup[] }
 export function defaultUsage(): UsageSettings {
-  return { mode: 'off', reserve: 20, weekend: 25, auto: true, hourly: 60, steps: 13 }
+  return { mode: 'observe', reserve: 20, weekend: 25, auto: true, hourly: 60, steps: 13 }
 }
 export function defaultLimit(): DeviceLimit {
   return { weight: 2, daily: 0, paused: false }

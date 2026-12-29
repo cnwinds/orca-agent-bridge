@@ -46,7 +46,7 @@ function fixture(t: TestContext, mode: UsageSettings['mode'] = 'fixed') {
     () => {},
     () => now
   )
-  if (mode !== 'off') usage.configure({ ...defaultUsage(), mode })
+  usage.configure({ ...defaultUsage(), mode })
   t.after(() => usage.close())
   const send = async (device: string, agent: Provider = 'pi', model = 'demo/a') => {
     const result = await usage.admit({
