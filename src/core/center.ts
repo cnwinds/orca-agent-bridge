@@ -11,7 +11,7 @@ import { codexEmailOwner, type QuotaSnapshot, type Meter } from './meter.ts'
 import type { Link } from './transport.ts'
 import { AntigravitySession } from '../antigravity/session.ts'
 import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
-import { CodexSession } from './codex.ts'
+import { CodexLoginRequired, CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
 import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
@@ -107,7 +107,17 @@ export async function hostCatalog(
   if (pool?.enabled) return pool.catalog(signal)
   if (extraAgent(id)) return adapter(config, id).models(signal)
   if (id === 'antigravity') return agyCatalog(signal)
-  return codexCatalog(config, signal, await config.codexPool?.defaultLogin(signal))
+  const selected = await config.codexPool?.defaultLogin(signal)
+  return codexCatalog(config, signal, selected?.account).catch((error) => {
+    throw loginFailure(error, selected?.unavailable)
+  })
+}
+
+// Orca 查询失败仍允许系统登录。系统也未登录时，不能据此判断 Orca 中没有账号。
+function loginFailure(error: unknown, unavailable = false) {
+  return unavailable && error instanceof CodexLoginRequired
+    ? Error('暂时无法读取 Orca 的 Codex 账号，请稍后重试。')
+    : error
 }
 
 function login(config: Runtime, row?: Pick<AccountRow, 'home' | 'email'>) {
@@ -747,6 +757,7 @@ class Central {
     const pool = config.codexPool
     const revision = pool?.revision
     let accountKey: string | undefined
+    let unavailable = false
     if (pool?.enabled) {
       const eligible = (row: AccountRow) => this.usage?.eligible(row.email) ?? true
       // 只有登录、模型、设备限额均允许的候选项才参与选择。正常续聊优先原目录。
@@ -764,7 +775,9 @@ class Central {
       this.catalog = account.catalog
       model ||= account.catalog.model
     } else if (pool) {
-      this.codexLogin = await pool.defaultLogin(this.abort.signal)
+      const selected = await pool.defaultLogin(this.abort.signal)
+      this.codexLogin = selected.account
+      unavailable = selected.unavailable
       if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model))
         throw Error(denied)
     }
@@ -850,7 +863,9 @@ class Central {
       }
     }))
     if (saved) threads?.hold(saved.id, codex.exited)
-    await codex.start()
+    await codex.start().catch((error) => {
+      throw loginFailure(error, unavailable)
+    })
   }
   receive(packet: Record<string, unknown>) {
     if (this.ended) return

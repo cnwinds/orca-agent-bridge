@@ -721,6 +721,35 @@ test('添加工作机后核对号码，允许后直接进入设备页，移除�
   await clean(view)
 })
 
+test('Codex 指定模型重试期间不显示上次的登录提示，读到模型后可勾选', async () => {
+  const s = running()
+  s.host.devices = [{ id: 'first', name: '电脑一', online: true, access: { codex: '*' } }]
+  s.cli = { checking: false, message: '', items: [cliItem({ id: 'codex', status: 'login' })] }
+  let resolve!: (value: State) => void
+  const result = new Promise<State>((done) => (resolve = done))
+  const { view, actions, snapshot } = await renderDiag(s, () => result)
+  await view.press(device('电脑一'))
+  await view.press(device('Codex'))
+  const warning = { text: '需登录后才能读取模型。' }
+  assert.ok(view.find(warning))
+  const read = view.select({ label: '开放范围' }, 'selected')
+  try {
+    await waitFor(() => !!view.find({ text: '正在读取模型…' }))
+    assert.deepEqual(actions, [{ type: 'hostModels', agent: 'codex' }])
+    assert.ok(!view.find(warning))
+    assert.ok(!view.find({ text: '查看 Codex 运行环境' }))
+  } finally {
+    s.cli.items[0].status = 'ready'
+    s.host.catalog = { agent: 'codex', models: [{ model: 'test-model', displayName: 'test-model' }] }
+    resolve(snapshot())
+    await read
+  }
+  assert.ok(!view.find(warning))
+  await view.toggle({ label: 'test-model' })
+  assert.equal(view.find({ text: '保存' })?.disabled, false)
+  await clean(view)
+})
+
 test('设备权限只修改选中的设备和服务，指定模型从目录勾选', async () => {
   const s = running()
   s.host.devices = [
@@ -1158,7 +1187,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
-  s.updates = { ...s.updates, status: 'downloading', offered: '0.18.8', percent: 42 }
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.18.9', percent: 42 }
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)

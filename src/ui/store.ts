@@ -18,7 +18,7 @@ export type ClientState = State['client']
 
 export const current = atom<State | null>(null)
 export const failure = atom('')
-const waiting = atom(false)
+const waiting = atom<boolean | Provider>(false)
 const revoking = atom(false)
 
 export const page = atom<Page>('work')
@@ -51,9 +51,10 @@ export const workMore = atom(false)
 // 中心侧工作机的二次分享授权草稿。
 export const relays = atom<{ id: string; models: string[]; query: string; page: number } | null>(null)
 
-export const busy = () => read(waiting)
+export const busy = () => !!read(waiting)
+export const readingModels = (agent: Provider) => read(waiting) === agent
 // 撤回权限不等待其他请求，只防止重复提交。
-export const locked = () => read(waiting) || read(revoking)
+export const locked = () => busy() || read(revoking)
 export const installing = (s: State) => s.updates.status === 'installing'
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
@@ -267,8 +268,8 @@ export async function discover(ctx?: PanelContext) {
 export async function act(action: Action): Promise<boolean> {
   const revoke = action.type === 'setFullAccess' && !action.fullAccess
   if (read(revoking) || (!revoke && read(waiting))) return false
-  const pending = revoke ? revoking : waiting
-  set(pending, true)
+  if (revoke) set(revoking, true)
+  else set(waiting, action.type === 'hostModels' ? action.agent : true)
   set(failure, '')
   set(confirm, '')
   try {
@@ -282,7 +283,8 @@ export async function act(action: Action): Promise<boolean> {
     report(error)
     return false
   } finally {
-    set(pending, false)
+    if (revoke) set(revoking, false)
+    else set(waiting, false)
   }
 }
 

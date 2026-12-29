@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import type { Action, CliId, CliItem, State } from '../protocol.ts'
 import { pluginVersion } from '../core/version.ts'
+import { CodexLoginRequired } from '../core/codex.ts'
 import { prepareRuntime, runtimeDirectory } from '../core/runtime.ts'
 import { newer } from '../update/release.ts'
 import { versions } from './versions.ts'
@@ -269,15 +270,17 @@ export class CliManager {
   catalogResult(id: string, failure?: unknown) {
     const row = this.view.items.find((r) => r.id === id)
     if (!row || !['ready', 'login'].includes(row.status)) return
-    if (
-      failure instanceof Error &&
-      /登录|未认证|未授权|not logged in|authentication required/i.test(failure.message)
-    ) {
+    const needsLogin =
+      id === 'codex'
+        ? failure instanceof CodexLoginRequired
+        : failure instanceof Error &&
+          /登录|未认证|未授权|not logged in|authentication required/i.test(failure.message)
+    if (needsLogin) {
       row.status = 'login'
       row.message = '请先在中心机完成登录，再次读取模型。'
-    } else if (!failure && row.status === 'login') {
+    } else if (row.status === 'login' && (!failure || id === 'codex')) {
       row.status = 'ready'
-      row.message = '已成功读取模型。'
+      row.message = failure ? '启动自检通过。请重新读取模型。' : '已成功读取模型。'
     }
   }
   ensure(id: CliId, force = false, rollback?: string): Promise<void> {

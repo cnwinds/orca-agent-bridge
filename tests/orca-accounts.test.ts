@@ -45,7 +45,7 @@ function fixture(t: TestContext) {
     CODEX_HOME: 'private',
     OPENAI_API_KEY: 'private'
   }
-  const reply = { stdout: '', error: null as Error | null }
+  const reply = { stdout: '', error: null as Error | null, failOnce: false }
   const calls: { file: string; args: string[]; options: ExecFileOptions }[] = []
   t.mock.method(
     childProcess,
@@ -57,6 +57,10 @@ function fixture(t: TestContext) {
       callback: (error: Error | null, text: string) => void
     ) => {
       calls.push({ file, args, options })
+      if (reply.failOnce) {
+        reply.failOnce = false
+        return callback(Error('private timeout'), '')
+      }
       callback(reply.error, reply.stdout)
     }
   )
@@ -121,6 +125,33 @@ test('固定宿主 CLI、本机实例和参数，仅返回允许的字段与剩�
   assert.equal(options.shell, false)
   assert.ok(options.timeout && options.timeout <= 6000)
   assert.ok(options.maxBuffer && options.maxBuffer <= 2 * 1024 * 1024)
+})
+
+test('默认登录仅查询本机 Codex，单项失败时再读完整快照，均不依赖额度', async (t) => {
+  const f = fixture(t)
+  const codex = { accounts: [managed], activeAccountId: id, systemDefault: { hasAuth: false } }
+  const expected = [{ id, email: managed.email, home: f.home, active: true, updatedAt: 0 }]
+  f.reply.stdout = JSON.stringify({ ok: true, result: codex })
+  assert.deepEqual(await readOrcaAccounts('login'), expected)
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual(f.calls[0].args, ['account', 'list', '--agent', 'codex', '--json'])
+  assert.deepEqual(f.calls[0].options.env, { PATH: f.bin, ORCA_USER_DATA_PATH: f.profile })
+
+  f.reply.failOnce = true
+  f.reply.stdout = JSON.stringify({ ok: true, result: { codex, rateLimits: { codex: f.reading(id) } } })
+  assert.deepEqual(await readOrcaAccounts('login'), expected)
+  assert.deepEqual(f.calls[1].args, f.calls[0].args)
+  assert.deepEqual(f.calls[2].args, ['account', 'list', '--json'])
+  assert.ok(f.calls[1].options.timeout! + f.calls[2].options.timeout! <= 5500)
+
+  f.reply.stdout = JSON.stringify({ ok: true, result: { ...codex, accounts: [] } })
+  assert.deepEqual(await readOrcaAccounts('login'), [])
+  assert.equal(f.calls.length, 4)
+  f.reply.error = Error('private')
+  await assert.rejects(readOrcaAccounts('login'), {
+    message: '无法读取本机 Orca 的 Codex 账号，请稍后重试。'
+  })
+  assert.equal(f.calls.length, 6)
 })
 
 test('系统默认作为当前账号，非当前托管账号按宿主 ID 对齐，保留零额度', async (t) => {

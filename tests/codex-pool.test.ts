@@ -52,16 +52,45 @@ test('系统未登录时仅使用 Orca 当前托管账号，额度未知不妨�
     () => {},
     signal
   )
-  assert.equal(await pool.defaultLogin(signal), current)
+  assert.deepEqual(await pool.defaultLogin(signal), { account: current, unavailable: false })
   assert.deepEqual(pool.preferences, { enabled: false, ids: [] })
   assert.doesNotMatch(JSON.stringify(pool.snapshot()), /active|fixture|current@/)
   rows.push(account('system'))
-  assert.equal(await pool.defaultLogin(signal), undefined)
+  assert.equal((await pool.defaultLogin(signal)).account, undefined)
   rows.pop()
   current.active = false
-  assert.equal(await pool.defaultLogin(signal), undefined)
+  assert.equal((await pool.defaultLogin(signal)).account, undefined)
   rows.length = 0
-  assert.equal(await pool.defaultLogin(signal), undefined)
+  assert.deepEqual(await pool.defaultLogin(signal), { account: undefined, unavailable: false })
+})
+
+test('并发默认登录合并查询，不等待额度发现，也不替换已有的分配快照', async () => {
+  const full = deferred()
+  const login = { ...account('current'), active: true }
+  let reads = 0
+  const pool = new CodexPool(
+    async (mode) => {
+      if (mode === 'login') {
+        reads++
+        return [login]
+      }
+      await full.promise
+      return [account('current', 70)]
+    },
+    models,
+    () => {},
+    signal
+  )
+  const discovering = pool.discover()
+  const both = await Promise.all([pool.defaultLogin(signal), pool.defaultLogin(signal)])
+  assert.ok(both.every((r) => r.account === login))
+  assert.equal(reads, 1)
+  full.resolve()
+  await discovering
+  login.active = false
+  assert.equal((await pool.defaultLogin(signal)).account, undefined)
+  assert.equal(reads, 2)
+  assert.equal(pool.snapshot().accounts?.[0].weekly, 70)
 })
 
 test('默认登录读取失败时沿用系统，读取期间启用分配或取消则中止', async () => {
@@ -73,7 +102,7 @@ test('默认登录读取失败时沿用系统，读取期间启用分配或取�
     () => {},
     signal
   )
-  assert.equal(await failed.defaultLogin(signal), undefined)
+  assert.deepEqual(await failed.defaultLogin(signal), { account: undefined, unavailable: true })
   for (const cancel of [true, false]) {
     const gate = deferred()
     const ctrl = new AbortController()

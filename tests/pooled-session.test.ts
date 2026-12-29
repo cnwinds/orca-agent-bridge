@@ -38,12 +38,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (rpc === undefined) continue
   const reply = result => send({ id: rpc, result })
   const threadId = 'thread-' + (name === 'login-a' ? '1' : '2')
-  if (method === 'account/read') reply({ account: { type: 'chatgpt', email: id + '@private.test' } })
+  if (method === 'account/read') reply({ account: name === 'signed-out' ? null : { type: 'chatgpt', email: id + '@private.test' } })
   else if (method === 'account/rateLimits/read') reply({
     accountId:id,
     rateLimits:{limitId:'codex',primary:{usedPercent:existsSync(join(home,'low'))?90:10,
       windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+3000}}})
-  else if (method === 'config/read') reply({ config: {
+  else if (method === 'config/read') reply({ config: process.env.STANDARD ? {} : {
     model_provider: 'fake', model_providers: { fake: { base_url: 'http://127.0.0.1:12345/v1' } }
   } })
   else if (method === 'model/list') reply({ data: [
@@ -175,20 +175,22 @@ async function setup(t: TestContext) {
   return { runtime, rows, device, busy, calls, root }
 }
 
-test('中心重新读取模型并核对托管身份后，运行环境从需登录恢复为就绪', async (t) => {
-  const { runtime, rows } = await setup(t)
-  rows[1].active = true
-  const email = rows[1].email
-  rows[1].email = 'previous@private.test'
+test('系统未登录时，区分账号读取失败、身份不符和确实未登录，恢复后可读取当前托管模型', async (t) => {
+  const { runtime, rows, root } = await setup(t)
+  const env = { ...runtime.lab!.env, CODEX_HOME: join(root, 'signed-out'), STANDARD: '1' }
+  let unavailable = false
   const center = new Controller(
-    { binary: '', lab: runtime.lab },
+    { binary: '', lab: { env, endpoint: '' } },
     {
       cli: {
         load: async () => undefined,
         save: async () => {},
         acquire: async (r) => ({ binary: process.execPath, version: r.version, source: 'system' })
       },
-      readAccounts: async () => rows,
+      readAccounts: async () => {
+        if (unavailable) throw Error('private')
+        return rows
+      },
       secrets: { get: async () => null, set: async () => {}, delete: async () => {} },
       getPrefs: async () => ({}),
       save: async () => {},
@@ -219,6 +221,26 @@ test('中心重新读取模型并核对托管身份后，运行环境从需登�
   const until = Date.now() + 5000
   while (status() !== 'login' && Date.now() < until) await sleep(10)
   assert.equal(status(), 'login')
+  unavailable = true
+  const failed = await center.act(read)
+  assert.match(failed.error, /暂时无法读取 Orca/)
+  assert.doesNotMatch(failed.error, /登录|private/)
+  assert.equal(status(), 'ready')
+  assert.equal(failed.host.catalog, undefined)
+
+  env.CODEX_HOME = rows[0].home
+  const system = await center.act(read)
+  assert.equal(system.error, '')
+  assert.equal(system.host.catalog?.models[1].model, 'special-a')
+  env.CODEX_HOME = join(root, 'signed-out')
+  unavailable = false
+  rows[1].active = true
+  const email = rows[1].email
+  rows[1].email = 'previous@private.test'
+  const mismatch = await center.act(read)
+  assert.match(mismatch.error, /无法确认中心选定/)
+  assert.equal(mismatch.host.catalog, undefined)
+  assert.equal(status(), 'ready')
   rows[1].email = email
   const result = await center.act(read)
   assert.equal(result.error, '')
@@ -229,6 +251,13 @@ test('中心重新读取模型并核对托管身份后，运行环境从需登�
   assert.equal(status(), 'ready')
   assert.equal(result.host.codexPool.enabled, false)
   assert.doesNotMatch(JSON.stringify(result), /login-b@|bridge-pool-test-/)
+  rows[1].session = 0
+  const { host } = await center.act({ type: 'loadCodexAccounts' })
+  await center.act({ type: 'setCodexPool', enabled: true, ids: [host.codexPool.accounts![1].id] })
+  const limited = await center.act(read)
+  assert.match(limited.error, /分配设置/)
+  assert.equal(limited.host.catalog, undefined)
+  assert.equal(status(), 'ready')
 })
 
 test('系统未登录时读取当前托管账号的模型，续聊只恢复同一目录的线程', async (t) => {

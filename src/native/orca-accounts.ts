@@ -42,7 +42,7 @@ function localPath(path: string, file = false): boolean {
   }
 }
 
-async function snapshot(profile: string): Promise<unknown> {
+async function snapshot(profile: string, loginOnly: boolean, timeout: number) {
   const resources =
     process.env.ORCA_APP_RESOURCES_PATH ||
     (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ||
@@ -54,17 +54,17 @@ async function snapshot(profile: string): Promise<unknown> {
   if (!localPath(profile) || !localPath(resources) || !localPath(bin) || !localPath(binary, true))
     throw unavailable()
 
-  // --agent codex 会丢掉额度。account list 仅限本机且拒绝 --environment。
+  // 默认登录不依赖其他服务和额度。分配时仍需完整快照。account list 仅限本机。
   const stdout = await new Promise<string>((resolve, reject) => {
     childProcess.execFile(
       binary,
-      ['account', 'list', '--json'],
+      ['account', 'list', ...(loginOnly ? ['--agent', 'codex'] : []), '--json'],
       {
         cwd: bin,
         env: { ...cleanEnv(), PATH: bin, ORCA_USER_DATA_PATH: profile },
         windowsHide: true,
         shell: false,
-        timeout: 5500,
+        timeout,
         killSignal: 'SIGKILL',
         maxBuffer: 2 * 1024 * 1024,
         encoding: 'utf8'
@@ -72,7 +72,11 @@ async function snapshot(profile: string): Promise<unknown> {
       (error, data) => (error ? reject(unavailable()) : resolve(data))
     )
   })
-  return JSON.parse(stdout)
+  const response: unknown = JSON.parse(stdout)
+  if (!record(response) || response.ok !== true || !record(response.result)) throw unavailable()
+  const codex = loginOnly ? response.result : response.result.codex
+  if (!record(codex) || !Array.isArray(codex.accounts)) throw unavailable()
+  return { codex, accounts: codex.accounts, rateLimits: response.result.rateLimits }
 }
 
 // null 是套餐没有该窗口。任一已上报的窗口失效，都不能用另一个窗口掩盖。
@@ -155,13 +159,14 @@ function applySnapshot(rows: Map<string, AccountRow>, active: unknown, limits: R
   }
 }
 
-export async function readOrcaAccounts(): Promise<AccountRow[]> {
+export async function readOrcaAccounts(mode: 'full' | 'login' = 'full'): Promise<AccountRow[]> {
   const profile = process.env.ORCA_USER_DATA_PATH || ''
   try {
-    const response = await snapshot(profile)
-    if (!record(response) || response.ok !== true || !record(response.result)) throw unavailable()
-    const { codex, rateLimits } = response.result
-    if (!record(codex) || !Array.isArray(codex.accounts)) throw unavailable()
+    // 暂时不可用或宿主不支持单项查询时，仍在原有超时预算内用完整命令重试一次。
+    const { codex, accounts, rateLimits } =
+      mode === 'login'
+        ? await snapshot(profile, true, 2000).catch(() => snapshot(profile, false, 3500))
+        : await snapshot(profile, false, 5500)
     const rows = new Map<string, AccountRow>()
     const system = codex.systemDefault
     if (
@@ -176,7 +181,7 @@ export async function readOrcaAccounts(): Promise<AccountRow[]> {
     const base = join(profile, 'codex-accounts')
     if (localPath(base)) {
       const seen = new Set<string>()
-      for (const account of codex.accounts) {
+      for (const account of accounts) {
         if (!record(account) || account.managedHomeRuntime !== 'host' || account.wslDistro != null)
           continue
         const { id, email } = account
@@ -199,7 +204,7 @@ export async function readOrcaAccounts(): Promise<AccountRow[]> {
           })
       }
     }
-    if (record(rateLimits)) applySnapshot(rows, codex.activeAccountId, rateLimits)
+    if (mode === 'full' && record(rateLimits)) applySnapshot(rows, codex.activeAccountId, rateLimits)
     return [...rows.values()]
   } catch {
     // execFile、JSON 解析及文件系统异常可能携带敏感内容。

@@ -4,7 +4,7 @@ import { initialState, type Device, type Session, type State } from './protocol'
 const fresh = initialState()
 fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-fresh.updates.current = '0.18.8'
+fresh.updates.current = '0.18.9'
 fresh.cli = {
   checking: false,
   message: '',
@@ -129,11 +129,11 @@ const centers: State = {
     { id: 'office', host: '办公室', status: 'connecting', code: '', saved: true },
     { id: 'home', host: '家里的中心', status: 'idle', code: '', saved: true }
   ],
-  updates: { ...fresh.updates, status: 'downloading', offered: '0.18.8', percent: 42 }
+  updates: { ...fresh.updates, status: 'downloading', offered: '0.18.9', percent: 42 }
 }
 
 // 中心
-const update = { version: '0.18.8', target: '0.18.8', percent: 0, canUpdate: false }
+const update = { version: '0.18.9', target: '0.18.9', percent: 0, canUpdate: false }
 const day = {
   turns: 53,
   reported: 53,

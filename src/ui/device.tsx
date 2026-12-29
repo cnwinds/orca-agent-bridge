@@ -46,6 +46,7 @@ import {
   locked,
   poolAgents,
   poolOf,
+  readingModels,
   relays,
   usageExpanded,
   type AccessDraft,
@@ -57,7 +58,7 @@ const period = atom<UsagePeriod>('today')
 
 // 中心为各服务准备的登录方式。
 const needs: Record<Provider, string> = {
-  codex: '自动准备 Codex。请在中心登录。',
+  codex: '未启用账号分配时，优先使用系统登录。系统未登录时使用 Orca 当前的本机 Codex 账号。',
   antigravity: '中心需登录 Antigravity CLI 1.6.3。',
   cursor: '使用中心自建命令，由脚本控制网络、代理和登录。',
   pi: '自动准备 Pi。请在中心登录。',
@@ -696,6 +697,7 @@ function picker(edit: AccessDraft, listed?: { model: string; displayName: string
 export function accessPage(s: State, d: Device, agent: Provider) {
   const edit = read(access) ?? { mode: 'off' as Mode, selected: [], query: '', page: 0 }
   const runtime = s.cli?.items.find((item) => item.id === agent)
+  const reading = readingModels(agent)
   const preparing =
     !!runtime && !runtime.current && ['checking', 'downloading', 'verifying'].includes(runtime.status)
   const catalog = s.host.catalog
@@ -766,7 +768,7 @@ export function accessPage(s: State, d: Device, agent: Provider) {
           {runtimeLink(runtime.id)}
         </Stack>
       )}
-      {runtime?.status === 'login' && (
+      {runtime?.status === 'login' && !reading && !listed && (
         <Stack gap="xs">
           {note('需登录后才能读取模型。', 'warning')}
           {runtimeLink(runtime.id)}
@@ -781,7 +783,7 @@ export function accessPage(s: State, d: Device, agent: Provider) {
           disabled={busy() || preparing}
           onPress={() => act({ type: 'hostModels', agent })}
         >
-          {listed ? '重新读取' : '读取模型'}
+          {reading ? '正在读取模型…' : listed ? '重新读取' : '读取模型'}
         </Button>
       </Row>
       {tight && note('收紧后会立即断开这台工作机，正在运行的任务会停止。', 'warning')}

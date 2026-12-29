@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test'
 import type { CodexEvent } from '../src/core/api.ts'
 import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
 import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
-import { CodexSession } from '../src/core/codex.ts'
+import { CodexLoginRequired, CodexSession } from '../src/core/codex.ts'
 import type { Counts, Meter, QuotaSnapshot } from '../src/core/meter.ts'
 
 // 只启动临时的 Node 脚本，不读取真实登录。模拟进程将测试指定的通知和应答合并写回。
@@ -32,6 +32,10 @@ createInterface({ input: process.stdin }).on('line', line => {
   const { method, id, params } = JSON.parse(line)
   if (id === undefined) return
   appendFileSync('calls', method + '\n')
+  if (method === 'model/list' && process.env.LIST_ERROR) {
+    process.stdout.write(JSON.stringify({id,error:{message:process.env.LIST_ERROR}})+'\n')
+    return
+  }
   if (method === 'account/rateLimits/read') {
     if (params.threadId !== 'thread' || params.excludeResetCreditDetails !== true) process.exit(1)
     if (process.env.LIMITS==='timeout') return
@@ -101,7 +105,7 @@ function fixture(
     await end
     return events.at(-1)
   }
-  return { catalog, session, events, limited, calls, turn }
+  return { catalog, session, events, limited, calls, turn, env: common.env as NodeJS.ProcessEnv }
 }
 
 test('指定账号的目录和会话都先核对登录邮箱，忽略大小写', async (t) => {
@@ -112,6 +116,23 @@ test('指定账号的目录和会话都先核对登录邮箱，忽略大小写',
   const login = ['initialize', 'account/read', 'config/read']
   assert.deepEqual(calls(), [...login, 'model/list', ...login, 'environment/add', 'thread/start'])
   assert.doesNotMatch(JSON.stringify(events), /example\.test/i)
+})
+
+test('模型目录只有明确的认证失败才要求登录，普通请求失败和账号响应异常不误报', async (t) => {
+  for (const [hint, needsLogin] of [
+    ['401 Unauthorized', true],
+    ['error assigning request 1401', false],
+    ['429 quota exceeded', false]
+  ] as const) {
+    const { catalog, env } = fixture(t)
+    env.LIST_ERROR = hint
+    await assert.rejects(catalog.models(), (error) => {
+      assert.equal(error instanceof CodexLoginRequired, needsLogin)
+      assert.ok(!String(error).includes(hint))
+      return true
+    })
+  }
+  await assert.rejects(fixture(t, {}).catalog.models(), /无法核对/)
 })
 
 test('登录不符、无法核对或空白选择都在绑定执行器和取目录前终止，错误不含邮箱', async (t) => {

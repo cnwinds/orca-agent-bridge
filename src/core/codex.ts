@@ -43,6 +43,9 @@ type Approval = { rpcId: RpcId; event: Prompt }
 // 同一会话里由模型分派的子任务，对应 Codex 的子线程。
 type Child = { name: string; startedAt: number; running: boolean; turn?: string }
 
+// 只有 Codex 确认缺少 ChatGPT 登录或认证失败时才引导登录。
+export class CodexLoginRequired extends Error {}
+
 const RPC_TIMEOUT_MS = 30_000
 const APPROVAL_TIMEOUT_MS = 3 * 60_000
 const IDLE_TIMEOUT_MS = 10 * 60_000
@@ -166,26 +169,27 @@ function confirmedWorkspace(
 
 function errorCode(value: unknown): Code {
   const hint = object(value) ? text(value.message) : ''
-  if (/401|unauthori[sz]ed|sign.?in|login required/i.test(hint)) return 'AUTH_FAILED'
+  if (
+    /\b(401|unauthori[sz]ed|sign[ -]?in|not logged in|(?:login|authentication) required)\b/i.test(hint)
+  )
+    return 'AUTH_FAILED'
   if (/403|forbidden/i.test(hint)) return 'ACCESS_DENIED'
   if (/429|rate.limit|usage.limit|quota/i.test(hint)) return 'RATE_LIMIT'
   if (/model.*(not found|unsupported|not supported|does not exist)/i.test(hint))
     return 'MODEL_UNAVAILABLE'
   return 'REQUEST_FAILED'
 }
-function errorMessage(method: string, value: unknown): string {
+function errorMessage(method: string, value: unknown, code = errorCode(value)): string {
   // 不转交错误正文，网关或进程可能在其中回显令牌、路径甚至上游请求。
+  if (code === 'AUTH_FAILED') return '中心端 Codex 登录失效，请在中心重新登录。'
+  if (code === 'ACCESS_DENIED') return '服务拒绝了请求，请检查中心授权和模型权限。'
+  if (code === 'RATE_LIMIT') return '模型额度或速率受限，请稍后再试。'
+  if (code === 'MODEL_UNAVAILABLE') return '中心端不支持所选模型，请尝试默认模型。'
   const hint = object(value) ? text(value.message) : ''
-  if (/401|unauthori[sz]ed|sign.?in|login required/i.test(hint))
-    return '中心端 Codex 登录失效，请在中心重新登录。'
-  if (/403|forbidden/i.test(hint)) return '服务拒绝了请求，请检查中心授权和模型权限。'
-  if (/429|rate.limit|usage.limit|quota/i.test(hint)) return '模型额度或速率受限，请稍后再试。'
-  if (/model.*(not found|unsupported|not supported|does not exist)/i.test(hint))
-    return '中心端不支持所选模型，请尝试默认模型。'
   if (method === 'thread/delete' && /no rollout found|not found/i.test(hint)) return missingThread
   if (method === 'environment/add') return '无法绑定工作机，请检查 Codex 版本和执行器连接。'
   if (method === 'thread/start') return '启动失败，请检查中心与工作机版本、工作目录和沙箱策略。'
-  return 'Codex 请求失败（' + method + '），请在中心检查登录与版本。'
+  return 'Codex 请求失败（' + method + '），请稍后重试或检查中心版本。'
 }
 
 function checkOptions(opts: StartOptions): void {
@@ -465,9 +469,12 @@ export class CodexSession implements AgentSession {
     const { testEndpoint, expectedEmail } = this.opts
     if (!testEndpoint || expectedEmail !== undefined) {
       const current = await this.rpc('account/read', { refreshToken: false })
+      if (current.account !== null && (!object(current.account) || !text(current.account.type))) {
+        throw Error('无法核对 Codex 返回的账号信息，请重新读取。')
+      }
       if (!object(current.account) || current.account.type !== 'chatgpt') {
         this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
-        throw new Error('请先在中心端用 ChatGPT 登录 Codex。本插件不使用 API Key。')
+        throw new CodexLoginRequired('请先在中心端用 ChatGPT 登录 Codex。本插件不使用 API Key。')
       }
       if (expectedEmail !== undefined) {
         const expected = text(expectedEmail).toLowerCase()
@@ -571,16 +578,19 @@ export class CodexSession implements AgentSession {
       clearTimeout(req.timer)
       this.pending.delete(msg.id)
       if (msg.error || !object(msg.result)) {
+        const code = errorCode(msg.error)
         if (
           req.method === 'turn/start' ||
           req.method === 'thread/start' ||
           req.method === 'environment/add'
         )
-          this.trace()?.fail(
-            req.method === 'environment/add' ? 'EXECUTOR_FAILED' : errorCode(msg.error),
-            { stage: 'rpc', mode: 'codex', stoppedBy: 'provider' }
-          )
-        req.reject(new Error(errorMessage(req.method, msg.error)))
+          this.trace()?.fail(req.method === 'environment/add' ? 'EXECUTOR_FAILED' : code, {
+            stage: 'rpc',
+            mode: 'codex',
+            stoppedBy: 'provider'
+          })
+        const message = errorMessage(req.method, msg.error, code)
+        req.reject(code === 'AUTH_FAILED' ? new CodexLoginRequired(message) : Error(message))
       } else {
         // 通知可能与应答同批到达，不能等到 await 恢复后才登记本轮。
         if (req.method === 'turn/start' && this.turn && !this.turn.id && object(msg.result.turn)) {
