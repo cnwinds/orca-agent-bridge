@@ -1,4 +1,12 @@
-import { Fault, type Code, type Diagnostics, type Trace } from '../core/diagnostics.ts'
+import {
+  diagnosticMessage,
+  Fault,
+  newRef,
+  type Code,
+  type Diagnostics,
+  type Trace
+} from '../core/diagnostics.ts'
+import { safeUpdateDetails, updateStage, type UpdateDetails, type UpdateStep } from './detail.ts'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -163,7 +171,7 @@ export class UpdateClient {
   private queue: UpdateQueue
   private diagnostics?: Diagnostics
   private trace?: Trace
-  private failed?: { ref: string; code: Code }
+  private failed?: { ref: string; code: Code } & UpdateDetails
   private sid = ''
   private index = 0
   private offset = 0
@@ -217,32 +225,30 @@ export class UpdateClient {
   }
   close() {
     if (this.closed) return
-    if (this.state.status === 'downloading') this.trace?.fail('UPDATE_DOWNLOAD', { stoppedBy: 'peer' })
+    if (this.state.status === 'downloading')
+      this.trace?.fail('UPDATE_DOWNLOAD', { stoppedBy: 'peer', updateStep: 'download' })
     this.closed = true
     if (this.state.status !== 'installing') this.queue.remove(this.state)
     this.reset()
   }
-  private fail(message: string, code: Code = 'UPDATE_DOWNLOAD') {
+  private fail(code: Code, details: UpdateDetails) {
     this.queue.remove(this.state)
+    const safe = safeUpdateDetails(code, details)
+    const diagnostic = this.trace?.fail(code, {
+      ...safe,
+      stage: updateStage(code)
+    }) ?? { ref: newRef(), code }
+    this.failed = { ...diagnostic, ...safe }
     if (this.closed) {
       this.changed()
       return
     }
-    this.failed = this.trace?.fail(code, {
-      stage:
-        code === 'UPDATE_ROLLBACK'
-          ? 'rollback'
-          : code === 'UPDATE_INSTALL'
-            ? 'install'
-            : code === 'UPDATE_INVALID'
-              ? 'verify'
-              : 'download'
-    })
+    const message = diagnosticMessage(this.failed) + ' ' + code + ' · ' + diagnostic.ref
     this.reset()
     Object.assign(this.state, { status: 'error', message, percent: 0 })
     this.changed()
   }
-  // 仅向声明支持的配对中心上报固定字段。错误详情可能带有本机路径，始终留在工作机。
+  // 只上报过滤后的固定字段。诊断文案和原始异常不能随状态发往中心。
   private report() {
     const { current, status, mode, percent } = this.state
     if (this.closed || !this.supportsRemote || !current) return
@@ -254,7 +260,9 @@ export class UpdateClient {
         enabled: mode !== 'off',
         managed: mode !== 'off',
         status,
-        ...(this.trace && status !== 'idle' && { diagnostic: this.failed ?? { ref: this.trace.ref } }),
+        ...(status === 'error' && this.failed
+          ? { diagnostic: this.failed }
+          : this.trace && status !== 'idle' && { diagnostic: { ref: this.trace.ref } }),
         percent
       })
     } catch {
@@ -311,6 +319,8 @@ export class UpdateClient {
   }
   private enqueue(sid: string) {
     const s = this.state
+    this.trace = undefined
+    this.failed = undefined
     const expires = Date.now() + manualLifetime
     Object.assign(s, { status: 'idle', percent: 0, message: '' })
     let retryAt = 0
@@ -319,7 +329,7 @@ export class UpdateClient {
       idleChanged: () => this.idleChanged(),
       start: () => {
         if (s.mode === 'center' && Date.now() >= expires) {
-          this.fail('中心的单次更新许可已过期，请在中心重试。')
+          this.fail('UPDATE_TIMEOUT', { updateStep: 'permit' })
           return
         }
         // 发布端限制两次首片请求的间隔。切回被抢占的连接时换新编号，忽略旧分片。
@@ -345,7 +355,10 @@ export class UpdateClient {
     if (this.queue.current !== s) this.changed()
   }
   private start(sid: string) {
-    this.trace = this.diagnostics?.begin('work', 'download', { target: this.state.offered })
+    this.trace = this.diagnostics?.begin('work', 'download', {
+      target: this.state.offered,
+      installed: this.state.current
+    })
     this.failed = undefined
     this.sid = sid
     Object.assign(this.state, { status: 'downloading', percent: 0, message: '' })
@@ -354,7 +367,7 @@ export class UpdateClient {
   }
   private pull() {
     clearTimeout(this.timer)
-    this.timer = setTimeout(() => this.fail('接收更新超时，请重试。', 'UPDATE_TIMEOUT'), 30000)
+    this.timer = setTimeout(() => this.fail('UPDATE_TIMEOUT', { updateStep: 'download' }), 30000)
     this.timer.unref()
     try {
       this.link.send({
@@ -365,11 +378,12 @@ export class UpdateClient {
         offset: this.offset
       })
     } catch {
-      this.fail('下载连接已断开。')
+      this.fail('UPDATE_DOWNLOAD', { updateStep: 'download' })
     }
   }
   receive(p: Record<string, unknown>) {
     if (this.closed || !this.sid || p.sid !== this.sid || this.state.status !== 'downloading') return
+    let updateStep: UpdateStep = 'chunk'
     try {
       const size = p.size
       if (
@@ -408,7 +422,9 @@ export class UpdateClient {
         return
       }
       clearTimeout(this.timer)
+      updateStep = 'signature'
       const version = verifyRelease(this.data)
+      updateStep = 'version'
       if (version !== this.state.offered || !newer(version, this.state.current)) throw Error()
       this.sid = ''
       this.state.status = 'ready'
@@ -416,10 +432,8 @@ export class UpdateClient {
       this.changed()
       this.idleChanged()
     } catch {
-      this.fail(
-        '更新包不完整、版本不符或签名校验失败。已保留原版。',
-        p.error ? 'UPDATE_DOWNLOAD' : 'UPDATE_INVALID'
-      )
+      if (p.error) this.fail('UPDATE_DOWNLOAD', { updateStep: 'download' })
+      else this.fail('UPDATE_INVALID', { updateStep })
     }
   }
   private allowInstall() {
@@ -456,10 +470,11 @@ export class UpdateClient {
         this.changed()
       })
       .catch((e: unknown) => {
-        this.fail(
-          e instanceof Fault ? e.message : '更新失败，请核对安装来源和 Orca 权限。',
-          e instanceof Fault && e.code === 'UPDATE_ROLLBACK' ? e.code : 'UPDATE_INSTALL'
-        )
+        const code =
+          e instanceof Fault && (e.code === 'UPDATE_ROLLBACK' || e.code === 'UPDATE_INVALID')
+            ? e.code
+            : 'UPDATE_INSTALL'
+        this.fail(code, e instanceof Fault ? e.details : {})
       })
   }
 }

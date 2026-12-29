@@ -17,7 +17,10 @@ const signed = release.signed(version, chunk * 2 + 17)
 
 // 只在内存中替换验签公钥，传输、分片和验签走实际代码。
 const bundle = await build({
-  entryPoints: [join(import.meta.dirname, '../src/update/channel.ts')],
+  stdin: {
+    contents: "export * from './update/channel.ts'; export { fault } from './core/diagnostics.ts'",
+    resolveDir: join(import.meta.dirname, '../src')
+  },
   format: 'esm',
   platform: 'node',
   bundle: true,
@@ -37,10 +40,15 @@ const bundle = await build({
     }
   ]
 })
-const { UpdateClient, UpdateQueue, publishRelease }: typeof import('../src/update/channel.ts') =
-  await import(
-    'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
-  )
+const {
+  UpdateClient,
+  UpdateQueue,
+  publishRelease,
+  fault
+}: typeof import('../src/update/channel.ts') &
+  Pick<typeof import('../src/core/diagnostics.ts'), 'fault'> = await import(
+  'data:text/javascript;base64,' + Buffer.from(bundle.outputFiles[0].contents).toString('base64')
+)
 
 type Frame = Record<string, unknown>
 function link(deliver: (frame: Frame) => void): Link {
@@ -89,6 +97,7 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   const installs: { data: Map<string, Buffer>; dir: string; idle: () => boolean }[] = []
   const options = {
     idle: true,
+    failure: undefined as Error | undefined,
     installing: undefined as Promise<void> | undefined,
     receive(frame: Frame) {
       client.receive(frame)
@@ -109,6 +118,7 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
     'workstation',
     async (data, dir, idle) => {
       installs.push({ data, dir, idle })
+      if (options.failure) throw options.failure
       if (options.installing) await options.installing
     },
     state,
@@ -123,6 +133,37 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   })
   return { dir, state, options, publisher, worker, requests, reports, client, installs, queue }
 }
+
+test('工作机安装失败只上报编号和固定字段，手动重试不带旧故障', async (t) => {
+  const { client, state, options, reports } = setup(t)
+  options.failure = fault('UPDATE_INSTALL', {
+    updateStep: 'git_ref',
+    http: 429,
+    systemCode: 'private-text',
+    failedStep: 'backup'
+  })
+  options.failure.message = 'private-text'
+  client.offer(version, true, true)
+  await flush()
+  t.mock.timers.tick(3000)
+  await flush()
+  const diagnostic = reports.at(-1)!.diagnostic as Frame
+  assert.match(String(diagnostic.ref), /^ERR-[0-9A-F]{16}$/)
+  assert.deepEqual(diagnostic, {
+    ref: diagnostic.ref,
+    code: 'UPDATE_INSTALL',
+    updateStep: 'git_ref',
+    http: 429
+  })
+  assert.ok(state.message.includes(String(diagnostic.ref)))
+  assert.match(state.message, /HTTP 429/)
+  assert.doesNotMatch(JSON.stringify([reports, state]), /private-text/)
+  options.failure = undefined
+  client.request(state.current, version, 'retry')
+  await flush()
+  assert.equal(state.status, 'ready')
+  assert.equal(reports.at(-1)?.diagnostic, undefined)
+})
 
 test('两中心同时推送同一版只下载和安装一次，重载前拒绝再次安装', async (t) => {
   const a = setup(t)

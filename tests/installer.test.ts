@@ -33,12 +33,19 @@ type TestInstall = (
   lookup?: (url: string) => Promise<unknown>
 ) => Promise<void>
 const release = fixture()
-async function compile(): Promise<TestInstall> {
+type Inspect = (
+  data: Package,
+  target: string,
+  profile: string,
+  list: Record<string, unknown>,
+  lookup: (url: string) => Promise<unknown>
+) => Promise<{ newer: boolean; source: string }>
+async function compile(): Promise<{ install: TestInstall; inspectSource: Inspect }> {
   const bundle = await build({
     stdin: {
       contents:
         readFileSync(new URL('../src/update/installer.ts', import.meta.url), 'utf8') +
-        '\nexport {install}',
+        '\nexport {install,inspectSource}',
       loader: 'ts',
       resolveDir: join(import.meta.dirname, '../src/update')
     },
@@ -66,9 +73,10 @@ async function compile(): Promise<TestInstall> {
     ]
   })
   const code = Buffer.from(bundle.outputFiles[0].contents).toString('base64')
-  return (await import('data:text/javascript;base64,' + code)).install
+  return import('data:text/javascript;base64,' + code)
 }
-const compiled = compile()
+const bundle = compile()
+const compiled = bundle.then((m) => m.install)
 function writeRelease(root: string, bytes: Package) {
   for (const [name, data] of bytes) {
     const f = join(root, name)
@@ -505,5 +513,236 @@ test('检查 Git 期间工作机开始工作或安装来源变化时不调用安
   f.opts.before = () => {}
   f.result.contentHash = 'a'.repeat(64)
   await assert.rejects(f.opts.run(), /未确认/)
+  check(f.current, f.old)
+})
+
+// 安装失败转为 Fault，只携带阶段和白名单系统码。按字段核对而不依赖内存编译后的类身份。
+type UpdateFault = Error & { code?: unknown; details?: Record<string, unknown> }
+const updateSteps = [
+  'source_check',
+  'backup',
+  'replace',
+  'orca_update',
+  'git_ref',
+  'git_tree',
+  'git_install',
+  'git_mismatch',
+  'orca_confirm',
+  'rollback'
+]
+async function expectUpdateFault(
+  task: Promise<unknown>,
+  expected: {
+    code: 'UPDATE_INSTALL' | 'UPDATE_ROLLBACK'
+    updateStep: string
+    systemCode?: string
+    failedStep?: string
+  },
+  forbidden: string[] = []
+): Promise<UpdateFault> {
+  let error: unknown
+  try {
+    await task
+  } catch (e) {
+    error = e
+  }
+  assert.ok(error instanceof Error, '安装失败应抛出异常')
+  const fault = error as UpdateFault
+  assert.equal(fault.code, expected.code)
+  const details = fault.details
+  assert.ok(details && typeof details === 'object' && !Array.isArray(details), '缺少故障详情')
+  assert.ok(updateSteps.includes(details.updateStep as string))
+  assert.equal(details.updateStep, expected.updateStep)
+  if (expected.systemCode !== undefined) assert.equal(details.systemCode, expected.systemCode)
+  if (expected.failedStep !== undefined) assert.equal(details.failedStep, expected.failedStep)
+  for (const key of Object.keys(details))
+    assert.ok(['updateStep', 'systemCode', 'failedStep', 'stage'].includes(key), '出现未授权字段')
+  for (const value of Object.values(details)) {
+    if (value === undefined) continue
+    assert.equal(typeof value, 'string')
+    assert.ok(/^[a-z0-9_]{1,32}$/i.test(value as string), '详情只能包含固定短码')
+  }
+  const serialized = JSON.stringify(details)
+  for (const text of forbidden) {
+    assert.ok(!serialized.includes(text))
+    assert.ok(!fault.message.includes(text))
+  }
+  return fault
+}
+
+test('原安装原包缺失时报告 source_check，保留旧版本且不调用更新', async (t) => {
+  const f = await setup(t)
+  rmSync(f.source, { recursive: true, force: true })
+  await expectUpdateFault(f.run(), { code: 'UPDATE_INSTALL', updateStep: 'source_check' }, [f.base])
+  assert.ok(!f.calls.includes('update'))
+  assert.equal(f.backups().length, 0)
+  check(f.current, f.old)
+})
+
+test('原目录持续被占用时报告 backup 阶段和系统码，不泄漏路径', async (t) => {
+  const f = await setup(t)
+  const marker = join(f.base, '占用标记')
+  await expectUpdateFault(
+    f.run({
+      rename() {
+        throw Object.assign(Error('占用 ' + marker), { code: 'EBUSY' })
+      }
+    }),
+    { code: 'UPDATE_INSTALL', updateStep: 'backup', systemCode: 'EBUSY' },
+    [marker, f.base]
+  )
+  assert.ok(!f.calls.includes('update'))
+  assert.equal(f.backups().length, 0)
+  check(f.source, f.old)
+  check(f.current, f.old)
+})
+
+test('新目录持续无法就位时报告 replace 阶段，回滚后旧原包仍在', async (t) => {
+  const f = await setup(t)
+  await expectUpdateFault(
+    f.run({
+      rename(from, to) {
+        if (to === f.source && from.endsWith('new')) {
+          throw Object.assign(Error('占用'), { code: 'EPERM' })
+        }
+        renameSync(from, to)
+      }
+    }),
+    { code: 'UPDATE_INSTALL', updateStep: 'replace', systemCode: 'EPERM' }
+  )
+  assert.ok(!f.calls.includes('update'))
+  assert.equal(f.backups().length, 0)
+  check(f.source, f.old)
+  check(f.current, f.old)
+})
+
+test('Orca 更新命令失败时报告 orca_update，非白名单系统码被丢弃并回退旧版', async (t) => {
+  const f = await setup(t)
+  const fault = await expectUpdateFault(
+    f.run({
+      before(cmd) {
+        if (cmd === 'update') throw Object.assign(Error('批准'), { code: 'SECRET_CODE' })
+      }
+    }),
+    { code: 'UPDATE_INSTALL', updateStep: 'orca_update' }
+  )
+  assert.equal(fault.details?.systemCode, undefined)
+  assert.ok(!JSON.stringify(fault.details).includes('SECRET_CODE'))
+  assert.ok(!fault.message.includes('SECRET_CODE'))
+  assert.equal(f.calls.filter((c) => c === 'update').length, 1)
+  assert.equal(f.backups().length, 0)
+  check(f.source, f.old)
+  check(f.current, f.old)
+})
+
+test('回滚前目录被占用时报告 rollback 和触发步骤，保留旧副本与外部文件', async (t) => {
+  const f = await setup(t)
+  await expectUpdateFault(
+    f.run({
+      before(cmd) {
+        if (cmd !== 'update') return
+        const stage = join(dirname(f.backups()[0]), 'new')
+        mkdirSync(stage)
+        writeFileSync(join(stage, 'other.txt'), 'keep')
+        throw Error('失败')
+      }
+    }),
+    { code: 'UPDATE_ROLLBACK', updateStep: 'rollback', failedStep: 'orca_update' }
+  )
+  assert.equal(f.calls.filter((c) => c === 'update').length, 1)
+  assert.equal(f.backups().length, 1)
+  check(f.backups()[0], f.old)
+  assert.equal(readFileSync(join(dirname(f.backups()[0]), 'new', 'other.txt'), 'utf8'), 'keep')
+  check(f.current, f.old)
+})
+
+test('Git 标签和文件树查询失败时分别报告 git_ref、git_tree，不调用安装', async (t) => {
+  const f = await gitSetup(t)
+  const marker = join(f.base, 'Git 查询')
+  f.opts.before = (cmd) => {
+    if (cmd === f.api + 'ref/tags/v0.7.0') throw Error('查询失败 ' + marker)
+  }
+  await expectUpdateFault(f.opts.run(), { code: 'UPDATE_INSTALL', updateStep: 'git_ref' }, [
+    marker,
+    f.base
+  ])
+  f.opts.before = (cmd) => {
+    if (cmd.includes('trees/')) throw Error('树查询失败')
+  }
+  await expectUpdateFault(f.opts.run(), { code: 'UPDATE_INSTALL', updateStep: 'git_tree' })
+  f.opts.before = () => {}
+  f.tree.truncated = true
+  await expectUpdateFault(f.opts.run(), { code: 'UPDATE_INSTALL', updateStep: 'git_mismatch' })
+  f.tree.truncated = false
+  f.tree.sha = 'd'.repeat(40)
+  await expectUpdateFault(f.opts.run(), { code: 'UPDATE_INSTALL', updateStep: 'git_mismatch' })
+  assert.ok(!f.calls.some((c) => c.startsWith('install')))
+  check(f.current, f.old)
+  check(f.sourceFolder, f.old)
+})
+
+test('Git 安装命令失败或未确认时报告 git_install，已安装版本不变', async (t) => {
+  const f = await gitSetup(t)
+  f.opts.before = (cmd) => {
+    if (cmd === 'install') throw Error('需要重新批准')
+  }
+  await expectUpdateFault(f.opts.run(), { code: 'UPDATE_INSTALL', updateStep: 'git_install' })
+  assert.equal(f.calls.filter((c) => c.startsWith('install')).length, 1)
+  f.opts.before = () => {}
+  f.result.contentHash = 'a'.repeat(64)
+  await expectUpdateFault(f.opts.run(), { code: 'UPDATE_INSTALL', updateStep: 'orca_confirm' })
+  check(f.current, f.old)
+  check(f.sourceFolder, f.old)
+})
+
+test('只读检查使用 Git 原来源和签名包对应的目标提交，不发起安装', async (t) => {
+  const f = await gitSetup(t)
+  const { inspectSource } = await bundle
+  const checkSource = () =>
+    inspectSource(f.next, '0.7.0', join(f.base, 'profile'), { plugins: f.opts.plugins }, async (url) =>
+      url.includes('trees/') ? f.tree : f.tag
+    )
+  const result = await checkSource()
+  assert.equal(result.source, 'git')
+  assert.equal(result.newer, true)
+  f.source.resolvedCommit = f.commit
+  await assert.rejects(checkSource(), { details: { updateStep: 'source_changed' } })
+  f.opts.plugins.push(f.entry)
+  await assert.rejects(checkSource(), { details: { updateStep: 'copies' } })
+  check(f.current, f.old)
+  assert.deepEqual(f.calls, [])
+})
+
+test('Git 和 Orca 只传 HTTP、系统码和退出码，不带原始 CLI 输出', async (t) => {
+  const f = await gitSetup(t)
+  for (const [match, error, details] of [
+    ['ref/tags', { statusCode: 429 }, { updateStep: 'git_ref', http: 429 }],
+    ['trees/', { name: 'AbortError' }, { updateStep: 'git_tree', systemCode: 'ETIMEDOUT' }],
+    ['list', { code: 'EACCES' }, { updateStep: 'orca_list', systemCode: 'EACCES' }],
+    [
+      'install',
+      {
+        code: 1,
+        stdout: JSON.stringify({ error: { code: 'git_auth_failed', message: 'private-test' } })
+      },
+      { updateStep: 'git_install', exit: 1, systemCode: 'GIT_AUTH_FAILED' }
+    ],
+    [
+      'install',
+      { code: 3, stdout: JSON.stringify({ error: { code: 'approval_stale' } }) },
+      { updateStep: 'git_install', exit: 3, systemCode: 'APPROVAL_STALE' }
+    ],
+    ['install', { code: 1, stdout: 'private-test' }, { updateStep: 'git_install', exit: 1 }]
+  ] as const) {
+    f.opts.before = (cmd) => {
+      if (cmd.includes(match)) throw Object.assign(Error('private-test'), error)
+    }
+    await assert.rejects(f.opts.run(), (e: UpdateFault) => {
+      assert.equal(e.code, 'UPDATE_INSTALL')
+      assert.deepEqual(e.details, details)
+      assert.doesNotMatch(e.message, /private-test/)
+      return true
+    })
+  }
   check(f.current, f.old)
 })

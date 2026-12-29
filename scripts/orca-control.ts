@@ -8,12 +8,15 @@ import { HOST_HELP } from '../src/control/host.ts'
 import { WORK_HELP } from '../src/control/work.ts'
 import { readRelease, verifyRelease } from '../src/update/release.ts'
 import { pluginVersion } from '../src/core/version.ts'
+import { checkUpdateSource } from '../src/update/installer.ts'
+import { Fault } from '../src/core/diagnostics.ts'
 
 const help = [
   '个人设备桥 · 管理本机 orca serve 中安装的插件',
   '用法  node headless.mjs orca [--json] <命令>',
   '先设置 ORCA_USER_DATA_PATH 为专用绝对目录。先 init，再在同一配置下启动 orca serve 并安装插件。',
   'verify  核验同目录插件的正式签名及版本',
+  'check-update  只读核对本机已装插件与同目录正式包，无需 init，不安装或重载',
   'init  开启管理入口（插件下次启动时生效）    disable confirm  禁用命令行入口',
   'status  查看中心、工作机和版本    refresh  刷新状态',
   '邀请与核对码仅从标准输入读取。host invite --raw 只输出一次性邀请，勿写入日志。',
@@ -92,7 +95,15 @@ export async function orcaControl(argv: string[]) {
     const profile = process.env.ORCA_USER_DATA_PATH || ''
     let result: unknown
     if (group === 'verify' && args.length === 1) result = verify()
-    else if (group === 'init' && args.length === 1) result = configureControl(profile, true)
+    else if (group === 'check-update' && args.length === 1) {
+      try {
+        result = await checkUpdateSource(join(dirname(fileURLToPath(import.meta.url)), 'device-bridge'))
+      } catch (e) {
+        if (!(e instanceof Fault)) throw e
+        process.exitCode = 1
+        return print({ ok: false, code: e.code, ...e.details, error: e.message })
+      }
+    } else if (group === 'init' && args.length === 1) result = configureControl(profile, true)
     else if (group === 'disable' && verb === 'confirm' && args.length === 2)
       result = configureControl(profile, false)
     else {

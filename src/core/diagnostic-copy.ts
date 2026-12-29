@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { summarizePage, summarizeRow } from '../diagnostic-summary.ts'
 import type { Diagnostic } from '../protocol.ts'
-import { messages, sanitize, type Diagnostics, type Code } from './diagnostics.ts'
+import { diagnosticMessage, sanitize, type Diagnostics } from './diagnostics.ts'
 
 // 有的组件宿主没有浏览器剪贴板。只接受本机记录的索引，不接受面板传来的正文或外部命令。
 export async function diagnosticSummary(
@@ -14,7 +14,7 @@ export async function diagnosticSummary(
   const rows = keys.map(({ at, ref, code }) => {
     const row = sanitize(all.find((d) => d.ref === ref && d.at === at && d.code === code))
     if (!row) throw Error()
-    return { ...row, message: messages[row.code as Code] }
+    return { ...row, message: diagnosticMessage(row) }
   })
   return rows.length === 1 ? summarizeRow(rows[0]) : summarizePage(rows)
 }

@@ -198,7 +198,9 @@ function list(hub: Hub) {
         waiting: '等待空闲',
         downloading: '下载中 ' + u.percent + '%',
         installing: row.online ? '正在安装' : '等待重连',
-        error: '更新失败，可重试',
+        error: u.failure
+          ? [u.failure.message, u.failure.code, u.failure.ref].filter(Boolean).join(' · ')
+          : '更新失败，可重试',
         unavailable: '中心暂无可用更新包',
         newer: '高于中心版本',
         offline: '上次上报'

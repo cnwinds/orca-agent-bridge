@@ -36,6 +36,10 @@ export type Diagnostic = {
   signal?: string
   http?: number
   target?: string
+  installed?: string
+  updateStep?: string
+  failedStep?: string
+  systemCode?: string
 }
 export type DiagnosticQuery = {
   since?: number
@@ -61,6 +65,7 @@ export type NativeCommand = 'codex' | 'antigravity' | ProfileAgent
 export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
 export type DeviceUpdate = {
+  failure?: { ref?: string; code: string; message: string }
   managed?: boolean
   version: string
   target: string

@@ -4,7 +4,7 @@ import { generateKeyPairSync, sign } from 'node:crypto'
 import { localCommands } from '../src/native/orca-commands.ts'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build, transform } from 'esbuild'
-import { describeRelease, readRelease, releaseKey, newer } from '../src/update/release.ts'
+import { describeRelease, files, readRelease, releaseKey, newer } from '../src/update/release.ts'
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -229,7 +229,14 @@ async function trialWorker(source, profile) {
 
 async function temporaryPackage(profile) {
   const path = join(import.meta.dirname, '../dist/device-bridge')
-  const original = readRelease(path)
+  // 隔离联调允许从六平台开发构建生成临时签名包。已有正式签名时仍须先通过验签。
+  const original = existsSync(join(path, 'release.json'))
+    ? readRelease(path)
+    : new Map(
+        files
+          .filter((name) => name !== 'release.json')
+          .map((name) => [name, readFileSync(join(path, name))])
+      )
   const manifest = JSON.parse(original.get('orca-plugin.json'))
   assert.equal(manifest.id, 'device-bridge')
   assert.equal(manifest.execution, 'trusted-worker')
@@ -323,7 +330,7 @@ async function temporaryCenter(root, pluginDir, key) {
   return center
 }
 
-async function requestUpgrade(center, marker, oldVersion, newVersion) {
+async function requestUpgrade(center, marker, oldVersion, newVersion, source, missing) {
   const act = async (action) => {
     const s = await center.act(action)
     assert.equal(s.error, '', '隔离中心操作失败 ' + action.type)
@@ -391,7 +398,33 @@ async function requestUpgrade(center, marker, oldVersion, newVersion) {
   assert.equal(busy.update.version, oldVersion)
   assert.equal(busy.update.canUpdate, false)
   console.log('通过 中心发起设备更新，临时工作机完成 TLS 接收与验签，忙碌时未重载。')
-  await writeFile(marker('resume'), '1', { flag: 'wx' })
+  // 让真实安装器读不到原包，在同一条 TLS 连接上核对错误详情和恢复后的重试。
+  await rename(source, missing)
+  try {
+    await writeFile(marker('resume'), '1', { flag: 'wx' })
+    const failed = await until('中心收到安装失败详情', (h) => {
+      const update = device(h)?.update
+      if (update?.phase === 'error') return update
+    })
+    assert.equal(failed.version, oldVersion)
+    assert.equal(failed.canUpdate, true)
+    assert.equal(failed.failure?.code, 'UPDATE_INSTALL')
+    assert.match(failed.failure.ref, /^ERR-[A-F0-9]{16}$/)
+    assert.match(failed.failure.message, /ENOENT/)
+    const { diagnostics } = await act({ type: 'diagnostics', query: { ref: failed.failure.ref } })
+    assert.equal(diagnostics.total, 1)
+    const [row] = diagnostics.rows
+    assert.equal(row.updateStep, 'source_check')
+    assert.equal(row.systemCode, 'ENOENT')
+    assert.equal(row.installed, oldVersion)
+    assert.equal(row.target, newVersion)
+    assert.equal(row.message, failed.failure.message)
+    assert.ok(!JSON.stringify([failed, row]).includes(JSON.stringify(source).slice(1, -1)))
+  } finally {
+    await rename(missing, source)
+  }
+  console.log('通过 真实安装失败上报步骤和系统码，设备详情与诊断编号一致。')
+  await act(request)
   const updated = await until('同一设备安装后重新连接并上报新版', (h) => {
     const d = device(h)
     if (d?.update?.phase === 'error') throw Error('隔离工作机更新失败')
@@ -400,6 +433,7 @@ async function requestUpgrade(center, marker, oldVersion, newVersion) {
   assert.ok(existsSync(marker('idle')))
   assert.equal(updated.update.version, newVersion)
   assert.equal(updated.update.canUpdate, false)
+  assert.equal(updated.update.failure, undefined)
   assert.deepEqual(updated.access, { pi: '*' })
   console.log('通过 同一配对设备空闲后已安装并重连上报新版，权限未改变。')
 }
@@ -580,9 +614,42 @@ async function main() {
     assert.ok(existsSync(marker('commands-ok')), '隔离命令读写测试超时')
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     console.log('通过 隔离 Worker 已核对四项命令写入、单项恢复、只保留 Pi 和清理。')
-    await requestUpgrade(center, marker, oldVersion, newVersion)
+    // 用同一把临时公钥验证独立管理脚本。旧插件无需启用控制通道。
+    const checkScript = join(dirname(release), 'headless.mjs')
+    const code = readFileSync(new URL('../dist/headless.mjs', import.meta.url), 'utf8')
+    assert.ok(code.includes(releaseKey))
+    await writeFile(checkScript, code.replaceAll(releaseKey, bundle.key), { flag: 'wx' })
+    async function checkUpdate() {
+      const result = await run(process.execPath, [checkScript, 'orca', '--json', 'check-update'], {
+        ...opts,
+        env: { ...env, ORCA_CLI_COMMAND: orca },
+        timeout: 30000
+      }).catch((error) => ({ stdout: error.stdout || '{}' }))
+      assert.ok(!result.stdout.includes(JSON.stringify(root).slice(1, -1)))
+      return JSON.parse(result.stdout)
+    }
+    const checked = await checkUpdate()
+    assert.ok(checked.ok && checked.result.newer && checked.result.source === 'folder')
+    assert.equal(checked.result.installed, oldVersion)
+    assert.equal(checked.result.target, newVersion)
+    const missing = join(root, 'missing')
+    await rename(source, missing)
+    try {
+      const failure = await checkUpdate()
+      assert.equal(failure.ok, false)
+      assert.equal(failure.code, 'UPDATE_INSTALL')
+      assert.equal(failure.updateStep, 'source_check')
+      assert.equal(failure.systemCode, 'ENOENT')
+    } finally {
+      await rename(missing, source)
+    }
+    assert.equal(await running(oldVersion), current)
+    console.log('通过 check-update 只读核对原版，识别缺失来源，未改变安装。')
+    await requestUpgrade(center, marker, oldVersion, newVersion, source, missing)
     const updated = await running(newVersion)
     assert.notEqual(updated, current)
+    const same = await checkUpdate()
+    assert.ok(same.ok && same.result.newer === false && same.result.installed === newVersion)
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     assert.equal(verifier.verifyRelease(verifier.readRelease(source)), newVersion)
     console.log(

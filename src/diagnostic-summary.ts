@@ -25,7 +25,11 @@ export function summarizeRow(row: Row) {
     ['退出码', row.exit],
     ['信号', row.signal],
     ['HTTP', row.http],
+    ['工作机原版本', row.installed],
     ['目标', row.target],
+    ['失败步骤', row.updateStep],
+    ['回滚前步骤', row.failedStep],
+    ['系统错误码', row.systemCode],
     ['消息', row.message]
   ]
   return fields

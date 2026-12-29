@@ -911,8 +911,18 @@ test('同名工作机按设备编号更新，进度、重试和重连只影响�
   await post()
   assert.ok(view.find({ text: /等待重连/ }))
   target.online = true
-  target.update = { ...update, phase: 'error' }
+  target.update = {
+    ...update,
+    phase: 'error',
+    failure: {
+      message: '备份原目录失败。（EBUSY）',
+      code: 'UPDATE_INSTALL',
+      ref: 'ERR-0123456789ABCDEF'
+    }
+  }
   await post()
+  assert.ok(view.find({ text: '备份原目录失败。（EBUSY）' }))
+  assert.ok(view.find({ text: 'UPDATE_INSTALL · ERR-0123456789ABCDEF' }))
   await view.press({ text: '重试' })
   assert.deepEqual(actions, [request, request])
   await view.press(back)
@@ -1187,7 +1197,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
-  s.updates = { ...s.updates, status: 'downloading', offered: '0.18.10', percent: 42 }
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.18.11', percent: 42 }
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)

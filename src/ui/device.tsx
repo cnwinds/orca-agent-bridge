@@ -136,6 +136,12 @@ function deviceInfo(s: State, d: Device) {
           </Button>
         </Row>
       )}
+      {phase === 'error' && u.failure && (
+        <Stack gap="xs">
+          {note(u.failure.message, 'danger')}
+          {note([u.failure.code, u.failure.ref].filter(Boolean).join(' · '))}
+        </Stack>
+      )}
       {phase === 'downloading' && (
         <Progress label={d.name + ' 插件下载进度'} labelHidden value={u.percent} />
       )}

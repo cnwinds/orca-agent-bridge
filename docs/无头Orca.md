@@ -143,3 +143,17 @@ bridge work approve "$approvalId"
 | 停用 | `host revoke <设备>` 撤销设备。`host stop` 停止中心并关闭自动启动。`disable confirm` 只关闭本机管理入口，重新执行 `init` 可恢复 |
 
 脚本使用 `bridge --json status` 可取得单行 JSON。成功为 `{"ok":true,"result":...}`，失败为 `{"ok":false,"error":"..."}` 且退出码非零。配对、下载和设备更新的成功返回可能只表示已开始，需继续查询对应状态。超时后先核对结果，避免重复生成邀请或重复执行变更。
+
+## 只读检查更新来源
+
+工作机卡在旧版且中心只能看到 `UPDATE_INSTALL` 时，下载 0.18.11 或更高版本的正式 ZIP，核对发布页的摘要后解压到新的目录。保留原安装来源，在新目录运行以下命令。保持原来的 Orca 实例运行，无需运行 `init`。
+
+```sh
+node headless.mjs orca check-update
+```
+
+默认 Windows 桌面版可直接运行。多实例、非默认安装或其他系统请指定原实例的 `ORCA_USER_DATA_PATH` 和随 Orca 提供的命令行程序绝对路径 `ORCA_CLI_COMMAND`。显式设置优先。只使用自己确认过的本机程序。
+
+- `ok: true` 表示签名与来源检查通过。`installed` 和 `target` 分别是工作机版本和解压包版本，只有 `newer: true` 才有更高版本。Git 来源有新版时会访问 GitHub 核对标签和文件树。
+- `ok: false` 时进程以非零状态退出。反馈时提供 `code`、`updateStep` 和已显示的系统码、HTTP 状态码或退出码即可。不要发送目录、账号和配对信息。
+- 检查仅调用插件列表，不写入插件、不切换目录、不批准权限、不重载。它无法验证写权限、临时文件占用或实际安装能否成功。

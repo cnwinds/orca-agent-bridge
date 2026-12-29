@@ -305,7 +305,11 @@ function detailItems(row: DiagRow): KeyValueItem[] {
   add('退出码', row.exit)
   add('信号', row.signal)
   add('HTTP', row.http)
+  add('工作机原版本', row.installed)
   add('目标', row.target)
+  add('失败步骤', row.updateStep)
+  add('回滚前步骤', row.failedStep)
+  add('系统错误码', row.systemCode)
   return items
 }
 

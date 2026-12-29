@@ -1,4 +1,7 @@
-import { fault } from '../core/diagnostics.ts'
+import { Fault, fault } from '../core/diagnostics.ts'
+import { systemCode } from '../core/runtime-io.ts'
+import { pluginVersion } from '../core/version.ts'
+import { safeUpdateDetails, type UpdateStep } from './detail.ts'
 import { createHash } from 'node:crypto'
 import { get } from 'node:https'
 import { execFile } from 'node:child_process'
@@ -24,6 +27,63 @@ type Package = Map<string, Buffer>
 type Command = 'list' | 'update' | 'install'
 type Cli = (command: Command, target?: string) => Promise<Record<string, unknown>>
 
+function commandStep(command: Command): UpdateStep {
+  return command === 'list' ? 'orca_list' : command === 'install' ? 'git_install' : 'orca_update'
+}
+
+function problem(updateStep: UpdateStep, error?: unknown) {
+  if (error instanceof Fault) return error
+  if (updateStep === 'signature' || updateStep === 'version')
+    return fault('UPDATE_INVALID', { updateStep })
+  const e = error as { statusCode?: number; code?: unknown; killed?: boolean } | undefined
+  const command =
+    updateStep === 'orca_list' || updateStep === 'orca_update' || updateStep === 'git_install'
+  const exit = command && typeof e?.code === 'number' ? e.code : undefined
+  const timedOut = (error instanceof Error && error.name === 'AbortError') || e?.killed === true
+  let reason = timedOut ? 'ETIMEDOUT' : systemCode(error)
+  if (command && !timedOut) {
+    const answer = cliResponse((error as { stdout?: unknown })?.stdout)
+    const code = record(answer?.error) ? answer.error.code : undefined
+    if (code === 'approval_required' || code === 'approval_stale' || code === 'git_auth_failed')
+      reason = code.toUpperCase()
+    else if (exit === 3 && updateStep !== 'orca_list') reason = 'APPROVAL_REQUIRED'
+  }
+  return fault(
+    'UPDATE_INSTALL',
+    safeUpdateDetails('UPDATE_INSTALL', {
+      updateStep,
+      systemCode: reason,
+      exit,
+      http: e?.statusCode
+    })
+  )
+}
+
+function checked<T>(step: UpdateStep, run: () => T): T {
+  try {
+    return run()
+  } catch (error) {
+    throw problem(step, error)
+  }
+}
+
+async function invoke(cli: Cli, command: Command, target?: string) {
+  try {
+    return await cli(command, target)
+  } catch (error) {
+    throw problem(commandStep(command), error)
+  }
+}
+
+// stdout 可能包含本机目录和命令，只按 Orca 的 JSON 结构读取。
+function cliResponse(stdout: unknown) {
+  if (typeof stdout !== 'string') return
+  try {
+    const answer: unknown = JSON.parse(stdout)
+    if (record(answer)) return answer
+  } catch {}
+}
+
 function folder(path: string, allowRoot = false) {
   if (
     !isAbsolute(path) ||
@@ -41,21 +101,17 @@ function contains(root: string, path: string) {
 }
 
 // 使用 Orca 宿主自带的 CLI 和当前配置，避免从项目目录、PATH、远端消息中查找可执行文件。
-function localCli(profile: string): Cli {
+function localCli(profile: string, explicit?: string): Cli {
   const resources =
     process.env.ORCA_APP_RESOURCES_PATH ||
     (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ||
     join(dirname(process.execPath), process.platform === 'darwin' ? '../Resources' : 'resources')
   const name =
     process.platform === 'win32' ? 'orca.exe' : process.platform === 'darwin' ? 'orca' : 'orca-ide'
-  const binary = join(resources, 'bin', name)
+  const binary = explicit ?? join(resources, 'bin', name)
+  if (!isAbsolute(binary) || /^[\\/]{2}/.test(binary)) throw problem('orca_cli')
   const stat = lstatSync(binary, { throwIfNoEntry: false })
-  if (
-    !isAbsolute(resources) ||
-    /^[\\/]{2}/.test(resources) ||
-    !stat?.isFile() ||
-    relative(realpathSync.native(binary), binary) !== ''
-  )
+  if (!stat?.isFile() || relative(realpathSync.native(binary), binary) !== '')
     throw Error('未找到本机 Orca 随附的命令行程序，请使用桌面版 Orca。')
   const env = { ...cleanEnv(), ORCA_USER_DATA_PATH: profile }
   return async (command, target) => {
@@ -74,12 +130,13 @@ function localCli(profile: string): Cli {
       windowsHide: true,
       timeout: 90000,
       maxBuffer: 8 * 1024 * 1024
-    }).catch((err) => {
-      if (err.code === 3) throw Error('新版需要 Orca 重新批准，请核对权限后手动更新。')
-      throw Error('本机 Orca 未能完成插件操作，请检查插件状态。')
     })
-    const answer = JSON.parse(stdout)
-    if (answer?.ok !== true || !answer.result) throw Error('本机 Orca 未能确认插件状态。')
+    const answer = cliResponse(stdout)
+    if (answer?.ok !== true || !record(answer.result))
+      throw fault('UPDATE_INSTALL', {
+        updateStep: command === 'list' ? 'orca_list' : 'orca_confirm',
+        systemCode: 'INVALID_RESPONSE'
+      })
     return answer.result
   }
 }
@@ -90,7 +147,7 @@ function checkCopy(path: string, data: Package) {
   if (files.some((name) => !copy.get(name)?.equals(data.get(name)!))) throw Error('插件副本已更改。')
 }
 function ensureIdle(idle: () => boolean) {
-  if (!idle()) throw Error('设备桥有任务或设置已更改，已暂停更新。')
+  if (!idle()) throw problem('idle')
 }
 
 // Git URL 安装只能从已信任仓库读取固定版本。直接 update 会选最新标签，存在版本竞态。
@@ -100,7 +157,6 @@ const httpsRepo = 'https://github.com/' + repo
 const github = 'https://api.github.com/repos/' + repo + '/git/'
 const commitId = /^[0-9a-f]{40}$/
 type Lookup = (url: string) => Promise<unknown>
-const githubLimit = Symbol('github-limit')
 
 function githubJson(url: string): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -116,7 +172,7 @@ function githubJson(url: string): Promise<unknown> {
         res.on('error', reject)
         if (res.statusCode !== 200) {
           res.destroy()
-          return reject(res.statusCode === 429 || res.statusCode === 403 ? githubLimit : Error())
+          return reject(Object.assign(Error(), { statusCode: res.statusCode }))
         }
         const chunks: Buffer[] = []
         let size = 0
@@ -171,6 +227,7 @@ function gitTreeMatches(value: unknown, commit: string, data: Package) {
 
 async function releaseCommit(data: Package, version: string, lookup: Lookup) {
   const tag = 'tags/v' + version
+  let step: UpdateStep = 'git_ref'
   try {
     const ref = await lookup(github + 'ref/' + tag)
     if (
@@ -183,13 +240,13 @@ async function releaseCommit(data: Package, version: string, lookup: Lookup) {
     )
       throw Error()
     const commit = ref.object.sha
+    step = 'git_tree'
     const tree = await lookup(github + 'trees/' + commit + '?recursive=1')
     if (gitTreeMatches(tree, commit, data)) return commit
   } catch (error) {
-    if (error === githubLimit) throw Error('GitHub 暂时限制访问，请稍后重试。')
-    throw Error('无法核对 GitHub 上的 v' + version + '，请检查网络和发布状态。')
+    throw problem(step, error)
   }
-  throw Error('GitHub 安装包与中心签名包不一致，已停止更新。')
+  throw problem('git_mismatch')
 }
 
 // 与 Orca 的 plugin-content-hash.ts 一致，长度前缀使用 8 字节大端序。
@@ -205,6 +262,30 @@ function orcaHash(data: Package) {
   return hash.digest('hex')
 }
 
+function gitSource(result: Record<string, unknown>, installed: string, hash: string) {
+  const entries = Array.isArray(result.plugins)
+    ? result.plugins.filter((p) => p?.pluginKey === gitKey)
+    : []
+  const entry = entries.length === 1 ? entries[0] : undefined
+  const s = entry?.source
+  // Orca 解析粘贴的 URL 时已去掉 #ref，列表中仅有原仓库和实际提交。
+  if (
+    entry?.version !== installed ||
+    (entry.status !== 'running' && entry.status !== 'idle') ||
+    entry.isDev ||
+    entry.needsReconsent ||
+    s?.kind !== 'git' ||
+    s.contentHash !== hash ||
+    typeof s.resolvedCommit !== 'string' ||
+    !commitId.test(s.resolvedCommit) ||
+    typeof s.reference !== 'string' ||
+    (s.url !== undefined && s.url !== s.reference) ||
+    ![httpsRepo, httpsRepo + '/', httpsRepo + '.git', httpsRepo + '.git/'].includes(s.reference)
+  )
+    throw problem('git_source')
+  return { url: s.reference as string, commit: s.resolvedCommit as string }
+}
+
 async function installGit(
   currentDir: string,
   hash: string,
@@ -215,44 +296,20 @@ async function installGit(
   cli: Cli,
   lookup: Lookup
 ) {
-  async function source() {
-    const result = await cli('list')
-    const entries = Array.isArray(result.plugins)
-      ? result.plugins.filter((p) => p?.pluginKey === gitKey)
-      : []
-    const entry = entries.length === 1 ? entries[0] : undefined
-    const s = entry?.source
-    // Orca 解析粘贴的 URL 时已去掉 #ref，列表中仅有原仓库和实际提交。
-    if (
-      entry?.version !== installed ||
-      (entry.status !== 'running' && entry.status !== 'idle') ||
-      entry.isDev ||
-      entry.needsReconsent ||
-      s?.kind !== 'git' ||
-      s.contentHash !== hash ||
-      typeof s.resolvedCommit !== 'string' ||
-      !commitId.test(s.resolvedCommit) ||
-      typeof s.reference !== 'string' ||
-      (s.url !== undefined && s.url !== s.reference) ||
-      ![httpsRepo, httpsRepo + '/', httpsRepo + '.git', httpsRepo + '.git/'].includes(s.reference)
-    )
-      throw Error('仅支持通过个人设备桥官方 GitHub 仓库安装的版本。')
-    return { url: s.reference as string, commit: s.resolvedCommit as string }
-  }
-  const before = await source()
+  const before = gitSource(await invoke(cli, 'list'), installed, hash)
   ensureIdle(idle)
   const commit = await releaseCommit(data, version, lookup)
-  const after = await source()
+  const after = gitSource(await invoke(cli, 'list'), installed, hash)
   if (
     before.url !== after.url ||
     before.commit !== after.commit ||
     before.commit === commit ||
-    orcaHash(readRelease(currentDir)) !== hash
+    checked('installed', () => orcaHash(readRelease(currentDir))) !== hash
   )
-    throw Error('Git 安装来源已变化，请重新核对。')
+    throw problem('source_changed')
   ensureIdle(idle)
   // 宿主按精确提交重新安装并核对原授权。新增权限仍须本人在 Orca 手动批准。
-  const result = await cli('install', before.url + '#' + commit)
+  const result = await invoke(cli, 'install', before.url + '#' + commit)
   if (
     result.pluginKey !== gitKey ||
     result.version !== version ||
@@ -260,7 +317,89 @@ async function installGit(
     result.contentHash !== orcaHash(data) ||
     result.approval !== 'kept'
   )
-    throw Error('Orca 未确认 Git 升级，请核对插件版本。')
+    throw problem('orca_confirm')
+}
+
+function folderSource(result: Record<string, unknown>, installed: string, hash: string) {
+  const entries = Array.isArray(result.plugins) ? result.plugins.filter((p) => p?.pluginKey === key) : []
+  const p = entries.length === 1 ? entries[0] : undefined
+  const source = p?.source
+  if (
+    p?.version !== installed ||
+    (p.status !== 'running' && p.status !== 'idle') ||
+    source?.kind !== 'local-path' ||
+    source.contentHash !== hash ||
+    typeof source.reference !== 'string'
+  )
+    throw problem('source')
+  return source.reference as string
+}
+
+function checkOriginal(plugins: string, source: string, previous: Package) {
+  checked('source_check', () => {
+    if (contains(plugins, source) || contains(source, plugins)) throw Error()
+    checkCopy(source, previous)
+  })
+}
+
+// 供无法升级的旧工作机随新版 ZIP 独立运行。不需要启用管理通道，不改文件或审批。
+async function inspectSource(
+  data: Package,
+  target: string,
+  profile: string,
+  list: Record<string, unknown>,
+  lookup: Lookup
+) {
+  const entries = Array.isArray(list.plugins)
+    ? list.plugins.filter((p) => p?.pluginKey === key || p?.pluginKey === gitKey)
+    : []
+  if (entries.length !== 1) throw problem('copies')
+  const entry = entries[0]
+  const hash = entry?.source?.contentHash
+  if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw problem('layout')
+  const plugins = join(profile, 'plugins')
+  const current = join(plugins, entry.pluginKey, hash)
+  const previous = checked('installed', () => readRelease(current))
+  const installed = checked('installed', () => verifyRelease(previous))
+  const git = entry.pluginKey === gitKey
+  if (git) {
+    if (orcaHash(previous) !== hash) throw problem('installed')
+    const source = gitSource(list, installed, hash)
+    if (newer(target, installed) && (await releaseCommit(data, target, lookup)) === source.commit)
+      throw problem('source_changed')
+  } else {
+    checkOriginal(plugins, folderSource(list, installed, hash), previous)
+  }
+  const available = newer(target, installed)
+  return {
+    installed,
+    target,
+    source: git ? 'git' : 'folder',
+    newer: available,
+    message:
+      '安装来源和签名核对通过。' +
+      (available ? '' : '同目录插件版本没有高于已装版本。') +
+      '未尝试写入、换名或安装。'
+  }
+}
+
+export async function checkUpdateSource(directory: string) {
+  const data = checked('signature', () => readRelease(directory))
+  const target = checked('signature', () => verifyRelease(data))
+  if (target !== pluginVersion) throw problem('version')
+  const win = process.platform === 'win32'
+  const profile =
+    process.env.ORCA_USER_DATA_PATH ||
+    (win && process.env.APPDATA ? join(process.env.APPDATA, 'orca') : '')
+  if (!profile) throw problem('profile')
+  const binary =
+    process.env.ORCA_CLI_COMMAND ||
+    (win && process.env.LOCALAPPDATA
+      ? join(process.env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
+      : undefined)
+  checked('profile', () => folder(profile))
+  const cli = checked('orca_cli', () => localCli(profile, binary))
+  return inspectSource(data, target, profile, await invoke(cli, 'list'), githubJson)
 }
 
 // 独立的同盘暂存目录只含新包和换下的原副本。升级会关闭旧 Worker，不能依赖它收到成功应答。
@@ -274,53 +413,28 @@ async function install(
   lookup: Lookup = githubJson
 ): Promise<void> {
   ensureIdle(idle)
-  folder(profile)
-  folder(currentDir)
-  const version = verifyRelease(incoming)
+  checked('profile', () => folder(profile))
+  checked('installed', () => folder(currentDir))
+  const version = checked('signature', () => verifyRelease(incoming))
   // 校验与暂存之间要等 CLI 应答，后续只使用已校验内容的快照。
   const data = new Map(files.map((name) => [name, Buffer.from(incoming.get(name)!)]))
-  const previous = readRelease(currentDir)
-  const installed = verifyRelease(previous)
-  if (!newer(version, installed)) throw Error('只支持安装严格高于当前版本的签名包。')
+  const previous = checked('installed', () => readRelease(currentDir))
+  const installed = checked('installed', () => verifyRelease(previous))
+  if (!newer(version, installed)) throw problem('version')
   const plugins = join(profile, 'plugins')
   const hash = basename(currentDir)
   if (/^[a-f0-9]{64}$/.test(hash) && relative(join(plugins, gitKey, hash), currentDir) === '') {
-    if (orcaHash(previous) !== hash) throw Error('Git 安装副本与记录不符。')
+    if (orcaHash(previous) !== hash) throw problem('installed')
     return installGit(currentDir, hash, installed, version, data, idle, cli, lookup)
   }
   if (!/^[a-f0-9]{64}$/.test(hash) || relative(join(plugins, key, hash), currentDir) !== '')
-    throw Error('只支持 Orca 已安装的个人设备桥，开发目录无法自动更新。')
-  async function sourcePath() {
-    const result = await cli('list')
-    const entries = Array.isArray(result.plugins)
-      ? result.plugins.filter((p) => p?.pluginKey === key)
-      : []
-    const p = entries.length === 1 ? entries[0] : undefined
-    const source = p?.source
-    if (
-      p?.version !== installed ||
-      (p.status !== 'running' && p.status !== 'idle') ||
-      source?.kind !== 'local-path' ||
-      source.contentHash !== hash ||
-      typeof source.reference !== 'string'
-    )
-      throw Error('插件版本或安装来源不符，请从本机文件夹安装个人设备桥。')
-    return source.reference as string
-  }
-  const source = await sourcePath()
-  function checkOriginal() {
-    try {
-      if (contains(plugins, source) || contains(source, plugins)) throw Error()
-      checkCopy(source, previous)
-    } catch {
-      throw Error(
-        '原安装来源缺失、已更改或存在链接。请运行 orca plugin list --environment local --json，按 source.reference 恢复当前版本原包的 device-bridge 文件夹。'
-      )
-    }
-  }
-  checkOriginal()
+    throw problem('layout')
+  const source = folderSource(await invoke(cli, 'list'), installed, hash)
+  checkOriginal(plugins, source, previous)
   ensureIdle(idle)
-  const transaction = mkdtempSync(join(dirname(source), '.orca-device-bridge-'))
+  const transaction = checked('staging', () =>
+    mkdtempSync(join(dirname(source), '.orca-device-bridge-'))
+  )
   const stage = join(transaction, 'new')
   const backup = join(transaction, 'previous')
   // Windows 文件扫描器偶尔短时占用刚换名的目录。每次重试都重新核对两端，回滚也不覆盖已有路径。
@@ -336,13 +450,14 @@ async function install(
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code
         if (!code || !['EPERM', 'EBUSY', 'EACCES'].includes(code)) throw error
-        if (attempt >= 6) throw Error('安装目录持续被占用，请稍后重试。')
+        if (attempt >= 6) throw error
         await delay(30 * 2 ** attempt)
       }
     }
   }
   let moved = false
   let swapped = false
+  let step: UpdateStep = 'staging'
   try {
     mkdirSync(stage, { mode: 0o700 })
     for (const name of files) {
@@ -350,19 +465,26 @@ async function install(
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
       writeFileSync(path, data.get(name)!, { flag: 'wx', mode: 0o600 })
     }
+    step = 'staging_check'
     checkCopy(stage, data)
-    if ((await sourcePath()) !== source) throw Error('安装来源已变更，请稍后重试。')
+    if (folderSource(await invoke(cli, 'list'), installed, hash) !== source)
+      throw problem('source_changed')
+    step = 'backup'
     await move(source, backup, previous, true)
     moved = true
     checkCopy(backup, previous)
+    step = 'replace'
     await move(stage, source, data, true)
     swapped = true
+    step = 'replaced_check'
     checkCopy(source, data)
     ensureIdle(idle)
-    const result = await cli('update')
+    step = 'orca_update'
+    const result = await invoke(cli, 'update')
     if (result.pluginKey !== key || result.version !== version || result.status !== 'updated')
-      throw Error('Orca 未确认升级，请核对插件版本。')
+      throw problem('orca_confirm')
   } catch (error) {
+    const first = problem(step, error)
     // 中途如有外部写入，保留两份数据，绝不覆盖后来出现的文件。
     if (moved) {
       try {
@@ -371,8 +493,15 @@ async function install(
           await move(source, stage, data)
         }
         await move(backup, source, previous)
-      } catch {
-        throw fault('UPDATE_ROLLBACK')
+      } catch (rollbackError) {
+        throw fault(
+          'UPDATE_ROLLBACK',
+          safeUpdateDetails('UPDATE_ROLLBACK', {
+            updateStep: 'rollback',
+            failedStep: first.details.updateStep,
+            systemCode: systemCode(rollbackError)
+          })
+        )
       }
     }
     try {
@@ -385,7 +514,7 @@ async function install(
     } catch {
       /* 保留未写完或被其他进程更改的暂存目录。 */
     }
-    throw error
+    throw first
   }
 }
 
@@ -395,6 +524,12 @@ export async function installUpdate(
   idle: () => boolean
 ): Promise<void> {
   const profile = process.env.ORCA_USER_DATA_PATH
-  if (!profile) throw Error('未取得本机 Orca 配置目录，无法自动更新。')
-  await install(data, currentDir, idle, profile, localCli(profile))
+  if (!profile) throw problem('profile')
+  await install(
+    data,
+    currentDir,
+    idle,
+    profile,
+    checked('orca_cli', () => localCli(profile))
+  )
 }

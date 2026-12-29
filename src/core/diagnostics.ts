@@ -7,6 +7,7 @@ import {
   type Device
 } from '../protocol.ts'
 import { pluginVersion } from './version.ts'
+import { safeUpdateDetails, updateMessage } from '../update/detail.ts'
 import type { DiagnosticStore } from './diagnostic-store.ts'
 
 // 不从异常文字合成摘要。代码和模板是面板、复制及两端协议共用的白名单。
@@ -56,7 +57,7 @@ export const messages = {
   UPDATE_DOWNLOAD: '更新包下载失败。',
   UPDATE_TIMEOUT: '更新请求或接收超时。',
   UPDATE_INVALID: '更新包内容、版本或签名校验失败，已保留原版本。',
-  UPDATE_INSTALL: '插件安装失败，请检查文件占用及安装来源。',
+  UPDATE_INSTALL: '插件安装失败。工作机未提供具体步骤，请在工作机核对安装来源、文件占用和 Orca 权限。',
   UPDATE_ROLLBACK: '插件回滚未能完成，请检查安装目录中的原副本。',
   UPDATE_RECONNECT: '未确认更新后重连，请检查工作机版本。',
   RUNTIME_FAILED: '本机执行器准备失败。',
@@ -64,6 +65,10 @@ export const messages = {
   INTERRUPTED: '会话中断，无法确认最终结果。'
 } as const
 export type Code = keyof typeof messages
+export function diagnosticMessage(row: Pick<Diagnostic, 'code'> & Partial<Diagnostic>) {
+  const fallback = messages[row.code as Code]
+  return row.code.startsWith('UPDATE_') ? updateMessage(row.code, row, fallback) : fallback
+}
 export type Details = Partial<
   Omit<Diagnostic, 'at' | 'ref' | 'code' | 'level' | 'version' | 'device' | 'side'>
 >
@@ -71,7 +76,7 @@ export class Fault extends Error {
   readonly code: Code
   readonly details: Details
   constructor(code: Code, details: Details = {}) {
-    super(messages[code])
+    super(diagnosticMessage({ ...details, code }))
     this.code = code
     this.details = details
   }
@@ -142,13 +147,18 @@ export function sanitize(raw: unknown): Diagnostic | undefined {
   for (const key of ['mode', 'last', 'effort', 'stoppedBy', 'signal', 'tool'] as const)
     if (isEnum(key, r[key])) out[key] = r[key]
   if (version(r.target)) out.target = r.target
+  if (r.code.startsWith('UPDATE_')) {
+    if (version(r.installed)) out.installed = r.installed
+    Object.assign(out, safeUpdateDetails(r.code, r))
+  } else {
+    if (typeof r.exit === 'number' && Number.isInteger(r.exit) && Math.abs(r.exit) <= 4294967295)
+      out.exit = r.exit
+    if (typeof r.http === 'number' && Number.isInteger(r.http) && r.http >= 100 && r.http <= 599)
+      out.http = r.http
+  }
   if (version(r.cli) || r.cli === '2026.12.04-3564be9') out.cli = r.cli
   for (const key of ['delivered', 'confirmed', 'canContinue'] as const)
     if (typeof r[key] === 'boolean') out[key] = r[key]
-  if (typeof r.exit === 'number' && Number.isInteger(r.exit) && Math.abs(r.exit) <= 4294967295)
-    out.exit = r.exit
-  if (typeof r.http === 'number' && Number.isInteger(r.http) && r.http >= 100 && r.http <= 599)
-    out.http = r.http
   if (
     typeof r.elapsed === 'number' &&
     Number.isSafeInteger(r.elapsed) &&
@@ -166,7 +176,11 @@ export class Diagnostics {
     if (!trace) return
     const timer = setTimeout(() => {
       this.installs.delete(id)
-      trace.fail('UPDATE_RECONNECT', { stage: 'reconnect', stoppedBy: 'timeout' })
+      trace.fail('UPDATE_RECONNECT', {
+        stage: 'reconnect',
+        updateStep: 'reconnect',
+        stoppedBy: 'timeout'
+      })
     }, 90000)
     timer.unref()
     this.installs.set(id, timer)
@@ -198,9 +212,7 @@ export class Diagnostics {
     const offset = Number.isSafeInteger(q.offset) ? Math.max(0, q.offset!) : 0
     return {
       total: filtered.length,
-      rows: filtered
-        .slice(offset, offset + 20)
-        .map((r) => ({ ...r, message: messages[r.code as Code] })),
+      rows: filtered.slice(offset, offset + 20).map((r) => ({ ...r, message: diagnosticMessage(r) })),
       codes: [...new Set(rows.map((r) => r.code))].sort(),
       devices: devices.map((d) => ({ name: d.alias || d.name, id: deviceKey(d.id) })),
       volatile: this.store.volatile,
