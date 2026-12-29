@@ -3,7 +3,9 @@ import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs'
 import { mkdtemp, open, rm } from 'node:fs/promises'
 import { join, resolve, delimiter, isAbsolute, parse, relative, sep, basename, dirname } from 'node:path'
 import { homedir, networkInterfaces, tmpdir } from 'node:os'
+import { setTimeout as delay } from 'node:timers/promises'
 import { CODEX_VERSION } from './releases.ts'
+import { fileBusy, RuntimeError, systemCode, withCode } from './runtime-io.ts'
 import { isPrivateAddress } from './transport.ts'
 
 export function privateInterfaces(network = networkInterfaces()) {
@@ -138,16 +140,39 @@ async function checkFormat(path: string) {
   }
 }
 
+// 托管包首次启动可能触发实时扫描。每轮检查共享时限，最多再试一轮。
 export async function probeBinary(
   binary: string,
   signal?: AbortSignal,
-  expected: string = CODEX_VERSION
+  expected: string = CODEX_VERSION,
+  onRetry?: () => void
+): Promise<NativeRuntime> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await probeOnce(binary, signal, expected, 30_000)
+    } catch (error) {
+      signal?.throwIfAborted()
+      if (attempt || !(error instanceof TransientProbeError)) throw error
+      onRetry?.()
+      await delay(500, undefined, { signal })
+    }
+  }
+}
+
+class TransientProbeError extends RuntimeError {}
+
+async function probeOnce(
+  binary: string,
+  signal: AbortSignal | undefined,
+  expected: string,
+  limit: number
 ): Promise<NativeRuntime> {
   const version = 'codex-cli ' + expected
   signal?.throwIfAborted()
-  const timeout = AbortSignal.timeout(5000)
+  const timeout = AbortSignal.timeout(limit)
   const watch = signal ? AbortSignal.any([signal, timeout]) : timeout
   let cwd: string | undefined
+  let stage = '检查主程序'
   try {
     if (
       !absoluteLocal(binary) ||
@@ -164,10 +189,12 @@ export async function probeBinary(
       throw Error()
     await checkFormat(path)
     // 版本与帮助命令即使缺少同目录的执行组件也能成功。
+    stage = '检查执行组件'
     const host = join(dirname(path), codeModeHost(win))
     if (!lstatSync(host).isFile()) throw Error()
     await checkFormat(host)
     watch.throwIfAborted()
+    stage = '创建探测目录'
     cwd = await mkdtemp(join(realpathSync.native(tmpdir()), 'device-probe-'))
     // 工作机不要求登录。探测进程不继承真实主目录、密钥、代理或工作区配置。
     const env: NodeJS.ProcessEnv = {
@@ -198,21 +225,31 @@ export async function probeBinary(
             maxBuffer: 128 * 1024,
             signal: watch,
             killSignal: 'SIGKILL',
-            timeout: 5000
+            timeout: limit
           },
           (err, out) => (err ? reject(err) : accept(out.trim()))
         )
       })
+    stage = '读取版本'
     if ((await run(['--version'])) !== version) throw Error()
+    stage = '检查 exec-server'
     const executor = await run(['exec-server', '--help'])
     if (!/\bcodex exec-server\b/.test(executor) || !/(?:^|\s)--listen(?:\s|=|$)/.test(executor))
       throw Error()
+    stage = '检查 app-server'
     if (!/\bcodex app-server\b/.test(await run(['app-server', '--help']))) throw Error()
     watch.throwIfAborted()
     return { binary: path, version }
-  } catch {
+  } catch (error) {
     signal?.throwIfAborted()
-    throw Error(timeout.aborted ? 'Codex CLI 探测超时。' : incompatible)
+    if (timeout.aborted || systemCode(error) === 'ETIMEDOUT') {
+      const code = timeout.aborted ? 'PROBE_TIMEOUT' : 'ETIMEDOUT'
+      throw new TransientProbeError('Codex CLI 探测超时（' + stage + '，' + code + '）。')
+    }
+    const message = 'Codex CLI ' + stage + '失败。'
+    if (fileBusy(error))
+      throw new TransientProbeError(withCode(message + '请检查文件占用或权限。', error))
+    throw new RuntimeError(systemCode(error) ? withCode(message, error) : message + incompatible)
   } finally {
     if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
   }
@@ -271,7 +308,8 @@ export async function probeCodex(signal?: AbortSignal): Promise<NativeRuntime> {
       const actual = realpathSync.native(raw)
       if (excluded(actual) || seen.has(actual)) continue
       seen.add(actual)
-      return await probeBinary(actual, signal)
+      // PATH 中可能有多个无关或过期的程序，仍快速筛选，失败后继续找下一个。
+      return await probeOnce(actual, signal, CODEX_VERSION, 5000)
     } catch {
       signal?.throwIfAborted()
       // PATH 中存在旧版本时继续寻找兼容安装。

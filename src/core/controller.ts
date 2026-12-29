@@ -281,6 +281,10 @@ export class Controller {
     if (this.closed || !this.cli) return
     const row = this.cli.view.items.find((v) => v.id === 'codex')!
     const status = row.status === 'pending' ? 'checking' : row.status === 'login' ? 'ready' : row.status
+    if (status === 'error' && this.s.runtime.status !== 'error')
+      this.diagnostics
+        .begin('work', 'runtime', { agent: 'codex', target: row.version })
+        .fail('RUNTIME_FAILED')
     this.s.runtime = {
       status,
       source: row.source ?? '',

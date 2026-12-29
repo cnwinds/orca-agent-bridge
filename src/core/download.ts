@@ -3,6 +3,7 @@ import { lstat, open, unlink, type FileHandle } from 'node:fs/promises'
 import https from 'node:https'
 import type { ClientRequest, IncomingMessage } from 'node:http'
 import { checkServerIdentity, type TLSSocket } from 'node:tls'
+import { retryBusy, RuntimeError, withCode } from './runtime-io.ts'
 
 // 只接受发布清单中的标准平台包路径。拒绝 URL 解析器可能归一化的用户名、转义和路径跳转。
 const ARCHIVE =
@@ -10,7 +11,7 @@ const ARCHIVE =
 const MAX = 256 * 1024 * 1024
 const LIMIT = 'CLI 安装包超过 256 MiB 限制。'
 const CANCELLED = 'CLI 下载已取消。'
-class DownloadError extends Error {}
+class DownloadError extends RuntimeError {}
 
 function expectedHash(integrity: string) {
   if (typeof integrity === 'string' && /^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
@@ -69,12 +70,13 @@ export async function downloadPackage(
   if (signal.aborted) throw new DownloadError(CANCELLED)
   let output: FileHandle
   try {
-    output = await open(destination, 'wx', 0o600)
+    output = await retryBusy(() => open(destination, 'wx', 0o600), signal)
   } catch (error) {
+    if (signal.aborted) throw new DownloadError(CANCELLED)
     throw new DownloadError(
       (error as NodeJS.ErrnoException).code === 'EEXIST'
         ? '下载目标已存在，未覆盖原文件。'
-        : '无法创建临时安装包，请检查目录权限。'
+        : withCode('无法创建临时安装包，请检查空间和权限。', error)
     )
   }
 
@@ -121,7 +123,9 @@ export async function downloadPackage(
         },
         resolve
       )
-      request.on('error', () => stop('安装包下载连接中断，请检查网络和 TLS 证书。'))
+      request.on('error', (error) =>
+        stop(withCode('安装包下载连接中断，请检查网络和 TLS 证书。', error))
+      )
     })
     waiting = undefined
     check()
@@ -170,7 +174,7 @@ export async function downloadPackage(
     committed = true
   } catch (error) {
     // 不把下层异常的路径、代理地址、请求参数、取消原因等传到界面。
-    throw stopped ?? (error instanceof DownloadError ? error : new DownloadError(stage))
+    throw stopped ?? (error instanceof DownloadError ? error : new DownloadError(withCode(stage, error)))
   } finally {
     clearTimeout(deadline)
     clearTimeout(overall)

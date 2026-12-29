@@ -9,6 +9,7 @@ import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { CODEX_VERSION } from '../src/core/releases.ts'
+import { RuntimeError } from '../src/core/runtime-io.ts'
 import { pluginVersion } from '../src/core/version.ts'
 import { signFeed, type CliRelease } from '../src/cli/feed.ts'
 import { versions } from '../src/cli/versions.ts'
@@ -201,6 +202,41 @@ async function loopbackPort() {
   await new Promise<void>((resolve) => probe.close(() => resolve()))
   return bound.port
 }
+
+test('托管探测阶段与安全错误码到达工作机面板，失败只记一次，重试后恢复', async (t) => {
+  const detail = 'Codex CLI 探测超时（检查 exec-server，PROBE_TIMEOUT）。'
+  let attempts = 0
+  const c = track(
+    t,
+    work({
+      ...store().env,
+      fetch: noNetwork,
+      acquire: async (r) => {
+        if (++attempts === 1) throw new RuntimeError(detail)
+        return { binary: process.execPath, version: r.version, source: 'system' }
+      }
+    })
+  )
+  await c.init('')
+  await ok(c, { type: 'retryRuntime' })
+  const failed = await until(
+    () => c.snapshot(),
+    (s) => s.runtime.status === 'error',
+    '首次失败'
+  )
+  assert.equal(item(failed, 'codex').message, detail)
+  assert.equal(failed.runtime.message, detail)
+  await ok(c, { type: 'retryRuntime' })
+  await until(
+    () => c.snapshot(),
+    (s) => s.runtime.status === 'ready',
+    '重试成功'
+  )
+  const log = await ok(c, { type: 'diagnostics', query: { code: 'RUNTIME_FAILED' } })
+  assert.equal(log.diagnostics?.total, 1)
+  assert.equal(log.diagnostics?.rows[0].target, CODEX_VERSION)
+  assert.equal(attempts, 2)
+})
 
 test('新服务默认关闭：启动后全部待命，不准备任何运行环境也不写存储', async (t) => {
   const s0 = store()

@@ -168,8 +168,11 @@ test('目标已存在时不覆盖，下载中被换走时不会误删替换文�
 
 test('下载前或传输过程中可取消，错误和取消信息不含私密内容', async (t) => {
   const { run, reply, control, file, calls } = setup(t)
-  reply.error = new Error('DO_NOT_LEAK')
-  await assert.rejects(run(), /下载连接中断/)
+  reply.error = Object.assign(new Error('DO_NOT_LEAK'), { code: 'ECONNRESET' })
+  await assert.rejects(
+    run(),
+    (e: Error) => /下载连接中断.*ECONNRESET/.test(e.message) && !e.message.includes('DO_NOT_LEAK')
+  )
   delete reply.error
   reply.stream = Readable.from(
     (async function* () {

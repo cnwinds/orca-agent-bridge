@@ -1,10 +1,17 @@
 import { chmod, copyFile, mkdir, mkdtemp, rename, rm, statfs } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { setTimeout as delay } from 'node:timers/promises'
 import { constants } from 'node:fs'
 import { downloadPackage } from '../core/download.ts'
-import { checkPlan, existsDirectory, extract, privateFolder, verifyTree } from '../core/runtime.ts'
+import {
+  checkPlan,
+  existsDirectory,
+  extract,
+  privateFolder,
+  validCache,
+  verifyTree
+} from '../core/runtime.ts'
+import { retryBusy } from '../core/runtime-io.ts'
 import { RELEASES, CODEX_VERSION } from '../core/releases.ts'
 import { versions } from './versions.ts'
 import type { CliRelease } from './feed.ts'
@@ -137,17 +144,13 @@ export async function installRelease(release: CliRelease, options: InstallOption
   const entry = entryOf(release)
   const binary = join(target, entry)
   signal.throwIfAborted()
-  await privateFolder(root)
+  await retryBusy(() => privateFolder(root), signal)
   report('verifying', 0, 0)
   const valid = async () => {
-    try {
-      await verifyTree(target, release, signal)
-      await probe(binary)
-      return true
-    } catch {
-      signal.throwIfAborted()
-      return false
-    }
+    if (!(await validCache(target, release, signal))) return false
+    // 文件已经逐项核对。探测失败时保留原件，不用同一安装包覆盖。
+    await probe(binary)
+    return true
   }
   if ((await existsDirectory(target)) && (await valid())) return binary
   if (options.offline) throw Error('尚未安装兼容版本或文件已变化。')
@@ -179,24 +182,10 @@ export async function installRelease(release: CliRelease, options: InstallOption
     if (await existsDirectory(target)) {
       if (await valid()) return binary
       damaged = join(root, '.damaged-' + randomUUID())
-      await rename(target, damaged)
+      await retryBusy(() => rename(target, damaged), signal)
     }
     try {
-      // Windows 文件扫描器和刚退出的版本探测进程可能短暂占用二进制。
-      for (let i = 0; ; i++) {
-        try {
-          await rename(payload, target)
-          break
-        } catch (e) {
-          if (
-            i >= 8 ||
-            process.platform !== 'win32' ||
-            !['EBUSY', 'EPERM', 'EACCES'].includes((e as NodeJS.ErrnoException).code ?? '')
-          )
-            throw e
-          await delay((i + 1) * 100, undefined, { signal })
-        }
-      }
+      await retryBusy(() => rename(payload, target), signal)
     } catch (e) {
       // 部分 Windows 文件过滤器持续锁住包含大程序的目录。独占创建副本，全部复核前不能启用。
       if (
@@ -211,7 +200,7 @@ export async function installRelease(release: CliRelease, options: InstallOption
         await copyFile(join(payload, entry), binary, constants.COPYFILE_EXCL)
       }
       if (!(await existsDirectory(target))) {
-        if (damaged) await rename(damaged, target)
+        if (damaged) await retryBusy(() => rename(damaged, target))
         throw e
       }
     }

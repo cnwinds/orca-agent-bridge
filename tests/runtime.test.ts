@@ -4,7 +4,17 @@ import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile
+} from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { makePreparer, type Release, type PrepareRuntime } from '../src/core/runtime.ts'
 import { CODEX_VERSION, RELEASES } from '../src/core/releases.ts'
@@ -226,6 +236,96 @@ test('并发准备不会发布半成品', async (t) => {
     results.map((r) => r.binary),
     [binary, binary]
   )
+})
+test('文件占用时仅重试移动，最终目录复核通过后才首次启动', async (t) => {
+  const { deps, target, binary, stats } = await fixture(t)
+  let moves = 0
+  deps.move = async (source, dest) => {
+    assert.equal(dest, target)
+    assert.equal(stats.probes, 0)
+    if (++moves === 1) throw Object.assign(Error('busy'), { code: 'EBUSY' })
+    await rename(source, dest)
+  }
+  assert.equal((await makePreparer(deps)(session(), noop)).binary, binary)
+  assert.equal(moves, 2)
+  assert.deepEqual(stats, { calls: 1, probes: 1 })
+})
+test('移动期间文件变化时拒绝执行，临时包已清理', async (t) => {
+  const { deps, root, target, binary, stats } = await fixture(t)
+  deps.move = async (source, dest) => {
+    await rename(source, dest)
+    await writeFile(binary, 'changed')
+  }
+  await assert.rejects(makePreparer(deps)(session(), noop), /文件不完整/)
+  assert.deepEqual(stats, { calls: 1, probes: 0 })
+  assert.equal(join(root, (await readdir(root))[0]), target)
+  assert.equal((await readdir(root)).length, 1)
+})
+test('探测失败保留已验证安装，重试不联网且不暴露子进程错误', async (t) => {
+  const { deps, binary, stats } = await fixture(t)
+  const probe = deps.probe
+  deps.probe = async (file) => {
+    assert.equal(file, binary)
+    throw Object.assign(Error('私有路径 ' + file), { code: 'ENOENT' })
+  }
+  const run = makePreparer(deps)
+  await assert.rejects(
+    run(session(), noop),
+    (e: Error) =>
+      /启动探测失败.*ENOENT/.test(e.message) &&
+      !e.message.includes('私有路径') &&
+      !e.message.includes(binary)
+  )
+  deps.probe = probe
+  assert.equal((await run(session(), noop)).binary, binary)
+  assert.equal(stats.calls, 1)
+})
+test('移动失败显示阶段和安全错误码，恢复原目录且不重放非占用错误', async (t) => {
+  const { deps, root, target, binary } = await fixture(t)
+  await mkdir(join(target, 'bin'), { recursive: true, mode: 0o700 })
+  await writeFile(binary, 'original')
+  let moves = 0
+  deps.move = async (source, dest) => {
+    if (++moves === 2) throw Object.assign(Error('私有目录 ' + root), { code: 'EIO' })
+    await rename(source, dest)
+  }
+  await assert.rejects(
+    makePreparer(deps)(session(), noop),
+    (e: Error) => /移动安装目录失败.*EIO/.test(e.message) && !e.message.includes(root)
+  )
+  assert.equal(moves, 3)
+  assert.equal(await readFile(binary, 'utf8'), 'original')
+  assert.deepEqual(await readdir(root), [CODEX_VERSION + '-' + platform])
+})
+test('文件占用等待期间取消，仍恢复备份并清理暂存', async (t) => {
+  const { deps, root, target, binary } = await fixture(t)
+  const stop = new AbortController()
+  await mkdir(join(target, 'bin'), { recursive: true, mode: 0o700 })
+  await writeFile(binary, 'original')
+  let moves = 0
+  deps.move = async (source, dest) => {
+    if (++moves === 2) {
+      setTimeout(() => stop.abort(), 5)
+      throw Object.assign(Error('busy'), { code: 'EBUSY' })
+    }
+    await rename(source, dest)
+  }
+  await assert.rejects(makePreparer(deps)(stop.signal, noop), { name: 'AbortError' })
+  assert.equal(moves, 3)
+  assert.equal(await readFile(binary, 'utf8'), 'original')
+  assert.deepEqual(await readdir(root), [CODEX_VERSION + '-' + platform])
+})
+test('无法识别的异常即使含中文也只显示阶段，不透传内容或未知码', async (t) => {
+  const { deps } = await fixture(t)
+  for (const error of [Error('私有数据'), Object.assign(Error('私有数据'), { code: 'SECRET_CODE' })]) {
+    deps.download = async () => {
+      throw error
+    }
+    await assert.rejects(
+      makePreparer(deps)(session(), noop),
+      (e: Error) => e.message.includes('下载安装包') && !/私有数据|SECRET_CODE/.test(e.message)
+    )
+  }
 })
 function controller(prepare: PrepareRuntime) {
   return new Controller(

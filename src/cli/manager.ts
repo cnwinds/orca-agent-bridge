@@ -4,6 +4,7 @@ import type { Action, CliId, CliItem, State } from '../protocol.ts'
 import { pluginVersion } from '../core/version.ts'
 import { CodexLoginRequired } from '../core/codex.ts'
 import { prepareRuntime, runtimeDirectory } from '../core/runtime.ts'
+import { RuntimeError } from '../core/runtime-io.ts'
 import { newer } from '../update/release.ts'
 import { versions } from './versions.ts'
 import { selectedCli, stageCli, useCli, type Executable } from './active.ts'
@@ -37,6 +38,7 @@ function savedItem({ policy, current, previous }: CliItem) {
   return { policy, ...(current && { current }), ...(previous && { previous }) }
 }
 function message(e: unknown) {
+  if (e instanceof RuntimeError) return e.message
   return e instanceof Error &&
     !('code' in e) &&
     /^[\u4e00-\u9fffA-Za-z0-9 .，、。()：-]{1,180}$/.test(e.message) &&
@@ -297,7 +299,7 @@ export class CliManager {
   }
   private async acquire(r: CliRelease, item: CliItem, signal: AbortSignal): Promise<Executable> {
     if (this.env.acquire) return this.env.acquire(r, signal)
-    const report = (phase: 'downloading' | 'verifying', n: number, total: number) => {
+    const report = (phase: 'downloading' | 'verifying', n: number, total: number, message = '') => {
       if (
         item.status === phase &&
         item.received !== undefined &&
@@ -305,14 +307,14 @@ export class CliManager {
         n !== total
       )
         return
-      Object.assign(item, { status: phase, received: n, total })
+      Object.assign(item, { status: phase, received: n, total, message })
       this.notify()
     }
     if (r.version === versions[r.id]) {
       if (r.id === 'codex') {
         const value = await prepareRuntime(signal, (s) => {
           if (s.status === 'downloading' || s.status === 'verifying')
-            report(s.status, s.received, s.total)
+            report(s.status, s.received, s.total, s.message)
         })
         return { ...value, version: r.version }
       }

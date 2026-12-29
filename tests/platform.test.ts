@@ -44,13 +44,18 @@ const outputs: Record<string, string> = {
   'app-server --help': 'Usage: codex app-server [OPTIONS]\n'
 }
 
-function fixture(t: TestContext, onExecute?: () => void) {
+type FakeReply = string | Error
+
+function fixture(
+  t: TestContext,
+  onExecute?: (call: { file: string; arg: string; opts: ExecFileOptions }) => void
+) {
   const parent = realpathSync.native(tmpdir())
   const root = mkdtempSync(join(parent, 'device-platform-'))
   const calls: { file: string; arg: string; opts: ExecFileOptions }[] = []
   const path = process.env.PATH
   const cwd = process.cwd()
-  const rules = new Map<string, Record<string, string>>()
+  const rules = new Map<string, Record<string, FakeReply | FakeReply[]>>()
   const fake = (
     file: string,
     args: string[],
@@ -58,11 +63,17 @@ function fixture(t: TestContext, onExecute?: () => void) {
     done: (err: Error | null, text: string) => void
   ) => {
     const arg = args.join(' ')
-    calls.push({ file, arg, opts })
-    onExecute?.()
-    const output = rules.get(file)?.[arg] ?? outputs[arg]
-    if (output === undefined) done(new Error('未预期调用'), '')
-    else done(null, output)
+    const call = { file, arg, opts }
+    calls.push(call)
+    onExecute?.(call)
+    const rule = rules.get(file)?.[arg]
+    let reply: FakeReply | undefined
+    if (Array.isArray(rule)) reply = rule.length > 1 ? rule.shift() : rule[0]
+    else reply = rule
+    if (reply === undefined) reply = outputs[arg]
+    if (reply === undefined) done(new Error('未预期调用'), '')
+    else if (reply instanceof Error) done(reply, '')
+    else done(null, reply)
   }
   t.mock.method(childProcess, 'execFile', fake)
   t.after(() => {
@@ -93,7 +104,7 @@ test('隔离目录只运行版本和帮助探测，完成后立即清理', async
   for (const { file: used, opts } of calls) {
     assert.equal(used, file)
     assert.equal(opts.shell, false)
-    assert.equal(opts.timeout, 5000)
+    assert.equal(opts.timeout, 30000)
     assert.equal(opts.windowsHide, true)
     const cwd = opts.cwd
     assert.ok(typeof cwd === 'string' && cwd !== process.cwd())
@@ -105,6 +116,10 @@ test('隔离目录只运行版本和帮助探测，完成后立即清理', async
     assert.equal(opts.env?.NODE_OPTIONS, undefined)
     assert.equal(existsSync(cwd), false)
   }
+  // 三次命令共用同一个总时限信号。
+  assert.ok(calls[0].opts.signal)
+  assert.equal(calls[0].opts.signal, calls[1].opts.signal)
+  assert.equal(calls[1].opts.signal, calls[2].opts.signal)
 })
 
 test('系统安装缺少同目录的 code mode host 或文件无效时跳过，继续寻找完整安装', async (t) => {
@@ -121,18 +136,27 @@ test('系统安装缺少同目录的 code mode host 或文件无效时跳过，�
   assert.ok(calls.every((c) => c.file === wanted))
 })
 
-test('拒绝版本后缀、输出夹带内容、伪造 --listen 和缺失的 app-server', async (t) => {
-  const { root, create, rules } = fixture(t)
+test('拒绝版本后缀、输出夹带内容、伪造 --listen 和缺失的 app-server，不重试也不泄露输出', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
   const file = create(root)
-  for (const [arg, text] of [
-    ['--version', version + '-beta.1'],
-    ['--version', 'extra\n' + version],
-    ['--version', version + '0'],
-    ['exec-server --help', 'Usage: codex exec-server --listen-other'],
-    ['app-server --help', 'Usage: codex']
-  ]) {
+  const marker = 'secret-01810-output'
+  const cases: [string, string, number][] = [
+    ['--version', version + '-beta.1' + marker, 1],
+    ['--version', 'extra\n' + version, 1],
+    ['--version', version + '0', 1],
+    ['exec-server --help', 'Usage: codex exec-server --listen-other', 2],
+    ['app-server --help', 'Usage: codex', 3]
+  ]
+  for (const [arg, text, expected] of cases) {
     rules.set(file, { [arg]: text })
-    await assert.rejects(probeBinary(file), /Codex CLI/)
+    const before = calls.length
+    await assert.rejects(probeBinary(file), (err: Error) => {
+      assert.match(err.message, /Codex CLI/)
+      assert.ok(!err.message.includes(marker))
+      assert.ok(!err.message.includes(root))
+      return true
+    })
+    assert.equal(calls.length - before, expected)
   }
 })
 
@@ -249,5 +273,183 @@ test('检查过程中取消会立即停止后续帮助命令和其他 PATH 候�
     ['--version']
   )
   assert.equal(calls[0].opts.signal?.aborted, true)
+  assert.ok(!existsSync(String(calls[0].opts.cwd)))
+})
+
+test('整轮时限到达后更换隔离目录和信号，保留超时发生的阶段', async (t) => {
+  const rounds: AbortController[] = []
+  const { root, create, calls } = fixture(t, ({ arg }) => {
+    if (arg === 'app-server --help') rounds.at(-1)!.abort()
+  })
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    assert.equal(ms, 30_000)
+    const controller = new AbortController()
+    rounds.push(controller)
+    return controller.signal
+  })
+  let retries = 0
+  await assert.rejects(
+    probeBinary(create(root), undefined, CODEX_VERSION, () => retries++),
+    /app-server.*PROBE_TIMEOUT/
+  )
+  assert.equal(retries, 1)
+  assert.equal(rounds.length, 2)
+  assert.equal(calls.length, 6)
+  assert.notEqual(calls[0].opts.cwd, calls[3].opts.cwd)
+  assert.ok(calls.every(({ opts }) => !existsSync(String(opts.cwd))))
+})
+
+test('探测超时后整组重试一次并从版本命令重新开始，成功后保持隔离和清理', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const timeout = Object.assign(new Error('spawn ' + file + ' ETIMEDOUT secret-01810-timeout'), {
+    code: 'ETIMEDOUT'
+  })
+  rules.set(file, { 'exec-server --help': [timeout, outputs['exec-server --help']] })
+  assert.deepEqual(await probeBinary(file), { binary: file, version })
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version', 'exec-server --help', '--version', 'exec-server --help', 'app-server --help']
+  )
+  assert.equal(calls[0].opts.signal, calls[1].opts.signal)
+  assert.equal(calls[2].opts.signal, calls[3].opts.signal)
+  assert.equal(calls[3].opts.signal, calls[4].opts.signal)
+  for (const { opts } of calls) {
+    assert.equal(opts.timeout, 30000)
+    assert.equal(opts.env?.CODEX_HOME, opts.cwd)
+    assert.equal(opts.env?.HOME, opts.cwd)
+    assert.equal(opts.env?.PATH, '')
+    assert.equal(opts.env?.OPENAI_API_KEY, undefined)
+    assert.ok(!existsSync(String(opts.cwd)))
+  }
+})
+
+test('探测超时耗尽后只重试一次，错误包含阶段和 ETIMEDOUT 且脱敏', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-timeout'
+  const timeout = Object.assign(new Error('spawn ' + file + ' ETIMEDOUT ' + marker + ' ' + root), {
+    code: 'ETIMEDOUT'
+  })
+  rules.set(file, { '--version': timeout })
+  await assert.rejects(probeBinary(file), (err: Error) => {
+    assert.match(err.message, /ETIMEDOUT/)
+    assert.match(err.message, /--version|version|版本/i)
+    assert.ok(!err.message.includes(marker))
+    assert.ok(!err.message.includes(root))
+    assert.ok(!err.message.includes(file))
+    return true
+  })
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version', '--version']
+  )
+  for (const { opts } of calls) {
+    assert.equal(opts.timeout, 30000)
+    assert.equal(opts.env?.PATH, '')
+    assert.ok(!existsSync(String(opts.cwd)))
+  }
+})
+
+test('文件占用 EBUSY 短暂失败可重试恢复，并保持隔离清理', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const busy = Object.assign(new Error('spawn ' + file + ' EBUSY secret-01810-busy'), {
+    code: 'EBUSY'
+  })
+  rules.set(file, { '--version': [busy, outputs['--version']] })
+  assert.deepEqual(await probeBinary(file), { binary: file, version })
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version', '--version', 'exec-server --help', 'app-server --help']
+  )
+  for (const { opts } of calls) {
+    assert.equal(opts.timeout, 30000)
+    assert.equal(opts.env?.HOME, opts.cwd)
+    assert.equal(opts.env?.PATH, '')
+    assert.ok(!existsSync(String(opts.cwd)))
+  }
+})
+
+test('文件持续占用 EBUSY 耗尽后有限重试，错误包含阶段和 EBUSY 且脱敏', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-busy'
+  const busy = Object.assign(new Error('spawn ' + file + ' EBUSY ' + marker + ' ' + root), {
+    code: 'EBUSY'
+  })
+  rules.set(file, { 'exec-server --help': busy })
+  await assert.rejects(probeBinary(file), (err: Error) => {
+    assert.match(err.message, /EBUSY/)
+    assert.match(err.message, /exec-server/)
+    assert.ok(!err.message.includes(marker))
+    assert.ok(!err.message.includes(root))
+    assert.ok(!err.message.includes(file))
+    return true
+  })
+  const attempts = calls.filter((c) => c.arg === 'exec-server --help')
+  assert.equal(attempts.length, 2)
+  assert.ok(calls.every((c) => c.arg === '--version' || c.arg === 'exec-server --help'))
+  for (const { opts } of calls) {
+    assert.equal(opts.timeout, 30000)
+    assert.equal(opts.env?.PATH, '')
+    assert.ok(!existsSync(String(opts.cwd)))
+  }
+})
+
+test('可重试错误期间取消不会重试，错误保持取消语义', async (t) => {
+  const controller = new AbortController()
+  const { root, create, calls, rules } = fixture(t, () => controller.abort())
+  const file = create(root)
+  const timeout = Object.assign(new Error('spawn ' + file + ' ETIMEDOUT'), { code: 'ETIMEDOUT' })
+  rules.set(file, { '--version': timeout })
+  await assert.rejects(probeBinary(file, controller.signal), { name: 'AbortError' })
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version']
+  )
+  assert.ok(!existsSync(String(calls[0].opts.cwd)))
+})
+
+test('系统 PATH 搜索使用短时限，遇到探测超时会继续寻找下一个兼容安装', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const first = join(root, 'first')
+  const last = join(root, 'last')
+  const broken = create(first)
+  const wanted = create(last)
+  const timeout = Object.assign(new Error('spawn ' + broken + ' ETIMEDOUT secret-01810-path'), {
+    code: 'ETIMEDOUT'
+  })
+  rules.set(broken, { '--version': timeout })
+  process.env.PATH = [first, last].join(delimiter)
+  assert.deepEqual(await probeCodex(), { binary: wanted, version })
+  const firstCalls = calls.filter((c) => c.file === broken)
+  assert.equal(firstCalls.length, 1)
+  assert.equal(calls.filter((c) => c.file === wanted).length, 3)
+  for (const { opts } of calls) {
+    assert.ok(typeof opts.timeout === 'number' && opts.timeout > 0 && opts.timeout < 30000)
+    assert.ok(!existsSync(String(opts.cwd)))
+  }
+})
+
+test('未列入安全名单的系统错误码和原始错误内容不会出现在探测错误中', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-code'
+  const unsafe = Object.assign(new Error('spawn ' + file + ' ESECRET01810 ' + marker), {
+    code: 'ESECRET01810'
+  })
+  rules.set(file, { '--version': unsafe })
+  await assert.rejects(probeBinary(file), (err: Error) => {
+    assert.match(err.message, /Codex CLI/)
+    assert.ok(!err.message.includes('ESECRET01810'))
+    assert.ok(!err.message.includes(marker))
+    assert.ok(!err.message.includes(root))
+    return true
+  })
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version']
+  )
   assert.ok(!existsSync(String(calls[0].opts.cwd)))
 })
