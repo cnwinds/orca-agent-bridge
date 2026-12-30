@@ -66,6 +66,7 @@ export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
 export type DeviceUpdate = {
   source?: 'git' | 'folder'
+  canSwitchSource?: boolean
   manualFolderOnly?: boolean
   needsSourceChange?: boolean
   failure?: { ref?: string; code: string; message: string }
@@ -150,6 +151,7 @@ export function defaultLimit(): DeviceLimit {
 }
 export type Device = {
   groupId?: string
+  updateSource?: 'original'
   alias?: string
   canRelay?: boolean
   relays?: string[]
@@ -335,6 +337,7 @@ export type Action =
   | { type: 'loadCodexAccounts' }
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
+  | { type: 'setUpdateSource'; id: string; source: 'center' | 'original' }
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }

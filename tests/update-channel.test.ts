@@ -106,6 +106,7 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
     dir: string
     idle: () => boolean
     git?: Parameters<import('../src/update/channel.ts').Install>[3]
+    switchFromGit?: boolean
   }[] = []
   const options = {
     idle: true,
@@ -130,8 +131,8 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   const client = new UpdateClient(
     worker,
     'workstation',
-    async (data, dir, idle, git) => {
-      installs.push({ data, dir, idle, git })
+    async (data, dir, idle, git, switchFromGit) => {
+      installs.push({ data, dir, idle, git, ...(switchFromGit && { switchFromGit }) })
       if (options.failure) throw options.failure
       if (options.installing) await options.installing
     },
@@ -149,7 +150,37 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   return { dir, state, options, publisher, worker, requests, reports, client, installs, queue }
 }
 
-test('Git 工作机只请求单帧签名信息，不接收插件文件，空闲后交给 Orca 安装一次', async (t) => {
+test('中心指定传包时不请求 Git 安装信息，关闭策略后清除待安装包和切换许可', async (t) => {
+  const { client, options, requests, state, installs } = setup(t)
+  options.source = async () => 'git'
+  options.idle = false
+  client.offer(version, true, true, true)
+  await flush()
+  assert.equal(state.status, 'ready')
+  assert.equal(state.source, 'folder')
+  assert.equal(requests.length >= files.length, true)
+  assert.ok(requests.every((p) => p.git === undefined))
+  const count = requests.length
+  client.offer(version, true, true, true)
+  await flush()
+  assert.equal(requests.length, count)
+  client.offer(version, true, false, true)
+  options.idle = true
+  client.idleChanged()
+  t.mock.timers.tick(5000)
+  assert.equal(installs.length, 0)
+  client.offer(version, true, false)
+  client.request(state.current, version, 'again')
+  await flush()
+  t.mock.timers.tick(3000)
+  await flush()
+  assert.equal(requests.at(-1)?.git, 1)
+  assert.equal(installs.length, 1)
+  assert.equal(installs[0].switchFromGit, undefined)
+  assert.equal(installs[0].data.size, 0)
+})
+
+test('旧中心未指定传包时 Git 工作机只请求单帧签名信息，空闲后交给 Orca 安装一次', async (t) => {
   const { client, options, requests, reports, state, installs } = setup(t)
   options.source = async () => 'git' as const
   const replies: Frame[] = []
@@ -663,6 +694,7 @@ test('中心指令核对当前版本和目标，重复指令不重装，错误�
         enabled: true,
         managed: true,
         sourceUpdates: true,
+        canSwitchSource: true,
         status: 'idle',
         percent: 0
       }

@@ -212,7 +212,8 @@ export class CenterClient {
         updates.offer(
           packet.autoUpdate === false ? packet.managedRelease : packet.release,
           packet.deviceUpdates === 1,
-          packet.autoUpdate
+          packet.autoUpdate,
+          packet.centerPackage === true
         )
       } else if (packet.deviceUpdates === 1 && !this.reportedVersion) {
         // 未提供安装器的宿主仍可上报版本，不接收安装指令。

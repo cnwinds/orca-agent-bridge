@@ -396,7 +396,7 @@ export function settingsPage(s: State) {
       {s.host.running && networkSettings(s)}
       {withHelp(
         '自动更新工作机',
-        '只控制本中心。工作机空闲时按原来源自动更新，Git 版从 GitHub 安装，文件夹版由中心传包。0.19.1 首次升级请打开设备详情。',
+        '只控制本中心。支持的工作机默认在空闲时接收中心签名包，首次更新后沿用本地目录。可在设备详情中改为沿用原来源。旧版过渡请查看设备详情。',
         <Switch
           label="自动更新工作机"
           checked={s.host.autoUpdate}

@@ -29,6 +29,7 @@ export const HOST_HELP = [
   '  group-relays <组编号> off|模型1,模型2  设置分组下游中转模型',
   '  auto-update on|off  设置工作机自动更新',
   '  update <设备编号>  请求工作机空闲时更新',
+  '  update-source <设备编号> center|original  指定该设备的更新包来源：center 由中心传包（默认），original 沿用工作机原来源，可离线保存',
   '  usage [<设备编号>|off|observe|smart|fixed [key=value...]]  查看或设置用量',
   '  limit <设备编号> [daily=0..10000] [weight=1|2|3] [paused=on|off]  查看或设置设备限额',
   '用量设置项：reserve=0..40 weekend=10..100 auto=on|off hourly=1..600 steps=1..13',
@@ -254,6 +255,7 @@ function summarizeDevice(device: Device) {
     access: { ...device.access },
     canRelay: device.canRelay === true,
     relays: device.relays ? [...device.relays] : [],
+    ...(device.updateSource ? { updateSource: device.updateSource } : {}),
     ...(device.update ? { update: { ...device.update } } : {}),
     ...(device.usage
       ? {
@@ -643,6 +645,25 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
         throw new CommandError('当前无法更新，请检查设备状态。')
       await run(ctx, { type: 'updateDevice', id: device.id, current: info.version, target })
       return { id: device.id, current: info.version, target, status: 'requested' }
+    }
+    case 'update-source': {
+      if (rest.length !== 2) throw new CommandError('update-source 需要设备编号和 center|original。')
+      const rawSource = rest[1]
+      if (rawSource !== 'center' && rawSource !== 'original')
+        throw new CommandError('更新来源仅支持 center 或 original，不接受其他值。')
+      const device = findDevice(ctx.state, rest[0])
+      const next = await run(ctx, { type: 'setUpdateSource', id: device.id, source: rawSource })
+      const updated = next.host.devices.find((row) => row.id === device.id)
+      const supported = updated?.update?.canSwitchSource === true
+      return {
+        id: device.id,
+        name: updated?.name ?? device.name,
+        source: updated?.updateSource === 'original' ? 'original' : 'center',
+        supported,
+        ...(supported
+          ? {}
+          : { notice: '该工作机当前不支持指定更新来源，升级到支持版本前将按原流程更新。' })
+      }
     }
     case 'usage': {
       if (!rest.length) return usageSummary(ctx.state)

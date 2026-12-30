@@ -159,7 +159,7 @@ bridge work approve "$approvalId"
 | 限额 | `host usage smart reserve=20 weekend=25 auto=on hourly=60 steps=13`、`host limit <设备> daily=80 weight=2 paused=off`。仅统计模式不拦截请求 |
 | 版本维护 | `runtime refresh`、`runtime check <程序>`、`runtime policy <程序> stable\|pinned\|beta`、`runtime cancel <程序>`、`runtime rollback <程序>` |
 | 工作机更新 | `host auto-update on`、`host update <设备>`。工作机从 0.18.8 起允许所有已配对中心独立管理更新。首次升级需使用原主中心或本机。插件更新后也应同步管理脚本与文档 |
-| 安装来源 | 文件夹版从中心接收签名包。Git 版由 Orca 从原仓库按签名指定的提交安装，工作机需能访问 GitHub。已装 0.19.1 时先看[升级须知](../README.md#升级须知)，文件夹版可在中心执行一次 `host update <设备>`，Git 版在工作机用原 Git URL 指定新版标签安装一次 |
+| 安装来源 | `host update-source <设备> center` 默认由中心传包。支持该策略的 Git 工作机在下次升级时自动切到本地目录。`host update-source <设备> original` 沿用当前安装来源，已经切到文件夹时不会切回 Git。设置可离线保存。旧版工作机先看[升级须知](../README.md#升级须知) |
 | 排错 | `refresh`、`status`、`diagnostics`、`diagnostics agent=pi offset=20`。检查同一用户、同一配置、插件是否处于 running、管理脚本和插件是否匹配。插件停在 idle 时可在维护窗口重新启动 serve |
 | 停用 | `host revoke <设备>` 撤销设备。`host stop` 停止中心并关闭自动启动。`disable confirm` 只关闭本机管理入口，重新执行 `init` 可恢复 |
 

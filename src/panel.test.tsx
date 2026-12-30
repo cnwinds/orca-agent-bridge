@@ -778,6 +778,9 @@ test('配对选择只适用于当次请求，组员共用配置且保留单机�
   s.host.devices = [{ id: 'a', name: '甲', online: true, groupId: 'g', access: group.access }]
   await view.press({ text: '号码一致，允许' })
   assert.deepEqual(actions[0], { type: 'decide', id: 'a', accept: true, code: p.code, groupId: 'g' })
+  assert.ok(!view.find(device('甲')))
+  assert.ok(view.find({ text: '1/1 在线' }))
+  await view.toggle({ type: 'Collapsible', label: '研发' })
   await view.press(device('甲'))
   assert.ok(!view.find(add))
   await view.toggle({ label: '允许二次分享' })
@@ -802,6 +805,8 @@ test('分组可添加旧工作机并编辑中转模型，设备入组后旧授�
   s.host.devices = [{ id: 'a', name: '甲', online: true, access: { pi: '*' } }]
   s.host.relayModels = [{ id: 'relay-one', name: '演示中转' }]
   const { view, actions, post } = await render(s)
+  assert.ok(view.find({ text: '0/0 在线' }))
+  assert.ok(!view.find(device('甲')))
   await view.press({ text: '配置' })
   await view.select({ label: '添加组员' }, 'a')
   assert.ok(view.find({ text: /收紧权限会断开/ }))
@@ -817,6 +822,7 @@ test('分组可添加旧工作机并编辑中转模型，设备入组后旧授�
   await view.press(back)
   delete s.host.devices[0].groupId
   await post()
+  await view.toggle({ type: 'Collapsible', label: '未分组' })
   await view.press(device('甲'))
   await view.select(add, 'pi')
   await view.select({ label: '开放范围' }, 'all')
@@ -1071,7 +1077,7 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
   await clean(view)
 })
 
-test('中心按安装来源显示更新，旧版需切换时提示暂不更新并从原 Git 仓库更新', async () => {
+test('中心按安装来源显示更新，旧版可一次确认切换或保留 Git 安装', async () => {
   const s = running()
   const base = { version: '0.9.1', target: '0.9.2', percent: 43, canUpdate: false }
   s.host.devices = [
@@ -1111,14 +1117,14 @@ test('中心按安装来源显示更新，旧版需切换时提示暂不更新�
     manualFolderOnly: true
   }
   await post()
-  assert.ok(view.find({ text: '更新文件夹版' }))
+  assert.ok(view.find({ text: '从中心更新' }))
   assert.equal(
     view.find({ label: '工作机 Git 升级地址' })?.props.code,
     'https://github.com/cnwinds/orca-agent-bridge#v0.19.3'
   )
   assert.ok(
     view.find({
-      text: '0.19.1 无法预先上报来源。Git 安装请在工作机用 Orca 从原 Git URL 更新一次，无需卸载。'
+      text: '0.19.1 从中心更新时，文件夹版直接安装，Git 版需在工作机确认一次。要保留 Git 可使用下方地址升级。'
     })
   )
   d.update = { ...base, phase: 'waiting', needsSourceChange: true }
@@ -1126,12 +1132,102 @@ test('中心按安装来源显示更新，旧版需切换时提示暂不更新�
   assert.ok(view.find({ text: '工作机插件 v0.9.1 · 待旧版工作机处理' }))
   assert.ok(
     view.find({
-      text: '旧版 Git 工作机请选择「暂不更新」，再用 Orca 从原 Git 仓库更新一次，避免切换到本地文件夹。'
+      text: '请在旧版工作机点「确认切换并安装」，以后由中心传包。要保留 Git，请点「暂不更新」并用下方地址升级。'
     })
   )
   await view.press(back)
   assert.equal(view.findAll(device('工作机'))[0].props.description, '待旧版工作机处理')
   assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('中心可按设备指定更新来源，默认中心传包，离线可改，更新中禁用，旧版沿用原流程', async () => {
+  const s = running()
+  const base = { version: '0.19.4', target: '0.19.5', percent: 0, canUpdate: true }
+  s.host.devices = [
+    {
+      id: 'd',
+      name: '工作机',
+      access: { pi: '*' },
+      online: false,
+      update: { ...base, phase: 'offline', source: 'git', canSwitchSource: true }
+    }
+  ]
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  const { view, actions, snapshot } = await renderDiag(s, async (action) => {
+    if (action.type === 'setUpdateSource' && actions.length === 1) await held
+    s.rev++
+    return snapshot()
+  })
+  const post = async () => {
+    s.rev++
+    await view.post('bridge.changed', snapshot())
+  }
+  await view.press(device('工作机'))
+  const choice = { label: '更新来源' }
+  assert.deepEqual(
+    (view.find(choice)?.props.options as { value: string; label: string }[]).map((o) => [
+      o.value,
+      o.label
+    ]),
+    [
+      ['center', '中心传包'],
+      ['original', '沿用原来源']
+    ]
+  )
+  assert.equal(view.valueOf(choice), 'center')
+  // 设备离线也可设置；请求进行中沿用锁定状态禁用切换。
+  const first = view.select(choice, 'original')
+  await waitFor(() => view.find(choice)?.props.disabled === true)
+  assert.deepEqual(actions, [{ type: 'setUpdateSource', id: 'd', source: 'original' }])
+  release()
+  await first
+  s.host.devices[0].updateSource = 'original'
+  await post()
+  assert.equal(view.find(choice)?.props.disabled, false)
+  assert.equal(view.valueOf(choice), 'original')
+  await view.select(choice, 'center')
+  assert.deepEqual(actions.at(-1), { type: 'setUpdateSource', id: 'd', source: 'center' })
+  s.host.devices[0].updateSource = undefined
+  await post()
+  assert.equal(view.valueOf(choice), 'center')
+
+  const d = s.host.devices[0]
+  d.online = true
+  for (const phase of ['requesting', 'downloading', 'waiting', 'installing'] as const) {
+    d.update = { ...base, phase, source: 'folder', canSwitchSource: true, canUpdate: false }
+    await post()
+    assert.equal(view.find(choice)?.props.disabled, true, phase)
+  }
+  d.update = { ...base, phase: 'available', source: 'folder', canSwitchSource: true }
+  await post()
+  assert.equal(view.find(choice)?.props.disabled, false)
+
+  // 旧版不支持指定来源，两种选择都继续原流程，保留 0.19.1 指引。
+  d.updateSource = 'original'
+  d.update = {
+    ...base,
+    version: '0.19.1',
+    target: '0.19.3',
+    phase: 'available',
+    source: 'git',
+    manualFolderOnly: true
+  }
+  await post()
+  assert.equal(view.find(choice)?.props.disabled, false)
+  assert.ok(view.find({ text: '当前工作机版本不支持由中心指定来源，仍按原流程更新。' }))
+  assert.ok(view.find({ text: '从中心更新' }))
+  assert.equal(
+    view.find({ label: '工作机 Git 升级地址' })?.props.code,
+    'https://github.com/cnwinds/orca-agent-bridge#v0.19.3'
+  )
+  await view.select(choice, 'center')
+  assert.deepEqual(actions.at(-1), { type: 'setUpdateSource', id: 'd', source: 'center' })
+  s.host.devices[0].updateSource = undefined
+  await post()
+  assert.ok(view.find({ text: '当前工作机版本不支持由中心指定来源，仍按原流程更新。' }))
+  assert.ok(view.find({ text: '从中心更新' }))
   await clean(view)
 })
 
@@ -1548,7 +1644,7 @@ test('用量设置需要保存，按模式只显示相关参数，刷新时保�
   await clean(view)
 })
 
-test('分组可独立折叠，收起时保留配置和今日合计，更新或改名不影响折叠状态', async () => {
+test('分组默认收起，保留在线数、配置和今日合计，更新或改名不影响折叠状态', async () => {
   const s = usageSample()
   s.host.groups = [{ id: 'one', name: '开发', access: {} }]
   for (const d of s.host.devices) d.groupId = 'one'
@@ -1556,6 +1652,11 @@ test('分组可独立折叠，收起时保留配置和今日合计，更新或�
   const group = { type: 'Collapsible', label: '开发' }
   const alpha = device('工作机 alpha')
   const beta = device('工作机 beta')
+  assert.ok(!view.find(alpha))
+  assert.ok(!view.find(beta))
+  assert.ok(view.find({ text: '1/2 在线' }))
+  assert.ok(view.find({ text: '今日合计 已知 0.06M Token' }))
+  await view.toggle(group)
   assert.ok(view.find(alpha))
   assert.ok(view.find(beta))
   assert.ok(view.find({ text: '今日合计 已知 0.06M Token' }))
@@ -1585,7 +1686,12 @@ test('分组可独立折叠，收起时保留配置和今日合计，更新或�
   assert.ok(view.find({ text: '今日合计 已知 0.03M Token' }))
   assert.ok(view.find({ text: '今日合计 1.00M Token' }))
   assert.ok(!view.find(alpha))
+  assert.ok(!view.find(beta))
+  assert.ok(view.find({ text: '0/1 在线' }))
+  assert.ok(view.find({ text: '1/1 在线' }))
+  await view.toggle({ type: 'Collapsible', label: '未分组' })
   assert.ok(view.find(beta))
+  assert.ok(!view.find(alpha))
   await view.toggle({ type: 'Collapsible', label: '未分组' })
   await view.toggle({ type: 'Collapsible', label: '研发' })
   assert.ok(view.find(alpha))
@@ -1594,6 +1700,42 @@ test('分组可独立折叠，收起时保留配置和今日合计，更新或�
   await post()
   assert.ok(!view.find({ text: /今日合计/ }))
   assert.ok(!view.find({ text: /部分估价/ }))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('分组标题实时显示在线数和总数，独立展开后刷新仍保留，无分组直接平铺', async () => {
+  const s = running()
+  s.host.groups = [
+    { id: 'team', name: '开发组', access: {} },
+    { id: 'test', name: '测试组', access: {} }
+  ]
+  s.host.devices = Array.from({ length: 7 }, (_, i) => ({
+    id: 'pc' + i,
+    name: '电脑' + i,
+    online: i < 5,
+    access: {},
+    groupId: i < 6 ? 'team' : 'test'
+  }))
+  const { view, post, actions } = await render(s)
+  const first = device('电脑0')
+  const last = device('电脑6')
+  assert.ok(view.find({ text: '5/6 在线' }))
+  assert.ok(view.find({ text: '0/1 在线' }))
+  assert.ok(!view.find(first) && !view.find(last))
+  await view.toggle({ type: 'Collapsible', label: '开发组' })
+  s.host.devices[5].online = true
+  s.host.devices[6].online = true
+  s.host.groups[0].name = '新开发组'
+  await post()
+  assert.ok(view.find({ text: '6/6 在线' }))
+  assert.ok(view.find({ text: '1/1 在线' }))
+  assert.ok(view.find(first) && !view.find(last))
+  s.host.groups = []
+  for (const d of s.host.devices) delete d.groupId
+  await post()
+  assert.ok(view.find(first) && view.find(last))
+  assert.ok(!view.find({ type: 'Collapsible', label: '未分组' }))
   assert.deepEqual(actions, [])
   await clean(view)
 })

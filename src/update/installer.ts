@@ -25,7 +25,7 @@ const key = 'local.device-bridge'
 const run = promisify(execFile)
 type Package = Map<string, Buffer>
 type Command = 'list' | 'install' | 'git'
-type Cli = (command: Command, target?: string) => Promise<Record<string, unknown>>
+type Cli = (command: Command, target?: string, approval?: string) => Promise<Record<string, unknown>>
 
 function commandStep(command: Command): UpdateStep {
   return command === 'list' ? 'orca_list' : command === 'git' ? 'git_install' : 'orca_update'
@@ -67,9 +67,9 @@ function checked<T>(step: UpdateStep, run: () => T): T {
   }
 }
 
-async function invoke(cli: Cli, command: Command, target?: string) {
+async function invoke(cli: Cli, command: Command, target?: string, approval?: string) {
   try {
-    return await cli(command, target)
+    return await cli(command, target, approval)
   } catch (error) {
     throw problem(commandStep(command), error)
   }
@@ -114,7 +114,7 @@ function localCli(profile: string, explicit?: string): Cli {
   if (!stat?.isFile() || relative(realpathSync.native(binary), binary) !== '')
     throw Error('未找到本机 Orca 随附的命令行程序，请使用桌面版 Orca。')
   const env = { ...cleanEnv(), ORCA_USER_DATA_PATH: profile }
-  return async (command, target) => {
+  return async (command, target, approval) => {
     if (command === 'install') folder(target!)
     if (
       command === 'git' &&
@@ -125,6 +125,7 @@ function localCli(profile: string, explicit?: string): Cli {
       'plugin',
       command === 'git' ? 'install' : command,
       ...(command !== 'list' ? [target!] : []),
+      ...(command === 'install' && approval ? ['--approve', approval] : []),
       '--environment',
       'local',
       '--json'
@@ -227,16 +228,114 @@ function confirmInstall(
   pluginKey: string,
   version: string,
   hash: string,
-  commit: string | null
+  commit: string | null,
+  changed = false
 ) {
   if (
     result.pluginKey !== pluginKey ||
     result.version !== version ||
     result.contentHash !== hash ||
     result.resolvedCommit !== commit ||
-    result.approval !== 'kept'
+    (result.approval !== 'kept' &&
+      !(changed && (result.approval === 'approved' || result.approval === 'already-approved')))
   )
     throw problem('orca_confirm')
+}
+
+function sameAccess(previous: Package, data: Package) {
+  function identity(pkg: Package) {
+    const manifest = JSON.parse(pkg.get('orca-plugin.json')!.toString('utf8'))
+    if (manifest.publisher !== 'cnwinds') throw problem('source_access')
+    for (const field of ['version', 'description', 'name']) delete manifest[field]
+    return manifest
+  }
+  return isDeepStrictEqual(identity(previous), identity(data))
+}
+
+// 仅接受本机 Orca 对本次签名包、原官方仓库与本机新建目录给出的无扩权迁移审批。
+function migrationApproval(
+  error: unknown,
+  from: string,
+  source: string,
+  installed: string,
+  version: string,
+  data: Package
+) {
+  const answer = record(error) && error.code === 3 ? cliResponse(error.stdout) : undefined
+  const detail =
+    record(answer?.error) && answer.error.code === 'approval_required' ? answer.error.data : undefined
+  if (
+    !record(detail) ||
+    detail.pluginKey !== publishedKey ||
+    detail.version !== version ||
+    detail.contentIdentity !== orcaHash(data) ||
+    detail.isDev !== false ||
+    detail.action !== 'install' ||
+    !record(detail.source) ||
+    detail.source.kind !== 'local-path' ||
+    detail.source.path !== source ||
+    !record(detail.update) ||
+    detail.update.fromVersion !== installed ||
+    !record(detail.update.repositoryMoved) ||
+    detail.update.repositoryMoved.from !== from ||
+    detail.update.repositoryMoved.to !== source ||
+    typeof detail.approvalFingerprint !== 'string' ||
+    !/^ap1-[a-zA-Z0-9_-]{16,128}$/.test(detail.approvalFingerprint)
+  )
+    return
+  const growth = detail.update.growth
+  if (
+    !record(growth) ||
+    (growth.execution !== null && growth.execution !== false) ||
+    !Array.isArray(growth.contributions) ||
+    growth.contributions.length ||
+    !Array.isArray(growth.capabilities) ||
+    growth.capabilities.length
+  )
+    return
+  return detail.approvalFingerprint
+}
+
+async function changeSource(
+  profile: string,
+  from: string,
+  data: Package,
+  installed: string,
+  version: string,
+  cli: Cli,
+  recheck: () => Promise<void>
+) {
+  const source = checked('staging', () => mkdtempSync(join(profile, 'device-bridge-source-')))
+  let installing = false
+  try {
+    checked('staging', () => writePackage(source, data))
+    const check = async () => {
+      await recheck()
+      checked('staging_check', () => checkCopy(source, data))
+    }
+    await check()
+    let result: Record<string, unknown>
+    try {
+      installing = true
+      result = await cli('install', source)
+    } catch (error) {
+      if (record(error) && error.code === 3) installing = false
+      const fingerprint = migrationApproval(error, from, source, installed, version, data)
+      if (!fingerprint) throw problem('orca_update', error)
+      await check()
+      installing = true
+      result = await invoke(cli, 'install', source, fingerprint)
+    }
+    confirmInstall(result, publishedKey, version, orcaHash(data), null, true)
+  } catch (error) {
+    // 请求可能已被宿主接受时保留目录，避免删除新的持久来源。
+    if (!installing) {
+      try {
+        removeStaged(source, data)
+      } catch {}
+    }
+    throw error
+  }
 }
 
 // 本机判定安装方式，不能按插件身份猜测。新版文件夹与 Git 使用相同的发布者。
@@ -274,7 +373,9 @@ async function inspectSource(
     newer: available,
     message:
       '本机安装来源和签名核对通过。' +
-      (source.kind === 'git' ? '后续由 Orca 从原 GitHub 仓库安装。' : '后续由中心传送完整插件。') +
+      (source.kind === 'git'
+        ? '当前为 Git 安装，后续来源由配对中心的策略决定。'
+        : '后续由中心传送完整插件。') +
       (available ? '' : '同目录插件版本没有高于已装版本。') +
       '未尝试写入、换名或安装。'
   }
@@ -307,7 +408,8 @@ async function install(
   profile: string,
   cli: Cli,
   rename: (from: string, to: string) => void = renameSync,
-  git?: Parameters<Install>[3]
+  git?: Parameters<Install>[3],
+  switchFromGit = false
 ): Promise<void> {
   ensureIdle(idle)
   checked('profile', () => folder(profile))
@@ -338,6 +440,11 @@ async function install(
     if (!isDeepStrictEqual(before, await readSource())) throw problem('source_changed')
     checked('installed', () => checkCopy(currentDir, previous))
     ensureIdle(idle)
+  }
+  if (switchFromGit === true) {
+    if (proof || before.kind !== 'git') throw problem('source_changed')
+    if (!sameAccess(previous, data)) throw problem('source_access')
+    return changeSource(profile, before.url, data, installed, version, cli, recheck)
   }
   if (before.kind === 'git') {
     if (!proof || proof.commit === before.commit) throw problem('source_changed')
@@ -431,7 +538,8 @@ export async function installUpdate(
   data: Package,
   currentDir: string,
   idle: () => boolean,
-  git?: Parameters<Install>[3]
+  git?: Parameters<Install>[3],
+  switchFromGit = false
 ): Promise<void> {
   const profile = process.env.ORCA_USER_DATA_PATH
   if (!profile) throw problem('profile')
@@ -442,6 +550,7 @@ export async function installUpdate(
     profile,
     checked('orca_cli', () => localCli(profile)),
     renameSync,
-    git
+    git,
+    switchFromGit
   )
 }

@@ -43,8 +43,8 @@ import {
 } from './store'
 
 const adding = atom(false)
-// 只保留本次侧栏中折叠的节点。按稳定编号记录，改名、更新用量和返回列表不影响展开状态。
-const folded = atom<string[]>([])
+// 节点默认收起。本次侧栏按稳定编号记住手动展开的分组，刷新和改名不影响选择。
+const expandedGroups = atom<string[]>([])
 
 // 配对请求等着人处理，在中心的每一层都显示。
 function requests(s: State) {
@@ -350,7 +350,8 @@ function deviceRow(s: State, d: Device) {
 function branch(s: State, group: DeviceGroup | null, members: Device[]) {
   const id = group ? 'group:' + group.id : 'ungrouped'
   const name = group?.name ?? '未分组'
-  const open = members.length > 0 && !read(folded).includes(id)
+  const open = members.length > 0 && read(expandedGroups).includes(id)
+  const online = members.filter((d) => d.online).length
   const total = s.host.usage.settings.mode === 'off' ? null : groupToday(members)
   return (
     <Stack key={id} gap="xs">
@@ -362,13 +363,13 @@ function branch(s: State, group: DeviceGroup | null, members: Device[]) {
               open={open}
               disabled={!members.length}
               onChange={(expanded) => {
-                const rest = read(folded).filter((key) => key !== id)
-                set(folded, expanded ? rest : [...rest, id])
+                const rest = read(expandedGroups).filter((key) => key !== id)
+                set(expandedGroups, expanded ? [...rest, id] : rest)
               }}
             />
           </Box>
           <Box direction="row" gap="xs" align="center" shrink={false}>
-            {note(members.length + ' 台')}
+            {note(online + '/' + members.length + ' 在线')}
             {group && (
               <Button
                 size="sm"

@@ -82,6 +82,39 @@ export function updatePhase(d: Device): DeviceUpdate['phase'] {
 const displayName = (d: Device) => d.alias || d.name
 const originalName = (d: Device) => (d.alias && d.alias !== d.name ? d.name : '')
 
+const switching = ['requesting', 'downloading', 'waiting', 'installing']
+
+// 来源按设备保存，离线也可提前选择。旧版连接不支持由中心指定来源，仍按原流程更新。
+function sourceChoice(d: Device) {
+  const u = d.update
+  return (
+    <Stack gap="xs">
+      {withHelp(
+        '更新来源',
+        '默认由中心发送签名包，Git 安装首次更新后转为本地目录。「沿用原来源」保持当前安装方式，已转为本地目录的工作机不会切回 Git。开启自动更新时，更改选项可能触发更新。',
+        <RadioGroup
+          label="更新来源"
+          orientation="horizontal"
+          options={[
+            { label: '中心传包', value: 'center' },
+            { label: '沿用原来源', value: 'original' }
+          ]}
+          value={d.updateSource === 'original' ? 'original' : 'center'}
+          disabled={locked() || switching.includes(updatePhase(d))}
+          onChange={(source) =>
+            act({
+              type: 'setUpdateSource',
+              id: d.id,
+              source: source === 'original' ? 'original' : 'center'
+            })
+          }
+        />
+      )}
+      {u?.version && !u.canSwitchSource && note('当前工作机版本不支持由中心指定来源，仍按原流程更新。')}
+    </Stack>
+  )
+}
+
 // 仅依据设备上报和中心校验的状态发出请求，不自行推断旧版设备的版本。
 function deviceInfo(s: State, d: Device) {
   const u = d.update
@@ -103,6 +136,7 @@ function deviceInfo(s: State, d: Device) {
       <Stack gap="xs">
         {version('')}
         {d.online && note('请在工作机手动更新插件。', 'warning')}
+        {sourceChoice(d)}
       </Stack>
     )
   const phase = updatePhase(d)
@@ -137,16 +171,18 @@ function deviceInfo(s: State, d: Device) {
             disabled={locked()}
             onPress={() => act({ type: 'updateDevice', id: d.id, current: u.version, target })}
           >
-            {legacy ? '更新文件夹版' : phase === 'error' ? '重试' : '更新'}
+            {legacy ? '从中心更新' : phase === 'error' ? '重试' : '更新'}
           </Button>
         </Row>
       )}
       {legacy &&
-        note('0.19.1 无法预先上报来源。Git 安装请在工作机用 Orca 从原 Git URL 更新一次，无需卸载。')}
+        note(
+          '0.19.1 从中心更新时，文件夹版直接安装，Git 版需在工作机确认一次。要保留 Git 可使用下方地址升级。'
+        )}
       {phase === 'waiting' && u.needsSourceChange && (
         <Stack gap="xs">
           {note(
-            '旧版 Git 工作机请选择「暂不更新」，再用 Orca 从原 Git 仓库更新一次，避免切换到本地文件夹。',
+            '请在旧版工作机点「确认切换并安装」，以后由中心传包。要保留 Git，请点「暂不更新」并用下方地址升级。',
             'warning'
           )}
         </Stack>
@@ -171,6 +207,7 @@ function deviceInfo(s: State, d: Device) {
       {phase === 'downloading' && !git && (
         <Progress label={d.name + ' 插件下载进度'} labelHidden value={u.percent} />
       )}
+      {sourceChoice(d)}
     </Stack>
   )
 }

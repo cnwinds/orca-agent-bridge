@@ -203,7 +203,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
   const publisher = publishRelease(link, config.pluginDir)
   // 0.19.1 收完包才知道来源，Git 工作机会提示改装文件夹。先问版本，再开放自动更新。
   const checkVersion = newer(publisher.version, '0.19.1')
-  let reported: { manualFolderOnly: boolean } | undefined
+  let reported: { manualFolderOnly: boolean; canSwitchSource: boolean } | undefined
   const direct = (id: Provider) => !!link.access?.[id]?.length
   const forwarded = (id: Provider) => config.relay?.list(link, id) ?? []
   const allowed = (id: Provider) => direct(id) || !!forwarded(id).length
@@ -219,6 +219,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
       release: automatic || legacyRequest ? publisher.version : '',
       ...(!autoUpdate && { managedRelease: publisher.version }),
       autoUpdate,
+      // 只表示本连接的传包策略。旧版忽略此字段，路径和审批始终留在工作机。
+      ...(reported?.canSwitchSource && link.updateSource !== 'original' && { centerPackage: true }),
       ...(policyOnly && { policyOnly: true }),
       deviceUpdates: 1,
       ...(config.usage && { ownUsage: 1 }),
@@ -330,7 +332,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
         const status = updates.report(packet)
         if (checkVersion && !reported && status) {
           reported = status
-          if (link.autoUpdate !== false) announce(true)
+          if (link.autoUpdate !== false || status.canSwitchSource) announce(true)
         }
         return
       }

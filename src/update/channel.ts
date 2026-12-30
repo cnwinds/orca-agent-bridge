@@ -27,7 +27,8 @@ export type Install = (
   data: Map<string, Buffer>,
   currentDir: string,
   idle: () => boolean,
-  git?: { version: string; hash: string; proof: Buffer }
+  git?: { version: string; hash: string; proof: Buffer },
+  switchFromGit?: boolean
 ) => Promise<void>
 export function installedVersion(dir?: string) {
   if (!dir) return ''
@@ -228,6 +229,8 @@ export class UpdateClient {
   private state: UpdateState
   private changed: () => void
   private requested = false
+  private centerPackage = false
+  private switchFromGit = false
   private git?: Parameters<Install>[3]
   private source?: (dir: string) => Promise<'git' | 'folder'>
   private supportsRemote = false
@@ -259,6 +262,7 @@ export class UpdateClient {
   }
   private reset() {
     delete this.state.source
+    this.switchFromGit = false
     this.git = undefined
     clearTimeout(this.timer)
     this.timer = undefined
@@ -305,7 +309,7 @@ export class UpdateClient {
         version: current,
         enabled: mode !== 'off',
         managed: mode !== 'off',
-        ...(this.source && { sourceUpdates: true }),
+        ...(this.source && { sourceUpdates: true, canSwitchSource: true }),
         ...(this.state.source && { source: this.state.source }),
         status,
         ...(status === 'error' && this.failed
@@ -317,7 +321,7 @@ export class UpdateClient {
       this.link.close()
     }
   }
-  offer(value: unknown, remote = false, autoUpdate?: unknown) {
+  offer(value: unknown, remote = false, autoUpdate?: unknown, centerPackage = false) {
     if (this.closed) return
     const s = this.state
     const announce = remote && !this.supportsRemote
@@ -329,7 +333,11 @@ export class UpdateClient {
       !remote || mismatch || typeof autoUpdate !== 'boolean' ? 'off' : autoUpdate ? 'auto' : 'center'
     const first = !!version && !s.offered
     if (first) s.offered = version
-    if (!first && mode === s.mode) {
+    // 只有本条已配对连接明确指定中心传包时，才允许将 Git 来源迁移到本地。
+    const fromCenter = mode !== 'off' && centerPackage === true && !!this.source
+    const policyChanged = fromCenter !== this.centerPackage
+    this.centerPackage = fromCenter
+    if (!first && mode === s.mode && !policyChanged) {
       if (announce) this.report()
       return
     }
@@ -337,7 +345,7 @@ export class UpdateClient {
     this.requested = false
     if (
       s.status === 'installing' ||
-      (mode === 'auto' && (s.status === 'downloading' || s.status === 'ready'))
+      (!policyChanged && mode === 'auto' && (s.status === 'downloading' || s.status === 'ready'))
     ) {
       this.changed()
       this.idleChanged()
@@ -417,7 +425,8 @@ export class UpdateClient {
     void this.source(this.dir)
       .then((source) => {
         if (!this.active(sid) || this.trace !== trace) return
-        this.state.source = source
+        this.switchFromGit = this.centerPackage && source === 'git'
+        this.state.source = this.switchFromGit ? 'folder' : source
         this.pull()
         this.changed()
       })
@@ -572,7 +581,8 @@ export class UpdateClient {
       this.data,
       this.dir,
       () => !this.closed && this.allowInstall() && this.live(),
-      this.git
+      this.git,
+      this.switchFromGit
     )
       .then(() => {
         this.queue.stop()

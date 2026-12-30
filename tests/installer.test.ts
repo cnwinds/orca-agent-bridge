@@ -30,7 +30,8 @@ type TestInstall = (
   profile: string,
   cli: (cmd: Command, target?: string, approval?: string) => Promise<Record<string, unknown>>,
   rename?: (from: string, to: string) => void,
-  git?: { version: string; hash: string; proof: Buffer }
+  git?: { version: string; hash: string; proof: Buffer },
+  switchFromGit?: boolean
 ) => Promise<void>
 const release = fixture()
 type Inspect = (
@@ -370,6 +371,183 @@ async function gitSetup(t: TestContext) {
     )
   return { ...f, run, profile, current, source, entry, receipt, opts, calls, url, spec }
 }
+
+async function migrationSetup(t: TestContext) {
+  const f = await gitSetup(t)
+  const { profile, current, url, entry, source, calls } = f
+  const receipt = { ...f.receipt, resolvedCommit: null, approval: 'approved' }
+  const opts = {
+    idle: true,
+    plugins: [entry],
+    path: '',
+    onPrompt: (_detail: Record<string, unknown>) => {},
+    command: (_cmd: string) => {}
+  }
+  const run = async (fromCenter = false, data = f.next) =>
+    (await compiled)(
+      data,
+      current,
+      () => opts.idle,
+      profile,
+      async (cmd, target, approval) => {
+        calls.push(approval ? 'approve' : cmd)
+        opts.command(cmd)
+        if (cmd === 'list') return { plugins: opts.plugins }
+        assert.equal(cmd, 'install')
+        assert.ok(target)
+        assert.equal(dirname(target), profile)
+        check(target, f.next)
+        const fingerprint = 'ap1-' + '9'.repeat(64)
+        if (approval) {
+          assert.equal(approval, fingerprint)
+          assert.equal(opts.path, target)
+          return receipt
+        }
+        opts.path = target
+        const detail = {
+          pluginKey: entry.pluginKey,
+          version: '0.7.0',
+          action: 'install',
+          contentIdentity: receipt.contentHash,
+          isDev: false,
+          source: { kind: 'local-path', path: target },
+          approvalFingerprint: fingerprint,
+          update: {
+            fromVersion: entry.version,
+            repositoryMoved: { from: url, to: target },
+            growth: { capabilities: [], execution: null, contributions: [] }
+          }
+        }
+        opts.onPrompt(detail)
+        throw Object.assign(Error('private-test'), {
+          code: 3,
+          stdout: JSON.stringify({ error: { code: 'approval_required', data: detail } })
+        })
+      },
+      undefined,
+      undefined,
+      fromCenter
+    )
+  return { ...f, run, profile, current, source, entry, receipt, opts, calls, url }
+}
+
+test('仅在中心指定时从 Git 自动迁移到本地目录，后续沿用同一目录', async (t) => {
+  const f = await migrationSetup(t)
+  await assert.rejects(f.run(), { details: { updateStep: 'source_changed' } })
+  assert.deepEqual(f.calls, ['list'])
+  assert.equal(f.opts.path, '')
+  const info = await (await bundle).inspectSource('0.7.0', f.profile, { plugins: [f.entry] })
+  assert.equal(info.source, 'git')
+  await f.run(true)
+  assert.deepEqual(f.calls, ['list', 'list', 'list', 'install', 'list', 'approve'])
+  check(f.current, f.old)
+  check(f.opts.path, f.next)
+  const current = join(f.profile, 'plugins', f.entry.pluginKey, installedHash(f.next))
+  writeRelease(current, f.next)
+  const latest = release.signed('0.8.0')
+  const folder = {
+    pluginKey: f.entry.pluginKey,
+    status: 'running',
+    version: '0.7.0',
+    source: { kind: 'local-path', reference: f.opts.path, contentHash: installedHash(f.next) }
+  }
+  const status = await (await bundle).inspectSource('0.8.0', f.profile, { plugins: [folder] })
+  assert.equal(status.source, 'folder')
+  let installs = 0
+  await (
+    await compiled
+  )(
+    latest,
+    current,
+    () => true,
+    f.profile,
+    async (cmd, path, approval) => {
+      assert.equal(approval, undefined)
+      if (cmd === 'list') return { plugins: [folder] }
+      assert.equal(cmd, 'install')
+      assert.equal(path, f.opts.path)
+      check(f.opts.path, latest)
+      installs++
+      return { ...f.receipt, version: '0.8.0', approval: 'kept', contentHash: installedHash(latest) }
+    }
+  )
+  assert.equal(installs, 1)
+  check(current, f.next)
+})
+
+test('Git 切换前拒绝篡改、未签名、发布者不符和权限变化', async (t) => {
+  const f = await migrationSetup(t)
+  const corrupt = release.signed('0.7.0')
+  corrupt.get('worker.mjs')!.fill(0)
+  await assert.rejects(f.run(true, corrupt))
+  await assert.rejects(f.run(true, f.old))
+  assert.equal(f.calls.length, 0)
+  for (const manifest of [{ publisher: 'other' }, { capabilities: [{ kind: 'workspace:read' }] }]) {
+    await assert.rejects(f.run(true, release.signed('0.7.0', undefined, manifest)), {
+      details: { updateStep: 'source_access' }
+    })
+  }
+  writeFileSync(join(f.current, 'worker.mjs'), 'changed')
+  await assert.rejects(f.run(true))
+  assert.ok(f.calls.every((c) => c === 'list'))
+})
+
+test('切换来源审批严格核对本机内容、目录、版本、权限和工作机空闲状态', async (t) => {
+  const f = await migrationSetup(t)
+  for (const change of [
+    { pluginKey: 'other' },
+    { version: '1.2.3' },
+    { approvalFingerprint: 'invalid' },
+    { contentIdentity: 'b'.repeat(64) },
+    { source: { kind: 'git', path: 'elsewhere' } }
+  ]) {
+    f.opts.onPrompt = (detail) => Object.assign(detail, change)
+    await assert.rejects(f.run(true), (e: UpdateFault) => {
+      assert.equal(e.details?.systemCode, 'APPROVAL_REQUIRED')
+      assert.doesNotMatch(e.message, /private-test/)
+      return true
+    })
+    assert.ok(!existsSync(f.opts.path))
+  }
+  for (const change of [
+    { repositoryMoved: { from: 'other', to: '' } },
+    { growth: { capabilities: [], contributions: [], execution: 'new' } },
+    { growth: { capabilities: ['extra'], contributions: [], execution: null } },
+    { growth: { capabilities: [], contributions: ['new'], execution: null } }
+  ]) {
+    f.opts.onPrompt = (detail) => {
+      if (change.repositoryMoved) change.repositoryMoved.to = f.opts.path
+      Object.assign(detail.update as object, change)
+    }
+    await assert.rejects(f.run(true), {
+      details: { updateStep: 'orca_update', systemCode: 'APPROVAL_REQUIRED', exit: 3 }
+    })
+    assert.ok(!existsSync(f.opts.path))
+  }
+  f.opts.onPrompt = () => {
+    f.opts.idle = false
+  }
+  await assert.rejects(f.run(true), /暂停/)
+  f.opts.idle = true
+  f.opts.onPrompt = () => {
+    f.source.resolvedCommit = '1'.repeat(40)
+  }
+  await assert.rejects(f.run(true), { details: { updateStep: 'source_changed' } })
+  assert.equal(f.calls.includes('approve'), false)
+  check(f.current, f.old)
+})
+
+test('切换期间不覆盖外部文件，也不信任错误的宿主回执', async (t) => {
+  const f = await migrationSetup(t)
+  f.opts.onPrompt = () => writeFileSync(join(f.opts.path, 'extra'), 'keep')
+  await assert.rejects(f.run(true), { details: { updateStep: 'staging_check' } })
+  assert.equal(readFileSync(join(f.opts.path, 'extra'), 'utf8'), 'keep')
+  assert.equal(f.calls.includes('approve'), false)
+  f.opts.onPrompt = () => {}
+  f.receipt.version = '0.8.0'
+  await assert.rejects(f.run(true), { details: { updateStep: 'orca_confirm' } })
+  check(f.current, f.old)
+})
 
 test('只读核对 Git 来源，按签名指定的提交调用一次宿主，保留原来源与权限', async (t) => {
   const f = await gitSetup(t)

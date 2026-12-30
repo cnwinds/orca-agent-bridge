@@ -187,10 +187,12 @@ export function deviceUpdates(
     if (phase !== 'available') cancelMigration()
     if (automatic && enabled && status !== 'idle') attempted = true
     const manualFolderOnly = version === '0.19.1' && packet.sourceUpdates !== true
+    const canSwitchSource = managed && packet.sourceUpdates === true && packet.canSwitchSource === true
     publish({
       version,
       target,
       ...(manualFolderOnly && { manualFolderOnly: true }),
+      ...(canSwitchSource && { canSwitchSource: true }),
       phase,
       percent,
       managed,
@@ -200,7 +202,7 @@ export function deviceUpdates(
       canUpdate: phase === 'available' || phase === 'error'
     })
     migrate()
-    return { manualFolderOnly }
+    return { manualFolderOnly, canSwitchSource }
   }
   return { report, setAutoUpdate }
 }
