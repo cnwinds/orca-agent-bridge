@@ -97,6 +97,7 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   const installs: { data: Map<string, Buffer>; dir: string; idle: () => boolean }[] = []
   const options = {
     idle: true,
+    changeSource: false,
     failure: undefined as Error | undefined,
     installing: undefined as Promise<void> | undefined,
     receive(frame: Frame) {
@@ -116,7 +117,8 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   const client = new UpdateClient(
     worker,
     'workstation',
-    async (data, dir, idle) => {
+    async (data, dir, idle, confirmed) => {
+      if (options.changeSource && !confirmed) return 'confirm-source' as const
       installs.push({ data, dir, idle })
       if (options.failure) throw options.failure
       if (options.installing) await options.installing
@@ -133,6 +135,67 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   })
   return { dir, state, options, publisher, worker, requests, reports, client, installs, queue }
 }
+
+test('来源切换只接受本机当次确认，中心看不到确认编号，确认后空闲安装且不重新下载', async (t) => {
+  const { client, state, options, installs, reports, requests } = setup(t)
+  options.changeSource = true
+  client.offer(version, true, true)
+  await flush()
+  t.mock.timers.tick(3000)
+  await flush()
+  const id = state.sourceChangeId
+  assert.ok(id)
+  assert.equal(state.status, 'ready')
+  assert.equal(reports.at(-1)?.needsSourceChange, true)
+  assert.ok(!JSON.stringify(reports).includes(id))
+  const count = requests.length
+  client.request(state.current, version, id)
+  assert.throws(() => client.decideSource('stale', true))
+  t.mock.timers.tick(120000)
+  await flush()
+  assert.equal(installs.length, 0)
+  options.idle = false
+  client.decideSource(id, true)
+  assert.throws(() => client.decideSource(id, true))
+  t.mock.timers.tick(3000)
+  assert.equal(installs.length, 0)
+  options.idle = true
+  client.idleChanged()
+  t.mock.timers.tick(3000)
+  await flush()
+  assert.equal(installs.length, 1)
+  assert.equal(requests.length, count)
+  assert.deepEqual(installs[0].data, signed)
+  assert.ok(!Object.hasOwn(state, 'sourceChangeId'))
+})
+
+test('取消、断开和撤销自动更新清除切换确认，不再安装已接收的包', async (t) => {
+  const { client, state, options, installs, worker } = setup(t)
+  options.changeSource = true
+  const ready = async () => {
+    await flush()
+    t.mock.timers.tick(3000)
+    await flush()
+    assert.ok(state.sourceChangeId)
+    return state.sourceChangeId
+  }
+  client.offer(version, true, true)
+  const first = await ready()
+  client.decideSource(first, false)
+  assert.equal(state.status, 'idle')
+  client.request(state.current, version, 'retry')
+  const second = await ready()
+  assert.notEqual(first, second)
+  assert.throws(() => client.decideSource(first, true))
+  client.offer(version, true, false)
+  assert.throws(() => client.decideSource(second, true))
+  client.offer(version, true, true)
+  const third = await ready()
+  worker.close()
+  assert.throws(() => client.decideSource(third, true))
+  t.mock.timers.tick(30000)
+  assert.equal(installs.length, 0)
+})
 
 test('工作机安装失败只上报编号和固定字段，手动重试不带旧故障', async (t) => {
   const { client, state, options, reports } = setup(t)

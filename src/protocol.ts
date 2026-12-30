@@ -65,6 +65,7 @@ export type NativeCommand = 'codex' | 'antigravity' | ProfileAgent
 export type Grant = '*' | string[]
 export type Access = Partial<Record<Provider, Grant>>
 export type DeviceUpdate = {
+  needsSourceChange?: boolean
   failure?: { ref?: string; code: string; message: string }
   managed?: boolean
   version: string
@@ -196,6 +197,7 @@ export type RuntimeStatus = {
 }
 export type UpdateMode = 'off' | 'auto' | 'center'
 export type UpdateState = {
+  sourceChangeId?: string
   mode: UpdateMode
   current: string
   offered: string
@@ -330,6 +332,7 @@ export type Action =
   | { type: 'loadCodexAccounts' }
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
+  | { type: 'decideUpdateSource'; id: string; accept: boolean }
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }

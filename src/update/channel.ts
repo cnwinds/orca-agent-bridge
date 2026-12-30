@@ -23,8 +23,9 @@ const requestInterval = 2000
 export type Install = (
   data: Map<string, Buffer>,
   currentDir: string,
-  idle: () => boolean
-) => Promise<void>
+  idle: () => boolean,
+  confirmed?: boolean
+) => Promise<void | 'confirm-source'>
 export function installedVersion(dir?: string) {
   if (!dir) return ''
   try {
@@ -189,6 +190,7 @@ export class UpdateClient {
   private state: UpdateState
   private changed: () => void
   private requested = false
+  private sourceConfirmed = false
   private supportsRemote = false
 
   constructor(
@@ -215,6 +217,8 @@ export class UpdateClient {
     link.onClose(() => this.close())
   }
   private reset() {
+    delete this.state.sourceChangeId
+    this.sourceConfirmed = false
     clearTimeout(this.timer)
     clearTimeout(this.deferred)
     this.deferred = undefined
@@ -259,6 +263,7 @@ export class UpdateClient {
         version: current,
         enabled: mode !== 'off',
         managed: mode !== 'off',
+        ...(this.state.sourceChangeId && { needsSourceChange: true }),
         status,
         ...(status === 'error' && this.failed
           ? { diagnostic: this.failed }
@@ -437,7 +442,34 @@ export class UpdateClient {
     }
   }
   private allowInstall() {
-    return this.state.mode === 'auto' || (this.state.mode === 'center' && this.requested)
+    return (
+      !this.state.sourceChangeId &&
+      (this.state.mode === 'auto' || (this.state.mode === 'center' && this.requested))
+    )
+  }
+  // 决定只能由本机面板或本机管理命令提交，绝不采用中心发来的许可作为来源切换授权。
+  decideSource(id: string, accept: boolean) {
+    const s = this.state
+    if (
+      !id ||
+      s.sourceChangeId !== id ||
+      this.closed ||
+      s.status !== 'ready' ||
+      this.queue.current !== s
+    )
+      throw Error('更新请求已变化，请重新核对。')
+    delete s.sourceChangeId
+    if (accept === true) {
+      this.sourceConfirmed = true
+      s.message = '等待空闲后安装。'
+    } else {
+      this.reset()
+      this.requested = false
+      Object.assign(s, { status: 'idle', percent: 0, message: '' })
+      this.queue.remove(s)
+    }
+    this.changed()
+    this.idleChanged()
   }
   idleChanged() {
     const s = this.state
@@ -462,8 +494,28 @@ export class UpdateClient {
     this.state.status = 'installing'
     this.state.message = '正在安装，插件即将重载。'
     this.changed()
-    void this.install(this.data, this.dir, () => !this.closed && this.allowInstall() && this.live())
-      .then(() => {
+    void this.install(
+      this.data,
+      this.dir,
+      () => !this.closed && this.allowInstall() && this.live(),
+      this.sourceConfirmed
+    )
+      .then((result) => {
+        if (result === 'confirm-source') {
+          if (this.closed || !this.allowInstall()) {
+            this.queue.remove(this.state)
+            this.reset()
+            Object.assign(this.state, { status: 'idle', percent: 0, message: '' })
+          } else {
+            Object.assign(this.state, {
+              status: 'ready',
+              sourceChangeId: randomUUID(),
+              message: '请在工作机确认切换更新来源。'
+            })
+          }
+          this.changed()
+          return
+        }
         this.queue.stop()
         this.reset()
         Object.assign(this.state, { status: 'idle', message: 'Orca 已完成更新，请刷新核对版本。' })

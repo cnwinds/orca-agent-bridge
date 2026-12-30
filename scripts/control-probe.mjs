@@ -16,7 +16,7 @@ const source = await realpath(join(dist, 'device-bridge'))
 const entry = join(dist, 'headless.mjs')
 const parent = await realpath(join(import.meta.dirname, '..', '.orca'))
 const root = await mkdtemp(join(parent, 'control-'))
-const pluginKey = 'local.device-bridge'
+const pluginKey = 'cnwinds.device-bridge'
 const allowed =
   /^(systemroot|username|user|logname|userdomain|allusersprofile|programdata|programfiles(\(x86\))?|programw6432|commonprogramfiles|psmodulepath|windir|systemdrive|os|processor_architecture|comspec|pathext|path|shell|lang|lc_\w+)$/i
 const servers = new Set()

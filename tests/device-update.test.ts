@@ -230,7 +230,10 @@ test(
     // 工作机正在等待另一台设备配对，更新可以先下载，但不能直接重载。
     await start(a.work, name)
     await act(a.work, { type: 'invite' })
-    await act(center, update)
+    const requested = await act(center, update)
+    assert.equal(requested.host.devices.find((d) => d.id === a.id)?.update?.phase, 'requesting')
+    // Orca 会拒绝包含 undefined 的 bridge.act 返回值。
+    assert.deepEqual(requested, JSON.parse(JSON.stringify(requested)))
     await until('中心收到等待空闲状态', () => a.status().phase === 'waiting')
     assert.equal(a.work.snapshot().updates.status, 'ready')
     assert.equal(a.status().version, '0.9.1')

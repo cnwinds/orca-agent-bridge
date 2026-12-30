@@ -111,6 +111,7 @@ test('git_ref 阶段与 http 码入库，阶段与错误码类别不符时整体
   assert.equal(pass.code, 'UPDATE_INSTALL')
   assert.equal(pass.ref, refs.verify)
   assert.notEqual(pass.message, messages.UPDATE_INSTALL)
+  assert.match(pass.message, /版本标签.*HTTP 403.*可能.*限额/)
   assert.ok(!pass.message.includes('未提供具体步骤'))
   const kept = (await center.query({ ref: refs.verify }, [])).rows[0]
   assert.equal(kept.stage, 'install')
@@ -423,6 +424,30 @@ test('诊断重新打开和复制时保留版本、回滚前步骤及系统码�
   for (const text of ['回滚', 'orca_update', 'EACCES', target, current, rows[0].message])
     assert.ok(summary.includes(text))
   assert.doesNotMatch(readFileSync(file, 'utf8') + summary, /secret|rm -rf/)
+})
+
+test('手动重试清除旧故障，不把 undefined 发往面板，发送失败仍恢复原故障', async () => {
+  const center = local()
+  const { link, seen, report } = rig(center)
+  report({
+    status: 'error',
+    diagnostic: { ref: refs.detail, code: 'UPDATE_INSTALL', updateStep: 'git_ref', http: 403 }
+  })
+  const previous = seen[0]
+  link.send = () => {
+    throw Error()
+  }
+  assert.throws(() => link.requestUpdate!(current, target), /无法发送/)
+  assert.equal(seen.at(-1), previous)
+  assert.equal(previous.failure?.ref, refs.detail)
+  link.send = () => {}
+  link.requestUpdate!(current, target)
+  const pending = seen.at(-1)!
+  assert.equal(pending.phase, 'requesting')
+  assert.equal(Object.hasOwn(pending, 'failure'), false)
+  assert.deepEqual(pending, JSON.parse(JSON.stringify(pending)))
+  report()
+  await center.close()
 })
 
 test('前次失败后先空闲再收到无编号的错误，中心重新分配编号', async () => {

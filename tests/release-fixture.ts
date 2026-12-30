@@ -5,7 +5,11 @@ import { describeRelease, files } from '../src/update/release.ts'
 export function fixture() {
   const keys = generateKeyPairSync('ed25519')
   const publicKey = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-  function signed(version: string, workerSize?: number): Map<string, Buffer> {
+  function signed(
+    version: string,
+    workerSize?: number,
+    manifest: Record<string, unknown> = {}
+  ): Map<string, Buffer> {
     const data = new Map(
       files.map((path) => [path, Buffer.from('test-' + version + '-' + path)] as const)
     )
@@ -18,7 +22,9 @@ export function fixture() {
           name: '个人设备桥',
           version,
           main: 'worker.mjs',
-          execution: 'trusted-worker'
+          execution: 'trusted-worker',
+          publisher: 'cnwinds',
+          ...manifest
         })
       )
     )

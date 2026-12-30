@@ -57,7 +57,8 @@ export const messages = {
   UPDATE_DOWNLOAD: '更新包下载失败。',
   UPDATE_TIMEOUT: '更新请求或接收超时。',
   UPDATE_INVALID: '更新包内容、版本或签名校验失败，已保留原版本。',
-  UPDATE_INSTALL: '插件安装失败。工作机未提供具体步骤，请在工作机核对安装来源、文件占用和 Orca 权限。',
+  UPDATE_INSTALL:
+    '插件安装失败。工作机未提供具体步骤。请在工作机用新版正式包的 check-update 检查安装来源，再核对文件占用和 Orca 权限。',
   UPDATE_ROLLBACK: '插件回滚未能完成，请检查安装目录中的原副本。',
   UPDATE_RECONNECT: '未确认更新后重连，请检查工作机版本。',
   RUNTIME_FAILED: '本机执行器准备失败。',

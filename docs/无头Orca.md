@@ -159,6 +159,7 @@ bridge work approve "$approvalId"
 | 限额 | `host usage smart reserve=20 weekend=25 auto=on hourly=60 steps=13`、`host limit <设备> daily=80 weight=2 paused=off`。仅统计模式不拦截请求 |
 | 版本维护 | `runtime refresh`、`runtime check <程序>`、`runtime policy <程序> stable\|pinned\|beta`、`runtime cancel <程序>`、`runtime rollback <程序>` |
 | 工作机更新 | `host auto-update on`、`host update <设备>`。工作机从 0.18.8 起允许所有已配对中心独立管理更新。首次升级需使用原主中心或本机。插件更新后也应同步管理脚本与文档 |
+| 工作机确认来源 | 在工作机执行 `work update-source` 查看待装版本和确认编号。核对后用 `work update-source <编号> confirm` 将 Git 来源切换为本地签名包，或用 `work update-source <编号> cancel` 取消。后续更新复用该文件夹 |
 | 排错 | `refresh`、`status`、`diagnostics`、`diagnostics agent=pi offset=20`。检查同一用户、同一配置、插件是否处于 running、管理脚本和插件是否匹配。插件停在 idle 时可在维护窗口重新启动 serve |
 | 停用 | `host revoke <设备>` 撤销设备。`host stop` 停止中心并关闭自动启动。`disable confirm` 只关闭本机管理入口，重新执行 `init` 可恢复 |
 
@@ -174,6 +175,6 @@ node headless.mjs orca check-update
 
 默认 Windows 桌面版可直接运行。多实例、非默认安装或其他系统请指定原实例的 `ORCA_USER_DATA_PATH` 和随 Orca 提供的命令行程序绝对路径 `ORCA_CLI_COMMAND`。显式设置优先。只使用自己确认过的本机程序。
 
-- `ok: true` 表示签名与来源检查通过。`installed` 和 `target` 分别是工作机版本和解压包版本，只有 `newer: true` 才有更高版本。Git 来源有新版时会访问 GitHub 核对标签和文件树。
+- `ok: true` 表示签名与来源检查通过。`installed` 和 `target` 分别是工作机版本和解压包版本，只有 `newer: true` 才有更高版本。新版脚本只读本机来源和签名，不访问 GitHub。0.19.0 及更早版本的检查脚本仍可能查询 GitHub。
 - `ok: false` 时进程以非零状态退出。反馈时提供 `code`、`updateStep` 和已显示的系统码、HTTP 状态码或退出码即可。不要发送目录、账号和配对信息。
-- 检查仅调用插件列表，不写入插件、不切换目录、不批准权限、不重载。它无法验证写权限、临时文件占用或实际安装能否成功。
+- 检查仅向 Orca 查询插件列表，不写入插件、不切换安装目录、不批准权限、不重载。它无法验证写权限、临时文件占用或实际安装能否成功。

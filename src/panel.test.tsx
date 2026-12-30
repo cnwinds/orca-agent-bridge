@@ -1102,6 +1102,39 @@ test('自动更新由中心设置，工作机只显示进度和失败原因', as
   await clean(view)
 })
 
+test('工作机切换更新来源需本机确认，确认或暂不更新后恢复原提示', async () => {
+  const s = ready()
+  const { view, actions, post } = await render(s)
+  Object.assign(s.updates, {
+    status: 'ready',
+    offered: '0.20.0',
+    sourceChangeId: 'source-1',
+    message: '请在工作机确认切换更新来源。'
+  })
+  await post()
+  assert.ok(view.find({ text: '插件 0.20.0 已验签。' }))
+  assert.ok(view.find({ text: '将从 Git 切换到本地文件夹。以后的更新由中心提供，原有访问权限不变。' }))
+  assert.ok(view.find({ text: '确认切换并安装' }))
+  assert.ok(view.find({ text: '暂不更新' }))
+  assert.ok(!view.find({ text: '插件 0.20.0 会在空闲时安装。' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('source-1'))
+  await view.press({ text: '确认切换并安装' })
+  assert.deepEqual(actions, [{ type: 'decideUpdateSource', id: 'source-1', accept: true }])
+  await view.press({ text: '暂不更新' })
+  assert.deepEqual(actions.at(-1), { type: 'decideUpdateSource', id: 'source-1', accept: false })
+  delete s.updates.sourceChangeId
+  await post()
+  assert.ok(!view.find({ text: '确认切换并安装' }))
+  assert.ok(view.find({ text: '插件 0.20.0 会在空闲时安装。' }))
+  s.updates.status = 'downloading'
+  s.updates.sourceChangeId = 'source-2'
+  s.updates.percent = 30
+  await post()
+  assert.ok(!view.find({ text: '确认切换并安装' }))
+  assert.equal(view.find({ type: 'Progress' })?.props.value, 30)
+  await clean(view)
+})
+
 test('停止中心需要确认，完成后回到中心首页', async () => {
   const s = running()
   const { view, actions } = await render(s)
@@ -1303,7 +1336,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
-  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.0', percent: 42 }
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.1', percent: 42 }
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)

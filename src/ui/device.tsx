@@ -116,7 +116,7 @@ function deviceInfo(s: State, d: Device) {
     unavailable: '中心没有可用的更新包',
     requesting: '已请求更新',
     downloading: '下载中 ' + percent(u.percent),
-    waiting: '等待工作机空闲',
+    waiting: u.needsSourceChange ? '请在工作机确认切换更新来源' : '等待工作机空闲',
     installing: d.online ? '正在安装' : '等待重连',
     error: '更新失败',
     offline: ''

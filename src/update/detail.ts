@@ -19,6 +19,7 @@ const steps = {
   source: 'Orca 记录的插件来源或版本不符。请核对原安装方式。',
   source_check: '原文件夹安装来源缺失、已更改或存在链接。请恢复原版插件目录。',
   source_changed: '安装来源已变化。请核对当前插件副本后再更新。',
+  source_access: '安装包的发布者或权限发生变化，请在工作机手动核对后安装。',
   staging: '创建或写入暂存目录失败。请检查磁盘空间和父目录权限。',
   staging_check: '暂存副本校验失败。请检查文件是否缺失或被占用。',
   backup: '备份原目录失败。请检查文件占用和目录权限。',
@@ -101,15 +102,18 @@ export function updateMessage(code: string, raw: UpdateDetails, fallback: string
     exit === undefined ? '' : '退出码 ' + exit
   ].filter(Boolean)
   const first = isStep(failedStep) ? steps[failedStep] : ''
+  if ((updateStep === 'git_ref' || updateStep === 'git_tree') && (http === 403 || http === 429)) {
+    const what = updateStep === 'git_ref' ? '版本标签' : '文件树'
+    const reason = http === 403 ? '访问被拒绝，可能已达到匿名请求限额' : '请求过多'
+    return 'GitHub ' + what + '核对失败（HTTP ' + http + '）。' + reason + '，请稍后重试。'
+  }
   const hint =
     systemCode === 'APPROVAL_REQUIRED' || systemCode === 'APPROVAL_STALE'
       ? '请在工作机手动核对并批准权限。'
       : systemCode === 'GIT_AUTH_FAILED'
         ? '请在工作机检查 Git 身份验证。'
-        : http === 429 && (updateStep === 'git_ref' || updateStep === 'git_tree')
-          ? 'GitHub 暂时限制访问，请稍后重试。'
-          : systemCode === 'ENOSPC'
-            ? '磁盘空间不足，请清理后再试。'
-            : ''
+        : systemCode === 'ENOSPC'
+          ? '磁盘空间不足，请清理后再试。'
+          : ''
   return first + steps[updateStep] + (parts.length ? '（' + parts.join('，') + '）' : '') + hint
 }

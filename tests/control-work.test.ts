@@ -102,6 +102,7 @@ test('WORK_HELP 列出全部子命令', () => {
     'reject',
     'cancel',
     'clear-history confirm',
+    'update-source',
     'keep-command',
     'project',
     'full-access'
@@ -482,6 +483,83 @@ test('full-access 需要手动传入当前项目的授权标识', async () => {
   await expectError(['full-access', 'on'], undefined, base)
   await expectError(['full-access', 'on', 'grant-1'], undefined, state())
   await expectError(['--json'], undefined, base)
+})
+
+test('update-source 查询只返回 pending、id 和 version', async () => {
+  const pending = {
+    ...initialState().updates,
+    status: 'ready' as const,
+    offered: '0.20.0',
+    sourceChangeId: 'source-1',
+    message: '请在工作机确认切换更新来源。 /home/user/私有目录 ap1-fingerprint'
+  }
+  const s = state({
+    updates: pending,
+    workspace: { id: 'ws-1', name: '演示项目', path: '/home/user/私有目录/演示项目' }
+  })
+  const { calls, result } = await call(s, ['update-source'])
+  assert.deepEqual(calls, [])
+  assert.deepEqual(result, { pending: true, id: 'source-1', version: '0.20.0' })
+  assert.deepEqual(Object.keys(result as object).sort(), ['id', 'pending', 'version'])
+  const text = JSON.stringify(result)
+  assert.ok(!text.includes('私有目录') && !text.includes('ap1-'))
+
+  const cleared: typeof s.updates = { ...pending }
+  delete cleared.sourceChangeId
+  for (const none of [
+    state(),
+    state({ updates: cleared }),
+    state({ updates: { ...pending, status: 'downloading' } }),
+    state({ updates: { ...pending, status: 'installing' } })
+  ]) {
+    const query = await call(none, ['update-source'])
+    assert.deepEqual(query.result, { pending: false, id: null, version: null })
+  }
+})
+
+test('update-source 决定仅对当前相同的待确认编号生效', async () => {
+  const pending = {
+    ...initialState().updates,
+    status: 'ready' as const,
+    offered: '0.20.0',
+    sourceChangeId: 'source-1',
+    message: 'ap1-fingerprint /home/user/私有目录'
+  }
+  const s = state({ updates: pending })
+  const yes = await call(s, ['update-source', 'source-1', 'confirm'])
+  assert.deepEqual(yes.calls, [{ type: 'decideUpdateSource', id: 'source-1', accept: true }])
+  assert.deepEqual(yes.result, { id: 'source-1', accepted: true })
+  const no = await call(s, ['update-source', 'source-1', 'cancel'])
+  assert.deepEqual(no.calls, [{ type: 'decideUpdateSource', id: 'source-1', accept: false }])
+  assert.deepEqual(no.result, { id: 'source-1', accepted: false })
+  for (const result of [yes.result, no.result]) {
+    const text = JSON.stringify(result)
+    assert.ok(!text.includes('私有目录') && !text.includes('ap1-'))
+  }
+
+  const expired = harness(s)
+  await assert.rejects(workCommand(expired.ctx, ['update-source', 'old-id', 'confirm']), CommandError)
+  assert.deepEqual(expired.calls, [])
+  await expectError(['update-source', 'other-id', 'confirm'], undefined, s)
+  await expectError(['update-source', 'source-1', 'accept'], undefined, s)
+  await expectError(['update-source', 'source-1', 'CONFIRM'], undefined, s)
+  await expectError(['update-source', 'source-1'], undefined, s)
+  await expectError(['update-source', 'source-1', 'confirm', 'extra'], undefined, s)
+  await expectError(['update-source', '--force', 'confirm'], undefined, s)
+  await expectError(['update-source', 'source-1', 'confirm'], undefined, state())
+  await expectError(
+    ['update-source', 'source-1', 'confirm'],
+    undefined,
+    state({ updates: { ...pending, status: 'downloading' } })
+  )
+  await assert.rejects(
+    workCommand(harness(s, '更新请求已变化，请重新核对。').ctx, [
+      'update-source',
+      'source-1',
+      'confirm'
+    ]),
+    (e: unknown) => e instanceof CommandError && e.message.includes('已变化')
+  )
 })
 
 test('未知命令和多余参数一律拒绝', async () => {

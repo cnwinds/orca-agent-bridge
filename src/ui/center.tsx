@@ -310,7 +310,7 @@ function summary(s: State, d: Device): string {
     offline: '',
     requesting: '正在更新',
     downloading: '正在更新',
-    waiting: '等待更新',
+    waiting: d.update?.needsSourceChange ? '待工作机确认' : '等待更新',
     installing: '正在更新',
     error: '更新失败'
   }[updatePhase(d)]

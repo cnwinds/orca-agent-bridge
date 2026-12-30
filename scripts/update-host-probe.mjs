@@ -11,6 +11,8 @@ import { once } from 'node:events'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
+import { createServer as serveHttps } from 'node:https'
+import { newIdentity } from '../src/core/transport.ts'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { promisify } from 'node:util'
@@ -47,7 +49,9 @@ async function stopHost(server) {
     await once(server, 'exit', { signal: AbortSignal.timeout(10000) })
 }
 
-const pluginKey = 'local.device-bridge'
+const migrate = process.argv.includes('--migrate')
+const pluginKey = migrate ? 'cnwinds.device-bridge' : 'local.device-bridge'
+const gitUrl = 'https://github.com/cnwinds/orca-agent-bridge'
 // 仅旧测试副本带此入口。按真实安装后的 import.meta.url 定位 Worker，环境和 CLI 路径完全由宿主提供。
 async function trialWorker(source, profile) {
   const bundle = await build({
@@ -126,7 +130,7 @@ async function trialWorker(source, profile) {
           const profile = ${JSON.stringify(profile)}
           const dir = dirname(fileURLToPath(import.meta.url))
           if (process.env.ORCA_USER_DATA_PATH !== profile || realpathSync.native(profile) !== profile ||
-              dirname(dir) !== join(profile, 'plugins', 'local.device-bridge'))
+              dirname(dir) !== join(profile, 'plugins', ${JSON.stringify(pluginKey)}))
             throw Error('隔离宿主位置不符。')
           const marker = path => join(profile, 'probe-' + path)
           await checkCommands(profile, marker, api.secrets)
@@ -157,7 +161,7 @@ async function trialWorker(source, profile) {
             return s
           }
           const until = async predicate => {
-            for (let i = 0; i < 600; i++) {
+            for (let i = 0; i < 1100; i++) {
               const s = await handlers.get('bridge.state')()
               if (predicate(s)) return s
               if (s.runtime.status === 'error' || s.updates.status === 'error') throw Error()
@@ -198,6 +202,12 @@ async function trialWorker(source, profile) {
             const free = await act({type: 'stopHost'})
             if (free.host.running || free.host.invitation) throw Error()
             publish('idle')
+            if (${migrate}) {
+              stage = '等待工作机确认切换来源'
+              const pending = await until(s => s.updates.sourceChangeId)
+              await until(() => existsSync(marker('confirm')))
+              await act({type: 'decideUpdateSource', id: pending.updates.sourceChangeId, accept: true})
+            }
           }
           void verify().catch(() => publish('error', stage))
         }
@@ -255,7 +265,9 @@ async function temporaryPackage(profile) {
   const testWorker = await trialWorker(worker, profile)
   function signed(version) {
     const data = new Map(original)
-    data.set('orca-plugin.json', Buffer.from(JSON.stringify({ ...manifest, version }, null, 2) + '\n'))
+    const local = { ...manifest, version }
+    if (version === oldVersion) delete local.publisher
+    data.set('orca-plugin.json', Buffer.from(JSON.stringify(local, null, 2) + '\n'))
     data.set('worker.mjs', version === oldVersion ? testWorker : Buffer.from(worker))
     const body = describeRelease(data)
     const signature = sign(null, Buffer.from(JSON.stringify(body)), keys.privateKey).toString('base64')
@@ -276,6 +288,7 @@ async function temporaryPackage(profile) {
     newVersion: manifest.version,
     oldData: signed(oldVersion),
     newData: signed(manifest.version),
+    signed,
     verifier
   }
 }
@@ -337,14 +350,16 @@ async function requestUpgrade(center, marker, oldVersion, newVersion, source, mi
     return s
   }
   const until = async (name, read) => {
-    for (let i = 0; i < 500; i++) {
+    // 安装器调用本机 Orca CLI 的单次超时是 90 秒，先等到工作机返回具体步骤。
+    for (let i = 0; i < 1050; i++) {
       if (existsSync(marker('error')))
         throw Error('隔离工作机失败 ' + readFileSync(marker('error'), 'utf8'))
       const value = read(center.snapshot().host)
       if (value) return value
       await wait(100)
     }
-    throw Error('隔离中心等待超时 ' + name)
+    const update = center.snapshot().host.devices[0]?.update
+    throw Error('隔离中心等待超时 ' + name + '，更新状态 ' + (update?.phase ?? '无'))
   }
   await act({
     type: 'startHost',
@@ -398,36 +413,49 @@ async function requestUpgrade(center, marker, oldVersion, newVersion, source, mi
   assert.equal(busy.update.version, oldVersion)
   assert.equal(busy.update.canUpdate, false)
   console.log('通过 中心发起设备更新，临时工作机完成 TLS 接收与验签，忙碌时未重载。')
-  // 让真实安装器读不到原包，在同一条 TLS 连接上核对错误详情和恢复后的重试。
-  await rename(source, missing)
-  try {
+  if (migrate) {
     await writeFile(marker('resume'), '1', { flag: 'wx' })
-    const failed = await until('中心收到安装失败详情', (h) => {
+    const pending = await until('等待工作机确认', (h) => {
       const update = device(h)?.update
-      if (update?.phase === 'error') return update
+      if (update?.phase === 'error') throw Error('隔离工作机检查失败 ' + update.failure?.message)
+      if (update?.needsSourceChange) return update
     })
-    assert.equal(failed.version, oldVersion)
-    assert.equal(failed.canUpdate, true)
-    assert.equal(failed.failure?.code, 'UPDATE_INSTALL')
-    assert.match(failed.failure.ref, /^ERR-[A-F0-9]{16}$/)
-    assert.match(failed.failure.message, /ENOENT/)
-    const { diagnostics } = await act({ type: 'diagnostics', query: { ref: failed.failure.ref } })
-    assert.equal(diagnostics.total, 1)
-    const [row] = diagnostics.rows
-    assert.equal(row.updateStep, 'source_check')
-    assert.equal(row.systemCode, 'ENOENT')
-    assert.equal(row.installed, oldVersion)
-    assert.equal(row.target, newVersion)
-    assert.equal(row.message, failed.failure.message)
-    assert.ok(!JSON.stringify([failed, row]).includes(JSON.stringify(source).slice(1, -1)))
-  } finally {
-    await rename(missing, source)
+    assert.equal(pending.phase, 'waiting')
+    assert.ok(!pending.sourceChangeId)
+    assert.ok(!pending.canUpdate)
+    await writeFile(marker('confirm'), '1', { flag: 'wx' })
+  } else {
+    // 让真实安装器读不到原包，在同一条 TLS 连接上核对错误详情和恢复后的重试。
+    await rename(source, missing)
+    try {
+      await writeFile(marker('resume'), '1', { flag: 'wx' })
+      const failed = await until('中心收到安装失败详情', (h) => {
+        const update = device(h)?.update
+        if (update?.phase === 'error') return update
+      })
+      assert.equal(failed.version, oldVersion)
+      assert.equal(failed.canUpdate, true)
+      assert.equal(failed.failure?.code, 'UPDATE_INSTALL')
+      assert.match(failed.failure.ref, /^ERR-[A-F0-9]{16}$/)
+      assert.match(failed.failure.message, /ENOENT/)
+      const { diagnostics } = await act({ type: 'diagnostics', query: { ref: failed.failure.ref } })
+      assert.equal(diagnostics.total, 1)
+      const [row] = diagnostics.rows
+      assert.equal(row.updateStep, 'source_check')
+      assert.equal(row.systemCode, 'ENOENT')
+      assert.equal(row.installed, oldVersion)
+      assert.equal(row.target, newVersion)
+      assert.equal(row.message, failed.failure.message)
+      assert.ok(!JSON.stringify([failed, row]).includes(JSON.stringify(source).slice(1, -1)))
+    } finally {
+      await rename(missing, source)
+    }
+    console.log('通过 真实安装失败上报步骤和系统码，设备详情与诊断编号一致。')
+    await act(request)
   }
-  console.log('通过 真实安装失败上报步骤和系统码，设备详情与诊断编号一致。')
-  await act(request)
   const updated = await until('同一设备安装后重新连接并上报新版', (h) => {
     const d = device(h)
-    if (d?.update?.phase === 'error') throw Error('隔离工作机更新失败')
+    if (d?.update?.phase === 'error') throw Error('隔离工作机更新失败 ' + d.update.failure?.message)
     if (d?.online && d.update?.phase === 'current') return d
   })
   assert.ok(existsSync(marker('idle')))
@@ -450,7 +478,7 @@ async function main() {
   const profile = join(root, 'profile'),
     home = join(root, 'home'),
     codex = join(root, 'codex')
-  let server, center
+  let server, center, localGit
   try {
     await Promise.all([profile, home, codex].map((dir) => mkdir(dir)))
     // 使用新配置目录首次导入测试设置，不复制用户的数据库、凭据、插件、代理变量。
@@ -504,6 +532,63 @@ async function main() {
     assert.equal(verifier.verifyRelease(verifier.readRelease(release)), newVersion)
     center = await temporaryCenter(root, release, bundle.key)
     const opts = { cwd: home, env, windowsHide: true }
+    // 隔离宿主使用独立配置和回环 Git 服务模拟原来源。完成初装后停止服务并移走临时库。
+    const origin = join(root, 'origin')
+    let initial = source
+    if (migrate) {
+      Object.assign(env, {
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: join(home, '.gitconfig'),
+        GIT_ALLOW_PROTOCOL: 'https',
+        GIT_TERMINAL_PROMPT: '0'
+      })
+      const git = async (...args) => (await run('git', args, opts)).stdout.trim()
+      await git('init', '--bare', '--template=', origin)
+      const params = ['--git-dir=' + origin, '--work-tree=' + source, '-c', 'core.autocrlf=false']
+      await git(...params, 'add', '--all')
+      await git(
+        ...params,
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@localhost',
+        'commit',
+        '-m',
+        'test'
+      )
+      const commit = await git(...params, 'rev-parse', 'HEAD')
+      const identity = await newIdentity(true)
+      const ca = join(home, 'test-ca.pem')
+      await writeFile(ca, identity.cert, { flag: 'wx' })
+      localGit = serveHttps(identity, (req, res) => {
+        const refs = req.method === 'GET' && req.url === '/info/refs?service=git-upload-pack'
+        if (!refs && !(req.method === 'POST' && req.url === '/git-upload-pack')) {
+          res.writeHead(404).end()
+          return
+        }
+        res.setHeader(
+          'Content-Type',
+          'application/x-git-upload-pack-' + (refs ? 'advertisement' : 'result')
+        )
+        if (refs) res.write('001e# service=git-upload-pack\n0000')
+        const handle = spawn(
+          'git',
+          ['upload-pack', '--stateless-rpc', ...(refs ? ['--advertise-refs'] : []), origin],
+          opts
+        )
+        handle.stderr.resume()
+        handle.stdin.on('error', () => {})
+        handle.on('error', () => res.destroy())
+        req.pipe(handle.stdin)
+        handle.stdout.pipe(res)
+      })
+      localGit.listen(0, '127.0.0.1')
+      await once(localGit, 'listening')
+      const endpoint = 'https://127.0.0.1:' + localGit.address().port
+      await git('config', '--global', 'url.' + endpoint + '.insteadOf', gitUrl)
+      await git('config', '--global', 'http.' + endpoint + '.sslCAInfo', ca)
+      initial = gitUrl + '#' + commit
+    }
     let runtime
     async function cli(...args) {
       const response = await run(orca, [...args, '--environment', 'local', '--json'], {
@@ -581,13 +666,17 @@ async function main() {
     const list = async () => (await cli('plugin', 'list')).plugins.find((p) => p.pluginKey === pluginKey)
     assert.equal(await list(), undefined, '隔离目录中已有插件')
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
-    const approval = await cli('plugin', 'install', source)
+    const approval = await cli('plugin', 'install', initial)
     assert.equal(approval.pluginKey, pluginKey)
     assert.equal(approval.version, oldVersion)
     assert.match(approval.approvalFingerprint, /^ap1-/)
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     await writeFile(marker('begin'), '1', { flag: 'wx' })
-    await cli('plugin', 'install', source, '--approve', approval.approvalFingerprint)
+    await cli('plugin', 'install', initial, '--approve', approval.approvalFingerprint)
+    if (migrate) {
+      localGit.close()
+      await rename(origin, join(root, 'unavailable'))
+    }
     async function running(version) {
       let item
       for (let i = 0; i < 20; i++) {
@@ -598,7 +687,13 @@ async function main() {
       }
       assert.equal(item?.version, version)
       assert.equal(item.status, 'running')
-      assert.equal(item.source.reference, source)
+      if (!migrate) assert.equal(item.source.reference, source)
+      else if (version === oldVersion) assert.equal(item.source.kind, 'git')
+      else {
+        assert.equal(item.source.kind, 'local-path')
+        assert.equal(dirname(item.source.reference), profile)
+        assert.equal(verifier.verifyRelease(verifier.readRelease(item.source.reference)), version)
+      }
       assert.match(item.source.contentHash, /^[0-9a-f]{64}$/)
       const dir = join(profile, 'plugins', pluginKey, item.source.contentHash)
       assert.equal(verifier.verifyRelease(verifier.readRelease(dir)), version)
@@ -629,29 +724,33 @@ async function main() {
       return JSON.parse(result.stdout)
     }
     const checked = await checkUpdate()
-    assert.ok(checked.ok && checked.result.newer && checked.result.source === 'folder')
+    assert.ok(
+      checked.ok && checked.result.newer && checked.result.source === (migrate ? 'git' : 'folder')
+    )
     assert.equal(checked.result.installed, oldVersion)
     assert.equal(checked.result.target, newVersion)
     const missing = join(root, 'missing')
-    await rename(source, missing)
-    try {
-      const failure = await checkUpdate()
-      assert.equal(failure.ok, false)
-      assert.equal(failure.code, 'UPDATE_INSTALL')
-      assert.equal(failure.updateStep, 'source_check')
-      assert.equal(failure.systemCode, 'ENOENT')
-    } finally {
-      await rename(missing, source)
+    if (!migrate) {
+      await rename(source, missing)
+      try {
+        const failure = await checkUpdate()
+        assert.equal(failure.ok, false)
+        assert.equal(failure.code, 'UPDATE_INSTALL')
+        assert.equal(failure.updateStep, 'source_check')
+        assert.equal(failure.systemCode, 'ENOENT')
+      } finally {
+        await rename(missing, source)
+      }
+      assert.equal(await running(oldVersion), current)
+      console.log('通过 check-update 只读核对原版，识别缺失来源，未改变安装。')
     }
-    assert.equal(await running(oldVersion), current)
-    console.log('通过 check-update 只读核对原版，识别缺失来源，未改变安装。')
     await requestUpgrade(center, marker, oldVersion, newVersion, source, missing)
     const updated = await running(newVersion)
     assert.notEqual(updated, current)
     const same = await checkUpdate()
     assert.ok(same.ok && same.result.newer === false && same.result.installed === newVersion)
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
-    assert.equal(verifier.verifyRelease(verifier.readRelease(source)), newVersion)
+    assert.equal(verifier.verifyRelease(verifier.readRelease(source)), migrate ? oldVersion : newVersion)
     console.log(
       '通过 隔离 Worker 在真实 Orca 内调用插件更新',
       oldVersion,
@@ -678,6 +777,39 @@ async function main() {
     assert.deepEqual({ ...others, pi: '' }, original)
     assert.match(pi, /^"[^"]+orca-bridge-[^"]+" --orca-pi$/)
     const id = center.snapshot().host.devices[0].id
+    let finalVersion = newVersion
+    if (migrate) {
+      const folder = (await list()).source.reference
+      const { address, port } = center.snapshot().host
+      const name = center.snapshot().name
+      assert.equal((await center.act({ type: 'stopHost' })).error, '')
+      finalVersion = newVersion.replace(/\d+$/, (part) => String(Number(part) + 1))
+      for (const [file, bytes] of bundle.signed(finalVersion))
+        await writeFile(join(release, file), bytes)
+      assert.equal((await center.act({ type: 'setAutoUpdate', enabled: true })).error, '')
+      assert.equal(
+        (await center.act({ type: 'startHost', address, port, name, autoStart: false })).error,
+        ''
+      )
+      let ok = false
+      for (let i = 0; i < 1050; i++) {
+        const device = center.snapshot().host.devices.find((d) => d.id === id)
+        if (device?.online && device.update?.target === finalVersion) {
+          assert.ok(!device.update.needsSourceChange, '同一来源不应再次要求确认')
+          assert.notEqual(device.update.phase, 'error', device.update.failure?.message)
+          if (device.update.phase === 'current') {
+            assert.deepEqual(device.access, { pi: '*' })
+            ok = true
+            break
+          }
+        }
+        await wait(100)
+      }
+      assert.ok(ok, '第二次中心更新未完成')
+      await running(finalVersion)
+      assert.equal((await list()).source.reference, folder)
+      console.log('通过 来源切换后再次自动升级，保留同一目录、配对和权限，未再次申请确认。')
+    }
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     await cli('plugin', 'disable', pluginKey)
     assert.equal((await list()).status, 'disabled')
@@ -691,10 +823,11 @@ async function main() {
       assert.equal((await cli('status')).runtime.runtimeId, runtime)
       await cli('plugin', 'enable', pluginKey, '--approve', enable.approvalFingerprint)
     }
-    await running(newVersion)
+    await running(finalVersion)
     assert.deepEqual(await settings.read(true), original)
     console.log('通过 升级后只保留 Pi 入口，停用时恢复原命令，撤权后重新启用未覆盖。')
   } finally {
+    if (localGit?.listening) localGit.close()
     try {
       await center?.shutdown()
     } finally {

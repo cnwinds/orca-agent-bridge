@@ -91,7 +91,10 @@ export function deviceUpdates(
     attempted = true
     trace = diagnostics?.begin('center', 'update', { target, installed: current }, link.id)
     const previous = last
-    publish({ ...last, phase: 'requesting', canUpdate: false, failure: undefined })
+    const pending: DeviceUpdate = { ...previous, phase: 'requesting', canUpdate: false }
+    // 面板消息必须是 JSON。保留原状态供发送失败时恢复。
+    delete pending.failure
+    publish(pending)
     timeout = setTimeout(() => {
       if (!closed && last?.phase === 'requesting') {
         const code = 'UPDATE_TIMEOUT'
@@ -101,7 +104,7 @@ export function deviceUpdates(
           phase: 'error',
           failure: {
             code,
-            ref: trace?.ref,
+            ...(trace && { ref: trace.ref }),
             message: diagnosticMessage({ code, updateStep: 'request' })
           }
         })
@@ -148,7 +151,13 @@ export function deviceUpdates(
     clearTimeout(timeout)
     const details = packet.diagnostic as (Record<string, unknown> & UpdateDetails) | undefined
     const ref = validRef(details?.ref) ? details.ref : undefined
-    if (phase === 'current' || phase === 'newer' || phase === 'error') diagnostics?.watchInstall(link.id)
+    if (
+      phase === 'current' ||
+      phase === 'newer' ||
+      phase === 'error' ||
+      (last?.phase === 'installing' && phase !== 'installing')
+    )
+      diagnostics?.watchInstall(link.id)
     let failure: DeviceUpdate['failure']
     if (phase === 'error' && last?.phase === 'error' && (!ref || ref === last.failure?.ref))
       failure = last.failure
@@ -158,7 +167,12 @@ export function deviceUpdates(
       if (!trace || (ref && trace.ref !== ref))
         trace = diagnostics?.begin('center', 'update', { target, installed: version }, link.id, ref)
       const safe = safeUpdateDetails(code, details)
-      failure = { code, ref: trace?.ref ?? ref, message: diagnosticMessage({ code, ...safe }) }
+      const failureRef = trace?.ref ?? ref
+      failure = {
+        code,
+        ...(failureRef && { ref: failureRef }),
+        message: diagnosticMessage({ code, ...safe })
+      }
       trace?.fail(code, {
         ...safe,
         stage: updateStage(code)
@@ -178,6 +192,7 @@ export function deviceUpdates(
       phase,
       percent,
       managed,
+      ...(phase === 'waiting' && packet.needsSourceChange === true && { needsSourceChange: true }),
       ...(failure && { failure }),
       canUpdate: phase === 'available' || phase === 'error'
     })
