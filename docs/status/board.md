@@ -1,5 +1,7 @@
 # 个人设备桥任务看板
 
+**0.19.4 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.4)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/52770787103)。本机中心按原 Git 来源升级、重载并通过健康检查，配对、分组和权限保留。旧工作机的过渡情况见[实机记录](../联调与验收.md#中心传包与首次自动切换)。
+
 **0.19.4 中心传包与分组在线数**　支持新策略的工作机用 GitHub 首装后，下次更新默认自动接收中心签名包并切换到本地目录，后续沿用该目录。每台设备可单独选择沿用原来源。有分组时列表默认收起，显示在线数、总数和今日合计。DeepSeek 子智能体负责来源设置和分组交互复核，GLM 子智能体负责命令和测试，主控负责来源策略、安装、协议、分组展示及[隔离验证](../联调与验收.md#中心传包与首次自动切换)。
 
 **0.19.3 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.3)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/52704729824)和[正式包复验](../联调与验收.md#中心名称与分组列表)。本机中心已按原 Git 来源定时升级、重载并通过健康检查。
