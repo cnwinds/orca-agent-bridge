@@ -15,7 +15,7 @@ const release = fixture()
 const version = '0.10.0'
 const signed = release.signed(version, chunk * 2 + 17)
 
-// 只在内存中替换验签公钥，传输、分片和验签走实际代码。
+// 在内存中替换验签公钥和工作机的附件下载，传输、分片和验签走实际代码。
 const bundle = await build({
   stdin: {
     contents: "export * from './update/channel.ts'; export { fault } from './core/diagnostics.ts'",
@@ -29,6 +29,13 @@ const bundle = await build({
     {
       name: 'test-key',
       setup(b) {
+        b.onLoad({ filter: /[\\/]update[\\/]proof\.ts$/ }, () => ({
+          loader: 'ts',
+          contents: `export async function gitProof(version, hash) {
+            if (version !== '${version}' || hash !== '${JSON.parse(release.proof(signed).toString()).contentHash}') throw Error()
+            return Buffer.from('${release.proof(signed).toString('base64')}', 'base64')
+          }`
+        }))
         b.onLoad({ filter: /[\\/]update[\\/]release\.ts$/ }, ({ path }) => ({
           loader: 'ts',
           contents: readFileSync(path, 'utf8').replace(
@@ -94,10 +101,16 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   }
   const requests: Frame[] = []
   const reports: Frame[] = []
-  const installs: { data: Map<string, Buffer>; dir: string; idle: () => boolean }[] = []
+  const installs: {
+    data: Map<string, Buffer>
+    dir: string
+    idle: () => boolean
+    git?: Parameters<import('../src/update/channel.ts').Install>[3]
+  }[] = []
   const options = {
     idle: true,
-    changeSource: false,
+    source: async (): Promise<'git' | 'folder'> => 'folder',
+    proof: async (): Promise<Buffer> => release.proof(contents),
     failure: undefined as Error | undefined,
     installing: undefined as Promise<void> | undefined,
     receive(frame: Frame) {
@@ -108,7 +121,7 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
     }
   }
   const center = link((frame) => options.receive(frame))
-  const publisher = publishRelease(center, dir)
+  const publisher = publishRelease(center, dir, () => options.proof())
   const worker = link((frame) => {
     if (frame.kind === 'deviceStatus') reports.push(frame)
     else requests.push(frame)
@@ -117,9 +130,8 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   const client = new UpdateClient(
     worker,
     'workstation',
-    async (data, dir, idle, confirmed) => {
-      if (options.changeSource && !confirmed) return 'confirm-source' as const
-      installs.push({ data, dir, idle })
+    async (data, dir, idle, git) => {
+      installs.push({ data, dir, idle, git })
       if (options.failure) throw options.failure
       if (options.installing) await options.installing
     },
@@ -127,7 +139,8 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
     () => options.idle,
     () => {},
     undefined,
-    queue
+    queue,
+    () => options.source()
   )
   t.after(() => {
     worker.close()
@@ -136,64 +149,125 @@ function setup(t: TestContext, shared?: InstanceType<typeof UpdateQueue>, conten
   return { dir, state, options, publisher, worker, requests, reports, client, installs, queue }
 }
 
-test('来源切换只接受本机当次确认，中心看不到确认编号，确认后空闲安装且不重新下载', async (t) => {
-  const { client, state, options, installs, reports, requests } = setup(t)
-  options.changeSource = true
+test('Git 工作机只请求单帧签名信息，不接收插件文件，空闲后交给 Orca 安装一次', async (t) => {
+  const { client, options, requests, reports, state, installs } = setup(t)
+  options.source = async () => 'git' as const
+  const replies: Frame[] = []
+  options.receive = (p) => {
+    replies.push(p)
+    client.receive(p)
+  }
+  options.idle = false
   client.offer(version, true, true)
   await flush()
-  t.mock.timers.tick(3000)
-  await flush()
-  const id = state.sourceChangeId
-  assert.ok(id)
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].git, 1)
+  assert.equal(requests[0].index, files.length)
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].body, undefined)
+  assert.ok(JSON.stringify(replies[0]).length < 2048)
+  assert.equal(reports.at(-1)?.source, 'git')
   assert.equal(state.status, 'ready')
-  assert.equal(reports.at(-1)?.needsSourceChange, true)
-  assert.ok(!JSON.stringify(reports).includes(id))
-  const count = requests.length
-  client.request(state.current, version, id)
-  assert.throws(() => client.decideSource('stale', true))
-  t.mock.timers.tick(120000)
-  await flush()
-  assert.equal(installs.length, 0)
-  options.idle = false
-  client.decideSource(id, true)
-  assert.throws(() => client.decideSource(id, true))
-  t.mock.timers.tick(3000)
+  t.mock.timers.tick(60000)
   assert.equal(installs.length, 0)
   options.idle = true
   client.idleChanged()
   t.mock.timers.tick(3000)
   await flush()
   assert.equal(installs.length, 1)
-  assert.equal(requests.length, count)
-  assert.deepEqual(installs[0].data, signed)
-  assert.ok(!Object.hasOwn(state, 'sourceChangeId'))
+  assert.equal(installs[0].data.size, 0)
+  assert.deepEqual(installs[0].git?.proof, release.proof(signed))
+  assert.equal(installs[0].git?.version, version)
+  assert.equal(requests.length, 1)
 })
 
-test('取消、断开和撤销自动更新清除切换确认，不再安装已接收的包', async (t) => {
-  const { client, state, options, installs, worker } = setup(t)
-  options.changeSource = true
-  const ready = async () => {
-    await flush()
-    t.mock.timers.tick(3000)
-    await flush()
-    assert.ok(state.sourceChangeId)
-    return state.sourceChangeId
+test('中心无法取得附件时 Git 工作机只补取签名信息，签名不符时停止', async (t) => {
+  const { client, options, requests, state, installs } = setup(t)
+  options.source = async () => 'git' as const
+  options.proof = async () => {
+    throw fault('UPDATE_INSTALL', { updateStep: 'git_mismatch' })
   }
   client.offer(version, true, true)
-  const first = await ready()
-  client.decideSource(first, false)
-  assert.equal(state.status, 'idle')
+  await flush()
+  assert.equal(state.status, 'error')
+  t.mock.timers.tick(3000)
+  assert.equal(installs.length, 0)
+  options.proof = async () => {
+    throw fault('UPDATE_INSTALL', { updateStep: 'git_proof', http: 503 })
+  }
   client.request(state.current, version, 'retry')
-  const second = await ready()
-  assert.notEqual(first, second)
-  assert.throws(() => client.decideSource(first, true))
+  await flush()
+  assert.equal(state.status, 'ready')
+  t.mock.timers.tick(3000)
+  await flush()
+  assert.equal(requests.length, 2)
+  assert.ok(requests.every((frame) => frame.git === 1))
+  assert.equal(installs.length, 1)
+  assert.deepEqual(installs[0].git?.proof, release.proof(signed))
+  assert.equal(installs[0].data.size, 0)
+})
+
+test('Git 手动许可只消费一次，拒绝伪造提交、旧版整包和签名不符，不回退到另一来源', async (t) => {
+  const { client, publisher, options, requests, state, installs } = setup(t)
+  options.source = async () => 'git' as const
+  publisher.setAutoUpdate(false)
   client.offer(version, true, false)
-  assert.throws(() => client.decideSource(second, true))
+  for (const changes of [
+    { hash: 'a'.repeat(64) },
+    { git: 0, body: 'AA==' },
+    { proof: 'fake' },
+    { proof: fixture().proof(signed).toString('base64') }
+  ]) {
+    const sid = 'manual-' + requests.length
+    options.receive = (p) => client.receive({ ...p, ...changes })
+    publisher.permit(sid, true)
+    client.request(state.current, version, sid)
+    await flush()
+    assert.equal(state.status, 'error')
+    t.mock.timers.tick(3000)
+  }
+  assert.equal(requests.length, 4)
+  assert.ok(requests.every((r) => r.git === 1))
+  assert.equal(installs.length, 0)
+})
+
+test('查询来源期间撤销或断线不发起下载，旧查询不能影响新请求', async (t) => {
+  const { client, options, state, requests, worker } = setup(t)
+  let finish!: (source: 'git') => void
+  options.source = () =>
+    new Promise((resolve) => {
+      finish = resolve
+    })
   client.offer(version, true, true)
-  const third = await ready()
+  client.offer(version, true, false)
+  finish('git')
+  await flush()
+  assert.equal(requests.length, 0)
+  assert.equal(state.status, 'idle')
+  client.request(state.current, version, 'again')
   worker.close()
-  assert.throws(() => client.decideSource(third, true))
-  t.mock.timers.tick(30000)
+  finish('git')
+  await flush()
+  assert.equal(requests.length, 0)
+})
+
+test('中心关闭自动更新丢弃尚未发出的 Git 签名信息，不续用上一轮许可', async (t) => {
+  const { client, publisher, options, installs, state, requests } = setup(t)
+  options.source = async () => 'git' as const
+  let done!: (proof: Buffer) => void
+  options.proof = () =>
+    new Promise<Buffer>((resolve) => {
+      done = resolve
+    })
+  client.offer(version, true, true)
+  await flush()
+  assert.equal(requests.length, 1)
+  publisher.setAutoUpdate(false)
+  client.offer(version, true, false)
+  done(release.proof(signed))
+  await flush()
+  t.mock.timers.tick(60000)
+  assert.equal(state.status, 'idle')
   assert.equal(installs.length, 0)
 })
 
@@ -588,6 +662,7 @@ test('中心指令核对当前版本和目标，重复指令不重装，错误�
         version: state.current,
         enabled: true,
         managed: true,
+        sourceUpdates: true,
         status: 'idle',
         percent: 0
       }

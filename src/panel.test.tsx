@@ -1071,6 +1071,66 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
   await clean(view)
 })
 
+test('中心按安装来源显示更新，旧版需切换时提示暂不更新并从原 Git 仓库更新', async () => {
+  const s = running()
+  const base = { version: '0.9.1', target: '0.9.2', percent: 43, canUpdate: false }
+  s.host.devices = [
+    {
+      id: 'd',
+      name: '工作机',
+      access: { pi: '*' },
+      online: true,
+      update: { ...base, phase: 'downloading', source: 'git' }
+    }
+  ]
+  const { view, actions, post } = await render(s)
+  assert.equal(view.findAll(device('工作机'))[0].props.description, '正在核对版本')
+  await view.press(device('工作机'))
+  assert.ok(view.find({ text: '工作机插件 v0.9.1 · 正在核对版本' }))
+  assert.ok(!view.find({ label: '工作机 插件下载进度' }))
+  const d = s.host.devices[0]
+  d.update = { ...base, phase: 'waiting', source: 'git' }
+  await post()
+  assert.ok(view.find({ text: '工作机插件 v0.9.1 · 等待工作机空闲' }))
+  d.update = { ...base, phase: 'installing', source: 'git' }
+  await post()
+  assert.ok(view.find({ text: '工作机插件 v0.9.1 · Orca 正在从 GitHub 安装' }))
+  d.update = { ...base, phase: 'downloading', source: 'folder' }
+  await post()
+  assert.ok(view.find({ text: '工作机插件 v0.9.1 · 下载中 43%' }))
+  assert.equal(view.find({ label: '工作机 插件下载进度' })?.props.value, 43)
+  d.update = { ...base, phase: 'installing', source: 'folder' }
+  await post()
+  assert.ok(view.find({ text: '工作机插件 v0.9.1 · 正在安装' }))
+  d.update = {
+    ...base,
+    version: '0.19.1',
+    target: '0.19.2',
+    canUpdate: true,
+    phase: 'available',
+    manualFolderOnly: true
+  }
+  await post()
+  assert.ok(view.find({ text: '更新文件夹版' }))
+  assert.ok(
+    view.find({
+      text: '0.19.1 无法预先上报来源。Git 安装请在工作机用 Orca 从原 Git URL 更新一次，无需卸载。'
+    })
+  )
+  d.update = { ...base, phase: 'waiting', needsSourceChange: true }
+  await post()
+  assert.ok(view.find({ text: '工作机插件 v0.9.1 · 待旧版工作机处理' }))
+  assert.ok(
+    view.find({
+      text: '旧版 Git 工作机请选择「暂不更新」，再用 Orca 从原 Git 仓库更新一次，避免切换到本地文件夹。'
+    })
+  )
+  await view.press(back)
+  assert.equal(view.findAll(device('工作机'))[0].props.description, '待旧版工作机处理')
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
 test('自动更新由中心设置，工作机只显示进度和失败原因', async () => {
   const s = ready()
   s.host.running = true
@@ -1086,7 +1146,7 @@ test('自动更新由中心设置，工作机只显示进度和失败原因', as
   assert.equal(view.valueOf(toggle), false)
   assert.deepEqual(actions, [{ type: 'setAutoUpdate', enabled: false }])
   await view.select(tabs, 'work')
-  Object.assign(s.updates, { status: 'downloading', offered: '0.9.3', percent: 42 })
+  Object.assign(s.updates, { status: 'downloading', source: 'folder', offered: '0.9.3', percent: 42 })
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   s.updates.status = 'ready'
@@ -1095,6 +1155,7 @@ test('自动更新由中心设置，工作机只显示进度和失败原因', as
   s.updates.status = 'installing'
   await post()
   assert.equal(view.find(full)?.disabled, true)
+  assert.ok(view.find({ label: '正在更新插件' }))
   s.updates.status = 'error'
   s.updates.message = '签名不匹配'
   await post()
@@ -1102,36 +1163,24 @@ test('自动更新由中心设置，工作机只显示进度和失败原因', as
   await clean(view)
 })
 
-test('工作机切换更新来源需本机确认，确认或暂不更新后恢复原提示', async () => {
+test('Git 工作机更新只核对版本，等待空闲后由 Orca 从 GitHub 安装', async () => {
   const s = ready()
   const { view, actions, post } = await render(s)
-  Object.assign(s.updates, {
-    status: 'ready',
-    offered: '0.20.0',
-    sourceChangeId: 'source-1',
-    message: '请在工作机确认切换更新来源。'
-  })
+  Object.assign(s.updates, { status: 'downloading', source: 'git', offered: '0.20.0', percent: 40 })
   await post()
-  assert.ok(view.find({ text: '插件 0.20.0 已验签。' }))
-  assert.ok(view.find({ text: '将从 Git 切换到本地文件夹。以后的更新由中心提供，原有访问权限不变。' }))
-  assert.ok(view.find({ text: '确认切换并安装' }))
-  assert.ok(view.find({ text: '暂不更新' }))
-  assert.ok(!view.find({ text: '插件 0.20.0 会在空闲时安装。' }))
-  assert.ok(!JSON.stringify(view.tree()).includes('source-1'))
-  await view.press({ text: '确认切换并安装' })
-  assert.deepEqual(actions, [{ type: 'decideUpdateSource', id: 'source-1', accept: true }])
-  await view.press({ text: '暂不更新' })
-  assert.deepEqual(actions.at(-1), { type: 'decideUpdateSource', id: 'source-1', accept: false })
-  delete s.updates.sourceChangeId
+  assert.ok(view.find({ text: '正在核对插件 0.20.0 的版本。' }))
+  assert.ok(!view.find({ type: 'Progress' }))
+  assert.ok(!JSON.stringify(view.tree()).includes('40%'))
+  s.updates.status = 'ready'
   await post()
-  assert.ok(!view.find({ text: '确认切换并安装' }))
   assert.ok(view.find({ text: '插件 0.20.0 会在空闲时安装。' }))
-  s.updates.status = 'downloading'
-  s.updates.sourceChangeId = 'source-2'
-  s.updates.percent = 30
-  await post()
   assert.ok(!view.find({ text: '确认切换并安装' }))
-  assert.equal(view.find({ type: 'Progress' })?.props.value, 30)
+  assert.ok(!view.find({ text: '暂不更新' }))
+  s.updates.status = 'installing'
+  await post()
+  assert.equal(view.find(full)?.disabled, true)
+  assert.ok(view.find({ label: 'Orca 正在从 GitHub 更新插件' }))
+  assert.deepEqual(actions, [])
   await clean(view)
 })
 
@@ -1336,7 +1385,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
-  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.1', percent: 42 }
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.2', percent: 42 }
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)

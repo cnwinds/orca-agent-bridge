@@ -74,6 +74,7 @@ export type Services = {
   profiles?: Partial<Record<ProfileAgent, ProfileReader>>
   prepare?: PrepareRuntime
   installUpdate?: Install
+  updateSource?: (dir: string) => Promise<'git' | 'folder'>
   nativeInstall?: NativeInstall
   commandSettings?: (timeoutMs?: number) => CommandSettings
   isDisabled?: () => Promise<boolean>
@@ -766,7 +767,8 @@ export class Controller {
             () => p.link === link && this.idleForUpdate(),
             () => this.update(),
             this.diagnostics,
-            this.updateQueue
+            this.updateQueue,
+            this.svc.updateSource
           )
         }
         const runtime = this.cfg
@@ -1112,15 +1114,6 @@ export class Controller {
     )
       throw Error('更新安装中，请等待插件重载。')
     switch (a.type) {
-      case 'decideUpdateSource': {
-        const updater = this.peers.find(
-          (p) => p.link && p.state.updates.sourceChangeId === a.id
-        )?.updater
-        if (!updater || !a.id || typeof a.accept !== 'boolean')
-          throw Error('更新请求已变化，请重新核对。')
-        updater.decideSource(a.id, a.accept)
-        break
-      }
       case 'cliAction':
       case 'cliPolicy':
       case 'cliRefresh':

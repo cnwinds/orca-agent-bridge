@@ -171,7 +171,7 @@ export function sanitize(raw: unknown): Diagnostic | undefined {
 }
 export class Diagnostics {
   private readonly installs = new Map<string, NodeJS.Timeout>()
-  watchInstall(id: string, trace?: Trace) {
+  watchInstall(id: string, trace?: Trace, timeout = 90000) {
     clearTimeout(this.installs.get(id))
     this.installs.delete(id)
     if (!trace) return
@@ -182,7 +182,7 @@ export class Diagnostics {
         updateStep: 'reconnect',
         stoppedBy: 'timeout'
       })
-    }, 90000)
+    }, timeout)
     timer.unref()
     this.installs.set(id, timer)
   }

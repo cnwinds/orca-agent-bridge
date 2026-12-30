@@ -28,9 +28,10 @@ const steps = {
   orca_update: 'Orca 执行文件夹更新失败。请核对插件状态和批准要求。',
   orca_confirm: 'Orca 未确认升级。请核对实际版本和安装来源。',
   git_source: 'Git 安装来源或授权不符。请核对官方仓库、当前版本与权限。',
+  git_proof: '未能获取 GitHub 正式版的签名安装信息。请检查发布附件和网络后重试。',
   git_ref: '无法核对 GitHub 版本标签。请检查网络和发布状态。',
   git_tree: '无法核对 GitHub 文件树。请检查网络和发布状态。',
-  git_mismatch: 'GitHub 文件树与中心签名包不一致，已停止更新。',
+  git_mismatch: 'Git 安装信息与中心签名包不一致，已停止更新。',
   git_install: 'Orca 安装指定 Git 提交失败。请核对 Git 访问和批准要求。',
   rollback: '回滚未完成。请保留原副本，核对安装目录后再操作。',
   reconnect: '安装后未在规定时间内重连。请检查工作机的插件版本和运行状态。'

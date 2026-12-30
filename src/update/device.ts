@@ -179,24 +179,28 @@ export function deviceUpdates(
       })
     } else if (phase === 'installing' && last?.phase !== 'installing') {
       trace = diagnostics?.begin('center', 'install', { target, installed: version }, link.id, ref)
-      diagnostics?.watchInstall(link.id, trace)
+      diagnostics?.watchInstall(link.id, trace, packet.source === 'git' ? 210000 : undefined)
     } else if (phase === 'downloading' && last?.phase !== 'downloading') {
       trace = diagnostics?.begin('center', 'download', { target, installed: version }, link.id, ref)
     }
     if (phase === 'available' || phase === 'disabled') trace = undefined
     if (phase !== 'available') cancelMigration()
     if (automatic && enabled && status !== 'idle') attempted = true
+    const manualFolderOnly = version === '0.19.1' && packet.sourceUpdates !== true
     publish({
       version,
       target,
+      ...(manualFolderOnly && { manualFolderOnly: true }),
       phase,
       percent,
       managed,
+      ...((packet.source === 'git' || packet.source === 'folder') && { source: packet.source }),
       ...(phase === 'waiting' && packet.needsSourceChange === true && { needsSourceChange: true }),
       ...(failure && { failure }),
       canUpdate: phase === 'available' || phase === 'error'
     })
     migrate()
+    return { manualFolderOnly }
   }
   return { report, setAutoUpdate }
 }

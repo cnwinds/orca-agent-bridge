@@ -108,6 +108,8 @@ function deviceInfo(s: State, d: Device) {
   const target = u.target && u.target !== u.version ? u.target : ''
   const allowed =
     s.host.running && d.online && u.canUpdate && !!target && (phase === 'available' || phase === 'error')
+  const git = u.source === 'git'
+  const legacy = u.manualFolderOnly && allowed
   const label = {
     current: '已是最新',
     available: target && '可更新到 ' + target,
@@ -115,9 +117,9 @@ function deviceInfo(s: State, d: Device) {
     newer: '高于中心版本',
     unavailable: '中心没有可用的更新包',
     requesting: '已请求更新',
-    downloading: '下载中 ' + percent(u.percent),
-    waiting: u.needsSourceChange ? '请在工作机确认切换更新来源' : '等待工作机空闲',
-    installing: d.online ? '正在安装' : '等待重连',
+    downloading: git ? '正在核对版本' : '下载中 ' + percent(u.percent),
+    waiting: u.needsSourceChange ? '待旧版工作机处理' : '等待工作机空闲',
+    installing: d.online ? (git ? 'Orca 正在从 GitHub 安装' : '正在安装') : '等待重连',
     error: '更新失败',
     offline: ''
   }[phase]
@@ -134,9 +136,19 @@ function deviceInfo(s: State, d: Device) {
             disabled={locked()}
             onPress={() => act({ type: 'updateDevice', id: d.id, current: u.version, target })}
           >
-            {phase === 'error' ? '重试' : '更新'}
+            {legacy ? '更新文件夹版' : phase === 'error' ? '重试' : '更新'}
           </Button>
         </Row>
+      )}
+      {legacy &&
+        note('0.19.1 无法预先上报来源。Git 安装请在工作机用 Orca 从原 Git URL 更新一次，无需卸载。')}
+      {phase === 'waiting' && u.needsSourceChange && (
+        <Stack gap="xs">
+          {note(
+            '旧版 Git 工作机请选择「暂不更新」，再用 Orca 从原 Git 仓库更新一次，避免切换到本地文件夹。',
+            'warning'
+          )}
+        </Stack>
       )}
       {phase === 'error' && u.failure && (
         <Stack gap="xs">
@@ -144,7 +156,7 @@ function deviceInfo(s: State, d: Device) {
           {note([u.failure.code, u.failure.ref].filter(Boolean).join(' · '))}
         </Stack>
       )}
-      {phase === 'downloading' && (
+      {phase === 'downloading' && !git && (
         <Progress label={d.name + ' 插件下载进度'} labelHidden value={u.percent} />
       )}
     </Stack>

@@ -1,5 +1,6 @@
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { describeRelease, files } from '../src/update/release.ts'
+import { officialRepo, orcaHash } from '../src/update/git.ts'
 
 // 每个用例使用临时密钥，不读取开发机的发布私钥。
 export function fixture() {
@@ -34,5 +35,23 @@ export function fixture() {
     data.set('release.json', Buffer.from(JSON.stringify({ ...body, signature }) + '\n'))
     return data
   }
-  return { signed, publicKey }
+  function proof(
+    data: Map<string, Buffer>,
+    commit = 'a'.repeat(40),
+    overrides: Record<string, unknown> = {}
+  ) {
+    const version = describeRelease(data).version
+    const body = {
+      format: 1,
+      plugin: 'cnwinds.device-bridge',
+      repository: officialRepo,
+      version,
+      commit,
+      contentHash: orcaHash(data),
+      ...overrides
+    }
+    const signature = sign(null, Buffer.from(JSON.stringify(body)), keys.privateKey).toString('base64')
+    return Buffer.from(JSON.stringify({ ...body, signature }) + '\n')
+  }
+  return { signed, publicKey, proof }
 }

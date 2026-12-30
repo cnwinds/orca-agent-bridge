@@ -1,7 +1,7 @@
 import { agentNames } from './protocol.ts'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { installUpdate } from './update/installer.ts'
+import { installUpdate, updateSource } from './update/installer.ts'
 import { disabledByOrca } from './native/command-setup.ts'
 import { localCommands } from './native/orca-commands.ts'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -65,6 +65,7 @@ export default async function activate(orca: OrcaWorkerApi) {
     readAccounts: readOrcaAccounts,
     profiles: { cursor: discoverCursorProfiles, pi: discoverPiProfiles },
     installUpdate,
+    updateSource,
     commandSettings: (timeout) => localCommands(process.env.ORCA_USER_DATA_PATH || '', timeout),
     isDisabled: () => disabledByOrca(() => orca.storage.get('preferences'), pluginDir),
     secrets: orca.secrets,

@@ -21,8 +21,6 @@ export const WORK_HELP = [
   'work reject <审批编号>   拒绝待确认审批',
   'work cancel <会话编号>   停止会话',
   'work clear-history confirm   清除本机保存的聊天记录',
-  'work update-source   查看待确认的更新来源切换',
-  'work update-source <编号> confirm|cancel   确认或取消切换更新来源',
   'work keep-command <codex|antigravity|cursor|pi>   保留被手动修改的启动命令',
   'work project   查看当前项目的授权标识',
   'work full-access on|off <授权标识>   开关当前项目的完全访问'
@@ -238,23 +236,6 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
       if (rest[0] !== 'confirm') fail('清除聊天记录不可恢复，请输入 work clear-history confirm 确认。')
       const next = await run(ctx, { type: 'clearHistory' })
       return { cleared: true, remainingChats: next.client.chats ?? 0 }
-    }
-    case 'update-source': {
-      if (!rest.length) {
-        const { status, sourceChangeId, offered } = ctx.state.updates
-        if (status !== 'ready' || !sourceChangeId) return { pending: false, id: null, version: null }
-        return { pending: true, id: sourceChangeId, version: offered }
-      }
-      arity('update-source', rest, 2)
-      const [id, decision] = rest
-      if (decision !== 'confirm' && decision !== 'cancel')
-        fail('请用 confirm 或 cancel 指定确认或取消。')
-      const u = ctx.state.updates
-      if (u.status !== 'ready' || !u.sourceChangeId || u.sourceChangeId !== id)
-        fail('没有待确认的更新来源，或确认编号已失效，请用 work update-source 核对。')
-      const accept = decision === 'confirm'
-      await run(ctx, { type: 'decideUpdateSource', id, accept })
-      return { id, accepted: accept }
     }
     case 'keep-command': {
       arity('keep-command', rest, 1)

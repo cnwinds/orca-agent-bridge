@@ -3,6 +3,7 @@ import { createPrivateKey, createPublicKey, sign } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { describeRelease, files, readRelease, releaseKey, verifyRelease } from '../src/update/release.ts'
+import { describeGitInstall, proofFile, verifyGitInstall } from '../src/update/git.ts'
 
 export function checkedKey(pem) {
   const key = createPrivateKey(pem)
@@ -28,12 +29,23 @@ export async function signDist(plugin, key) {
   console.log('已签名并核验个人设备桥正式包', body.version)
 }
 
+export function signGitInstall(data, commit, key) {
+  const body = describeGitInstall(data, commit)
+  const signature = sign(null, Buffer.from(JSON.stringify(body)), key).toString('base64')
+  const bytes = Buffer.from(JSON.stringify({ ...body, signature }) + '\n')
+  verifyGitInstall(bytes, body.version, body.contentHash)
+  return bytes
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
   const pem = process.env.ORCA_RELEASE_KEY
   delete process.env.ORCA_RELEASE_KEY
   if (!pem) throw Error('缺少 ORCA_RELEASE_KEY')
   const key = checkedKey(pem)
   const plugin = resolve(import.meta.dirname, '../dist/device-bridge')
-  if (process.argv[2] === '--verify-existing') verifyRelease(readRelease(plugin))
+  if (process.argv[2] === '--git-install') {
+    const proof = signGitInstall(readRelease(plugin), process.env.INSTALL_COMMIT, key)
+    await writeFile(join(plugin, '..', proofFile), proof, { flag: 'wx' })
+  } else if (process.argv[2] === '--verify-existing') verifyRelease(readRelease(plugin))
   else await signDist(plugin, key)
 }

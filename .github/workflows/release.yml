@@ -38,7 +38,7 @@ jobs:
       - name: 安装锁定依赖并运行不需要桌面宿主的回归测试
         run: |
           npm ci --ignore-scripts --include=dev --include=optional --no-audit --no-fund
-          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{control,control-host,host-listen,control-work,command-output,verified-output,device-visibility,switch-access,pi-history,multi-center,secondary-version,own-usage,relay,relay-permissions,cli-manager,cli-controller,cli-feed,cli-review,cli-discovery,release,update-channel,installer,device-update,access,hosted,native-tools,transport,orca-accounts,codex,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
+          node --experimental-strip-types --test --test-concurrency=2 scripts/release-ci.test.mjs tests/{control,control-host,host-listen,control-work,command-output,verified-output,device-visibility,switch-access,pi-history,multi-center,secondary-version,own-usage,relay,relay-permissions,cli-manager,cli-controller,cli-feed,cli-review,cli-discovery,release,update-channel,update-proof,installer,device-update,access,hosted,native-tools,transport,orca-accounts,codex,codex-identity,codex-pool,pooled-session,profile-pool,profile-session,usage,pacing,meter,headless-usage,text-session,pool-discovery,pi-profiles,cursor-profiles}.test.ts
       - name: 构建桌面插件、六个平台的启动器和无界面中心
         env:
           ORCA_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
@@ -61,6 +61,7 @@ jobs:
             node scripts/sign-dist.mjs
           fi
       - name: 核验签名和附件，生成 Orca 安装标签
+        id: installation
         env:
           ORCA_RELEASE_VERSION: ${{ steps.plan.outputs.version }}
           EXISTING: ${{ steps.plan.outputs.existing }}
@@ -73,6 +74,13 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             node scripts/tag-release.mjs
           fi
+          commit=$(git rev-parse "refs/tags/v$ORCA_RELEASE_VERSION^{commit}")
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: 签署固定 Git 安装提交和插件内容摘要
+        env:
+          INSTALL_COMMIT: ${{ steps.installation.outputs.commit }}
+          ORCA_RELEASE_KEY: ${{ secrets.ORCA_RELEASE_KEY }}
+        run: node scripts/sign-dist.mjs --git-install
       - name: 推送安装标签并创建 GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,5 +107,5 @@ jobs:
           [升级须知](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#升级须知) · [使用说明](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md) · [本次发布源码](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)
           EOF
           gh release create "$tag" --verify-tag --title "Orca Agent Bridge $tag" \
-            --notes-file "$RUNNER_TEMP/notes.md" "dist/orca-agent-bridge-$VERSION.zip" dist/SHA256SUMS.txt
+            --notes-file "$RUNNER_TEMP/notes.md" "dist/orca-agent-bridge-$VERSION.zip" dist/SHA256SUMS.txt dist/git-install.json
           gh release view "$tag" --json url --jq '.url' >> "$GITHUB_STEP_SUMMARY"

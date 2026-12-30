@@ -15,6 +15,9 @@ import type { UpdateState } from '../protocol.ts'
 import { versionPattern as offerPattern } from './device.ts'
 import { files, verifyRelease, readRelease, newer } from './release.ts'
 
+import { orcaHash, proofLimit, verifyGitInstall } from './git.ts'
+import { gitProof } from './proof.ts'
+
 const chunkSize = 512 * 1024
 const maxFile = 8 * 1024 * 1024
 const maxTotal = 48 * 1024 * 1024
@@ -24,8 +27,8 @@ export type Install = (
   data: Map<string, Buffer>,
   currentDir: string,
   idle: () => boolean,
-  confirmed?: boolean
-) => Promise<void | 'confirm-source'>
+  git?: { version: string; hash: string; proof: Buffer }
+) => Promise<void>
 export function installedVersion(dir?: string) {
   if (!dir) return ''
   try {
@@ -37,7 +40,8 @@ export function installedVersion(dir?: string) {
 }
 
 // 中心只提供正在运行的已签名发行目录。不接受路径、地址或外部命令。
-export function publishRelease(link: Link, dir?: string) {
+export function publishRelease(link: Link, dir?: string, proofFor = gitProof) {
+  let checking: object | undefined
   const version = dir && existsSync(join(dir, 'release.json')) ? installedVersion(dir) : ''
   let data: Map<string, Buffer> | undefined
   let request = '',
@@ -48,6 +52,7 @@ export function publishRelease(link: Link, dir?: string) {
   let automatic = link.autoUpdate !== false
   let manual: { sid: string; expires: number } | undefined
   function clear() {
+    checking = undefined
     data = undefined
     request = ''
     index = offset = 0
@@ -73,7 +78,12 @@ export function publishRelease(link: Link, dir?: string) {
     try {
       if (!version || !dir || p.version !== version || typeof sid !== 'string') throw Error()
       if (sid !== request) {
-        if (p.index !== 0 || p.offset !== 0 || Date.now() - last < requestInterval) throw Error()
+        if (
+          p.index !== (p.git === 1 ? files.length : 0) ||
+          p.offset !== 0 ||
+          Date.now() - last < requestInterval
+        )
+          throw Error()
         if (!automatic) {
           if (!manual || Date.now() >= manual.expires || (manual.sid && manual.sid !== sid))
             throw Error()
@@ -81,10 +91,38 @@ export function publishRelease(link: Link, dir?: string) {
         }
         last = Date.now()
         clear()
-        data = readRelease(dir)
+        const pkg = readRelease(dir)
+        if (p.git === 1) {
+          // 固定顺序中不存在该索引。旧中心会拒绝此请求，不会误发完整插件。
+          const hash = orcaHash(pkg)
+          const token = (checking = {})
+          const send = (proof?: Buffer, error = false) => {
+            if (checking !== token) return
+            clear()
+            try {
+              link.send({
+                kind: 'releasePart',
+                sid,
+                git: 1,
+                hash,
+                ...(proof && { proof: proof.toString('base64') }),
+                ...(error && { error: true })
+              })
+            } catch {
+              link.close()
+            }
+          }
+          void proofFor(version, hash).then(
+            (proof) => send(proof),
+            (error) =>
+              send(undefined, !(error instanceof Fault && error.details.updateStep === 'git_proof'))
+          )
+          return true
+        }
+        data = pkg
         request = sid
       }
-      if (!data || p.index !== index || p.offset !== offset) throw Error()
+      if (p.git === 1 || !data || p.index !== index || p.offset !== offset) throw Error()
       const bytes = data.get(files[index])!
       const part = bytes.subarray(offset, offset + chunkSize)
       const frame = {
@@ -190,7 +228,8 @@ export class UpdateClient {
   private state: UpdateState
   private changed: () => void
   private requested = false
-  private sourceConfirmed = false
+  private git?: Parameters<Install>[3]
+  private source?: (dir: string) => Promise<'git' | 'folder'>
   private supportsRemote = false
 
   constructor(
@@ -201,8 +240,10 @@ export class UpdateClient {
     live: () => boolean,
     changed: () => void,
     diagnostics?: Diagnostics,
-    queue = new UpdateQueue()
+    queue = new UpdateQueue(),
+    source?: (dir: string) => Promise<'git' | 'folder'>
   ) {
+    this.source = source
     this.queue = queue
     this.diagnostics = diagnostics
     this.link = link
@@ -217,9 +258,10 @@ export class UpdateClient {
     link.onClose(() => this.close())
   }
   private reset() {
-    delete this.state.sourceChangeId
-    this.sourceConfirmed = false
+    delete this.state.source
+    this.git = undefined
     clearTimeout(this.timer)
+    this.timer = undefined
     clearTimeout(this.deferred)
     this.deferred = undefined
     this.parts = []
@@ -263,7 +305,8 @@ export class UpdateClient {
         version: current,
         enabled: mode !== 'off',
         managed: mode !== 'off',
-        ...(this.state.sourceChangeId && { needsSourceChange: true }),
+        ...(this.source && { sourceUpdates: true }),
+        ...(this.state.source && { source: this.state.source }),
         status,
         ...(status === 'error' && this.failed
           ? { diagnostic: this.failed }
@@ -367,8 +410,30 @@ export class UpdateClient {
     this.failed = undefined
     this.sid = sid
     Object.assign(this.state, { status: 'downloading', percent: 0, message: '' })
-    this.pull()
     this.changed()
+    if (!this.source) return this.pull()
+    // 先查本机的真实安装来源。等待 Orca 时，连接可能断开或被更新的版本抢占。
+    const trace = this.trace
+    void this.source(this.dir)
+      .then((source) => {
+        if (!this.active(sid) || this.trace !== trace) return
+        this.state.source = source
+        this.pull()
+        this.changed()
+      })
+      .catch((e) => {
+        if (this.active(sid) && this.trace === trace)
+          this.fail('UPDATE_INSTALL', e instanceof Fault ? e.details : { updateStep: 'source' })
+      })
+  }
+  private active(sid: string) {
+    return (
+      !this.closed &&
+      !!sid &&
+      this.sid === sid &&
+      this.state.status === 'downloading' &&
+      this.queue.current === this.state
+    )
   }
   private pull() {
     clearTimeout(this.timer)
@@ -379,15 +444,55 @@ export class UpdateClient {
         kind: 'releaseGet',
         sid: this.sid,
         version: this.state.offered,
-        index: this.index,
+        ...(this.state.source === 'git' ? { git: 1, index: files.length } : { index: this.index }),
         offset: this.offset
       })
     } catch {
       this.fail('UPDATE_DOWNLOAD', { updateStep: 'download' })
     }
   }
+  private ready() {
+    this.sid = ''
+    this.state.status = 'ready'
+    this.state.message = '等待空闲后安装。'
+    this.changed()
+    this.idleChanged()
+  }
+  private async receiveGit(p: Record<string, unknown>) {
+    const sid = this.sid
+    const version = this.state.offered
+    const hash = p.hash
+    try {
+      if (
+        p.git !== 1 ||
+        p.error ||
+        typeof hash !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(hash) ||
+        (p.proof !== undefined &&
+          (typeof p.proof !== 'string' || p.proof.length > Math.ceil(proofLimit / 3) * 4))
+      )
+        throw Error()
+      // 仅当中心无法获取公开的签名附件时，工作机才从固定的 Release 地址补取。
+      const proof =
+        typeof p.proof === 'string' ? Buffer.from(p.proof, 'base64') : await gitProof(version, hash)
+      if (!this.active(sid)) return
+      if (p.proof !== undefined && proof.toString('base64') !== p.proof) throw Error()
+      verifyGitInstall(proof, version, hash)
+      this.git = { version, hash, proof }
+      this.ready()
+    } catch (e) {
+      if (this.active(sid))
+        this.fail('UPDATE_INSTALL', e instanceof Fault ? e.details : { updateStep: 'git_mismatch' })
+    }
+  }
   receive(p: Record<string, unknown>) {
-    if (this.closed || !this.sid || p.sid !== this.sid || this.state.status !== 'downloading') return
+    if (!this.active(this.sid) || p.sid !== this.sid || !this.timer) return
+    if (this.state.source === 'git') {
+      clearTimeout(this.timer)
+      this.timer = undefined
+      void this.receiveGit(p)
+      return
+    }
     let updateStep: UpdateStep = 'chunk'
     try {
       const size = p.size
@@ -431,45 +536,14 @@ export class UpdateClient {
       const version = verifyRelease(this.data)
       updateStep = 'version'
       if (version !== this.state.offered || !newer(version, this.state.current)) throw Error()
-      this.sid = ''
-      this.state.status = 'ready'
-      this.state.message = '等待空闲后安装。'
-      this.changed()
-      this.idleChanged()
+      this.ready()
     } catch {
       if (p.error) this.fail('UPDATE_DOWNLOAD', { updateStep: 'download' })
       else this.fail('UPDATE_INVALID', { updateStep })
     }
   }
   private allowInstall() {
-    return (
-      !this.state.sourceChangeId &&
-      (this.state.mode === 'auto' || (this.state.mode === 'center' && this.requested))
-    )
-  }
-  // 决定只能由本机面板或本机管理命令提交，绝不采用中心发来的许可作为来源切换授权。
-  decideSource(id: string, accept: boolean) {
-    const s = this.state
-    if (
-      !id ||
-      s.sourceChangeId !== id ||
-      this.closed ||
-      s.status !== 'ready' ||
-      this.queue.current !== s
-    )
-      throw Error('更新请求已变化，请重新核对。')
-    delete s.sourceChangeId
-    if (accept === true) {
-      this.sourceConfirmed = true
-      s.message = '等待空闲后安装。'
-    } else {
-      this.reset()
-      this.requested = false
-      Object.assign(s, { status: 'idle', percent: 0, message: '' })
-      this.queue.remove(s)
-    }
-    this.changed()
-    this.idleChanged()
+    return this.state.mode === 'auto' || (this.state.mode === 'center' && this.requested)
   }
   idleChanged() {
     const s = this.state
@@ -498,24 +572,9 @@ export class UpdateClient {
       this.data,
       this.dir,
       () => !this.closed && this.allowInstall() && this.live(),
-      this.sourceConfirmed
+      this.git
     )
-      .then((result) => {
-        if (result === 'confirm-source') {
-          if (this.closed || !this.allowInstall()) {
-            this.queue.remove(this.state)
-            this.reset()
-            Object.assign(this.state, { status: 'idle', percent: 0, message: '' })
-          } else {
-            Object.assign(this.state, {
-              status: 'ready',
-              sourceChangeId: randomUUID(),
-              message: '请在工作机确认切换更新来源。'
-            })
-          }
-          this.changed()
-          return
-        }
+      .then(() => {
         this.queue.stop()
         this.reset()
         Object.assign(this.state, { status: 'idle', message: 'Orca 已完成更新，请刷新核对版本。' })

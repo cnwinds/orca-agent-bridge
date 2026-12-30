@@ -79,6 +79,20 @@ export function describeRelease(data: Map<string, Buffer>) {
   return { format: 1, plugin: 'device-bridge', version: manifest.version as string, files: entries }
 }
 
+export function verifySignedRecord(release: Buffer, body: object) {
+  const signature = parse(release)?.signature
+  if (typeof signature !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(signature))
+    throw Error('插件发布签名格式不正确。')
+  const raw = Buffer.from(signature, 'base64')
+  if (
+    raw.toString('base64') !== signature ||
+    !release.equals(Buffer.from(JSON.stringify({ ...body, signature }) + '\n'))
+  )
+    throw Error('插件文件与发布摘要不一致。')
+  const key = createPublicKey({ key: Buffer.from(releaseKey, 'base64'), format: 'der', type: 'spki' })
+  if (!verify(null, Buffer.from(JSON.stringify(body)), key, raw)) throw Error('插件发布签名无效。')
+}
+
 export function verifyRelease(data: Map<string, Buffer>): string {
   const release = data.get('release.json')
   if (
@@ -88,18 +102,8 @@ export function verifyRelease(data: Map<string, Buffer>): string {
     release.length > limit('release.json')
   )
     throw Error('插件发布包文件不完整或清单过大。')
-  const signature = parse(release)?.signature
-  if (typeof signature !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(signature))
-    throw Error('插件发布签名格式不正确。')
-  const raw = Buffer.from(signature, 'base64')
   const body = describeRelease(data)
-  if (
-    raw.toString('base64') !== signature ||
-    !release.equals(Buffer.from(JSON.stringify({ ...body, signature }) + '\n'))
-  )
-    throw Error('插件文件与发布摘要不一致。')
-  const key = createPublicKey({ key: Buffer.from(releaseKey, 'base64'), format: 'der', type: 'spki' })
-  if (!verify(null, Buffer.from(JSON.stringify(body)), key, raw)) throw Error('插件发布签名无效。')
+  verifySignedRecord(release, body)
   return body.version
 }
 

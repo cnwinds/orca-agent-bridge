@@ -22,7 +22,7 @@ import { files } from '../src/update/release.ts'
 
 // 只在内存编译测试用的安装函数，使用临时公钥与模拟 CLI，真正的安装入口和个人配置均不调用。
 type Package = Map<string, Buffer>
-type Command = 'list' | 'install'
+type Command = 'list' | 'install' | 'git'
 type TestInstall = (
   data: Package,
   current: string,
@@ -30,8 +30,8 @@ type TestInstall = (
   profile: string,
   cli: (cmd: Command, target?: string, approval?: string) => Promise<Record<string, unknown>>,
   rename?: (from: string, to: string) => void,
-  confirmed?: boolean
-) => Promise<void | 'confirm-source'>
+  git?: { version: string; hash: string; proof: Buffer }
+) => Promise<void>
 const release = fixture()
 type Inspect = (
   target: string,
@@ -338,109 +338,70 @@ async function gitSetup(t: TestContext) {
     pluginKey,
     version: '0.7.0',
     contentHash: installedHash(f.next),
-    resolvedCommit: null,
-    approval: 'approved'
+    resolvedCommit: 'a'.repeat(40),
+    approval: 'kept'
   }
   const calls: string[] = []
   const opts = {
     idle: true,
     plugins: [entry],
-    path: '',
-    onPrompt: (_detail: Record<string, unknown>) => {},
-    command: (_cmd: string) => {}
+    failure: undefined as undefined | Error,
+    before: (_cmd: string) => {}
   }
-  const run = async (confirmed = false, data = f.next) =>
+  const spec = { version: receipt.version, hash: receipt.contentHash, proof: release.proof(f.next) }
+  const run = async (input = spec, data: Package = new Map()) =>
     (await compiled)(
       data,
       current,
       () => opts.idle,
       profile,
       async (cmd, target, approval) => {
-        calls.push(approval ? 'approve' : cmd)
-        opts.command(cmd)
+        calls.push(cmd)
+        opts.before(cmd)
+        assert.equal(approval, undefined)
         if (cmd === 'list') return { plugins: opts.plugins }
-        assert.equal(cmd, 'install')
-        assert.ok(target)
-        assert.equal(dirname(target), profile)
-        check(target, f.next)
-        const fingerprint = 'ap1-' + '9'.repeat(64)
-        if (approval) {
-          assert.equal(approval, fingerprint)
-          assert.equal(opts.path, target)
-          return receipt
-        }
-        opts.path = target
-        const detail = {
-          pluginKey,
-          version: '0.7.0',
-          action: 'install',
-          contentIdentity: receipt.contentHash,
-          isDev: false,
-          source: { kind: 'local-path', path: target },
-          approvalFingerprint: fingerprint,
-          update: {
-            fromVersion: entry.version,
-            repositoryMoved: { from: url, to: target },
-            growth: { capabilities: [], execution: null, contributions: [] }
-          }
-        }
-        opts.onPrompt(detail)
-        throw Object.assign(Error('private-test'), {
-          code: 3,
-          stdout: JSON.stringify({ error: { code: 'approval_required', data: detail } })
-        })
+        assert.equal(cmd, 'git')
+        assert.equal(target, url + '#' + 'a'.repeat(40))
+        if (opts.failure) throw opts.failure
+        return receipt
       },
       undefined,
-      confirmed
+      input
     )
-  return { ...f, run, profile, current, source, entry, receipt, opts, calls, url }
+  return { ...f, run, profile, current, source, entry, receipt, opts, calls, url, spec }
 }
 
-test('Git 切换只读本机记录，确认后使用签名目录，后续直接从该目录原地更新', async (t) => {
+test('只读核对 Git 来源，按签名指定的提交调用一次宿主，保留原来源与权限', async (t) => {
   const f = await gitSetup(t)
-  assert.equal(await f.run(), 'confirm-source')
-  assert.deepEqual(f.calls, ['list'])
-  assert.equal(f.opts.path, '')
   const info = await (await bundle).inspectSource('0.7.0', f.profile, { plugins: [f.entry] })
   assert.equal(info.source, 'git')
-  await f.run(true)
-  assert.deepEqual(f.calls, ['list', 'list', 'list', 'install', 'list', 'approve'])
+  await f.run()
+  assert.deepEqual(f.calls, ['list', 'list', 'git'])
+  assert.deepEqual(readdirSync(f.profile), ['plugins'])
   check(f.current, f.old)
-  check(f.opts.path, f.next)
-  const current = join(f.profile, 'plugins', f.entry.pluginKey, installedHash(f.next))
-  writeRelease(current, f.next)
-  const latest = release.signed('0.8.0')
-  const folder = {
-    pluginKey: f.entry.pluginKey,
-    status: 'running',
-    version: '0.7.0',
-    source: { kind: 'local-path', reference: f.opts.path, contentHash: installedHash(f.next) }
-  }
-  const status = await (await bundle).inspectSource('0.8.0', f.profile, { plugins: [folder] })
-  assert.equal(status.source, 'folder')
-  let installs = 0
-  await (
-    await compiled
-  )(
-    latest,
-    current,
-    () => true,
-    f.profile,
-    async (cmd, path, approval) => {
-      assert.equal(approval, undefined)
-      if (cmd === 'list') return { plugins: [folder] }
-      assert.equal(cmd, 'install')
-      assert.equal(path, f.opts.path)
-      check(f.opts.path, latest)
-      installs++
-      return { ...f.receipt, version: '0.8.0', approval: 'kept', contentHash: installedHash(latest) }
-    }
-  )
-  assert.equal(installs, 1)
-  check(current, f.next)
 })
 
-test('拒绝混淆地址、其他仓库、需重新授权和重复安装项', async (t) => {
+test('不能替换仓库、提交、版本和内容摘要，拒绝其他签名者与完整包混入', async (t) => {
+  const f = await gitSetup(t)
+  for (const proof of [
+    release.proof(f.next, 'b'.repeat(40), { version: '0.8.0' }),
+    release.proof(f.next, 'b'.repeat(40), { repository: 'https://github.com/other/bridge' }),
+    release.proof(f.next, 'b'.repeat(40), { contentHash: '0'.repeat(64) }),
+    release.proof(f.next, 'latest'),
+    release.proof(f.next, 'a'.repeat(40), { url: 'other' }),
+    fixture().proof(f.next),
+    Buffer.alloc(5000),
+    Buffer.from(f.spec.proof.toString().replace('a'.repeat(40), 'b'.repeat(40)))
+  ])
+    await assert.rejects(f.run({ ...f.spec, proof }), { details: { updateStep: 'git_mismatch' } })
+  await assert.rejects(f.run(f.spec, f.next))
+  assert.deepEqual(f.calls, [])
+  writeFileSync(join(f.current, 'worker.mjs'), 'changed')
+  await assert.rejects(f.run())
+  assert.deepEqual(f.calls, [])
+})
+
+test('拒绝混淆地址、未知仓库、需重新授权、重复安装项及来源切换', async (t) => {
   const f = await gitSetup(t)
   for (const url of [
     f.url + '.bad',
@@ -449,90 +410,62 @@ test('拒绝混淆地址、其他仓库、需重新授权和重复安装项', as
     'file:///repo'
   ]) {
     f.source.reference = f.source.url = url
-    await assert.rejects(f.run(true), { details: { updateStep: 'git_source' } })
+    await assert.rejects(f.run(), { details: { updateStep: 'git_source' } })
   }
   f.source.reference = f.source.url = f.url
   f.entry.needsReconsent = true
-  await assert.rejects(f.run(true))
+  await assert.rejects(f.run())
   f.entry.needsReconsent = false
   f.opts.plugins.push(f.entry)
   await assert.rejects(f.run(), { details: { updateStep: 'copies' } })
   await assert.rejects((await bundle).inspectSource('0.7.0', f.profile, { plugins: f.opts.plugins }), {
     details: { updateStep: 'copies' }
   })
+  f.opts.plugins.pop()
+  f.source.kind = 'local-path'
+  await assert.rejects(f.run(), { details: { updateStep: 'source_changed' } })
   assert.ok(f.calls.every((c) => c === 'list'))
 })
 
-test('Git 切换前拒绝篡改、未签名、发布者不符和权限变化', async (t) => {
+test('核对期间来源变化或开始工作时停止，不提交 Git 安装', async (t) => {
   const f = await gitSetup(t)
-  const corrupt = release.signed('0.7.0')
-  corrupt.get('worker.mjs')!.fill(0)
-  await assert.rejects(f.run(true, corrupt))
-  await assert.rejects(f.run(true, f.old))
-  assert.equal(f.calls.length, 0)
-  for (const manifest of [{ publisher: 'other' }, { capabilities: [{ kind: 'workspace:read' }] }]) {
-    await assert.rejects(f.run(true, release.signed('0.7.0', undefined, manifest)), {
-      details: { updateStep: 'source_access' }
-    })
+  f.opts.before = () => {
+    if (f.calls.length === 2) f.source.resolvedCommit = '1'.repeat(40)
   }
-  writeFileSync(join(f.current, 'worker.mjs'), 'changed')
-  await assert.rejects(f.run(true))
-  assert.ok(f.calls.every((c) => c === 'list'))
-})
-
-test('切换来源审批严格核对本机内容、目录、版本、权限和工作机空闲状态', async (t) => {
-  const f = await gitSetup(t)
-  for (const change of [
-    { pluginKey: 'other' },
-    { version: '1.2.3' },
-    { approvalFingerprint: 'invalid' },
-    { contentIdentity: 'b'.repeat(64) },
-    { source: { kind: 'git', path: 'elsewhere' } }
-  ]) {
-    f.opts.onPrompt = (detail) => Object.assign(detail, change)
-    await assert.rejects(f.run(true), (e: UpdateFault) => {
-      assert.equal(e.details?.systemCode, 'APPROVAL_REQUIRED')
-      assert.doesNotMatch(e.message, /private-test/)
-      return true
-    })
-    assert.ok(!existsSync(f.opts.path))
-  }
-  for (const change of [
-    { repositoryMoved: { from: 'other', to: '' } },
-    { growth: { capabilities: ['extra'], contributions: [], execution: null } },
-    { growth: { capabilities: [], contributions: ['new'], execution: null } }
-  ]) {
-    f.opts.onPrompt = (detail) => {
-      if (change.repositoryMoved) change.repositoryMoved.to = f.opts.path
-      Object.assign(detail.update as object, change)
-    }
-    await assert.rejects(f.run(true), {
-      details: { updateStep: 'orca_update', systemCode: 'APPROVAL_REQUIRED', exit: 3 }
-    })
-    assert.ok(!existsSync(f.opts.path))
-  }
-  f.opts.onPrompt = () => {
+  await assert.rejects(f.run(), { details: { updateStep: 'source_changed' } })
+  f.opts.before = () => {
     f.opts.idle = false
   }
-  await assert.rejects(f.run(true), /暂停/)
-  f.opts.idle = true
-  f.opts.onPrompt = () => {
-    f.source.resolvedCommit = '1'.repeat(40)
-  }
-  await assert.rejects(f.run(true), { details: { updateStep: 'source_changed' } })
-  assert.equal(f.calls.includes('approve'), false)
-  check(f.current, f.old)
+  await assert.rejects(f.run(), { details: { updateStep: 'idle' } })
+  assert.ok(f.calls.every((c) => c === 'list'))
 })
 
-test('切换期间不覆盖外部文件，也不信任错误的宿主回执', async (t) => {
+test('拒绝扩权、错误安装回执和未知超时结果，不自动重放 Git 下载或审批', async (t) => {
   const f = await gitSetup(t)
-  f.opts.onPrompt = () => writeFileSync(join(f.opts.path, 'extra'), 'keep')
-  await assert.rejects(f.run(true), { details: { updateStep: 'staging_check' } })
-  assert.equal(readFileSync(join(f.opts.path, 'extra'), 'utf8'), 'keep')
-  assert.equal(f.calls.includes('approve'), false)
-  f.opts.onPrompt = () => {}
-  f.receipt.version = '0.8.0'
-  await assert.rejects(f.run(true), { details: { updateStep: 'orca_confirm' } })
+  for (const code of ['approval_required', 'git_auth_failed']) {
+    f.opts.failure = Object.assign(Error('private-test'), {
+      code: 3,
+      stdout: JSON.stringify({ error: { code } })
+    })
+    await assert.rejects(f.run(), {
+      details: { updateStep: 'git_install', systemCode: code.toUpperCase(), exit: 3 }
+    })
+  }
+  f.opts.failure = Object.assign(Error('timeout'), { killed: true })
+  await assert.rejects(f.run(), { details: { updateStep: 'git_install', systemCode: 'ETIMEDOUT' } })
+  f.opts.failure = undefined
+  for (const changes of [
+    { version: '0.8.0' },
+    { approval: 'approved' },
+    { contentHash: 'b'.repeat(64) },
+    { resolvedCommit: 'c'.repeat(40) }
+  ]) {
+    const before = { ...f.receipt }
+    Object.assign(f.receipt, changes)
+    await assert.rejects(f.run(), { details: { updateStep: 'orca_confirm' } })
+    Object.assign(f.receipt, before)
+  }
+  assert.equal(f.calls.filter((c) => c === 'git').length, 7)
   check(f.current, f.old)
 })
 

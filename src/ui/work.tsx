@@ -387,40 +387,16 @@ function session(s: State) {
 function updating(s: State) {
   const u = s.updates
   if (u.status === 'idle') return null
+  const git = u.source === 'git'
   if (u.status === 'downloading')
-    return <Progress label={'正在下载插件 ' + u.offered} value={u.percent} />
-  if (u.status === 'installing') return <Spinner label="正在更新插件" />
-  if (u.status === 'ready') {
-    if (!u.sourceChangeId) return note('插件 ' + u.offered + ' 会在空闲时安装。')
-    const id = u.sourceChangeId
-    return (
-      <Callout tone="warning" title="确认切换更新来源？">
-        <Stack gap="xs">
-          <Text size="sm">{'插件 ' + u.offered + ' 已验签。'}</Text>
-          <Text size="xs">将从 Git 切换到本地文件夹。以后的更新由中心提供，原有访问权限不变。</Text>
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="solid"
-              tone="accent"
-              disabled={busy()}
-              onPress={() => act({ type: 'decideUpdateSource', id, accept: true })}
-            >
-              确认切换并安装
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy()}
-              onPress={() => act({ type: 'decideUpdateSource', id, accept: false })}
-            >
-              暂不更新
-            </Button>
-          </Row>
-        </Stack>
-      </Callout>
+    return git ? (
+      note('正在核对插件 ' + u.offered + ' 的版本。')
+    ) : (
+      <Progress label={'正在下载插件 ' + u.offered} value={u.percent} />
     )
-  }
+  if (u.status === 'installing')
+    return <Spinner label={git ? 'Orca 正在从 GitHub 更新插件' : '正在更新插件'} />
+  if (u.status === 'ready') return note('插件 ' + u.offered + ' 会在空闲时安装。')
   return note('插件更新失败。' + (u.message || '请在中心重试。'), 'warning')
 }
 

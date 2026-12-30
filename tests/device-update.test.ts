@@ -82,7 +82,7 @@ function request(id: string, current: string, to = target): Action {
   return { type: 'updateDevice', id, current, target: to }
 }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, hostVersion = target) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-versions-')))
   const installs: { dir: string; data: Map<string, Buffer>; idle: boolean }[] = []
   const machines = new Set<Machine>()
@@ -133,15 +133,16 @@ async function setup(t: TestContext) {
     prefs = value
   }
   server.services.getPrefs = async () => prefs ?? {}
-  const center = await server.boot(target)
+  const center = await server.boot(hostVersion)
   await start(center, host)
   const device = (id: string) => {
     const d = center.snapshot().host.devices.find((d) => d.id === id)
     assert.ok(d)
     return d
   }
-  async function pair(folder: string, version: string) {
+  async function pair(folder: string, version: string, sourceUpdates = false) {
     const pc = profile(folder)
+    if (sourceUpdates) pc.services.updateSource = async () => 'folder'
     const work = await pc.boot(version)
     const { invitation } = (await act(center, { type: 'invite' })).host
     await act(work, { type: 'pair', name, invitation })
@@ -159,6 +160,27 @@ async function setup(t: TestContext) {
   }
   return { center, server, pair, profile, device, installs, machines }
 }
+
+test('0.19.1 不自动触发换源，手动仍能更新文件夹版，其他新版工作机自动更新', async (t) => {
+  const { center, pair, installs } = await setup(t, '0.19.3')
+  const old = await pair('legacy', '0.19.1')
+  assert.equal(old.work.snapshot().updates.mode, 'center')
+  assert.equal(old.status().phase, 'available')
+  assert.ok(old.status().canUpdate)
+  assert.equal(old.status().manualFolderOnly, true)
+  await act(center, { type: 'setAutoUpdate', enabled: false })
+  await act(center, { type: 'setAutoUpdate', enabled: true })
+  const next = await pair('modern', '0.19.2', true)
+  const dev = await pair('dev', '0.19.1', true)
+  await until('已支持按来源更新的同版本测试副本自动接收', () => dev.status().phase === 'waiting')
+  assert.ok(!dev.status().manualFolderOnly)
+  await until('新版工作机按自动策略接收文件夹包', () => next.status().phase === 'waiting')
+  assert.equal(old.work.snapshot().updates.mode, 'center')
+  assert.equal(old.status().phase, 'available')
+  assert.equal(installs.length, 0)
+  await act(center, request(old.id, '0.19.1', '0.19.3'))
+  await until('原文件夹安装仍可在中心发起', () => old.status().phase === 'waiting')
+})
 
 test('两个签名中心同时在线，断开并移除首个配对后仍可由另一个中心手动安装', async (t) => {
   const { center, pair, profile, installs } = await setup(t)

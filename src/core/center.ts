@@ -15,6 +15,7 @@ import { CodexLoginRequired, CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
 import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
+import { newer } from '../update/release.ts'
 import { cleanEnv } from './platform.ts'
 import type { AccountRow } from '../native/orca-accounts.ts'
 import type { ProfilePool, ProfileLease } from './profile-pool.ts'
@@ -200,18 +201,22 @@ export function serveConnection(link: Link, runtime: Runtime) {
   const sessions = new Map<string, Central | RelaySession>()
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
+  // 0.19.1 收完包才知道来源，Git 工作机会提示改装文件夹。先问版本，再开放自动更新。
+  const checkVersion = newer(publisher.version, '0.19.1')
+  let reported: { manualFolderOnly: boolean } | undefined
   const direct = (id: Provider) => !!link.access?.[id]?.length
   const forwarded = (id: Provider) => config.relay?.list(link, id) ?? []
   const allowed = (id: Provider) => direct(id) || !!forwarded(id).length
   function announce(policyOnly = false, legacyRequest = false) {
-    const autoUpdate = link.autoUpdate !== false
-    publisher.setAutoUpdate(autoUpdate)
-    updates.setAutoUpdate(autoUpdate)
+    const automatic = link.autoUpdate !== false && !reported?.manualFolderOnly
+    const autoUpdate = automatic && (!checkVersion || !!reported)
+    publisher.setAutoUpdate(automatic)
+    updates.setAutoUpdate(automatic)
     link.send({
       kind: 'nativeFeatures',
       version: 1,
       // 0.9.1 及更早客户端只看 release。关闭自动更新时不向它们提供自动拉取入口。
-      release: autoUpdate || legacyRequest ? publisher.version : '',
+      release: automatic || legacyRequest ? publisher.version : '',
       ...(!autoUpdate && { managedRelease: publisher.version }),
       autoUpdate,
       ...(policyOnly && { policyOnly: true }),
@@ -321,7 +326,14 @@ export function serveConnection(link: Link, runtime: Runtime) {
         else refreshUsage()
         return
       }
-      if (packet.kind === 'deviceStatus') return updates.report(packet)
+      if (packet.kind === 'deviceStatus') {
+        const status = updates.report(packet)
+        if (checkVersion && !reported && status) {
+          reported = status
+          if (link.autoUpdate !== false) announce(true)
+        }
+        return
+      }
       if (publisher.serve(packet)) return
       if (packet.kind === 'nativeModels') {
         void list(sid, service(packet), packet.ref).catch(() => link.close())

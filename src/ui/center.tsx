@@ -309,9 +309,9 @@ function summary(s: State, d: Device): string {
     unavailable: '',
     offline: '',
     requesting: '正在更新',
-    downloading: '正在更新',
-    waiting: d.update?.needsSourceChange ? '待工作机确认' : '等待更新',
-    installing: '正在更新',
+    downloading: d.update?.source === 'git' ? '正在核对版本' : '正在更新',
+    waiting: d.update?.needsSourceChange ? '待旧版工作机处理' : '等待更新',
+    installing: d.update?.source === 'git' ? '正在从 GitHub 安装' : '正在更新',
     error: '更新失败'
   }[updatePhase(d)]
   if (update) items.push(update)
