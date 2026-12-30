@@ -329,6 +329,7 @@ export type Action =
   | { type: 'hostModels'; agent: Provider }
   | { type: 'setAccess'; id: string; agent: Provider; models: Grant }
   | { type: 'setAutoUpdate'; enabled: boolean }
+  | { type: 'setName'; name: string }
   | { type: 'loadProfiles'; agent: ProfileAgent }
   | { type: 'setProfilePool'; agent: ProfileAgent; enabled: boolean; ids: string[] }
   | { type: 'loadCodexAccounts' }

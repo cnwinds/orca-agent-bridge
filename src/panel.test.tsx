@@ -1105,13 +1105,17 @@ test('中心按安装来源显示更新，旧版需切换时提示暂不更新�
   d.update = {
     ...base,
     version: '0.19.1',
-    target: '0.19.2',
+    target: '0.19.3',
     canUpdate: true,
     phase: 'available',
     manualFolderOnly: true
   }
   await post()
   assert.ok(view.find({ text: '更新文件夹版' }))
+  assert.equal(
+    view.find({ label: '工作机 Git 升级地址' })?.props.code,
+    'https://github.com/cnwinds/orca-agent-bridge#v0.19.3'
+  )
   assert.ok(
     view.find({
       text: '0.19.1 无法预先上报来源。Git 安装请在工作机用 Orca 从原 Git URL 更新一次，无需卸载。'
@@ -1160,6 +1164,66 @@ test('自动更新由中心设置，工作机只显示进度和失败原因', as
   s.updates.message = '签名不匹配'
   await post()
   assert.ok(view.find({ text: '插件更新失败。签名不匹配' }))
+  await clean(view)
+})
+
+test('中心设置可修改我的名称，保存和取消清理草稿，不停止中心', async () => {
+  const s = running()
+  s.host.running = true
+  const { view, actions, post } = await render(s)
+  const input = { label: '我的名称' }
+  const save = { text: '保存名称' }
+  const cancel = { text: '取消' }
+  await view.press(settings)
+  assert.equal(view.valueOf(input), '家里的电脑')
+  assert.equal(view.find(input)?.props.maxLength, 40)
+  assert.ok(!view.find(save))
+  assert.ok(!view.find(cancel))
+  await view.type(input, '临时名称', { replace: true })
+  assert.equal(view.valueOf(input), '临时名称')
+  assert.ok(view.find(save))
+  await view.press(cancel)
+  assert.equal(view.valueOf(input), '家里的电脑')
+  assert.ok(!view.find(save))
+  assert.ok(!view.find(cancel))
+  await view.type(input, '   ', { replace: true })
+  assert.equal(view.find(save)?.disabled, true)
+  assert.ok(view.find({ text: '请填 1 到 40 个字。' }))
+  await view.type(input, '新中心', { replace: true })
+  s.updates.status = 'installing'
+  await post()
+  assert.equal(view.find(save)?.disabled, true)
+  assert.equal(view.find(input)?.disabled, true)
+  s.updates.status = 'idle'
+  await post()
+  assert.equal(view.find(save)?.disabled, false)
+  s.name = '新中心'
+  await view.press(save)
+  assert.deepEqual(actions, [{ type: 'setName', name: '新中心' }])
+  assert.equal(s.host.running, true)
+  assert.ok(!view.find(save))
+  assert.ok(!view.find(cancel))
+  assert.equal(view.valueOf(input), '新中心')
+  await view.type(input, '未保存', { replace: true })
+  await view.press(back)
+  await view.press(settings)
+  assert.equal(view.valueOf(input), '新中心')
+  assert.ok(!view.find(save))
+  await clean(view)
+})
+
+test('中心未启动时也可保存我的名称，并去除首尾空白', async () => {
+  const s = sample()
+  const { view, actions } = await render(s)
+  await view.select(tabs, 'center')
+  await view.press(settings)
+  const input = { label: '我的名称' }
+  await view.type(input, ' 书房中心 ', { replace: true })
+  s.name = '书房中心'
+  await view.press({ text: '保存名称' })
+  assert.deepEqual(actions, [{ type: 'setName', name: '书房中心' }])
+  assert.equal(s.host.running, false)
+  assert.equal(view.valueOf(input), '书房中心')
   await clean(view)
 })
 
@@ -1385,7 +1449,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
-  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.2', percent: 42 }
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.3', percent: 42 }
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)
@@ -1481,6 +1545,56 @@ test('用量设置需要保存，按模式只显示相关参数，刷新时保�
   await post()
   assert.ok(!view.find({ text: '正常' }))
   assert.ok(view.find({ type: 'Collapsible', label: 'Codex 额度' }))
+  await clean(view)
+})
+
+test('分组可独立折叠，收起时保留配置和今日合计，更新或改名不影响折叠状态', async () => {
+  const s = usageSample()
+  s.host.groups = [{ id: 'one', name: '开发', access: {} }]
+  for (const d of s.host.devices) d.groupId = 'one'
+  const { view, post, actions } = await render(s)
+  const group = { type: 'Collapsible', label: '开发' }
+  const alpha = device('工作机 alpha')
+  const beta = device('工作机 beta')
+  assert.ok(view.find(alpha))
+  assert.ok(view.find(beta))
+  assert.ok(view.find({ text: '今日合计 已知 0.06M Token' }))
+  assert.ok(view.find({ text: '部分估价 $0.26' }))
+  await view.toggle(group)
+  assert.ok(!view.find(alpha))
+  assert.ok(!view.find(beta))
+  assert.ok(view.find({ text: '今日合计 已知 0.06M Token' }))
+  await view.press({ text: '配置' })
+  assert.ok(view.find({ text: '组内工作机 · 2 台' }))
+  await view.press(back)
+  assert.ok(!view.find(alpha))
+  s.host.groups[0].name = '研发'
+  s.host.devices[1].usage!.today = {
+    ...s.host.devices[1].usage!.today,
+    tokens: 1000000,
+    priced: 1000000,
+    nanoUsd: 1000000000,
+    reported: 6
+  }
+  await post()
+  assert.ok(!view.find(beta))
+  assert.ok(view.find({ text: '今日合计 已知 1.03M Token' }))
+  assert.ok(view.find({ text: '部分估价 $1.13' }))
+  delete s.host.devices[1].groupId
+  await post()
+  assert.ok(view.find({ text: '今日合计 已知 0.03M Token' }))
+  assert.ok(view.find({ text: '今日合计 1.00M Token' }))
+  assert.ok(!view.find(alpha))
+  assert.ok(view.find(beta))
+  await view.toggle({ type: 'Collapsible', label: '未分组' })
+  await view.toggle({ type: 'Collapsible', label: '研发' })
+  assert.ok(view.find(alpha))
+  assert.ok(!view.find(beta))
+  s.host.usage.settings.mode = 'off'
+  await post()
+  assert.ok(!view.find({ text: /今日合计/ }))
+  assert.ok(!view.find({ text: /部分估价/ }))
+  assert.deepEqual(actions, [])
   await clean(view)
 })
 

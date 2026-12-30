@@ -33,6 +33,7 @@ export const confirm = atom('')
 // 邀请和草稿只存在当前面板内，均不写入插件或工作区偏好。
 export const invitation = atom('')
 export const deviceName = atom<string | null>(null)
+export const myName = atom<string | null>(null)
 export const address = atom('')
 export const listenDraft = atom('')
 export const inviteDraft = atom('')
@@ -110,6 +111,7 @@ export function go(next: View) {
   set(groupName, null)
   set(groupSource, '')
   set(membership, null)
+  set(myName, null)
   const s = read(current)
   if (next.at === 'access' && s) draftAccess(s, next)
   else set(access, null)
@@ -200,6 +202,12 @@ function reconcile(old: State | null, s: State) {
     if (!center || !same(before?.alias, center.alias)) set(aliasDraft, null)
   }
   if (!same(old?.host.usage.settings, s.host.usage.settings)) set(usage, null)
+  if (old && old.name !== s.name) {
+    set(myName, null)
+    // 启动和配对共用本机名称。保留尚未提交的其他输入，清除已经保存过的旧值。
+    const draft = read(deviceName)?.trim()
+    if (draft === old.name || draft === s.name) set(deviceName, null)
+  }
   const editing = read(pool)
   if (editing) {
     const { enabled, ids } = poolOf(s, editing.agent)

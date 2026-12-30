@@ -1,4 +1,4 @@
-import type { UsageTotals } from './protocol.ts'
+import type { Device, UsageTotals } from './protocol.ts'
 
 // 仅在显示时把整数计量值四舍五入。小于半个显示单位的正数不能误报为零。
 export function millions(n: number) {
@@ -10,7 +10,7 @@ export function percent(n: number) {
   return (Number.isInteger(n) ? String(n) : (Math.round(n * 100) / 100).toFixed(2)) + '%'
 }
 
-export function tokens(s: UsageTotals) {
+export function tokens(s: Pick<UsageTotals, 'reported' | 'turns' | 'tokens'>) {
   if (!s.reported) return 'Token 未知'
   return (s.reported < s.turns ? '已知 ' : '') + millions(s.tokens) + ' Token'
 }
@@ -46,13 +46,39 @@ export function usd(nanoUsd: number) {
   return nanoUsd > 0 && !cents ? '< $0.01' : '$' + (cents / 100).toFixed(2)
 }
 
-export function priceLabel(s: UsageTotals) {
+export function priceLabel(s: Pick<UsageTotals, 'priced' | 'nanoUsd'>) {
   if (!s.priced) return '未估价'
   return usd(s.nanoUsd)
 }
 
-export function partialEstimate(s: UsageTotals) {
+export function partialEstimate(s: Pick<UsageTotals, 'reported' | 'turns' | 'priced' | 'tokens'>) {
   return s.priced < s.tokens || s.reported < s.turns
+}
+
+// 按当前成员合计原始数值，离线和暂停前的消费也归入当天。缺少记录不等于没有使用。
+export function groupToday(members: readonly Device[]) {
+  const total = { turns: 0, reported: 0, tokens: 0, priced: 0, nanoUsd: 0 }
+  let missing = false
+  for (const member of members) {
+    const today = member.usage?.today
+    if (!today) {
+      missing = true
+      continue
+    }
+    total.turns += today.turns
+    total.reported += today.reported
+    total.tokens += today.tokens
+    total.priced += today.priced
+    total.nanoUsd += today.nanoUsd
+  }
+  if (!total.turns) return { tokens: missing ? '今日用量未知' : '今日未使用', price: '' }
+  const counted = missing && total.reported === total.turns ? '已知 ' : ''
+  return {
+    tokens: '今日合计 ' + counted + tokens(total),
+    price: total.priced
+      ? (missing || partialEstimate(total) ? '部分估价 ' : '估价 ') + priceLabel(total)
+      : '未估价'
+  }
 }
 
 export function estimate(s: UsageTotals) {

@@ -4,6 +4,7 @@ import {
   Box,
   Button,
   Checkbox,
+  CodeView,
   Collapsible,
   Input,
   Progress,
@@ -148,6 +149,17 @@ function deviceInfo(s: State, d: Device) {
             '旧版 Git 工作机请选择「暂不更新」，再用 Orca 从原 Git 仓库更新一次，避免切换到本地文件夹。',
             'warning'
           )}
+        </Stack>
+      )}
+      {(legacy || (phase === 'waiting' && u.needsSourceChange)) && /^\d+\.\d+\.\d+$/.test(target) && (
+        <Stack gap="xs">
+          {note('工作机 → 设置 → 插件 → 添加插件 → Git URL。升级后沿用中心自动更新设置。')}
+          <CodeView
+            label="工作机 Git 升级地址"
+            code={'https://github.com/cnwinds/orca-agent-bridge#v' + target}
+            wrap
+            maxHeight="sm"
+          />
         </Stack>
       )}
       {phase === 'error' && u.failure && (

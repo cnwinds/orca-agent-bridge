@@ -21,7 +21,19 @@ import {
 import { agentNames, type State, type UsageGroup, type UsageSettings } from '../protocol'
 import { back, guarded, note, withHelp } from './parts'
 import { networkSettings } from './listen'
-import { act, busy, go, installing, locked, pool, poolOf, pooled, usage, type PoolAgent } from './store'
+import {
+  act,
+  busy,
+  go,
+  installing,
+  locked,
+  myName,
+  pool,
+  poolOf,
+  pooled,
+  usage,
+  type PoolAgent
+} from './store'
 
 const advanced = atom(false)
 const quotaOpen = atom(false)
@@ -332,15 +344,59 @@ function metering(s: State) {
   )
 }
 
+function myNameField(s: State) {
+  const draft = read(myName)
+  const value = draft ?? s.name
+  const trimmed = value.trim()
+  const dirty = value !== s.name
+  const invalid = !trimmed || trimmed.length > 40
+  const pending = busy() || installing(s)
+  const save = async () => {
+    if (!dirty || invalid || pending) return
+    if (await act({ type: 'setName', name: trimmed })) set(myName, null)
+  }
+  return (
+    <Stack gap="xs">
+      {title('我的名称')}
+      {withHelp(
+        '我的名称',
+        '工作机上显示的中心名称，也用于新配对。保存无需重启。工作机已有备注时，优先显示备注。',
+        <Input
+          label="我的名称"
+          labelHidden
+          maxLength={40}
+          value={value}
+          invalid={dirty && invalid}
+          disabled={pending}
+          onChange={(v) => set(myName, v)}
+          onSubmit={save}
+        />
+      )}
+      {dirty && invalid && note('请填 1 到 40 个字。', 'danger')}
+      {dirty && (
+        <Row gap="xs">
+          <Button size="sm" variant="solid" tone="accent" disabled={pending || invalid} onPress={save}>
+            保存名称
+          </Button>
+          <Button size="sm" variant="ghost" disabled={pending} onPress={() => set(myName, null)}>
+            取消
+          </Button>
+        </Row>
+      )}
+    </Stack>
+  )
+}
+
 export function settingsPage(s: State) {
   const available = pooled(s)
   return (
     <Stack gap="md">
       {back('中心设置', { at: 'home' })}
+      {myNameField(s)}
       {s.host.running && networkSettings(s)}
       {withHelp(
         '自动更新工作机',
-        '只控制本中心。工作机升级到 0.18.8 后，其他已配对中心也能提供更新。工作机验签通过后会在空闲时安装。',
+        '只控制本中心。工作机空闲时按原来源自动更新，Git 版从 GitHub 安装，文件夹版由中心传包。0.19.1 首次升级请打开设备详情。',
         <Switch
           label="自动更新工作机"
           checked={s.host.autoUpdate}

@@ -21,7 +21,7 @@ const target = '0.10.0'
 const key = fixture()
 const release = key.signed(target, 512 * 1024 + 21)
 
-// 仅在本次测试的内存构建里指定临时公钥，控制器、配对、分片和验签都走真实代码。
+// 内存构建替换临时发布公钥和 Git 附件请求，控制器、配对、分片和验签都走真实代码。
 const bundle = await build({
   entryPoints: [join(import.meta.dirname, '../src/core/controller.ts')],
   bundle: true,
@@ -39,6 +39,13 @@ const bundle = await build({
     {
       name: 'temporary-release',
       setup(b) {
+        b.onLoad({ filter: /[\\/]update[\\/]proof\.ts$/ }, () => ({
+          loader: 'ts',
+          contents: `export async function gitProof(version) {
+            if (version !== '0.19.3') throw Error()
+            return Buffer.from('${key.proof(key.signed('0.19.3')).toString('base64')}', 'base64')
+          }`
+        }))
         b.onLoad({ filter: /[\\/]update[\\/]release\.ts$/ }, ({ path }) => ({
           loader: 'ts',
           contents: readFileSync(path, 'utf8').replace(releaseKey, key.publicKey)
@@ -84,7 +91,7 @@ function request(id: string, current: string, to = target): Action {
 
 async function setup(t: TestContext, hostVersion = target) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-versions-')))
-  const installs: { dir: string; data: Map<string, Buffer>; idle: boolean }[] = []
+  const installs: { dir: string; data: Map<string, Buffer>; idle: boolean; git?: Buffer }[] = []
   const machines = new Set<Machine>()
   t.after(async () => {
     await Promise.all(Array.from(machines, (m) => m.shutdown()))
@@ -110,8 +117,8 @@ async function setup(t: TestContext, hostVersion = target) {
       projects: async () => [],
       focus: async () => null,
       notify: () => {},
-      installUpdate: async (bytes, dir, idle) => {
-        installs.push({ dir, data: bytes, idle: idle() })
+      installUpdate: async (bytes, dir, idle, git) => {
+        installs.push({ dir, data: bytes, idle: idle(), ...(git && { git: git.proof }) })
       }
     }
     async function boot(version: string) {
@@ -140,9 +147,9 @@ async function setup(t: TestContext, hostVersion = target) {
     assert.ok(d)
     return d
   }
-  async function pair(folder: string, version: string, sourceUpdates = false) {
+  async function pair(folder: string, version: string, source?: 'folder' | 'git') {
     const pc = profile(folder)
-    if (sourceUpdates) pc.services.updateSource = async () => 'folder'
+    if (source) pc.services.updateSource = async () => source
     const work = await pc.boot(version)
     const { invitation } = (await act(center, { type: 'invite' })).host
     await act(work, { type: 'pair', name, invitation })
@@ -170,8 +177,8 @@ test('0.19.1 不自动触发换源，手动仍能更新文件夹版，其他新�
   assert.equal(old.status().manualFolderOnly, true)
   await act(center, { type: 'setAutoUpdate', enabled: false })
   await act(center, { type: 'setAutoUpdate', enabled: true })
-  const next = await pair('modern', '0.19.2', true)
-  const dev = await pair('dev', '0.19.1', true)
+  const next = await pair('modern', '0.19.2', 'folder')
+  const dev = await pair('dev', '0.19.1', 'folder')
   await until('已支持按来源更新的同版本测试副本自动接收', () => dev.status().phase === 'waiting')
   assert.ok(!dev.status().manualFolderOnly)
   await until('新版工作机按自动策略接收文件夹包', () => next.status().phase === 'waiting')
@@ -180,6 +187,32 @@ test('0.19.1 不自动触发换源，手动仍能更新文件夹版，其他新�
   assert.equal(installs.length, 0)
   await act(center, request(old.id, '0.19.1', '0.19.3'))
   await until('原文件夹安装仍可在中心发起', () => old.status().phase === 'waiting')
+})
+
+test('默认开启自动更新，Git 和文件夹工作机分别从原来源安装一次，不需要手动指令', async (t) => {
+  const { center, pair, installs } = await setup(t, '0.19.3')
+  assert.equal(center.snapshot().host.autoUpdate, true)
+  const github = await pair('git-installed', '0.19.2', 'git')
+  const folder = await pair('folder-installed', '0.19.2', 'folder')
+  await until('两种来源均自动验签并等待空闲', () =>
+    [github, folder].every((p) => p.status().phase === 'waiting')
+  )
+  for (const p of [github, folder]) {
+    assert.equal(p.work.snapshot().updates.mode, 'auto')
+    assert.ok(!p.status().needsSourceChange && !p.status().manualFolderOnly)
+  }
+  assert.equal(github.status().source, 'git')
+  assert.equal(folder.status().source, 'folder')
+  await until('按原来源自动安装', () => installs.length === 2)
+  const next = key.signed('0.19.3')
+  assert.deepEqual(
+    installs.find((i) => i.dir === github.pluginDir),
+    { dir: github.pluginDir, idle: true, data: new Map(), git: key.proof(next) }
+  )
+  assert.deepEqual(
+    installs.find((i) => i.dir === folder.pluginDir),
+    { dir: folder.pluginDir, idle: true, data: next }
+  )
 })
 
 test('两个签名中心同时在线，断开并移除首个配对后仍可由另一个中心手动安装', async (t) => {

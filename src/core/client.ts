@@ -19,6 +19,7 @@ type ClientOptions = {
   changed: () => void
   updates?: UpdateClient
   secondaryVersion?: string
+  hostRenamed?: (name: unknown) => void
   permissionsChanged?: () => void
 }
 
@@ -177,6 +178,7 @@ export class CenterClient {
   private receive(packet: unknown) {
     if (!record(packet) || this.stopped) return
     const { state, updates, changed, permissionsChanged } = this.options
+    if (packet.kind === 'hostName') return this.options.hostRenamed?.(packet.name)
     if (packet.kind === 'ownUsage') {
       state.client.usage = readUsage(packet) ?? 'error'
       changed()

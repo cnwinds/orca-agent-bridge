@@ -91,8 +91,13 @@ function friendly(e: unknown) {
     ? e.message.slice(0, 480)
     : '操作失败，请检查工作区、系统钥匙串和连接状态。'
 }
-function label(s: string) {
-  if (!s.trim() || s.trim().length > 40 || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(s))
+function label(s: unknown) {
+  if (
+    typeof s !== 'string' ||
+    !s.trim() ||
+    s.trim().length > 40 ||
+    /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(s)
+  )
     throw Error('请输入 1 到 40 个可见字符作为名称。')
   return s.trim()
 }
@@ -364,17 +369,17 @@ export class Controller {
   }
   private save(
     options: {
+      name?: string
       autoUpdate?: boolean
       change?: { agent: 'codex' | ProfileAgent; choice: PoolChoice }
       address?: string
     } = {}
   ) {
     const { autoUpdate, change, address } = options
-    const { name, host } = this.s
+    const { host } = this.s
     const primary = this.peers.find((p) => p.id === 'primary')
     const prefs = {
       ...(this.legacyAgy ? { antigravity: true } : {}),
-      name,
       port: host.port,
       auto: primary?.auto ?? false,
       host: primary?.view.host ?? '',
@@ -393,6 +398,7 @@ export class Controller {
       }
       await this.svc.save({
         ...prefs,
+        name: options.name ?? this.s.name,
         address: address ?? host.address,
         trust: primary?.trust ?? emptyTrust(),
         centers: this.peers.filter((p) => p.id !== 'primary' && p.view.saved).map((p) => p.saved()),
@@ -407,6 +413,10 @@ export class Controller {
           change.agent === 'codex' ? this.cfg.codexPool : this.cfg.profilePools?.[change.agent]
         pool?.configure(change.choice)
         if (host.catalog?.agent === change.agent) delete host.catalog
+      }
+      if (options.name !== undefined) {
+        this.s.name = options.name
+        this.hub.setName(options.name)
       }
       if (autoUpdate !== undefined) {
         host.autoUpdate = autoUpdate
@@ -783,6 +793,23 @@ export class Controller {
           },
           updates: p.updater,
           secondaryVersion: this.noUpdate.current,
+          hostRenamed: (value) => {
+            if (p.link !== link || this.closed) return
+            let name: string
+            try {
+              name = label(value)
+            } catch {
+              return
+            }
+            if (view.host === name) return
+            link.name = view.host = name
+            this.refreshRoutes()
+            this.update()
+            void this.save().catch((error) => {
+              this.s.error = friendly(error)
+              this.update()
+            })
+          },
           changed: () => {
             if (p.state.error) {
               this.s.error = p.state.error
@@ -1107,6 +1134,7 @@ export class Controller {
         'keepCommand',
         'setUsage',
         'setDeviceLimit',
+        'setName',
         'setAutoUpdate',
         'setCodexPool',
         'setProfilePool'
@@ -1236,6 +1264,11 @@ export class Controller {
         if (!h.devices.some((d) => d.id === a.id)) throw Error('工作机未获授权。')
         this.usage.setLimit(a.id, a.limit)
         break
+      case 'setName': {
+        const name = label(a.name)
+        if (name !== this.s.name) await this.save({ name })
+        break
+      }
       case 'setAutoUpdate':
         if (typeof a.enabled !== 'boolean') throw Error('请选择是否自动更新工作机。')
         if (h.autoUpdate !== a.enabled) await this.save({ autoUpdate: a.enabled })

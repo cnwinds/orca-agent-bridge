@@ -714,6 +714,20 @@ export class Hub {
     return this.endpoint?.pin
   }
 
+  // 名称只影响展示。已认证的连接保留身份和会话，旧版工作机在下次握手时读取新名称。
+  setName(name: string) {
+    const next = deviceName(name)
+    if (next === this.name) return
+    this.name = next
+    for (const channel of this.online.values()) {
+      try {
+        channel.send({ kind: 'hostName', name: next })
+      } catch {
+        channel.close()
+      }
+    }
+  }
+
   setAutoUpdate(enabled: boolean) {
     if (typeof enabled !== 'boolean') throw Error('更新设置无效。')
     if (this.autoUpdate === enabled) return

@@ -200,6 +200,108 @@ test('增加网卡不影响配对和连接，核对号码中或在线的网卡�
   assert.ok(hub.listening.includes(local))
 })
 
+test(
+  '中心改名保留邀请、配对和授权，保存失败不通知，在线和重连均使用新名称',
+  { timeout: 15000 },
+  async (t) => {
+    const services = memory()
+    const center = new Controller({ binary: process.execPath }, services)
+    t.after(() => center.shutdown())
+    await center.init('test')
+    const probe = createServer().listen(0, local)
+    await once(probe, 'listening')
+    const addr = probe.address()
+    assert.ok(addr && typeof addr !== 'string')
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
+    await center.act({
+      type: 'startHost',
+      address: local,
+      port: addr.port,
+      name: '原中心',
+      autoStart: false
+    })
+    const invitation = (await center.act({ type: 'invite' })).host.invitation
+    assert.ok(invitation)
+    const save = services.save
+    services.save = async () => {
+      throw Error('存储失败')
+    }
+    const failed = await center.act({ type: 'setName', name: '未保存' })
+    assert.match(failed.error, /存储失败/)
+    assert.equal(failed.name, '原中心')
+    assert.ok(failed.host.invitation === invitation)
+    services.save = save
+    let notify!: (name: string) => void
+    const checked = new Promise<string>((resolve) => {
+      notify = resolve
+    })
+    const work = memory().secrets
+    const connection = connect(
+      work,
+      '测试工作机',
+      invitation,
+      (_, name) => notify(name),
+      AbortSignal.timeout(10000)
+    )
+    assert.equal(await Promise.race([checked, connection.then(() => '提前配对')]), '原中心')
+    const [pending] = center.snapshot().host.pending
+    const renamed = await center.act({ type: 'setName', name: ' 新中心 ' })
+    assert.equal(renamed.name, '新中心')
+    assert.ok(renamed.host.pending[0]?.code === pending.code)
+    const accepted = await center.act({
+      type: 'decide',
+      id: pending.id,
+      code: pending.code,
+      accept: true
+    })
+    assert.equal(accepted.error, '')
+    const link = await connection
+    t.after(() => link.close())
+    assert.equal(link.name, '新中心')
+    assert.equal((await services.getPrefs()).name, '新中心')
+    const auth = await center.act({ type: 'setAccess', id: pending.id, agent: 'pi', models: '*' })
+    assert.equal(auth.error, '')
+    const notices: string[] = []
+    const changed = new Promise<void>((resolve) => {
+      link.onMessage((packet) => {
+        const message = packet as { kind: string; name: string }
+        if (message.kind === 'hostName') {
+          notices.push(message.name)
+          resolve()
+        }
+      })
+    })
+    for (const name of ['  ', '有\n换行', '甲'.repeat(41), '\u202e逆序']) {
+      assert.ok((await center.act({ type: 'setName', name })).error)
+    }
+    services.save = async () => {
+      throw Error('存储失败')
+    }
+    assert.ok((await center.act({ type: 'setName', name: '放弃' })).error)
+    services.save = save
+    const final = await center.act({ type: 'setName', name: '办公室' })
+    assert.equal(final.error, '')
+    assert.equal(final.host.port, addr.port)
+    assert.equal(final.host.devices[0].online, true)
+    await changed
+    assert.deepEqual(notices, ['办公室'])
+    link.close()
+    const resumed = await connect(
+      work,
+      '测试工作机',
+      null,
+      () => assert.fail('已保存配对不需再次确认'),
+      AbortSignal.timeout(10000)
+    )
+    t.after(() => resumed.close())
+    assert.equal(resumed.name, '办公室')
+    const [device] = center.snapshot().host.devices
+    assert.equal(device.id, pending.id)
+    assert.deepEqual(device.access, { pi: '*' })
+    assert.equal((await services.getPrefs()).name, '办公室')
+  }
+)
+
 test('控制器保存全部选择、刷新网卡、自动恢复，拒绝未知地址及存储失败回滚', async (t) => {
   const { ips, bound } = virtualNetwork(t)
   const probe = createServer().listen(0, local)

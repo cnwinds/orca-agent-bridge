@@ -18,8 +18,8 @@ import {
   Switch,
   Text
 } from 'orca'
-import { providerIds, type Device, type State } from '../protocol'
-import { partialEstimate, priceLabel, tokens } from '../usage-format'
+import { providerIds, type Device, type DeviceGroup, type State } from '../protocol'
+import { groupToday, partialEstimate, priceLabel, tokens } from '../usage-format'
 import { accessPage, devicePage, groupPage, updatePhase } from './device'
 import { groupOptions, modelSummary, newGroupPage } from './groups'
 import { diagnosticsButton } from './diagnostics'
@@ -43,6 +43,8 @@ import {
 } from './store'
 
 const adding = atom(false)
+// 只保留本次侧栏中折叠的节点。按稳定编号记录，改名、更新用量和返回列表不影响展开状态。
+const folded = atom<string[]>([])
 
 // 配对请求等着人处理，在中心的每一层都显示。
 function requests(s: State) {
@@ -345,9 +347,67 @@ function deviceRow(s: State, d: Device) {
   )
 }
 
+function branch(s: State, group: DeviceGroup | null, members: Device[]) {
+  const id = group ? 'group:' + group.id : 'ungrouped'
+  const name = group?.name ?? '未分组'
+  const open = members.length > 0 && !read(folded).includes(id)
+  const total = s.host.usage.settings.mode === 'off' ? null : groupToday(members)
+  return (
+    <Stack key={id} gap="xs">
+      <Box background="muted" radius="sm" paddingX="sm" paddingY="xs">
+        <Row justify="between" gap="xs" align="center">
+          <Box grow minWidth={0}>
+            <Collapsible
+              title={name}
+              open={open}
+              disabled={!members.length}
+              onChange={(expanded) => {
+                const rest = read(folded).filter((key) => key !== id)
+                set(folded, expanded ? rest : [...rest, id])
+              }}
+            />
+          </Box>
+          <Box direction="row" gap="xs" align="center" shrink={false}>
+            {note(members.length + ' 台')}
+            {group && (
+              <Button
+                size="sm"
+                variant="ghost"
+                tooltip={name + ' · ' + modelSummary(group)}
+                onPress={() => go({ at: 'group', id: group.id })}
+              >
+                {s.host.running ? '配置' : '查看'}
+              </Button>
+            )}
+          </Box>
+        </Row>
+        {total && (
+          <Row justify="between" gap="xs" wrap>
+            {note(total.tokens)}
+            {total.price && note(total.price)}
+          </Row>
+        )}
+      </Box>
+      {open && (
+        <Box direction="row" gap="xs">
+          <Box width={8} shrink={false} />
+          <Box grow minWidth={0} gap="xs">
+            {members.map((d) => deviceRow(s, d))}
+          </Box>
+        </Box>
+      )}
+    </Stack>
+  )
+}
+
 function devices(s: State) {
   const { devices, groups, invitation, listening } = s.host
-  const ungrouped = devices.filter((d) => !d.groupId)
+  const members = new Map(groups.map((g) => [g.id, [] as Device[]]))
+  const ungrouped: Device[] = []
+  for (const device of devices) {
+    const list = (device.groupId ? members.get(device.groupId) : undefined) ?? ungrouped
+    list.push(device)
+  }
   return (
     <Stack gap="xs">
       {withHelp(
@@ -392,41 +452,10 @@ function devices(s: State) {
         !read(revealed) &&
         !read(inviteDraft) &&
         note(s.host.running ? '尚未配对工作机' : '启动中心后可以添加。')}
-      {groups.map((g) => {
-        const members = devices.filter((d) => d.groupId === g.id)
-        const edit = () => go({ at: 'group', id: g.id })
-        return (
-          <Stack key={g.id} gap="xs">
-            <Box background="muted" radius="sm" paddingX="sm">
-              <Row justify="between" gap="xs">
-                <Box grow minWidth={0}>
-                  <Text size="sm" weight="semibold" truncate>
-                    {g.name}
-                  </Text>
-                </Box>
-                <Box direction="row" gap="xs" align="center" shrink={false}>
-                  {note(members.length + ' 台')}
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    tooltip={g.name + ' · ' + modelSummary(g)}
-                    onPress={edit}
-                  >
-                    {s.host.running ? '配置' : '查看'}
-                  </Button>
-                </Box>
-              </Row>
-            </Box>
-            {members.map((d) => deviceRow(s, d))}
-          </Stack>
-        )
-      })}
-      {ungrouped.length > 0 && (
-        <Stack gap="xs">
-          {groups.length > 0 && note('未分组 · ' + ungrouped.length + ' 台')}
-          {ungrouped.map((d) => deviceRow(s, d))}
-        </Stack>
-      )}
+      {groups.map((g) => branch(s, g, members.get(g.id)!))}
+      {groups.length
+        ? ungrouped.length > 0 && branch(s, null, ungrouped)
+        : ungrouped.map((d) => deviceRow(s, d))}
     </Stack>
   )
 }

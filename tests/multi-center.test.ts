@@ -427,6 +427,32 @@ test(
   }
 )
 
+test('在线中心改名只更新所属连接，保留本机备注和模型路由，忽略非法公告', async (t) => {
+  const f = await fixture(t, [{ name: '原名' }, { name: '另一中心' }])
+  const [a, b] = f.centers
+  await f.init()
+  const idA = await f.pair(a)
+  const idB = await f.pair(b)
+  await f.settled([idA, idB])
+  await f.act({ type: 'renameCenter', id: idA, alias: '本地显示' })
+  const original = a.link()
+  const routes = f.workModels()
+  assert.ok(routes.length)
+  a.hub.setName('新名称')
+  await f.until((s) => f.centerOf(s, idA)?.host === '新名称')
+  assert.equal(f.centerOf(f.state(), idA)?.alias, '本地显示')
+  assert.equal(f.centerOf(f.state(), idB)?.host, '另一中心')
+  assert.deepEqual(f.workModels(), routes)
+  original.send({ kind: 'hostName', name: '禁止\n换行' })
+  original.send({ kind: 'hostName', name: null })
+  await wait(60)
+  assert.equal(f.centerOf(f.state(), idA)?.host, '新名称')
+  assert.equal(a.link(), original)
+  assert.equal(a.connections(), 1)
+  await f.act({ type: 'renameCenter', id: idA, alias: '' })
+  assert.equal(f.centerOf(f.state(), idA)?.title, '新名称')
+})
+
 test(
   '独立断开重连、切换与忘记按 centerId 生效，别名与多中心重启持久化',
   { timeout: 60000 },
