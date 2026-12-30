@@ -1,5 +1,7 @@
 # 个人设备桥任务看板
 
+**0.19.3 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.3)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/52704729824)和[正式包复验](../联调与验收.md#中心名称与分组列表)。本机中心仍运行 0.19.2。已安排按原 Git 来源定时升级，只读预检通过，实际重载结果待验。
+
 **0.19.3 中心名称与分组列表**　中心设置可直接修改「我的名称」。分组支持独立折叠，按当前成员合计今日 Token 和费用，折叠时保留配置入口。0.19.1 过渡提示附带目标版本的 Git URL。DeepSeek 子智能体负责名称表单和分组合计单元测试，GLM 的改名回环测试未交付，主控接手回环测试并完成保存与通知、分组展示、汇总、更新验证及[集成验收](../联调与验收.md#中心名称与分组列表)。
 
 **0.19.2 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.2)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/52686272473)。本机中心沿原 Git 来源升级并重载，仍有五台配对、四台在线。三台 0.19.1 已显示可更新，未触发换源。详见[验收记录](../联调与验收.md#按原安装来源更新)。
