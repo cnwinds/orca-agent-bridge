@@ -4,7 +4,7 @@ import { initialState, type Device, type Session, type State } from './protocol'
 const fresh = initialState()
 fresh.name = '书房电脑'
 fresh.runtime = { ...fresh.runtime, status: 'ready', source: 'system' }
-fresh.updates.current = '0.18.11'
+fresh.updates.current = '0.19.0'
 fresh.cli = {
   checking: false,
   message: '',
@@ -129,11 +129,11 @@ const centers: State = {
     { id: 'office', host: '办公室', status: 'connecting', code: '', saved: true },
     { id: 'home', host: '家里的中心', status: 'idle', code: '', saved: true }
   ],
-  updates: { ...fresh.updates, status: 'downloading', offered: '0.18.11', percent: 42 }
+  updates: { ...fresh.updates, status: 'downloading', offered: '0.19.0', percent: 42 }
 }
 
 // 中心
-const update = { version: '0.18.11', target: '0.18.11', percent: 0, canUpdate: false }
+const update = { version: '0.19.0', target: '0.19.0', percent: 0, canUpdate: false }
 const day = {
   turns: 53,
   reported: 53,
@@ -251,9 +251,19 @@ const center: State = {
   }
 }
 const stopped: State = { ...fresh, host: { ...fresh.host, autoStart: true } }
-const requested: State = {
+const grouped: State = {
   ...center,
-  host: { ...center.host, pending: [{ name: '演示工作机', id: 'p', code: '12 34 56' }] }
+  host: {
+    ...center.host,
+    groups: [{ id: 'office', name: '工作室', access: devices[0].access }],
+    devices: devices.map((d, i) =>
+      i === 2 ? d : { ...d, groupId: 'office', access: devices[0].access }
+    )
+  }
+}
+const requested: State = {
+  ...grouped,
+  host: { ...grouped.host, pending: [{ name: '演示工作机', id: 'p', code: '12 34 56' }] }
 }
 
 const at = (state: State) => ({
@@ -274,5 +284,6 @@ export default defineCheck({
   centers: { theme: 'light', ...at(centers) },
   stopped: at(stopped),
   center: at(center),
+  grouped: at(grouped),
   requested: { theme: 'light', ...at(requested) }
 })

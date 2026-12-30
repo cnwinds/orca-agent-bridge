@@ -24,6 +24,7 @@ import {
   providerIds,
   usagePeriods,
   type Device,
+  type DeviceGroup,
   type DeviceUpdate,
   type ModelSummary,
   type Provider,
@@ -36,6 +37,7 @@ import { estimate, millions, partialEstimate, percent, priceLabel, tokenParts } 
 import { aliasField } from './aliases'
 import { back, entry, guarded, note, withHelp } from './parts'
 import { diagnosticsButton } from './diagnostics'
+import { deviceMembership, dissolve, groupHeader } from './groups'
 import { runtimeLink } from './runtimes'
 import {
   access,
@@ -149,10 +151,10 @@ function deviceInfo(s: State, d: Device) {
   )
 }
 
-function grants(s: State, d: Device) {
+function grants(s: State, d: Device | DeviceGroup) {
   const opened = providerIds.filter((id) => d.access[id]?.length)
   const rest = providerIds.filter((id) => !d.access[id]?.length)
-  const edit = (agent: Provider) => go({ at: 'access', id: d.id, agent })
+  const edit = (agent: Provider) => go({ at: 'access', id: d.id, agent, group: !('online' in d) })
   return (
     <Stack gap="xs">
       <Row justify="between" gap="xs" wrap>
@@ -194,8 +196,32 @@ function grants(s: State, d: Device) {
   )
 }
 
-// 二次分享和下游中转授权。只列中心已授权可二次分享的模型，已离线的保留以便移除。
+// 允许二次分享始终按设备设置。
 function sharing(s: State, d: Device) {
+  return (
+    <Stack gap="sm">
+      <Text size="sm" weight="semibold">
+        二次分享与中转
+      </Text>
+      {withHelp(
+        '二次分享',
+        '允许「' + displayName(d) + '」作为中心，把本机授权给它的直连模型再分享给其他工作机。',
+        <Switch
+          label="允许二次分享"
+          checked={!!d.canRelay}
+          disabled={busy() || !s.host.running}
+          onChange={(enabled) => act({ type: 'setRelay', id: d.id, enabled })}
+        />
+      )}
+      {note('中转机可见对话与工具数据。只允许转发一次。', 'warning')}
+      {!s.host.running && note('启动中心后可调整二次分享。')}
+      {!d.groupId && relayGrants(s, d)}
+    </Stack>
+  )
+}
+
+// 只列中心已授权可二次分享的模型，已离线的保留以便移除。
+function relayGrants(s: State, d: Device | DeviceGroup) {
   const listed = s.host.relayModels ?? []
   const saved = d.relays ?? []
   const draft = read(relays)
@@ -219,97 +245,92 @@ function sharing(s: State, d: Device) {
   const index = Math.min(edit.page, pages - 1)
   const changed = chosen.length !== saved.length || chosen.some((id) => !saved.includes(id))
   const pending = busy() || !s.host.running
-  const name = displayName(d)
+  const grouped = !('online' in d)
+  const tight = saved.some((id) => !chosen.includes(id))
   const toggle = (id: string, enabled: boolean) =>
     set(relays, {
       ...edit,
       models: enabled ? [...chosen, id] : chosen.filter((x) => x !== id)
     })
   return (
-    <Stack gap="sm">
-      <Text size="sm" weight="semibold">
-        二次分享与中转
-      </Text>
+    <Stack gap="xs">
       {withHelp(
-        '二次分享',
-        '允许「' + name + '」作为中心，把本机授权给它的直连模型再分享给其他工作机。',
-        <Switch
-          label="允许二次分享"
-          checked={!!d.canRelay}
-          disabled={pending}
-          onChange={(enabled) => act({ type: 'setRelay', id: d.id, enabled })}
+        '下游授权',
+        '只列中心已授权可二次分享的模型。勾选' +
+          (grouped ? '整组' : '这台工作机') +
+          '可用的中转模型，默认不开放。',
+        <Text size="sm" weight="medium">
+          下游授权模型
+        </Text>
+      )}
+      {(listed.length + missing.length > pageSize || query) && (
+        <Input
+          label="搜索中转模型"
+          type="search"
+          maxLength={96}
+          value={edit.query}
+          onChange={(query) => set(relays, { ...edit, query, page: 0 })}
         />
       )}
-      {note('中转机可见对话与工具数据。只允许转发一次。', 'warning')}
-      {!s.host.running && note('启动中心后可调整二次分享。')}
-      <Stack gap="xs">
-        {withHelp(
-          '下游授权',
-          '只列中心已授权可二次分享的模型。勾选这台工作机可用的中转模型，默认不开放。',
-          <Text size="sm" weight="medium">
-            下游授权模型
-          </Text>
-        )}
-        {(listed.length + missing.length > pageSize || query) && (
-          <Input
-            label="搜索中转模型"
-            type="search"
-            maxLength={96}
-            value={edit.query}
-            onChange={(query) => set(relays, { ...edit, query, page: 0 })}
-          />
-        )}
-        {rows.slice(index * pageSize, (index + 1) * pageSize).map((row) => (
-          <Checkbox
-            key={row.id}
-            label={row.label}
-            description={row.description}
-            checked={chosen.includes(row.id)}
-            disabled={pending || (chosen.length >= 256 && !chosen.includes(row.id))}
-            onChange={(enabled) => toggle(row.id, enabled)}
-          />
-        ))}
-        {!rows.length && note(query ? '没有匹配的模型。' : '暂无可二次分享的模型。')}
-        {pages > 1 && (
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={!index}
-              onPress={() => set(relays, { ...edit, page: index - 1 })}
-            >
-              上一页
-            </Button>
-            {note(index + 1 + ' / ' + pages)}
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={index + 1 >= pages}
-              onPress={() => set(relays, { ...edit, page: index + 1 })}
-            >
-              下一页
-            </Button>
-          </Row>
-        )}
-        {chosen.length > 0 && note('已选 ' + chosen.length + ' / 256')}
-        {changed && (
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="solid"
-              tone="accent"
-              disabled={pending}
-              onPress={() => act({ type: 'setRelays', id: d.id, models: chosen })}
-            >
-              保存授权
-            </Button>
-            <Button size="sm" variant="ghost" disabled={busy()} onPress={() => set(relays, null)}>
-              取消
-            </Button>
-          </Row>
-        )}
-      </Stack>
+      {rows.slice(index * pageSize, (index + 1) * pageSize).map((row) => (
+        <Checkbox
+          key={row.id}
+          label={row.label}
+          description={row.description}
+          checked={chosen.includes(row.id)}
+          disabled={pending || (chosen.length >= 256 && !chosen.includes(row.id))}
+          onChange={(enabled) => toggle(row.id, enabled)}
+        />
+      ))}
+      {!rows.length && note(query ? '没有匹配的模型。' : '暂无可二次分享的模型。')}
+      {pages > 1 && (
+        <Row gap="xs">
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={!index}
+            onPress={() => set(relays, { ...edit, page: index - 1 })}
+          >
+            上一页
+          </Button>
+          {note(index + 1 + ' / ' + pages)}
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={index + 1 >= pages}
+            onPress={() => set(relays, { ...edit, page: index + 1 })}
+          >
+            下一页
+          </Button>
+        </Row>
+      )}
+      {chosen.length > 0 && note('已选 ' + chosen.length + ' / 256')}
+      {tight && note(disconnectWarning(grouped), 'warning')}
+      {changed && (
+        <Row gap="xs">
+          <Button
+            size="sm"
+            variant="solid"
+            tone={tight ? 'danger' : 'accent'}
+            disabled={pending}
+            onPress={() =>
+              act({ type: grouped ? 'setGroupRelays' : 'setRelays', id: d.id, models: chosen })
+            }
+          >
+            保存授权
+          </Button>
+          <Button size="sm" variant="ghost" disabled={busy()} onPress={() => set(relays, null)}>
+            取消
+          </Button>
+        </Row>
+      )}
     </Stack>
+  )
+}
+
+function disconnectWarning(grouped: boolean) {
+  return (
+    '收紧后会立即断开' + (grouped ? '组内所有在线工作机' : '这台工作机') + '，正在运行的任务会停止。'
   )
 }
 
@@ -593,9 +614,10 @@ export function devicePage(s: State, d: Device) {
           original: d.name
         })}
       </Stack>
+      {deviceMembership(s, d)}
       <Separator />
       {usage(s, d)}
-      {grants(s, d)}
+      {!d.groupId && grants(s, d)}
       {sharing(s, d)}
       <Separator />
       {guarded(
@@ -609,6 +631,20 @@ export function devicePage(s: State, d: Device) {
         { type: 'revoke', id: d.id },
         { beside: note('设备编号 ' + d.id.slice(0, 8)) }
       )}
+    </Stack>
+  )
+}
+
+export function groupPage(s: State, group: DeviceGroup) {
+  return (
+    <Stack gap="sm">
+      {groupHeader(s, group)}
+      <Separator />
+      {note('模型配置对整组生效。用量限额与二次分享仍按工作机设置。')}
+      {grants(s, group)}
+      {s.host.relayModels?.length || group.relays?.length ? relayGrants(s, group) : null}
+      {s.host.running && <Separator />}
+      {s.host.running && dissolve(group)}
     </Stack>
   )
 }
@@ -700,7 +736,7 @@ function picker(edit: AccessDraft, listed?: { model: string; displayName: string
   )
 }
 
-export function accessPage(s: State, d: Device, agent: Provider) {
+export function accessPage(s: State, d: Device | DeviceGroup, agent: Provider) {
   const edit = read(access) ?? { mode: 'off' as Mode, selected: [], query: '', page: 0 }
   const runtime = s.cli?.items.find((item) => item.id === agent)
   const reading = readingModels(agent)
@@ -718,8 +754,9 @@ export function accessPage(s: State, d: Device, agent: Provider) {
       : previous === '*' ||
         (previous?.length || 0) !== models.length ||
         models.some((id) => !previous?.includes(id))
-  const done = { at: 'device', id: d.id } as const
-  const original = originalName(d)
+  const grouped = !('online' in d)
+  const done = { at: grouped ? 'group' : 'device', id: d.id } as const
+  const original = grouped ? '' : originalName(d)
   return (
     <Stack gap="sm">
       {withHelp(
@@ -730,7 +767,11 @@ export function accessPage(s: State, d: Device, agent: Provider) {
             : ''),
         back(agentNames[agent], done)
       )}
-      {note('授权对象　' + displayName(d) + (original ? '（原名 ' + original + '）' : ''))}
+      {note(
+        grouped
+          ? '分组「' + d.name + '」· 对整组生效'
+          : '授权对象　' + displayName(d) + (original ? '（原名 ' + original + '）' : '')
+      )}
       {catalog?.agent === agent &&
         catalog.toolMode &&
         note(
@@ -792,13 +833,16 @@ export function accessPage(s: State, d: Device, agent: Provider) {
           {reading ? '正在读取模型…' : listed ? '重新读取' : '读取模型'}
         </Button>
       </Row>
-      {tight && note('收紧后会立即断开这台工作机，正在运行的任务会停止。', 'warning')}
+      {tight && note(disconnectWarning(grouped), 'warning')}
       <Button
         variant="solid"
         tone={tight ? 'danger' : 'accent'}
-        disabled={busy() || !changed || (edit.mode === 'selected' && !edit.selected.length)}
+        disabled={
+          !s.host.running || busy() || !changed || (edit.mode === 'selected' && !edit.selected.length)
+        }
         onPress={async () => {
-          if (await act({ type: 'setAccess', id: d.id, agent, models })) go(done)
+          if (await act({ type: grouped ? 'setGroupAccess' : 'setAccess', id: d.id, agent, models }))
+            go(done)
         }}
       >
         保存

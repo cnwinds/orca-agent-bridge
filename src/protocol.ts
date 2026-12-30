@@ -146,6 +146,7 @@ export function defaultLimit(): DeviceLimit {
   return { weight: 2, daily: 0, paused: false }
 }
 export type Device = {
+  groupId?: string
   alias?: string
   canRelay?: boolean
   relays?: string[]
@@ -155,6 +156,19 @@ export type Device = {
   online: boolean
   access: Access
   update?: DeviceUpdate
+}
+export type DeviceGroup = Pick<Device, 'id' | 'name' | 'access' | 'relays'>
+
+// 调整模型和切换分组使用相同的断线判定，面板可在保存前提示影响。
+type ModelPermissions = Pick<Device, 'access' | 'relays'>
+export function reducesModels(before: ModelPermissions, after: ModelPermissions) {
+  return (
+    providerIds.some((id) => {
+      const old = before.access[id]
+      const next = after.access[id]
+      return next !== '*' && (old === '*' || old?.some((m) => !next?.includes(m)))
+    }) || !!before.relays?.some((id) => !after.relays?.includes(id))
+  )
 }
 export type Pending = { id: string; name: string; code: string }
 export type CliId = Exclude<Provider, 'gemini' | 'kimi'> | 'node'
@@ -267,6 +281,7 @@ export type State = {
     expires: number
     pending: Pending[]
     devices: Device[]
+    groups: DeviceGroup[]
     catalog?: {
       agent: Provider
       toolMode?: 'native' | 'text' | 'mixed'
@@ -291,6 +306,12 @@ export type Action =
   | { type: 'cliRefresh' }
   | { type: 'selectCenter'; id: string }
   | { type: 'renameCenter' | 'renameDevice'; id: string; alias: string }
+  | { type: 'createGroup'; name: string; deviceId?: string }
+  | { type: 'renameGroup'; id: string; name: string }
+  | { type: 'deleteGroup'; id: string }
+  | { type: 'setDeviceGroup'; id: string; groupId: string | null }
+  | { type: 'setGroupAccess'; id: string; agent: Provider; models: Grant }
+  | { type: 'setGroupRelays'; id: string; models: string[] }
   | { type: 'setRelay'; id: string; enabled: boolean }
   | { type: 'setRelays'; id: string; models: string[] }
   | { type: 'disconnect' | 'reconnect'; centerId?: string }
@@ -318,7 +339,7 @@ export type Action =
       type: 'stopHost' | 'refresh' | 'clearError' | 'clearHistory'
     }
   | { type: 'cancel'; id: string }
-  | { type: 'decide'; id: string; accept: boolean; code?: string }
+  | { type: 'decide'; id: string; accept: boolean; code?: string; groupId?: string }
   | { type: 'revoke'; id: string }
   | { type: 'pair'; invitation: string; name: string }
   | { type: 'approve'; id: string; accept: boolean }
@@ -354,7 +375,8 @@ export function initialState(): State {
       invitation: '',
       expires: 0,
       pending: [],
-      devices: []
+      devices: [],
+      groups: []
     },
     centers: [],
     client: { status: 'idle', code: '', host: '', saved: false },

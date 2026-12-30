@@ -721,6 +721,112 @@ test('添加工作机后核对号码，允许后直接进入设备页，移除�
   await clean(view)
 })
 
+test('已有工作机建组后配置整组模型，收紧会提示，解散需要确认', async () => {
+  const s = running()
+  const source = { id: 'a', name: '主机', online: true, access: { pi: ['one'] } }
+  s.host.devices = [source]
+  const { view, actions } = await render(s)
+  await view.press({ text: '新建分组' })
+  assert.equal(view.find({ text: '创建分组' })?.disabled, true)
+  await view.type({ label: '分组名称' }, '  工作室 ')
+  await view.select({ label: '模型配置' }, source.id)
+  s.host.groups = [{ id: 'office', name: '工作室', access: source.access }]
+  s.host.devices[0].groupId = 'office'
+  await view.press({ text: '创建分组' })
+  assert.deepEqual(actions[0], { type: 'createGroup', name: '工作室', deviceId: 'a' })
+  assert.ok(view.find({ text: '组内工作机 · 1 台' }))
+  await view.press(device('Pi'))
+  assert.ok(view.find({ text: /工作室.*对整组生效/ }))
+  await view.select({ label: '开放范围' }, 'off')
+  assert.ok(view.find({ text: /立即断开组内所有在线工作机/ }))
+  s.host.groups[0].access = {}
+  s.host.devices[0].access = {}
+  await view.press({ text: '保存' })
+  assert.deepEqual(actions[1], { type: 'setGroupAccess', id: 'office', agent: 'pi', models: [] })
+  await view.press({ text: '改名' })
+  await view.type({ label: '分组名称' }, '家用', { replace: true })
+  s.host.groups[0].name = '家用'
+  await view.press({ text: '保存名称' })
+  assert.deepEqual(actions[2], { type: 'renameGroup', id: 'office', name: '家用' })
+  await view.press({ text: '解散分组' })
+  assert.equal(actions.length, 3)
+  assert.ok(view.find({ text: /保留当前模型/ }))
+  s.host.groups = []
+  delete s.host.devices[0].groupId
+  await view.press({ text: '确认解散分组' })
+  assert.deepEqual(actions[3], { type: 'deleteGroup', id: 'office' })
+  assert.ok(view.find(device('主机')))
+  await clean(view)
+})
+
+test('配对选择只适用于当次请求，组员共用配置且保留单机二次分享', async () => {
+  const s = running()
+  const group = { id: 'g', name: '研发', access: { pi: ['model'] } }
+  s.host.groups = [group]
+  const p = { id: 'a', name: '甲', code: '111111' }
+  s.host.pending = [p]
+  const { view, actions, post } = await render(s)
+  const choice = { label: '配对后加入' }
+  assert.equal(view.valueOf(choice), 'none')
+  await view.select(choice, 'g')
+  assert.ok(view.find({ text: /配对后立即生效/ }))
+  p.code = '222222'
+  await post()
+  assert.equal(view.valueOf(choice), 'none')
+  await view.select(choice, 'g')
+  s.host.pending = []
+  s.host.devices = [{ id: 'a', name: '甲', online: true, groupId: 'g', access: group.access }]
+  await view.press({ text: '号码一致，允许' })
+  assert.deepEqual(actions[0], { type: 'decide', id: 'a', accept: true, code: p.code, groupId: 'g' })
+  await view.press(device('甲'))
+  assert.ok(!view.find(add))
+  await view.toggle({ label: '允许二次分享' })
+  assert.deepEqual(actions[1], { type: 'setRelay', id: 'a', enabled: true })
+  await view.press({ text: '编辑分组模型' })
+  assert.ok(view.find(add))
+  assert.ok(!view.find({ label: '允许二次分享' }))
+  await view.press(back)
+  await view.press(device('甲'))
+  await view.select({ label: '工作机分组' }, 'none')
+  assert.ok(view.find({ text: /退出后保留当前模型/ }))
+  delete s.host.devices[0].groupId
+  await view.press({ text: '退出分组' })
+  assert.deepEqual(actions[2], { type: 'setDeviceGroup', id: 'a', groupId: null })
+  assert.ok(view.find(add))
+  await clean(view)
+})
+
+test('分组可添加旧工作机并编辑中转模型，设备入组后旧授权草稿失效', async () => {
+  const s = running()
+  s.host.groups = [{ id: 'g', name: '设计', access: {} }]
+  s.host.devices = [{ id: 'a', name: '甲', online: true, access: { pi: '*' } }]
+  s.host.relayModels = [{ id: 'relay-one', name: '演示中转' }]
+  const { view, actions, post } = await render(s)
+  await view.press({ text: '配置' })
+  await view.select({ label: '添加组员' }, 'a')
+  assert.ok(view.find({ text: /收紧权限会断开/ }))
+  assert.deepEqual(actions, [])
+  s.host.devices[0].groupId = 'g'
+  s.host.devices[0].access = {}
+  await view.press({ text: '加入分组' })
+  assert.deepEqual(actions[0], { type: 'setDeviceGroup', id: 'a', groupId: 'g' })
+  await view.toggle({ label: '演示中转' })
+  s.host.groups[0].relays = ['relay-one']
+  await view.press({ text: '保存授权' })
+  assert.deepEqual(actions[1], { type: 'setGroupRelays', id: 'g', models: ['relay-one'] })
+  await view.press(back)
+  delete s.host.devices[0].groupId
+  await post()
+  await view.press(device('甲'))
+  await view.select(add, 'pi')
+  await view.select({ label: '开放范围' }, 'all')
+  s.host.devices[0].groupId = 'g'
+  await post()
+  assert.ok(!view.find({ text: '保存' }))
+  assert.ok(view.find({ text: '编辑分组模型' }))
+  await clean(view)
+})
+
 test('Codex 指定模型重试期间不显示上次的登录提示，读到模型后可勾选', async () => {
   const s = running()
   s.host.devices = [{ id: 'first', name: '电脑一', online: true, access: { codex: '*' } }]
@@ -1197,7 +1303,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })
   assert.deepEqual(actions.at(-1), { type: 'reconnect', centerId: 'b' })
-  s.updates = { ...s.updates, status: 'downloading', offered: '0.18.11', percent: 42 }
+  s.updates = { ...s.updates, status: 'downloading', offered: '0.19.0', percent: 42 }
   await post()
   assert.equal(view.find({ type: 'Progress' })?.props.value, 42)
   await clean(view)

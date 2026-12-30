@@ -1,8 +1,17 @@
-import { randomBytes, randomInt, timingSafeEqual, X509Certificate } from 'node:crypto'
+import { randomBytes, randomInt, randomUUID, timingSafeEqual, X509Certificate } from 'node:crypto'
 import { isIPv4, type Socket } from 'node:net'
 import * as tls from 'node:tls'
 import { generate } from 'selfsigned'
-import type { Access, Device, DeviceUpdate, Pending, Provider, Grant } from '../protocol.ts'
+import {
+  reducesModels,
+  type Access,
+  type Device,
+  type DeviceGroup,
+  type DeviceUpdate,
+  type Pending,
+  type Provider,
+  type Grant
+} from '../protocol.ts'
 import { grant, provider, restoreAccess } from './access.ts'
 
 export type SecretStore = {
@@ -32,15 +41,16 @@ export type Link = {
 type Identity = { key: string; cert: string }
 type Endpoint = { address: string; port: number; pin: string }
 type Invite = Endpoint & { token: string; expires: number }
-type RelayFields = { alias?: string; canRelay?: boolean; relays?: string[] }
-type RecordOfDevice = Pick<Device, 'name' | 'id' | 'access'> & RelayFields & { accessVersion: 1 }
+type RecordOfDevice = Omit<Device, 'online' | 'usage' | 'update'> & { accessVersion: 1 }
 type SavedDevice = Pick<Device, 'name' | 'id'> & {
+  groupId?: unknown
   accessVersion?: unknown
   access?: unknown
   alias?: unknown
   canRelay?: unknown
   relays?: unknown
 }
+type SavedPermissions = { version: 2; devices: SavedDevice[]; groups: DeviceGroup[] }
 type Packet = Record<string, unknown>
 const PROTOCOL = 'device-bridge/1'
 const PREFIX = 'DB1.'
@@ -119,6 +129,49 @@ function savedRelays(value: unknown): string[] {
     if (relays.size === 256) break
   }
   return [...relays]
+}
+
+function groupName(value: unknown, groups: Map<string, DeviceGroup>, except?: string) {
+  const name = savedAlias(value)
+  if (!name) throw Error('分组名称需为 1 至 40 个可见字符。')
+  if ([...groups.values()].some((g) => g.id !== except && g.name.toLowerCase() === name.toLowerCase()))
+    throw Error('已有同名分组，请换个名称。')
+  return name
+}
+
+function restoreGroups(rows: DeviceGroup[]) {
+  const groups = new Map<string, DeviceGroup>()
+  for (const row of rows) {
+    if (
+      !row ||
+      typeof row.id !== 'string' ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(row.id) ||
+      groups.has(row.id)
+    )
+      throw Error('分组记录无效或重复，无法启动中心。')
+    const name = groupName(row.name, groups)
+    const relays = savedRelays(row.relays)
+    groups.set(row.id, {
+      id: row.id,
+      name,
+      access: restoreAccess(row.access),
+      ...(relays.length && { relays })
+    })
+  }
+  return groups
+}
+
+// 组员只保存分组引用，避免撤权后仍有一份旧设备授权可以生效。
+function joinGroup(device: RecordOfDevice, groupId: string): RecordOfDevice {
+  const next = { ...device, groupId, access: {} }
+  delete next.relays
+  return next
+}
+
+function leaveGroup(device: RecordOfDevice, group: DeviceGroup): RecordOfDevice {
+  const next = { ...device, access: group.access, ...(group.relays && { relays: group.relays }) }
+  delete next.groupId
+  return next
 }
 
 function checkEndpoint(item: Endpoint) {
@@ -352,6 +405,7 @@ export class Hub {
   private sockets = new Set<Socket>()
   private waiting = new Map<string, Approval>()
   private approved = new Map<string, RecordOfDevice>()
+  private deviceGroups = new Map<string, DeviceGroup>()
   private autoUpdate = true
   private online = new Map<string, Channel>()
   private versions = new Map<string, DeviceUpdate>()
@@ -369,7 +423,12 @@ export class Hub {
   }
 
   private async migrateAccess(legacyAgy: boolean, stored: boolean) {
-    const devices = parseSaved<SavedDevice[]>((await this.store.get(KEY_ALLOW)) ?? '[]')
+    const saved = parseSaved<SavedDevice[] | SavedPermissions>((await this.store.get(KEY_ALLOW)) ?? '[]')
+    const legacy = Array.isArray(saved)
+    if (!legacy && (saved?.version !== 2 || !Array.isArray(saved.groups) || !stored))
+      throw Error('中心授权存储不一致或版本不兼容，无法启动中心。')
+    const devices = legacy ? saved : saved.devices
+    const groups = restoreGroups(legacy ? [] : saved.groups)
     if (
       !Array.isArray(devices) ||
       (!stored && devices.length) ||
@@ -382,6 +441,11 @@ export class Hub {
     for (const row of devices) {
       if (approved.has(row.id) || (row.accessVersion !== undefined && row.accessVersion !== 1))
         throw Error('设备授权记录重复或版本不兼容，无法启动中心。')
+      if (
+        (!legacy && row.accessVersion !== 1) ||
+        (row.groupId !== undefined && (typeof row.groupId !== 'string' || !groups.has(row.groupId)))
+      )
+        throw Error('设备分组记录无效，无法启动中心。')
       const access = restoreAccess(row.access)
       if (row.accessVersion === undefined) {
         migrated = true
@@ -397,16 +461,18 @@ export class Hub {
       approved.set(row.id, {
         id: row.id,
         name: deviceName(row.name),
-        access,
+        access: row.groupId ? {} : access,
         accessVersion: 1,
+        ...(row.groupId && { groupId: row.groupId }),
         ...(alias ? { alias } : {}),
         ...(canRelay ? { canRelay: true } : {}),
-        ...(relays.length ? { relays } : {})
+        ...(!row.groupId && relays.length ? { relays } : {})
       })
     }
     if (migrated) await this.store.set(KEY_ALLOW, JSON.stringify([...approved.values()]))
 
     this.approved = approved
+    this.deviceGroups = groups
   }
 
   get listening() {
@@ -614,17 +680,30 @@ export class Hub {
     return Array.from(this.waiting.values(), ({ pending }) => ({ ...pending }))
   }
 
+  groups(): DeviceGroup[] {
+    return structuredClone([...this.deviceGroups.values()])
+  }
+
+  private permissions(device: RecordOfDevice): DeviceGroup {
+    return device.groupId ? this.group(device.groupId) : device
+  }
+
   devices(): Device[] {
-    return Array.from(this.approved.values(), ({ id, name, access, alias, canRelay, relays }) => ({
-      id,
-      access: restoreAccess(access),
-      name,
-      online: this.online.has(id),
-      ...(alias ? { alias } : {}),
-      ...(canRelay ? { canRelay: true } : {}),
-      ...(relays?.length ? { relays: [...relays] } : {}),
-      ...(this.versions.has(id) ? { update: { ...this.versions.get(id)! } } : {})
-    }))
+    return Array.from(this.approved.values(), (device) => {
+      const { id, name, alias, canRelay, groupId } = device
+      const { access, relays } = this.permissions(device)
+      return {
+        id,
+        access: restoreAccess(access),
+        name,
+        online: this.online.has(id),
+        ...(groupId && { groupId }),
+        ...(alias ? { alias } : {}),
+        ...(canRelay ? { canRelay: true } : {}),
+        ...(relays?.length ? { relays: [...relays] } : {}),
+        ...(this.versions.has(id) ? { update: { ...this.versions.get(id)! } } : {})
+      }
+    })
   }
 
   get autoUpdateEnabled() {
@@ -696,7 +775,8 @@ export class Hub {
   }
 
   private admit(device: RecordOfDevice, channel: Channel) {
-    const { id, name, access } = device
+    const { id, name } = device
+    const { access, relays } = this.permissions(device)
     if (channel.ended || !this.endpoint || this.revoked.has(id)) return channel.close()
     this.online.get(id)?.close()
     this.online.set(id, channel)
@@ -728,9 +808,9 @@ export class Hub {
     })
     try {
       channel.write({ kind: 'accepted', host: this.name })
-      channel.access = access
+      channel.access = restoreAccess(access)
       channel.canRelay = device.canRelay === true
-      channel.relays = [...(device.relays ?? [])]
+      channel.relays = [...(relays ?? [])]
       channel.autoUpdate = this.autoUpdate
       channel.open(id, name)
       this.connected(channel)
@@ -741,13 +821,120 @@ export class Hub {
   }
 
   // 顺序提交设备清单，避免同时批准和撤销时由较晚完成的写入覆盖较新决定。
-  private update(task: () => Promise<void>): Promise<void> {
+  private update<T>(task: () => Promise<T>): Promise<T> {
     const result = this.writes.then(task)
-    this.writes = result.catch(() => {})
+    this.writes = result.then(
+      () => {},
+      () => {}
+    )
     return result
   }
 
-  async decide(id: string, accept: boolean) {
+  // 配对、分组和授权一次写入。成功后才同步在线权限，包括写入期间刚重连的设备。
+  private async commit(devices: Map<string, RecordOfDevice>, groups = this.deviceGroups) {
+    const rows = [...devices.values()]
+    const saved = groups.size ? { version: 2, devices: rows, groups: [...groups.values()] } : rows
+    await this.store.set(KEY_ALLOW, JSON.stringify(saved))
+    this.approved = devices
+    this.deviceGroups = groups
+    for (const [id, link] of this.online) {
+      const device = devices.get(id)
+      if (!device || this.revoked.has(id)) continue
+      const next = this.permissions(device)
+      const old = { access: link.access ?? {}, relays: link.relays }
+      const enabled = device.canRelay === true
+      const tightened = (link.canRelay && !enabled) || reducesModels(old, next)
+      if (!tightened && link.canRelay === enabled && !reducesModels(next, old)) continue
+      link.access = restoreAccess(next.access)
+      link.relays = [...(next.relays ?? [])]
+      link.canRelay = enabled
+      // 收紧使已有会话、待处理请求和旧模型目录同时失效。放宽只刷新公告。
+      if (tightened) {
+        link.revoked = true
+        link.close()
+      } else {
+        try {
+          link.announce?.()
+        } catch {
+          link.close()
+        }
+      }
+    }
+    this.changed()
+  }
+
+  private group(id: string) {
+    const group = this.deviceGroups.get(id)
+    if (!group) throw Error('分组不存在，请刷新后重试。')
+    return group
+  }
+
+  private device(id: string) {
+    const device = this.approved.get(id)
+    if (!device || this.revoked.has(id)) throw Error('设备不存在或未配对。')
+    return device
+  }
+
+  private independent(id: string) {
+    const device = this.device(id)
+    if (device.groupId) throw Error('此工作机已加入分组，请在分组中调整模型。')
+    return device
+  }
+
+  async createGroup(value: string, deviceId?: string) {
+    return this.update(async () => {
+      if (!this.endpoint) throw Error('请先启动中心。')
+      const name = groupName(value, this.deviceGroups)
+      const id = randomUUID()
+      const source = deviceId === undefined ? undefined : this.independent(deviceId)
+      const group = {
+        id,
+        name,
+        access: source?.access ?? {},
+        ...(source?.relays && { relays: source.relays })
+      }
+      const devices = new Map(this.approved)
+      if (source) devices.set(source.id, joinGroup(source, id))
+      await this.commit(devices, new Map(this.deviceGroups).set(id, group))
+      return id
+    })
+  }
+
+  async renameGroup(id: string, value: string) {
+    return this.update(async () => {
+      const group = this.group(id)
+      const name = groupName(value, this.deviceGroups, id)
+      await this.commit(this.approved, new Map(this.deviceGroups).set(id, { ...group, name }))
+    })
+  }
+
+  async deleteGroup(id: string) {
+    return this.update(async () => {
+      const group = this.group(id)
+      const groups = new Map(this.deviceGroups)
+      groups.delete(id)
+      const devices = new Map(this.approved)
+      for (const d of devices.values()) {
+        if (d.groupId === id) devices.set(d.id, leaveGroup(d, group))
+      }
+      await this.commit(devices, groups)
+    })
+  }
+
+  async setDeviceGroup(id: string, groupId: string | null) {
+    return this.update(async () => {
+      if (!this.endpoint) throw Error('请先启动中心。')
+      const device = this.device(id)
+      if ((device.groupId ?? null) === groupId) return
+      const next =
+        groupId === null
+          ? leaveGroup(device, this.group(device.groupId!))
+          : joinGroup(device, this.group(groupId).id)
+      await this.commit(new Map(this.approved).set(id, next))
+    })
+  }
+
+  async decide(id: string, accept: boolean, groupId?: string) {
     const entry = this.waiting.get(id)
     if (!entry) throw new Error('申请已过期或已处理')
     this.waiting.delete(id)
@@ -758,9 +945,14 @@ export class Hub {
     try {
       await this.update(async () => {
         if (channel.ended || this.revision !== revision) throw new Error('申请设备已离线')
-        const device: RecordOfDevice = { id, name: pending.name, access: {}, accessVersion: 1 }
-        await this.store.set(KEY_ALLOW, JSON.stringify([...this.approved.values(), device]))
-        this.approved.set(id, device)
+        const device: RecordOfDevice = {
+          id,
+          name: pending.name,
+          access: {},
+          accessVersion: 1,
+          ...(groupId !== undefined && { groupId: this.group(groupId).id })
+        }
+        await this.commit(new Map(this.approved).set(id, device))
         if (this.revision === revision) this.admit(device, channel)
       })
     } catch (error) {
@@ -769,121 +961,88 @@ export class Hub {
     }
   }
 
-  async setAccess(id: string, agent: Provider, models: Grant) {
-    if (!provider(agent)) throw Error('未知智能体。')
-    const next = grant(models)
-    await this.update(async () => {
-      const device = this.approved.get(id)
-      if (!device || this.revoked.has(id) || !this.endpoint) throw Error('设备未配对或中心已关闭。')
-      const old = device.access[agent]
-      const access = { ...device.access }
-      if (next.length) access[agent] = next
-      else delete access[agent]
-      const records = [...this.approved.values()].map((d) => (d === device ? { ...d, access } : d))
-      await this.store.set(KEY_ALLOW, JSON.stringify(records))
-      device.access = access
-      const link = this.online.get(id)
-      if (link) {
-        link.access = access
-        // 收紧时使已有会话、待处理请求和旧模型目录同时失效。放宽时仅刷新公告。
-        if (next !== '*' && (old === '*' || old?.some((m) => !next.includes(m)))) {
-          link.revoked = true
-          link.close()
-        } else {
-          try {
-            link.announce?.()
-          } catch {
-            link.close()
-          }
-        }
+  private changeModels(id: string, grouped: boolean, edit: (next: DeviceGroup) => boolean) {
+    return this.update(async () => {
+      if (grouped) {
+        if (!this.endpoint) throw Error('请先启动中心。')
+        const next = { ...this.group(id) }
+        if (!edit(next)) return
+        await this.commit(this.approved, new Map(this.deviceGroups).set(id, next))
+      } else {
+        const next = { ...this.independent(id) }
+        if (!edit(next)) return
+        await this.commit(new Map(this.approved).set(id, next))
       }
-      this.changed()
     })
+  }
+
+  private async changeAccess(id: string, grouped: boolean, agent: Provider, models: Grant) {
+    if (!provider(agent)) throw Error('未知智能体。')
+    const rule = grant(models)
+    return this.changeModels(id, grouped, (next) => {
+      if (!this.endpoint) throw Error('设备未配对或中心已关闭。')
+      next.access = { ...next.access }
+      if (rule.length) next.access[agent] = rule
+      else delete next.access[agent]
+      return true
+    })
+  }
+
+  setAccess(id: string, agent: Provider, models: Grant) {
+    return this.changeAccess(id, false, agent, models)
+  }
+
+  setGroupAccess(id: string, agent: Provider, models: Grant) {
+    return this.changeAccess(id, true, agent, models)
   }
 
   async renameDevice(id: string, alias: string) {
     const nextAlias = deviceAlias(alias)
     await this.update(async () => {
-      const device = this.approved.get(id)
-      if (!device || this.revoked.has(id)) throw new Error('设备不存在')
+      const device = this.device(id)
       if ((device.alias ?? '') === nextAlias) return
-      const next: RecordOfDevice = { ...device }
+      const next = { ...device }
       if (nextAlias) next.alias = nextAlias
       else delete next.alias
-      const records = [...this.approved.values()].map((d) => (d === device ? next : d))
-      await this.store.set(KEY_ALLOW, JSON.stringify(records))
-      this.approved.set(id, next)
-      this.changed()
+      await this.commit(new Map(this.approved).set(id, next))
     })
   }
 
   async setRelay(id: string, enabled: boolean) {
     if (typeof enabled !== 'boolean') throw new Error('二次共享设置无效')
     await this.update(async () => {
-      const device = this.approved.get(id)
-      if (!device || this.revoked.has(id)) throw new Error('设备不存在')
+      const device = this.device(id)
       if ((device.canRelay === true) === enabled) return
-      const next: RecordOfDevice = { ...device }
+      const next = { ...device }
       if (enabled) next.canRelay = true
       else delete next.canRelay
-      const records = [...this.approved.values()].map((d) => (d === device ? next : d))
-      await this.store.set(KEY_ALLOW, JSON.stringify(records))
-      this.approved.set(id, next)
-      const link = this.online.get(id)
-      if (link) {
-        link.canRelay = enabled
-        if (!enabled) {
-          link.revoked = true
-          link.close()
-        } else {
-          try {
-            link.announce?.()
-          } catch {
-            link.close()
-          }
-        }
-      }
-      this.changed()
+      await this.commit(new Map(this.approved).set(id, next))
     })
   }
 
-  async setRelays(id: string, models: string[]) {
-    const nextRelays = relayModels(models)
-    await this.update(async () => {
-      const device = this.approved.get(id)
-      if (!device || this.revoked.has(id)) throw new Error('设备不存在')
-      const old = device.relays ?? []
-      const oldSet = new Set(old)
-      const nextSet = new Set(nextRelays)
-      if (oldSet.size === nextSet.size && [...nextSet].every((m) => oldSet.has(m))) return
-      const tightened = [...oldSet].some((m) => !nextSet.has(m))
-      const next: RecordOfDevice = { ...device }
-      if (nextRelays.length) next.relays = nextRelays
+  private async changeRelays(id: string, grouped: boolean, models: string[]) {
+    const relays = relayModels(models)
+    return this.changeModels(id, grouped, (next) => {
+      const saved = next.relays ?? []
+      if (saved.length === relays.length && saved.every((id) => relays.includes(id))) return false
+      if (relays.length) next.relays = relays
       else delete next.relays
-      const records = [...this.approved.values()].map((d) => (d === device ? next : d))
-      await this.store.set(KEY_ALLOW, JSON.stringify(records))
-      this.approved.set(id, next)
-      const link = this.online.get(id)
-      if (link) {
-        link.relays = [...nextRelays]
-        if (tightened) {
-          link.revoked = true
-          link.close()
-        } else {
-          try {
-            link.announce?.()
-          } catch {
-            link.close()
-          }
-        }
-      }
-      this.changed()
+      return true
     })
+  }
+
+  setRelays(id: string, models: string[]) {
+    return this.changeRelays(id, false, models)
+  }
+
+  setGroupRelays(id: string, models: string[]) {
+    return this.changeRelays(id, true, models)
   }
 
   refreshRelays() {
     for (const [id, link] of this.online) {
-      const relays = this.approved.get(id)?.relays
+      const device = this.approved.get(id)
+      const relays = device && this.permissions(device).relays
       if (!relays?.length) continue
       link.relays = [...relays]
       try {
@@ -903,11 +1062,10 @@ export class Hub {
       link.close()
     }
     await this.update(async () => {
-      const remaining = Array.from(this.approved.values()).filter((device) => device.id !== id)
-      await this.store.set(KEY_ALLOW, JSON.stringify(remaining))
-      this.approved.delete(id)
+      const remaining = new Map(this.approved)
+      remaining.delete(id)
+      await this.commit(remaining)
       this.versions.delete(id)
-      this.changed()
     })
   }
 }

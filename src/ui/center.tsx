@@ -20,7 +20,8 @@ import {
 } from 'orca'
 import { providerIds, type Device, type State } from '../protocol'
 import { partialEstimate, priceLabel, tokens } from '../usage-format'
-import { accessPage, devicePage, updatePhase } from './device'
+import { accessPage, devicePage, groupPage, updatePhase } from './device'
+import { groupOptions, modelSummary, newGroupPage } from './groups'
 import { diagnosticsButton } from './diagnostics'
 import { addressSelect, endpoint, interfaceLabel } from './listen'
 import { entry, localName, nameInput, note, refreshButton, withHelp } from './parts'
@@ -34,6 +35,7 @@ import {
   inviteDraft,
   listening,
   locked,
+  pairingGroups,
   port,
   resume,
   revealed,
@@ -44,38 +46,68 @@ const adding = atom(false)
 
 // 配对请求等着人处理，在中心的每一层都显示。
 function requests(s: State) {
-  return s.host.pending.map((p) => (
-    <Callout key={p.id} title={p.name + ' 请求配对'} tone="warning" icon="link">
-      <Stack gap="xs">
-        <Heading>{p.code}</Heading>
-        <Text size="xs">工作机显示相同号码时再允许。</Text>
-        <Row gap="xs">
-          <Button
-            size="sm"
-            variant="solid"
-            tone="accent"
-            disabled={busy() || !p.code}
-            onPress={async () => {
-              if (!(await act({ type: 'decide', id: p.id, accept: true }))) return
-              // 新设备默认不开放任何模型，直接进入设备页选择。
-              const known = read(current)?.host.devices.some((d) => d.id === p.id)
-              if (known && read(view).at === 'home') go({ at: 'device', id: p.id })
-            }}
-          >
-            号码一致，允许
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy()}
-            onPress={() => act({ type: 'decide', id: p.id, accept: false })}
-          >
-            拒绝
-          </Button>
-        </Row>
-      </Stack>
-    </Callout>
-  ))
+  return s.host.pending.map((p) => {
+    const choices = read(pairingGroups)
+    const selected = choices.find((c) => c.id === p.id && c.code === p.code)
+    const group = s.host.groups.find((g) => g.id === selected?.groupId)
+    return (
+      <Callout key={p.id} title={p.name + ' 请求配对'} tone="warning" icon="link">
+        <Stack gap="xs">
+          <Heading>{p.code}</Heading>
+          <Text size="xs">工作机显示相同号码时再允许。</Text>
+          {s.host.groups.length > 0 && (
+            <Select
+              label="配对后加入"
+              options={groupOptions(s)}
+              value={group?.id ?? 'none'}
+              disabled={busy()}
+              onChange={(groupId) => {
+                const others = choices.filter((c) => c.id !== p.id)
+                set(
+                  pairingGroups,
+                  groupId === 'none' ? others : [...others, { id: p.id, code: p.code, groupId }]
+                )
+              }}
+            />
+          )}
+          {group && note('配对后立即生效 · ' + modelSummary(group))}
+          <Row gap="xs">
+            <Button
+              size="sm"
+              variant="solid"
+              tone="accent"
+              disabled={busy() || !p.code}
+              onPress={async () => {
+                if (
+                  !(await act({
+                    type: 'decide',
+                    id: p.id,
+                    accept: true,
+                    ...(group && { groupId: group.id, code: p.code })
+                  }))
+                )
+                  return
+                // 已选组的工作机直接沿用组配置，未分组的进入设备页选择。
+                if (group) return
+                const known = read(current)?.host.devices.some((d) => d.id === p.id)
+                if (known && read(view).at === 'home') go({ at: 'device', id: p.id })
+              }}
+            >
+              号码一致，允许
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy()}
+              onPress={() => act({ type: 'decide', id: p.id, accept: false })}
+            >
+              拒绝
+            </Button>
+          </Row>
+        </Stack>
+      </Callout>
+    )
+  })
 }
 
 function settingsButton() {
@@ -265,7 +297,7 @@ function summary(s: State, d: Device): string {
   const items: string[] = []
   if (s.host.devices.some((other) => other.id !== d.id && other.name === d.name))
     items.push('设备 ' + d.id.slice(0, 8))
-  if (!providerIds.some((id) => d.access[id]?.length)) items.push('还没有开放模型')
+  if (!d.relays?.length && !providerIds.some((id) => d.access[id]?.length)) items.push('还没有开放模型')
   else if (usage && limited && usage.limit.paused) items.push('已暂停')
   else if (usage && limited && usage.limit.daily && usage.today.turns >= usage.limit.daily)
     items.push('已达每日上限')
@@ -314,41 +346,87 @@ function deviceRow(s: State, d: Device) {
 }
 
 function devices(s: State) {
-  const { devices, invitation, listening } = s.host
+  const { devices, groups, invitation, listening } = s.host
+  const ungrouped = devices.filter((d) => !d.groupId)
   return (
     <Stack gap="xs">
       {withHelp(
         '添加工作机',
-        '点「添加」生成一次性邀请，粘贴到工作机的「连接你的中心」。两端号码一致后再允许配对。',
+        '点「添加」生成一次性邀请，粘贴到工作机的「连接你的中心」。两端号码一致后再允许配对。新建分组后，配对时可直接选组，共用组内模型。',
         <Row justify="between" gap="xs">
           <Text size="sm" weight="semibold">
             工作机
           </Text>
           {s.host.running && (
-            <Button
-              size="sm"
-              icon="add"
-              variant="ghost"
-              disabled={locked() || read(adding) || !!read(inviteDraft) || !!s.host.pending.length}
-              onPress={async () => {
-                if (invitation) return set(revealed, invitation)
-                if (listening.length > 1) return set(inviteDraft, listening[0])
-                set(adding, true)
-                await act({ type: 'invite' })
-                set(adding, false)
-              }}
-            >
-              添加
-            </Button>
+            <Row gap="none">
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={locked()}
+                onPress={() => go({ at: 'newGroup' })}
+              >
+                新建分组
+              </Button>
+              <Button
+                size="sm"
+                icon="add"
+                variant="ghost"
+                disabled={locked() || read(adding) || !!read(inviteDraft) || !!s.host.pending.length}
+                onPress={async () => {
+                  if (invitation) return set(revealed, invitation)
+                  if (listening.length > 1) return set(inviteDraft, listening[0])
+                  set(adding, true)
+                  await act({ type: 'invite' })
+                  set(adding, false)
+                }}
+              >
+                添加
+              </Button>
+            </Row>
           )}
         </Row>
       )}
       {invite(s)}
       {!devices.length &&
+        !groups.length &&
         !read(revealed) &&
         !read(inviteDraft) &&
         note(s.host.running ? '尚未配对工作机' : '启动中心后可以添加。')}
-      {devices.length > 0 && <Stack gap="xs">{devices.map((d) => deviceRow(s, d))}</Stack>}
+      {groups.map((g) => {
+        const members = devices.filter((d) => d.groupId === g.id)
+        const edit = () => go({ at: 'group', id: g.id })
+        return (
+          <Stack key={g.id} gap="xs">
+            <Box background="muted" radius="sm" paddingX="sm">
+              <Row justify="between" gap="xs">
+                <Box grow minWidth={0}>
+                  <Text size="sm" weight="semibold" truncate>
+                    {g.name}
+                  </Text>
+                </Box>
+                <Box direction="row" gap="xs" align="center" shrink={false}>
+                  {note(members.length + ' 台')}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    tooltip={g.name + ' · ' + modelSummary(g)}
+                    onPress={edit}
+                  >
+                    {s.host.running ? '配置' : '查看'}
+                  </Button>
+                </Box>
+              </Row>
+            </Box>
+            {members.map((d) => deviceRow(s, d))}
+          </Stack>
+        )
+      })}
+      {ungrouped.length > 0 && (
+        <Stack gap="xs">
+          {groups.length > 0 && note('未分组 · ' + ungrouped.length + ' 台')}
+          {ungrouped.map((d) => deviceRow(s, d))}
+        </Stack>
+      )}
     </Stack>
   )
 }
@@ -356,13 +434,18 @@ function devices(s: State) {
 function content(s: State) {
   const at = read(view)
   if (at.at === 'settings') return settingsPage(s)
+  if (at.at === 'newGroup') return newGroupPage(s)
+  if (at.at === 'group' || (at.at === 'access' && at.group)) {
+    const group = s.host.groups.find((g) => g.id === at.id)
+    if (group) return at.at === 'group' ? groupPage(s, group) : accessPage(s, group, at.agent)
+  }
   const device = at.at === 'home' ? undefined : s.host.devices.find((d) => d.id === at.id)
   if (device && at.at === 'device') return devicePage(s, device)
   if (device && at.at === 'access') return accessPage(s, device, at.agent)
   return (
     <Stack gap="md">
       {s.host.running ? running(s) : start(s)}
-      {(s.host.running || s.host.devices.length > 0) && devices(s)}
+      {(s.host.running || s.host.devices.length > 0 || s.host.groups.length > 0) && devices(s)}
       {diagnosticsButton()}
     </Stack>
   )

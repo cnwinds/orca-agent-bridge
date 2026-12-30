@@ -4,7 +4,7 @@ import type { Controller } from '../core/controller.ts'
 import type { Workspace } from '../core/sessions.ts'
 import type { Dispatch } from './channel.ts'
 import { CommandError, type Context } from './common.ts'
-import { hostCommand } from './host.ts'
+import { groupSelector, hostCommand } from './host.ts'
 import { workCommand } from './work.ts'
 
 type ControlHost = {
@@ -166,7 +166,8 @@ export function createDispatch(host: ControlHost): Dispatch {
     if (group === 'pool') return pool(ctx, args)
     if (group === 'host') {
       if (args[0] === 'approve') {
-        if (args.length !== 2 || !input || !/^[0-9]{6}$/.test(input))
+        const grouped = args.length === 3 && groupSelector(args[2])
+        if ((args.length !== 2 && !grouped) || !input || !/^[0-9]{6}$/.test(input))
           throw new CommandError('请从标准输入提供六位核对码。')
         args.push(input)
       }

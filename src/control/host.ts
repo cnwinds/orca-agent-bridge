@@ -1,4 +1,4 @@
-import type { Action, Device, DeviceLimit, Provider, State, UsageSettings } from '../protocol.ts'
+import type { Action, Device, DeviceLimit, Grant, Provider, State, UsageSettings } from '../protocol.ts'
 import { providerIds } from '../protocol.ts'
 import { grant, provider } from '../core/access.ts'
 import type { Context } from './common.ts'
@@ -11,7 +11,7 @@ export const HOST_HELP = [
   '  listen <IP|all>  运行时切换监听。all 仅监听本机全部私网 IPv4 和回环地址',
   '  invite [<已监听的IP>]  生成一次性邀请（仅此命令显示邀请）',
   '  pending  查看待配对设备和核对码',
-  '  approve <设备编号>  从标准输入读取工作机六位核对码，一致后批准配对',
+  '  approve <设备编号> [组编号]  从标准输入读取工作机六位核对码，一致后批准配对，可同时加入指定分组',
   '  deny <设备编号>  拒绝配对',
   '  devices  查看已配对设备',
   '  alias <设备编号> [备注]  设置或清除设备备注',
@@ -20,12 +20,19 @@ export const HOST_HELP = [
   '  access <设备编号> <智能体> off|all|模型1,模型2  设置模型授权',
   '  relay <设备编号> on|off  允许或禁止该设备二次分享',
   '  relays [<设备编号> off|模型1,模型2]  查看或设置下游中转模型',
+  '  groups  查看设备分组',
+  '  group-create <名称> [设备编号]  创建分组，可同时加入一台未分组设备',
+  '  group-rename <组编号> <名称>  重命名分组',
+  '  group-delete <组编号> confirm  解散分组，成员保留当前模型',
+  '  group-set <设备编号> <组编号|none>  调整设备分组，none 表示移出分组',
+  '  group-access <组编号> <智能体> off|all|模型1,模型2  设置分组模型授权',
+  '  group-relays <组编号> off|模型1,模型2  设置分组下游中转模型',
   '  auto-update on|off  设置工作机自动更新',
   '  update <设备编号>  请求工作机空闲时更新',
   '  usage [<设备编号>|off|observe|smart|fixed [key=value...]]  查看或设置用量',
   '  limit <设备编号> [daily=0..10000] [weight=1|2|3] [paused=on|off]  查看或设置设备限额',
   '用量设置项：reserve=0..40 weekend=10..100 auto=on|off hourly=1..600 steps=1..13',
-  '设备编号可使用完整编号或至少 12 位的唯一前缀。'
+  '设备和分组编号可使用完整编号或至少 12 位的唯一前缀。'
 ]
   .map((line) => (line.startsWith('  ') ? '  host ' + line.trimStart() : line))
   .join('\n')
@@ -112,6 +119,15 @@ function findPending(state: State, raw: string) {
   return resolveId(state.host.pending, raw, '待配对设备')
 }
 
+function findGroup(state: State, raw: string) {
+  return resolveId(state.host.groups, raw, '分组')
+}
+
+// 标准输入追加核对码前，先排除把六位码误作分组参数的调用。
+export function groupSelector(value: string) {
+  return /^[0-9a-f-]{12,36}$/i.test(value)
+}
+
 function agentArg(raw: string): Provider {
   if (!provider(raw)) throw new CommandError('未知智能体，可用：' + providerIds.join('、') + '。')
   return raw
@@ -121,6 +137,40 @@ function toggle(value: string, name: string) {
   if (value === 'on') return true
   if (value === 'off') return false
   throw new CommandError(name + ' 仅支持 on 或 off。')
+}
+
+function groupName(raw: string) {
+  const name = raw.trim()
+  if (!name || name.length > 40 || INVISIBLE.test(raw))
+    throw new CommandError('分组名称需为 1 到 40 个可见字符。')
+  return name
+}
+
+function memberCount(state: State, groupId: string) {
+  return state.host.devices.filter((device) => device.groupId === groupId).length
+}
+
+function accessModels(rule: string): Grant {
+  if (rule === 'off') return []
+  if (rule === 'all' || rule === '*') return '*'
+  const parts = rule.split(',').map((item) => item.trim())
+  if (!parts.length || parts.some((item) => !item))
+    throw new CommandError('模型列表格式无效，请用逗号分隔模型 ID。')
+  try {
+    return grant([...new Set(parts)])
+  } catch (error) {
+    throw new CommandError(error instanceof Error ? error.message : '模型授权无效。')
+  }
+}
+
+function relayModelIds(raw: string): string[] {
+  if (raw === 'off') return []
+  const parts = raw.split(',').map((item) => item.trim().toLowerCase())
+  if (!parts.length || parts.some((item) => !RELAY_ID.test(item)))
+    throw new CommandError('中转模型编号格式无效，请使用 relays 查看可用编号。')
+  const models = [...new Set(parts)]
+  if (models.length > 256) throw new CommandError('最多指定 256 个中转模型。')
+  return models
 }
 
 type OptionKind = 'flag' | 'number'
@@ -198,6 +248,7 @@ function summarizeDevice(device: Device) {
   return {
     id: device.id,
     name: device.name,
+    ...(device.groupId ? { groupId: device.groupId } : {}),
     ...(device.alias ? { alias: device.alias } : {}),
     online: device.online,
     access: { ...device.access },
@@ -332,18 +383,28 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
       }
     }
     case 'approve': {
-      if (rest.length !== 2) throw new CommandError('approve 需要设备编号和六位核对码。')
-      const [rawId, code] = rest
+      if (rest.length !== 2 && rest.length !== 3)
+        throw new CommandError('approve 需要设备编号、可选分组编号和六位核对码。')
+      const code = rest[rest.length - 1]
       if (!/^\d{6}$/.test(code)) throw new CommandError('核对码应为六位数字。')
-      const pending = findPending(ctx.state, rawId)
+      const pending = findPending(ctx.state, rest[0])
       if (pending.code !== code) throw new CommandError('核对码不匹配，未批准。')
-      const next = await run(ctx, { type: 'decide', id: pending.id, accept: true, code })
+      const group = rest.length === 3 ? findGroup(ctx.state, rest[1]) : undefined
+      const next = await run(ctx, {
+        type: 'decide',
+        id: pending.id,
+        accept: true,
+        code,
+        ...(group ? { groupId: group.id } : {})
+      })
       const device = next.host.devices.find((row) => row.id === pending.id)
+      const joined = group ? next.host.groups.find((row) => row.id === group.id) : undefined
       return {
         id: pending.id,
         name: device?.name ?? pending.name,
         status: 'approved',
-        access: device ? { ...device.access } : {}
+        access: device ? { ...device.access } : {},
+        ...(group ? { groupId: group.id, ...(joined ? { group: joined.name } : {}) } : {})
       }
     }
     case 'deny': {
@@ -414,20 +475,10 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
       const [rawId, rawAgent, rule] = rest
       const agent = agentArg(rawAgent)
       const device = findDevice(ctx.state, rawId)
+      if (device.groupId)
+        throw new CommandError('该设备已加入分组，模型授权由分组控制，请使用 group-access。')
       if (!ctx.state.host.running) throw new CommandError('请先启动中心。')
-      let models: '*' | string[]
-      if (rule === 'off') models = []
-      else if (rule === 'all' || rule === '*') models = '*'
-      else {
-        const parts = rule.split(',').map((item) => item.trim())
-        if (!parts.length || parts.some((item) => !item))
-          throw new CommandError('模型列表格式无效，请用逗号分隔模型 ID。')
-        try {
-          models = grant([...new Set(parts)])
-        } catch (error) {
-          throw new CommandError(error instanceof Error ? error.message : '模型授权无效。')
-        }
-      }
+      const models = accessModels(rule)
       const next = await run(ctx, { type: 'setAccess', id: device.id, agent, models })
       const updated = next.host.devices.find((row) => row.id === device.id)
       return { id: device.id, agent, access: updated?.access[agent] ?? [] }
@@ -453,19 +504,115 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
         }
       if (rest.length !== 2) throw new CommandError('relays 需要设备编号和 off|中转模型列表。')
       const device = findDevice(ctx.state, rest[0])
+      if (device.groupId)
+        throw new CommandError('该设备已加入分组，下游中转由分组控制，请使用 group-relays。')
       const value = rest[1]
-      let models: string[]
-      if (value === 'off') models = []
-      else {
-        const parts = value.split(',').map((item) => item.trim().toLowerCase())
-        if (!parts.length || parts.some((item) => !RELAY_ID.test(item)))
-          throw new CommandError('中转模型编号格式无效，请使用 relays 查看可用编号。')
-        models = [...new Set(parts)]
-        if (models.length > 256) throw new CommandError('最多指定 256 个中转模型。')
-      }
+      const models = relayModelIds(value)
       const next = await run(ctx, { type: 'setRelays', id: device.id, models })
       const updated = next.host.devices.find((row) => row.id === device.id)
       return { id: device.id, relays: updated?.relays ? [...updated.relays] : [] }
+    }
+    case 'groups': {
+      noArgs(command, rest)
+      return {
+        groups: ctx.state.host.groups.map((group) => ({
+          id: group.id,
+          name: group.name,
+          access: { ...group.access },
+          relays: group.relays ? [...group.relays] : [],
+          members: memberCount(ctx.state, group.id)
+        }))
+      }
+    }
+    case 'group-create': {
+      if (rest.length < 1 || rest.length > 2)
+        throw new CommandError('group-create 需要分组名称和可选设备编号。')
+      const name = groupName(rest[0])
+      let deviceId: string | undefined
+      if (rest[1] !== undefined) {
+        const device = findDevice(ctx.state, rest[1])
+        if (device.groupId) throw new CommandError('该设备已加入分组，请选择未分组设备。')
+        deviceId = device.id
+      }
+      const next = await run(ctx, { type: 'createGroup', name, ...(deviceId ? { deviceId } : {}) })
+      const created = next.host.groups.find((group) => group.name === name)
+      if (!created) throw new CommandError('分组创建失败，请重试。')
+      return {
+        id: created.id,
+        name: created.name,
+        members: memberCount(next, created.id),
+        ...(deviceId ? { device: deviceId } : {})
+      }
+    }
+    case 'group-rename': {
+      if (rest.length !== 2) throw new CommandError('group-rename 需要分组编号和新名称。')
+      const group = findGroup(ctx.state, rest[0])
+      const name = groupName(rest[1])
+      const next = await run(ctx, { type: 'renameGroup', id: group.id, name })
+      const updated = next.host.groups.find((row) => row.id === group.id)
+      return { id: group.id, name: updated?.name ?? name }
+    }
+    case 'group-delete': {
+      if (rest.length !== 2 || rest[1] !== 'confirm')
+        throw new CommandError('解散分组不可恢复，请输入 host group-delete <分组编号> confirm 确认。')
+      const group = findGroup(ctx.state, rest[0])
+      const members = memberCount(ctx.state, group.id)
+      await run(ctx, { type: 'deleteGroup', id: group.id })
+      return { id: group.id, name: group.name, members, status: 'dissolved' }
+    }
+    case 'group-set': {
+      if (rest.length !== 2) throw new CommandError('group-set 需要设备编号和组编号或 none。')
+      const device = findDevice(ctx.state, rest[0])
+      let groupId: string | null
+      if (rest[1] === 'none') {
+        if (!device.groupId) throw new CommandError('该设备不在任何分组中。')
+        groupId = null
+      } else {
+        const group = findGroup(ctx.state, rest[1])
+        if (device.groupId === group.id) throw new CommandError('该设备已在该分组中。')
+        groupId = group.id
+      }
+      const next = await run(ctx, { type: 'setDeviceGroup', id: device.id, groupId })
+      const updated = next.host.devices.find((row) => row.id === device.id)
+      const target = updated?.groupId
+        ? next.host.groups.find((row) => row.id === updated.groupId)
+        : undefined
+      return {
+        id: device.id,
+        name: device.name,
+        groupId: updated?.groupId ?? null,
+        ...(target ? { group: target.name } : {})
+      }
+    }
+    case 'group-access': {
+      if (rest.length !== 3)
+        throw new CommandError('group-access 需要分组编号、智能体和 off|all|模型列表。')
+      const [rawId, rawAgent, rule] = rest
+      const agent = agentArg(rawAgent)
+      const group = findGroup(ctx.state, rawId)
+      if (!ctx.state.host.running) throw new CommandError('请先启动中心。')
+      const models = accessModels(rule)
+      const next = await run(ctx, { type: 'setGroupAccess', id: group.id, agent, models })
+      const updated = next.host.groups.find((row) => row.id === group.id)
+      return {
+        id: group.id,
+        name: updated?.name ?? group.name,
+        agent,
+        access: updated?.access[agent] ?? []
+      }
+    }
+    case 'group-relays': {
+      if (rest.length !== 2) throw new CommandError('group-relays 需要分组编号和 off|中转模型列表。')
+      const group = findGroup(ctx.state, rest[0])
+      if (!ctx.state.host.running) throw new CommandError('请先启动中心。')
+      const models = relayModelIds(rest[1])
+      const next = await run(ctx, { type: 'setGroupRelays', id: group.id, models })
+      const updated = next.host.groups.find((row) => row.id === group.id)
+      return {
+        id: group.id,
+        name: updated?.name ?? group.name,
+        relays: updated?.relays ? [...updated.relays] : []
+      }
     }
     case 'auto-update': {
       if (rest.length !== 1) throw new CommandError('auto-update 需要 on 或 off。')

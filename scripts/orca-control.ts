@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
 import { configureControl, requestControl } from '../src/control/channel.ts'
 import { CommandError } from '../src/control/common.ts'
-import { HOST_HELP } from '../src/control/host.ts'
+import { groupSelector, HOST_HELP } from '../src/control/host.ts'
 import { WORK_HELP } from '../src/control/work.ts'
 import { readRelease, verifyRelease } from '../src/update/release.ts'
 import { pluginVersion } from '../src/core/version.ts'
@@ -109,8 +109,9 @@ export async function orcaControl(argv: string[]) {
     else {
       const approve = group === 'host' && verb === 'approve'
       const pair = group === 'work' && verb === 'pair'
-      if ((approve || pair) && args.length !== 3)
-        throw new CommandError('仅需提供设备编号或设备名。请从标准输入传入邀请或六位核对码。')
+      const grouped = approve && args.length === 4 && groupSelector(args[3])
+      if ((approve || pair) && args.length !== 3 && !grouped)
+        throw new CommandError('请核对设备和可选分组参数，从标准输入传入邀请或六位核对码。')
       const input = approve || pair ? await readSecret(approve) : undefined
       result = await requestControl(profile, { args, input })
     }

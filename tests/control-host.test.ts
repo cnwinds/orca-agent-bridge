@@ -3,13 +3,27 @@ import { test } from 'node:test'
 import { CommandError, type Context } from '../src/control/common.ts'
 import { createDispatch } from '../src/control/dispatch.ts'
 import { HOST_HELP, hostCommand } from '../src/control/host.ts'
-import { initialState, type Action, type State, type UsageSummary } from '../src/protocol.ts'
+import {
+  initialState,
+  type Action,
+  type Device,
+  type State,
+  type UsageSummary
+} from '../src/protocol.ts'
 
 const idA = 'a'.repeat(64)
 const idB = 'b'.repeat(64)
 const pendingId = 'c'.repeat(64)
 const relay1 = 'relay-' + '1'.repeat(64)
 const relay2 = 'relay-' + '2'.repeat(64)
+const groupA = '2a2a2a2a-1111-4a2a-8a2a-2a2a2a2a2a2a'
+const groupB = '2b2b2b2b-2222-4b2b-8b2b-2b2b2b2b2b2b'
+let createdGroups = 0
+function mockGroupId() {
+  createdGroups += 1
+  const hex = createdGroups.toString(16).padStart(12, '0')
+  return 'd' + hex.slice(0, 7) + '-0000-4000-8000-' + hex
+}
 
 function totals(turns: number): UsageSummary {
   return {
@@ -73,6 +87,10 @@ function baseState(): State {
     { id: idB, name: '家用机', online: false, access: {} }
   ]
   state.host.pending = [{ id: pendingId, name: '新工作机', code: '123456' }]
+  state.host.groups = [
+    { id: groupA, name: '重活组', access: { pi: '*' }, relays: [relay1] },
+    { id: groupB, name: '轻活组', access: {} }
+  ]
   state.host.usage = {
     settings: { mode: 'smart', reserve: 20, weekend: 25, auto: true, hourly: 60, steps: 13 },
     groups: []
@@ -128,8 +146,71 @@ function applyAction(base: State, action: Action): State {
     case 'decide': {
       const index = host.pending.findIndex((row) => row.id === action.id)
       const pending = index >= 0 ? host.pending.splice(index, 1)[0] : undefined
-      if (pending && action.accept)
-        host.devices.push({ id: pending.id, name: pending.name, online: true, access: {} })
+      if (pending && action.accept) {
+        const device: Device = { id: pending.id, name: pending.name, online: true, access: {} }
+        if (action.groupId) {
+          device.groupId = action.groupId
+          const group = host.groups.find((row) => row.id === action.groupId)
+          if (group) {
+            device.access = { ...group.access }
+            if (group.relays) device.relays = [...group.relays]
+          }
+        }
+        host.devices.push(device)
+      }
+      break
+    }
+    case 'createGroup': {
+      const group = { id: mockGroupId(), name: action.name, access: {} }
+      host.groups.push(group)
+      if (action.deviceId) {
+        const device = host.devices.find((row) => row.id === action.deviceId)
+        if (device) device.groupId = group.id
+      }
+      break
+    }
+    case 'renameGroup': {
+      const group = host.groups.find((row) => row.id === action.id)
+      if (group) group.name = action.name
+      break
+    }
+    case 'deleteGroup':
+      host.groups = host.groups.filter((row) => row.id !== action.id)
+      for (const device of host.devices) if (device.groupId === action.id) delete device.groupId
+      break
+    case 'setDeviceGroup': {
+      const device = host.devices.find((row) => row.id === action.id)
+      if (device) {
+        if (action.groupId) device.groupId = action.groupId
+        else delete device.groupId
+      }
+      break
+    }
+    case 'setGroupAccess': {
+      const group = host.groups.find((row) => row.id === action.id)
+      if (group) {
+        if (action.models === '*' || action.models.length) group.access[action.agent] = action.models
+        else delete group.access[action.agent]
+        for (const device of host.devices)
+          if (device.groupId === group.id) {
+            if (action.models === '*' || action.models.length)
+              device.access[action.agent] = action.models
+            else delete device.access[action.agent]
+          }
+      }
+      break
+    }
+    case 'setGroupRelays': {
+      const group = host.groups.find((row) => row.id === action.id)
+      if (group) {
+        if (action.models.length) group.relays = [...action.models]
+        else delete group.relays
+        for (const device of host.devices)
+          if (device.groupId === group.id) {
+            if (action.models.length) device.relays = [...action.models]
+            else delete device.relays
+          }
+      }
       break
     }
     case 'renameDevice': {
@@ -242,7 +323,15 @@ test('中心帮助与未知命令不泄露输入', async () => {
   assert.ok(commandLines.length > 10)
   assert.ok(commandLines.every((line) => line.startsWith('  host ')))
   const approveLine = commandLines.find((line) => line.startsWith('  host approve '))
-  assert.equal(approveLine, '  host approve <设备编号>  从标准输入读取工作机六位核对码，一致后批准配对')
+  assert.equal(
+    approveLine,
+    '  host approve <设备编号> [组编号]  从标准输入读取工作机六位核对码，一致后批准配对，可同时加入指定分组'
+  )
+  assert.match(HOST_HELP, /host groups  查看设备分组/)
+  assert.match(HOST_HELP, /host group-create <名称> \[设备编号\]/)
+  assert.match(HOST_HELP, /host group-delete <组编号> confirm/)
+  assert.match(HOST_HELP, /host group-set <设备编号> <组编号\|none>/)
+  assert.match(HOST_HELP, /设备和分组编号可使用完整编号或至少 12 位的唯一前缀/)
   assert.ok(!HOST_HELP.includes('<六位码>'))
   assert.ok(!HOST_HELP.includes('<六位核对码>'))
   const secret = 'DB1.secret-invitation'
@@ -398,7 +487,7 @@ test('host approve 与 deny 校验核对码、唯一前缀与重复前缀', asyn
   assert.equal(wrong.length, 0)
   await rejects(state, ['approve', pendingId.slice(0, 11), '123456'], /12 位/)
   await rejects(state, ['approve', pendingId.slice(0, 12), '12345'], /六位/)
-  await rejects(state, ['approve', pendingId.slice(0, 12), '123456', 'extra'], /两个参数|需要/)
+  await rejects(state, ['approve', pendingId.slice(0, 12), '123456', 'extra'], /六位/)
   await rejects(state, ['approve', 'd'.repeat(12), '123456'], /未找到/)
   const approved = await call(state, ['approve', pendingId.slice(0, 12), '123456'])
   assert.deepEqual(approved.actions, [{ type: 'decide', id: pendingId, accept: true, code: '123456' }])
@@ -443,6 +532,8 @@ test('host devices 只返回安全摘要，alias 设置或清除备注，revoke 
     today: totals(1)
   })
   assert.equal(devices[1].usage, undefined)
+  assert.equal('groupId' in devices[0], false)
+  assert.equal('groupId' in devices[1], false)
   serializable(listed.result)
   const text = JSON.stringify(listed.result)
   assert.ok(!text.includes('123456'))
@@ -614,6 +705,177 @@ test('host access 设置授权，relay 与 relays 管理二次分享和下游模
     access: {}
   })
   await rejects(ambiguous, ['relays', 'a'.repeat(12), 'off'], /不唯一/)
+})
+
+test('host groups 列出分组、成员数，devices 显示分组编号', async () => {
+  const state = baseState()
+  state.host.devices[0].groupId = groupA
+  const listed = await call(state, ['groups'])
+  assert.deepEqual(listed.result, {
+    groups: [
+      { id: groupA, name: '重活组', access: { pi: '*' }, relays: [relay1], members: 1 },
+      { id: groupB, name: '轻活组', access: {}, relays: [], members: 0 }
+    ]
+  })
+  serializable(listed.result)
+  await rejects(state, ['groups', 'extra'], /不接受额外参数/)
+
+  const devices = await call(state, ['devices'])
+  const rows = (devices.result as { devices: Record<string, unknown>[] }).devices
+  assert.equal(rows[0].groupId, groupA)
+  assert.equal('groupId' in rows[1], false)
+  serializable(devices.result)
+})
+
+test('group-create 创建分组并校验名称与未分组设备', async () => {
+  const state = baseState()
+  const plain = await call(state, ['group-create', '新组'])
+  assert.deepEqual(plain.actions, [{ type: 'createGroup', name: '新组' }])
+  const created = plain.result as { id: string; name: string; members: number }
+  assert.match(created.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  assert.equal(created.name, '新组')
+  assert.equal(created.members, 0)
+  serializable(plain.result)
+  const joined = await call(state, ['group-create', '加入组', idB.slice(0, 12)])
+  assert.deepEqual(joined.actions, [{ type: 'createGroup', name: '加入组', deviceId: idB }])
+  const joinedResult = joined.result as { id: string; name: string; members: number; device: string }
+  assert.match(joinedResult.id, /^[0-9a-f-]{36}$/)
+  assert.equal(joinedResult.name, '加入组')
+  assert.equal(joinedResult.members, 1)
+  assert.equal(joinedResult.device, idB)
+  serializable(joined.result)
+  await rejects(state, ['group-create'], /需要/)
+  await rejects(state, ['group-create', '名', idA, 'extra'], /需要/)
+  await rejects(state, ['group-create', 'x'.repeat(41)], /1 到 40/)
+  await rejects(state, ['group-create', '坏\u0000名'], /1 到 40/)
+  await rejects(state, ['group-create', '名称', 'd'.repeat(12)], /未找到/)
+  const grouped = baseState()
+  grouped.host.devices[1].groupId = groupB
+  await rejects(grouped, ['group-create', '名称', idB], /已加入分组/)
+})
+
+test('group-rename 重命名分组，group-delete 需要明确确认', async () => {
+  const state = baseState()
+  state.host.devices[1].groupId = groupB
+  const renamed = await call(state, ['group-rename', groupB.slice(0, 12), '新名字'])
+  assert.deepEqual(renamed.actions, [{ type: 'renameGroup', id: groupB, name: '新名字' }])
+  assert.deepEqual(renamed.result, { id: groupB, name: '新名字' })
+  serializable(renamed.result)
+  await rejects(state, ['group-rename', groupA], /需要/)
+  await rejects(state, ['group-rename', groupA, '名字', 'extra'], /需要/)
+  await rejects(state, ['group-rename', groupA, ''], /1 到 40/)
+  await rejects(state, ['group-rename', groupA.slice(0, 11), '名字'], /12 位/)
+  await rejects(state, ['group-rename', 'e'.repeat(12), '名字'], /未找到/)
+
+  const dissolved = await call(state, ['group-delete', groupB, 'confirm'])
+  assert.deepEqual(dissolved.actions, [{ type: 'deleteGroup', id: groupB }])
+  assert.deepEqual(dissolved.result, { id: groupB, name: '轻活组', members: 1, status: 'dissolved' })
+  serializable(dissolved.result)
+  await rejects(state, ['group-delete', groupB], /确认/)
+  await rejects(state, ['group-delete', groupB, 'yes'], /确认/)
+  await rejects(state, ['group-delete', groupB, 'confirm', 'extra'], /确认/)
+  await rejects(state, ['group-delete', 'e'.repeat(12), 'confirm'], /未找到/)
+})
+
+test('group-set 调整设备分组并拒绝重复与无效编号', async () => {
+  const state = baseState()
+  state.host.devices[0].groupId = groupA
+  const moved = await call(state, ['group-set', idA.slice(0, 12), groupB.slice(0, 12)])
+  assert.deepEqual(moved.actions, [{ type: 'setDeviceGroup', id: idA, groupId: groupB }])
+  assert.deepEqual(moved.result, { id: idA, name: '公司机', groupId: groupB, group: '轻活组' })
+  serializable(moved.result)
+  const removed = await call(state, ['group-set', idA, 'none'])
+  assert.deepEqual(removed.actions, [{ type: 'setDeviceGroup', id: idA, groupId: null }])
+  assert.deepEqual(removed.result, { id: idA, name: '公司机', groupId: null })
+  serializable(removed.result)
+  const joined = await call(state, ['group-set', idB.slice(0, 12), groupA])
+  assert.deepEqual(joined.actions, [{ type: 'setDeviceGroup', id: idB, groupId: groupA }])
+  assert.deepEqual(joined.result, { id: idB, name: '家用机', groupId: groupA, group: '重活组' })
+  await rejects(state, ['group-set', idA], /需要/)
+  await rejects(state, ['group-set', idA, 'd'.repeat(12)], /未找到/)
+  await rejects(state, ['group-set', 'd'.repeat(12), groupA], /未找到/)
+  await rejects(state, ['group-set', idA, groupA.slice(0, 11)], /12 位/)
+  await rejects(state, ['group-set', idB, 'none'], /不在任何分组中/)
+  await rejects(state, ['group-set', idA, groupA], /已在该分组中/)
+})
+
+test('group-access 与 group-relays 设置分组授权，组员拒绝单机命令', async () => {
+  const state = baseState()
+  state.host.devices[0].groupId = groupA
+  const off = await call(state, ['group-access', groupA.slice(0, 12), 'pi', 'off'])
+  assert.deepEqual(off.actions, [{ type: 'setGroupAccess', id: groupA, agent: 'pi', models: [] }])
+  assert.deepEqual(off.result, { id: groupA, name: '重活组', agent: 'pi', access: [] })
+  const all = await call(state, ['group-access', groupA, 'codex', 'all'])
+  assert.deepEqual(all.actions, [{ type: 'setGroupAccess', id: groupA, agent: 'codex', models: '*' }])
+  assert.deepEqual(all.result, { id: groupA, name: '重活组', agent: 'codex', access: '*' })
+  const list = await call(state, ['group-access', groupB, 'pi', 'model/a, model/b'])
+  assert.deepEqual(list.actions, [
+    { type: 'setGroupAccess', id: groupB, agent: 'pi', models: ['model/a', 'model/b'] }
+  ])
+  assert.deepEqual(list.result, {
+    id: groupB,
+    name: '轻活组',
+    agent: 'pi',
+    access: ['model/a', 'model/b']
+  })
+  serializable(list.result)
+  const dedup = await call(state, ['group-access', groupB, 'pi', 'model/a,model/a'])
+  assert.deepEqual(dedup.actions[0], {
+    type: 'setGroupAccess',
+    id: groupB,
+    agent: 'pi',
+    models: ['model/a']
+  })
+  await rejects(state, ['group-access', groupA, 'bad', 'off'], /未知智能体/)
+  await rejects(state, ['group-access', groupA, 'pi', 'a,,b'], /格式无效/)
+  await rejects(state, ['group-access', groupA, 'pi', 'bridge-default'], /模型授权无效/)
+  await rejects(state, ['group-access', 'e'.repeat(12), 'pi', 'off'], /未找到/)
+  await rejects(state, ['group-access', groupA.slice(0, 11), 'pi', 'off'], /12 位/)
+  const stopped = baseState()
+  stopped.host.running = false
+  await rejects(stopped, ['group-access', groupA, 'pi', 'off'], /先启动中心/)
+  await rejects(stopped, ['group-relays', groupA, 'off'], /先启动中心/)
+
+  const relaysOff = await call(state, ['group-relays', groupA.slice(0, 12), 'off'])
+  assert.deepEqual(relaysOff.actions, [{ type: 'setGroupRelays', id: groupA, models: [] }])
+  assert.deepEqual(relaysOff.result, { id: groupA, name: '重活组', relays: [] })
+  const relaysSet = await call(state, ['group-relays', groupB, relay1 + ',' + relay2.toUpperCase()])
+  assert.deepEqual(relaysSet.actions, [{ type: 'setGroupRelays', id: groupB, models: [relay1, relay2] }])
+  assert.deepEqual(relaysSet.result, { id: groupB, name: '轻活组', relays: [relay1, relay2] })
+  serializable(relaysSet.result)
+  await rejects(state, ['group-relays', groupA, 'relay-bad'], /格式无效/)
+  await rejects(state, ['group-relays', groupA], /需要/)
+  await rejects(state, ['group-relays', 'e'.repeat(12), 'off'], /未找到/)
+
+  const guarded = await rejects(state, ['access', idA.slice(0, 12), 'pi', 'off'], /group-access/)
+  assert.equal(guarded.length, 0)
+  const guardedRelays = await rejects(state, ['relays', idA.slice(0, 12), 'off'], /group-relays/)
+  assert.equal(guardedRelays.length, 0)
+  const relayToggle = await call(state, ['relay', idA.slice(0, 12), 'off'])
+  assert.deepEqual(relayToggle.actions, [{ type: 'setRelay', id: idA, enabled: false }])
+  const relabeled = await call(state, ['alias', idA.slice(0, 12), '新备注'])
+  assert.deepEqual(relabeled.actions, [{ type: 'renameDevice', id: idA, alias: '新备注' }])
+})
+
+test('approve 批准时可指定加入分组', async () => {
+  const state = baseState()
+  const approved = await call(state, ['approve', pendingId.slice(0, 12), groupA.slice(0, 12), '123456'])
+  assert.deepEqual(approved.actions, [
+    { type: 'decide', id: pendingId, accept: true, code: '123456', groupId: groupA }
+  ])
+  assert.deepEqual(approved.result, {
+    id: pendingId,
+    name: '新工作机',
+    status: 'approved',
+    access: { pi: '*' },
+    groupId: groupA,
+    group: '重活组'
+  })
+  serializable(approved.result)
+  assert.ok(!JSON.stringify(approved.result).includes('123456'))
+  await rejects(state, ['approve', pendingId.slice(0, 12), 'e'.repeat(12), '123456'], /未找到/)
+  await rejects(state, ['approve', pendingId.slice(0, 12), groupA.slice(0, 11), '123456'], /12 位/)
+  await rejects(state, ['approve', pendingId.slice(0, 12), groupA, '1234'], /六位/)
 })
 
 test('host update 仅在可更新时请求工作机更新', async () => {
@@ -827,7 +1089,6 @@ test('host 拒绝多余参数且不调用 act', async () => {
     ['stop', 'extra'],
     ['invite', '192.168.1.10', 'extra'],
     ['pending', 'extra'],
-    ['approve', pendingId, '123456', 'extra'],
     ['deny', pendingId, 'extra'],
     ['devices', 'extra'],
     ['alias', idA, '备注', 'extra'],
@@ -837,6 +1098,16 @@ test('host 拒绝多余参数且不调用 act', async () => {
     ['relay', idA, 'on', 'extra'],
     ['relays', idA, 'off', 'extra'],
     ['relays', idA],
+    ['groups', 'extra'],
+    ['group-create'],
+    ['group-create', '名', idA, 'extra'],
+    ['group-rename', groupA],
+    ['group-rename', groupA, '名', 'extra'],
+    ['group-delete', groupA],
+    ['group-set', idA],
+    ['group-access', groupA, 'pi'],
+    ['group-relays', groupA, 'off', 'extra'],
+    ['approve', pendingId, '123456', groupA, 'extra'],
     ['auto-update', 'on', 'extra'],
     ['update', idA, 'extra'],
     ['usage', idA, 'extra'],
@@ -844,7 +1115,7 @@ test('host 拒绝多余参数且不调用 act', async () => {
     ['usage', 'smart', 'hourly=10', 'extra'],
     ['limit', idA, 'daily=10', 'extra']
   ]) {
-    const actions = await rejects(state, args, /额外参数|需要|参数|选项|设置项|格式|不接受/)
+    const actions = await rejects(state, args, /额外参数|需要|参数|选项|设置项|格式|不接受|确认/)
     assert.equal(actions.length, 0, args.join(' '))
   }
 })

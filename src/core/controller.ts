@@ -426,6 +426,7 @@ export class Controller {
     h.expires = iv?.expires || 0
     h.pending = this.hub.pending()
     h.devices = this.hub.devices()
+    h.groups = this.hub.groups()
     h.usage = this.usage.view(h.devices)
     if (this.cfg.codexPool) h.codexPool = this.cfg.codexPool.snapshot()
     for (const id of profileAgents) {
@@ -1066,7 +1067,9 @@ export class Controller {
           : 'center'
         const device =
           'id' in action &&
-          ['setAccess', 'setDeviceLimit', 'updateDevice', 'revoke'].includes(action.type)
+          ['setAccess', 'setDeviceGroup', 'setDeviceLimit', 'updateDevice', 'revoke'].includes(
+            action.type
+          )
             ? action.id
             : undefined
         this.diagnostics
@@ -1118,17 +1121,32 @@ export class Controller {
       case 'renameDevice':
         await this.hub.renameDevice(a.id, a.alias)
         break
+      case 'createGroup':
+        await this.hub.createGroup(a.name, a.deviceId)
+        break
+      case 'renameGroup':
+        await this.hub.renameGroup(a.id, a.name)
+        break
+      case 'deleteGroup':
+        await this.hub.deleteGroup(a.id)
+        break
+      case 'setDeviceGroup':
+        await this.hub.setDeviceGroup(a.id, a.groupId)
+        break
       case 'setRelay':
         await this.hub.setRelay(a.id, a.enabled)
         break
+      case 'setGroupRelays':
       case 'setRelays': {
-        const prior = h.devices.find((d) => d.id === a.id)?.relays ?? []
+        const targets = a.type === 'setGroupRelays' ? h.groups : h.devices
+        const prior = targets.find((d) => d.id === a.id)?.relays ?? []
         if (
           !Array.isArray(a.models) ||
           a.models.some((id) => !prior.includes(id) && !this.relay.has(id))
         )
           throw Error('上游授权已变化，请刷新后重新选择。')
-        await this.hub.setRelays(a.id, a.models)
+        if (a.type === 'setGroupRelays') await this.hub.setGroupRelays(a.id, a.models)
+        else await this.hub.setRelays(a.id, a.models)
         break
       }
       case 'renameCenter': {
@@ -1172,11 +1190,13 @@ export class Controller {
         }
         break
       }
+      case 'setGroupAccess':
       case 'setAccess': {
         if (!provider(a.agent)) throw Error('未知智能体。')
         const models = grant(a.models)
         if (models !== '*' && models.length) {
-          const previous = h.devices.find((d) => d.id === a.id)?.access[a.agent]
+          const targets = a.type === 'setGroupAccess' ? h.groups : h.devices
+          const previous = targets.find((d) => d.id === a.id)?.access[a.agent]
           const listed = h.catalog?.agent === a.agent ? h.catalog.models : []
           if (
             models.some(
@@ -1186,7 +1206,8 @@ export class Controller {
           )
             throw Error('请刷新中心的模型列表后选择。')
         }
-        await this.hub.setAccess(a.id, a.agent, models)
+        if (a.type === 'setGroupAccess') await this.hub.setGroupAccess(a.id, a.agent, models)
+        else await this.hub.setAccess(a.id, a.agent, models)
         if (models.length && this.cli) void this.cfg.ensureCli?.(a.agent).catch(() => {})
         break
       }
@@ -1271,7 +1292,7 @@ export class Controller {
         // 排队期间同一设备可能发起新申请，命令行核对码必须仍匹配。
         if (a.code !== undefined && !this.hub.pending().some((p) => p.id === a.id && p.code === a.code))
           throw Error('配对申请已变化，请重新核对。')
-        await this.hub.decide(a.id, a.accept === true)
+        await this.hub.decide(a.id, a.accept === true, a.groupId)
         break
       case 'revoke':
         await this.hub.revoke(a.id)

@@ -84,7 +84,7 @@ bridge host devices
 bridge host alias "$device" 笔记本
 ```
 
-新设备默认没有模型权限。在中心执行以下命令，先准备运行环境、根据登录引导在该机器上完成登录，再读取模型。安装和版本切换可能异步完成，查看 `runtime show` 确认实际状态。如果返回 `preparing`，等待准备完成后重新读取模型。`runtime login` 只展示引导，不收集凭据。
+未选组的新设备默认没有模型权限。在中心执行以下命令，先准备运行环境、根据登录引导在该机器上完成登录，再读取模型。安装和版本切换可能异步完成，查看 `runtime show` 确认实际状态。如果返回 `preparing`，等待准备完成后重新读取模型。`runtime login` 只展示引导，不收集凭据。
 
 ```bash
 bridge runtime list
@@ -96,6 +96,26 @@ bridge host access "$device" pi "$model"
 ```
 
 `model` 取自中心模型列表的 `model` 字段。多项用逗号分隔。`all` 包括将来新增的模型，`off` 收回该智能体。收紧授权会断开旧连接。按需为其他服务重复授权。
+
+### 让多台工作机共用模型
+
+运行中的中心可以用已配置的未分组设备创建分组。省略设备编号会创建空白组。`group` 取自创建结果的 `id` 或 `host groups`，支持至少 12 位的唯一前缀。
+
+```bash
+bridge host group-create 工作室 "$device"
+bridge host groups
+bridge host group-access "$group" pi "$model"
+
+# 新机器在批准配对时入组，六位核对码仍从标准输入读取
+bridge host approve "$pending" "$group"
+
+# 也可以把已配对的机器移入该组
+bridge host group-set "$other" "$group"
+```
+
+组员使用 `host group-access` 和 `host group-relays` 统一调整直连和中转模型，参数与单机命令相同。收紧权限会断开受影响的设备。二次分享开关仍用 `host relay` 按设备设置。
+
+用 `host group-rename <组编号> <新名称>` 改名。`host group-set <设备编号> none` 退出分组，`host group-delete <组编号> confirm` 解散分组。两种操作都保留当前模型为单机配置。
 
 ## 3. 工作机使用共享模型
 

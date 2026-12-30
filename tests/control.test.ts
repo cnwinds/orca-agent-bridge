@@ -132,6 +132,19 @@ test('管理状态不泄露邀请、核对码和本机路径。批准仅从独�
   await dispatch({ args, input: '123456' })
   assert.deepEqual(actions, [{ type: 'decide', id: 'a'.repeat(64), accept: true, code: '123456' }])
 })
+test('批准时选组仍独立校验六位码，分组编号只允许唯一匹配', async () => {
+  const { dispatch, actions, state } = fixture()
+  const groupId = '01234567-89ab-4cde-8012-3456789abcde'
+  state.host.groups.push({ id: groupId, name: '研发', access: { pi: '*' } })
+  const args = ['host', 'approve', 'a'.repeat(12), groupId.slice(0, 12)]
+  await assert.rejects(dispatch({ args }), CommandError)
+  await assert.rejects(dispatch({ args, input: '999999' }), CommandError)
+  await assert.rejects(dispatch({ args: [...args, '123456'], input: '123456' }), CommandError)
+  await dispatch({ args, input: '123456' })
+  assert.deepEqual(actions, [
+    { type: 'decide', id: 'a'.repeat(64), accept: true, code: '123456', groupId }
+  ])
+})
 test('工作区的路径不作为管理编号，项目必须来自此宿主', async () => {
   const { call } = fixture()
   const list = (await call('work', 'projects')) as { id: string }[]

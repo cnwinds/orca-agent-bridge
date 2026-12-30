@@ -7,7 +7,9 @@ export type View =
   | { at: 'home' }
   | { at: 'settings' }
   | { at: 'device'; id: string }
-  | { at: 'access'; id: string; agent: Provider }
+  | { at: 'newGroup' }
+  | { at: 'group'; id: string }
+  | { at: 'access'; id: string; agent: Provider; group?: boolean }
 export type Mode = 'off' | 'all' | 'selected'
 export type AccessDraft = { mode: Mode; selected: string[]; query: string; page: number }
 export type LimitDraft = { limit: DeviceLimit; daily: string }
@@ -39,6 +41,10 @@ export const resume = atom<boolean | null>(null)
 export const listening = atom(false)
 export const revealed = atom('')
 export const access = atom<AccessDraft | null>(null)
+export const groupName = atom<string | null>(null)
+export const groupSource = atom('')
+export const membership = atom<{ id: string; groupId: string | null } | null>(null)
+export const pairingGroups = atom<{ id: string; code: string; groupId: string }[]>([])
 export const limit = atom<LimitDraft | null>(null)
 export const usageExpanded = atom(false)
 export const usage = atom<UsageDraft | null>(null)
@@ -76,8 +82,9 @@ export function selectedCenterId(s: State) {
   return s.client.id
 }
 
-export function draftAccess(s: State, id: string, agent: Provider) {
-  const rule = s.host.devices.find((d) => d.id === id)?.access[agent]
+function draftAccess(s: State, { id, agent, group }: Extract<View, { at: 'access' }>) {
+  const owners = group ? s.host.groups : s.host.devices
+  const rule = owners.find((d) => d.id === id)?.access[agent]
   set(access, {
     mode: rule === '*' ? 'all' : rule?.length ? 'selected' : 'off',
     selected: Array.isArray(rule) ? rule : [],
@@ -100,8 +107,11 @@ export function go(next: View) {
   set(pool, null)
   set(aliasDraft, null)
   set(relays, null)
+  set(groupName, null)
+  set(groupSource, '')
+  set(membership, null)
   const s = read(current)
-  if (next.at === 'access' && s) draftAccess(s, next.id, next.agent)
+  if (next.at === 'access' && s) draftAccess(s, next)
   else set(access, null)
 }
 
@@ -130,22 +140,54 @@ export function inspectRuntime(id: CliId) {
 // 设置被其他操作改变后，不能继续显示或提交依据旧值填写的草稿。
 function reconcile(old: State | null, s: State) {
   const at = read(view)
-  if (at.at === 'device' || at.at === 'access') {
+  if (at.at === 'group' || (at.at === 'access' && at.group)) {
+    const group = s.host.groups.find((g) => g.id === at.id)
+    const before = old?.host.groups.find((g) => g.id === at.id)
+    if (!group) go({ at: 'home' })
+    else {
+      if (group.name !== before?.name) set(groupName, null)
+      if (at.at === 'access' && !same(before?.access[at.agent], group.access[at.agent]))
+        draftAccess(s, at)
+    }
+  } else if (at.at === 'device' || at.at === 'access') {
     const device = s.host.devices.find((d) => d.id === at.id)
     const before = old?.host.devices.find((d) => d.id === at.id)
     if (!device) go({ at: 'home' })
     else {
-      if (at.at === 'access' && !same(before?.access[at.agent], device.access[at.agent]))
-        draftAccess(s, at.id, at.agent)
+      if (at.at === 'access' && device.groupId) go({ at: 'device', id: device.id })
+      else if (at.at === 'access' && !same(before?.access[at.agent], device.access[at.agent]))
+        draftAccess(s, at)
       if (!same(before?.usage?.limit, device.usage?.limit)) set(limit, null)
       if (!device.usage || s.host.usage.settings.mode === 'off') set(usageExpanded, false)
     }
   }
+  const move = read(membership)
+  if (move) {
+    const device = s.host.devices.find((d) => d.id === move.id)
+    const before = old?.host.devices.find((d) => d.id === move.id)
+    if (
+      !device ||
+      before?.groupId !== device.groupId ||
+      (move.groupId && !s.host.groups.some((g) => g.id === move.groupId))
+    )
+      set(membership, null)
+  }
+  const source = read(groupSource)
+  if (source && !s.host.devices.some((d) => d.id === source && !d.groupId)) set(groupSource, '')
+  const choices = read(pairingGroups)
+  const valid = choices.filter(
+    (c) =>
+      s.host.pending.some((p) => p.id === c.id && p.code === c.code) &&
+      s.host.groups.some((g) => g.id === c.groupId)
+  )
+  if (valid.length !== choices.length) set(pairingGroups, valid)
   const relayDraft = read(relays)
   if (relayDraft) {
-    const device = s.host.devices.find((d) => d.id === relayDraft.id)
-    const before = old?.host.devices.find((d) => d.id === relayDraft.id)
-    if (!device || !same(before?.relays, device.relays)) set(relays, null)
+    const owner = (state: State | null) =>
+      (at.at === 'group' ? state?.host.groups : state?.host.devices)?.find((d) => d.id === relayDraft.id)
+    const target = owner(s)
+    if (!target || ('groupId' in target && target.groupId) || !same(owner(old)?.relays, target.relays))
+      set(relays, null)
   }
   const alias = read(aliasDraft)
   if (alias?.kind === 'device') {
@@ -214,8 +256,13 @@ export function receive(s: State, force = false) {
     set(address, '')
     set(listenDraft, '')
   }
+  if (old?.host.running && !s.host.running) {
+    set(resume, null)
+    set(membership, null)
+    set(groupName, null)
+    if (read(view).at === 'newGroup') go({ at: 'home' })
+  }
   if (s.host.pending.length || !same(old?.host.listening, s.host.listening)) set(inviteDraft, '')
-  if (old?.host.running && !s.host.running) set(resume, null)
   // 同一已保存中心的自动重试不能打断本机移除。上线或切换中心后仍需重新确认。
   const active = read(confirm)
   const rowId = active.startsWith('forget:') ? active.slice(7) : ''
