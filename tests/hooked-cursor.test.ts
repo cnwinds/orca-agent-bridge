@@ -253,6 +253,106 @@ test('cursorEvents：结果无用量时回退到逐次调用的用量', () => {
   s.finish()
   assert.deepEqual(s.usages, [{ total: 18, input: 13, output: 5, cached: 2, write: 1 }])
 })
+const reconnecting = {
+  type: 'connection',
+  subtype: 'reconnecting',
+  session_id: 'session-1',
+  timestamp_ms: 100,
+  attempt: 1,
+  endpoint_url: 'https://example.invalid/never-display'
+}
+const reconnected = { type: 'connection', subtype: 'reconnected', session_id: 'session-1' }
+const retry = {
+  type: 'retry',
+  subtype: 'starting',
+  session_id: 'session-1',
+  attempt: 1,
+  is_resume: true
+}
+const checkpoint = {
+  type: 'retry',
+  subtype: 'resuming',
+  session_id: 'session-1',
+  attempt: 1,
+  checkpoint_turn_count: 0
+}
+function startedTurn() {
+  const s = eventsSetup('检查')
+  s.packet(init())
+  s.packet(echo('检查'))
+  return s
+}
+
+test('Cursor 重连和检查点恢复保留正文、工具回执、网页拒绝状态与去重用量', () => {
+  const s = startedTurn()
+  s.packet(assistant('之前'))
+  s.packet(usage({}))
+  s.packet(toolCall('started'))
+  s.packet(webStart('fetch'))
+  s.packet(webQuery('fetch', 1, 'w1'))
+  for (const p of [reconnecting, retry, checkpoint, reconnected]) s.packet(p)
+  assert.equal(s.progress(), 0)
+  assert.equal(s.saved(), '')
+  assert.deepEqual(s.deltas, ['之前'])
+  throwsCode(() => s.packet(result({})), 'TOOL_SEQUENCE')
+  throwsCode(() => s.packet(toolCall('started')), 'TOOL_SEQUENCE')
+  s.packet(toolCall('completed'))
+  s.packet(webReply('fetch', 1))
+  s.packet(webDone('fetch'))
+  s.packet(usage({}))
+  s.packet(assistant('之后'))
+  s.packet(result({ usage: undefined }))
+  s.finish()
+  assert.deepEqual(s.deltas, ['之前', '之后'])
+  assert.equal(s.usages.length, 1)
+  assert.equal(s.saved(), 'session-1')
+  throwsCode(() => s.packet(reconnecting), 'SESSION_MISMATCH')
+})
+
+test('Cursor 尚无输出或工具时可重试，已经开始的操作不允许从头重跑', () => {
+  const restart = { ...retry, is_resume: false }
+  const s = startedTurn()
+  s.packet(reconnecting)
+  s.packet(restart)
+  s.packet(reconnected)
+  s.packet(toolCall('started'))
+  throwsCode(() => s.packet(restart), 'CURSOR_RETRY_BLOCKED')
+  s.packet(toolCall('completed'))
+  throwsCode(() => s.packet(restart), 'CURSOR_RETRY_BLOCKED')
+  const visible = startedTurn()
+  visible.packet(assistant('已有内容'))
+  throwsCode(() => visible.packet(restart), 'CURSOR_RETRY_BLOCKED')
+})
+
+test('Cursor 只接受本轮回显之后的有效通知，检查点必须匹配，不能夹带执行请求', () => {
+  const before = eventsSetup('检查')
+  before.packet(init())
+  throwsCode(() => before.packet(reconnecting), 'ECHO_MISMATCH')
+  for (const p of [
+    { ...retry, session_id: 'different' },
+    { ...reconnecting, session_id: undefined }
+  ])
+    throwsCode(() => startedTurn().packet(p), 'SESSION_MISMATCH')
+  for (const p of [
+    { ...reconnecting, subtype: 'unknown' },
+    { ...reconnecting, attempt: -1 },
+    { ...reconnecting, endpoint_url: {} },
+    { ...reconnected, tool_call: {} },
+    { ...retry, is_resume: 'true' },
+    { ...retry, attempt: 1.5 },
+    checkpoint,
+    { ...retry, subtype: 'unknown' },
+    { ...retry, timestamp_ms: -1 }
+  ])
+    throwsCode(() => startedTurn().packet(p), 'STREAM_INVALID_EVENT')
+  const s = startedTurn()
+  s.packet(retry)
+  throwsCode(() => s.packet({ ...checkpoint, attempt: 2 }), 'STREAM_INVALID_EVENT')
+  throwsCode(() => s.packet({ ...checkpoint, checkpoint_turn_count: -1 }), 'STREAM_INVALID_EVENT')
+  throwsCode(() => s.packet(result({})), 'CURSOR_RETRY_BLOCKED')
+  throwsCode(() => s.finish(), 'CURSOR_RETRY_BLOCKED')
+})
+
 test('cursorEvents：模型确认失败与坏会话标识都拒绝', () => {
   assert.throws(() => {
     const s = eventsSetup('任务说明', { confirm: () => false })

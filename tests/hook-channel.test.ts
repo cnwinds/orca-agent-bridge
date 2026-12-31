@@ -8,12 +8,18 @@ import { HookedChat } from '../src/agents/hooked/chat.ts'
 import { HookUnavailable } from '../src/agents/types.ts'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
-import { HookChannel, WorkFiles } from '../src/agents/hooked/channel.ts'
+import { cursorEvents } from '../src/agents/hooked/cursor-events.ts'
+import { HookChannel, WorkFiles, type Dispatch } from '../src/agents/hooked/channel.ts'
 import type { Host } from '../src/agents/process-chat.ts'
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, options: { hold?: boolean; dispatch?: Dispatch } = {}) {
   const state = { sent: 0, failed: 0, running: 0, most: 0 }
   const calls: unknown[] = []
+  let started!: () => void
+  const firstCall = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  const hold = new Promise<void>((resolve) => t.after(() => resolve()))
   const host: Host = {
     workspace: 'D:\\project',
     windows: true,
@@ -22,7 +28,8 @@ async function setup(t: TestContext) {
     async tool(name, args) {
       state.most = Math.max(state.most, ++state.running)
       calls.push([name, args])
-      await wait(10)
+      started()
+      await (options.hold ? hold : wait(10))
       state.running--
       return JSON.stringify(
         name === 'fs.read' ? { sha256: 'a'.repeat(64), content: 'hello' } : { size: 1 }
@@ -30,7 +37,13 @@ async function setup(t: TestContext) {
     }
   }
   const identity = { version: '1', hashes: { 'a.js': 'demo' } }
-  const channel = new HookChannel(host, new WorkFiles(host), identity, () => state.failed++)
+  const channel = new HookChannel(
+    host,
+    new WorkFiles(host),
+    identity,
+    () => state.failed++,
+    options.dispatch
+  )
   t.after(() => channel.close())
   const { url, challenge } = JSON.parse(await channel.listen())
   channel.onReady(() => state.sent++)
@@ -41,7 +54,7 @@ async function setup(t: TestContext) {
       body: JSON.stringify(data)
     })
   const hello = { type: 'hello', ...identity, challenge }
-  return { state, calls, channel, post, hello }
+  return { state, calls, channel, post, hello, firstCall }
 }
 test('握手标识、指纹、版本、重复和未就绪调用都不能交付用户输入', async (t) => {
   for (const bad of [{ challenge: 'x' }, { hashes: {} }, { version: 'bad' }, { type: 'call' }, {}]) {
@@ -54,14 +67,14 @@ test('握手标识、指纹、版本、重复和未就绪调用都不能交付�
   }
 })
 test('回环按顺序执行并绑定摘要和回执，关闭后端口立即失效', async (t) => {
-  const { post, state, calls, channel, hello } = await setup(t)
+  const { post, state, calls, channel, hello, firstCall } = await setup(t)
   const { ready } = await (await post(hello)).json()
   assert.equal(state.sent, 0)
   await post({ type: 'ready', ready })
   assert.equal(state.sent, 1)
   const path = 'D:/project/file.txt'
   const read = post({ type: 'call', name: 'read', id: '1', op: 'fs.read', args: { path } })
-  while (!calls.length) await wait(1)
+  await firstCall
   const write = post({
     type: 'call',
     name: 'write',
@@ -82,6 +95,196 @@ test('回环按顺序执行并绑定摘要和回执，关闭后端口立即失�
   channel.consume(['write'], '2')
   channel.close()
   await assert.rejects(post(hello))
+})
+
+test('Cursor 回环拒绝空或空白 id，销毁连接且不再转发', async (t) => {
+  for (const id of ['', ' ', ' \t\n ']) {
+    const { post, state, calls, hello } = await setup(t)
+    const { ready } = await (await post(hello)).json()
+    await post({ type: 'ready', ready })
+    await assert.rejects(
+      post({ type: 'call', name: 'shell', id, op: 'shell', args: { command: 'echo hi' } })
+    )
+    assert.equal(state.failed, 1)
+    assert.equal(state.sent, 1)
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('Cursor 回环在途重复 id 不再次执行', { timeout: 5000 }, async (t) => {
+  const { post, state, calls, hello, firstCall, channel } = await setup(t, { hold: true })
+  const { ready } = await (await post(hello)).json()
+  await post({ type: 'ready', ready })
+  const packet = {
+    type: 'call',
+    name: 'shell',
+    id: 'same',
+    op: 'shell',
+    args: { command: 'echo hi' }
+  }
+  const first = assert.rejects(post(packet))
+  await firstCall
+  // 标准输出的 tool_call 尚未到达，仅回环请求就足以阻止从头重试。
+  const events = cursorEvents(
+    { text: 'demo', model: 'demo', signal: t.signal, delta() {} },
+    channel,
+    () => true,
+    () => {}
+  )
+  events.packet({ type: 'system', subtype: 'init', session_id: 'demo' })
+  events.packet({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'demo' }] } })
+  assert.throws(
+    () =>
+      events.packet({
+        type: 'retry',
+        subtype: 'starting',
+        session_id: 'demo',
+        attempt: 1,
+        is_resume: false
+      }),
+    { code: 'CURSOR_RETRY_BLOCKED' }
+  )
+  await Promise.all([first, assert.rejects(post(packet))])
+  assert.equal(state.failed, 1)
+  assert.equal(calls.length, 1)
+})
+
+test('Cursor 回环在已消费回执后仍拒绝重复 id，不同 id 正常', async (t) => {
+  const { post, state, calls, channel, hello } = await setup(t)
+  const { ready } = await (await post(hello)).json()
+  await post({ type: 'ready', ready })
+  const call = (id: string) =>
+    post({ type: 'call', name: 'shell', id, op: 'shell', args: { command: 'echo ' + id } })
+  assert.equal((await (await call('a')).json()).size, 1)
+  assert.equal((await (await call('b')).json()).size, 1)
+  channel.consume(['shell'], 'a')
+  channel.consume(['shell'], 'b')
+  assert.equal(calls.length, 2)
+  await assert.rejects(call('a'))
+  assert.equal(state.failed, 1)
+  assert.equal(calls.length, 2)
+})
+
+test('Cursor 回环跨工具复用同一 id 被拒绝', async (t) => {
+  const { post, state, calls, channel, hello } = await setup(t)
+  const { ready } = await (await post(hello)).json()
+  await post({ type: 'ready', ready })
+  const first = await (
+    await post({
+      type: 'call',
+      name: 'shell',
+      id: 'shared',
+      op: 'shell',
+      args: { command: 'echo hi' }
+    })
+  ).json()
+  assert.equal(first.size, 1)
+  channel.consume(['shell'], 'shared')
+  await assert.rejects(
+    post({
+      type: 'call',
+      name: 'write',
+      id: 'shared',
+      op: 'fs.write',
+      args: { path: 'file.txt', content: 'y' }
+    })
+  )
+  assert.equal(state.failed, 1)
+  assert.equal(calls.length, 1)
+})
+
+test('DSH 回环保持原行为，重复 id 和空 id 仍正常转发', async (t) => {
+  let dispatched = 0
+  const { post, state, hello } = await setup(t, {
+    dispatch: async () => {
+      dispatched++
+      return { ok: true }
+    }
+  })
+  const { ready } = await (await post(hello)).json()
+  await post({ type: 'ready', ready })
+  const call = (id: string) => post({ type: 'call', name: 'shell', id, op: 'dsh', args: {} })
+  assert.deepEqual(await (await call('same')).json(), { ok: true })
+  assert.deepEqual(await (await call('same')).json(), { ok: true })
+  assert.deepEqual(await (await call('')).json(), { ok: true })
+  assert.equal(dispatched, 3)
+  assert.equal(state.failed, 0)
+})
+
+test('Cursor 子进程等待工作机结果时重连，仍只执行一次并正常结束', async (t) => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-reconnect-')))
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }))
+  const calls: string[] = []
+  const deltas: string[] = []
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  t.after(() => finish())
+  // 真实预加载和回环请求。工具保持在途，直到驱动收到重连后的进展。
+  const chat = new HookedChat(
+    {
+      workspace: dir,
+      windows: process.platform === 'win32',
+      model: 'demo',
+      async tool(name) {
+        calls.push(name)
+        writeFileSync(join(dir, 'pending'), '')
+        await pending
+        return JSON.stringify({ exitCode: 0 })
+      },
+      lost(reason) {
+        assert.fail(reason?.code)
+      }
+    },
+    {
+      dir,
+      profile: { version: 'fixture', blocked: '', hashes: {}, edits: {} },
+      source: `
+      const send = packet => console.log(JSON.stringify({ session_id: 'demo', ...packet }))
+      connect().then(() => process.stdin.once('data', async data => {
+        send({type: 'system', subtype: 'init', model: 'demo'})
+        send({type: 'user', message: {role: 'user', content: [{type: 'text', text: String(data)}]}})
+        const tool = {type: 'tool_call', call_id: 'a', tool_call: {shellToolCall: {}}}
+        send({...tool, subtype: 'started'})
+        const reply = call('shell', 'a', 'shell', {command: 'example'})
+        while (!fs.existsSync(path.join(dir, 'pending'))) await new Promise(r => setTimeout(r, 5))
+        send({type: 'connection', subtype: 'reconnecting', attempt: 1})
+        send({type: 'retry', subtype: 'starting', attempt: 1, is_resume: true})
+        send({type: 'retry', subtype: 'resuming', attempt: 1, checkpoint_turn_count: 1})
+        send({type: 'connection', subtype: 'reconnected'})
+        send({type: 'thinking', subtype: 'delta', text: 'progress'})
+        if ((await reply).exitCode !== 0) process.exit(1)
+        send({...tool, subtype: 'completed'})
+        send({type: 'result', subtype: 'success', is_error: false, result: 'ok'})
+      }))
+    `,
+      launch(root, _cwd, script, channel, input) {
+        return {
+          binary: process.execPath,
+          env: { SystemRoot: process.env.SystemRoot },
+          args: ['--permission', '--allow-fs-read=' + dir, '--allow-fs-read=' + root, script],
+          prompt: input.text,
+          ...cursorEvents(
+            input,
+            channel,
+            (m) => m === 'demo',
+            () => {}
+          )
+        }
+      }
+    }
+  )
+  t.after(() => chat.close())
+  await chat.send({
+    text: 'fixture',
+    model: 'demo',
+    signal: AbortSignal.timeout(8000),
+    progress: finish,
+    delta: (part) => deltas.push(part)
+  })
+  assert.deepEqual(calls, ['shell'])
+  assert.deepEqual(deltas, ['ok'])
 })
 
 test('启动器未加载预加载脚本时不交付消息，文件变更后也不再启动', async (t) => {

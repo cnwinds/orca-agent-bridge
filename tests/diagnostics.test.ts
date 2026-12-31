@@ -32,17 +32,45 @@ const tool = (key: string, subtype = 'started') => ({
   call_id: 'test',
   tool_call: { [key]: { args: { path: marker } } }
 })
-const scenarios: [Code | undefined, unknown[]][] = [
+const reconnect = {
+  type: 'connection',
+  subtype: 'reconnecting',
+  session_id: 'example',
+  attempt: 1,
+  endpoint_url: marker
+}
+const restart = {
+  type: 'retry',
+  subtype: 'starting',
+  session_id: 'example',
+  attempt: 1,
+  is_resume: false
+}
+const scenarios: [Code | undefined, unknown[], string?][] = [
   ['CURSOR_TOOL_UNSUPPORTED', [sample, echo, tool('unknownToolCall')]],
+  ['CURSOR_RETRY_BLOCKED', [sample, echo, tool('shellToolCall'), reconnect, restart], 'retry'],
+  ['STREAM_INVALID_EVENT', [sample, echo, { ...reconnect, attempt: marker }], 'connection'],
+  ['STREAM_INVALID_EVENT', [sample, echo, { type: 'usage', subtype: 'model_call' }], 'usage'],
   ['MODEL_MISMATCH', [{ ...sample, model: 'different' }]],
   ['STREAM_INVALID_JSON', ['{' + marker]],
   ['RESULT_MISSING', [sample, echo]],
-  ['PROCESS_EXITED', [sample, echo]],
+  ['PROCESS_EXITED', [sample, echo, reconnect], 'connection'],
   ['TOOL_RECEIPT_MISSING', [sample, echo, tool('readToolCall'), tool('readToolCall', 'completed')]],
-  [undefined, [sample, echo, { type: 'result', subtype: 'success', is_error: false, result: 'ok' }]]
+  [
+    undefined,
+    [
+      sample,
+      echo,
+      reconnect,
+      restart,
+      { type: 'connection', subtype: 'reconnected', session_id: 'example' },
+      { type: 'result', subtype: 'success', is_error: false, result: 'ok' }
+    ]
+  ]
 ]
-for (const [code, packets] of scenarios)
-  test('中心首因与工作机提示贯通，关闭事件不覆盖 ' + (code ?? '正常结算'), async () => {
+for (const [code, packets, last] of scenarios) {
+  const name = (code ?? '正常结算') + (last ? ' ' + last : '')
+  test('中心首因与工作机提示贯通，关闭事件不覆盖 ' + name, async () => {
     const center = local(),
       work = local(),
       pipe = new EventEmitter()
@@ -91,6 +119,7 @@ for (const [code, packets] of scenarios)
             const channel = Object.assign(Object.create(HookChannel.prototype), {
               host,
               receipts: [],
+              cursorCalls: new Set(),
               close() {},
               onReady(fn: () => void) {
                 fn()
@@ -165,6 +194,7 @@ for (const [code, packets] of scenarios)
         assert.deepEqual(diagnostic, { ref, code })
         assert.ok(reason.includes(code) && reason.includes(ref))
         assert.equal(a.rows[0].code, code)
+        if (last) assert.equal(a.rows[0].last, last)
         assert.equal(a.rows[0].ref, ref)
         assert.equal(a.rows[0].delivered, true)
         assert.equal(a.rows[0].exit, terminated ? 1 : code === 'PROCESS_EXITED' ? 7 : 0)
@@ -181,6 +211,7 @@ for (const [code, packets] of scenarios)
       await work.close()
     }
   })
+}
 
 test('真正落盘后重启与复制只含固定字段，清空后不再恢复', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'diag-local-'))

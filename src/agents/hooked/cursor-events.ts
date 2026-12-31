@@ -38,7 +38,8 @@ type WebPhase = 'started' | 'queried' | 'responded'
 type WebCall = { key: WebKey; phase: WebPhase; argument: string }
 const toolKeys = (toolCall: Packet) => Object.keys(toolCall).filter((key) => key.endsWith('ToolCall'))
 const webKey = (key: string): key is WebKey => Object.hasOwn(webTools, key)
-const callId = (value: unknown) => (typeof value === 'string' && value ? value : '')
+const callId = (value: unknown) =>
+  typeof value === 'string' && value.length <= 512 && value.trim() ? value : ''
 const queryId = (value: unknown) =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 0xffffffff
     ? value
@@ -49,6 +50,16 @@ const onlyRejected = (value: unknown) =>
   record(value.rejected) &&
   typeof value.rejected.reason === 'string'
 const sameCall = (call: string, outer: unknown, inner: unknown) => outer === call && inner === call
+
+const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+function noticeFields(p: Packet, ...extra: string[]) {
+  const allowed = ['type', 'subtype', 'session_id', 'timestamp_ms', ...extra]
+  return (
+    (p.timestamp_ms === undefined || count(p.timestamp_ms)) &&
+    Object.keys(p).every((key) => allowed.includes(key))
+  )
+}
+
 export function cursorEvents(
   input: Input,
   channel: HookChannel,
@@ -66,6 +77,7 @@ export function cursorEvents(
   const queries = new Map<number, string>()
   const seenCalls = new Set<string>()
   const seenQueries = new Set<number>()
+  let resumeAttempt: number | undefined
   let total: Counts | undefined
   const pending = () => started.size + web.size
   const peekTool = (p: Packet): WebTool | 'other' => {
@@ -112,13 +124,52 @@ export function cursorEvents(
         user = true
         return
       }
+      // Cursor 自己恢复上游连接。通知不算模型输出，不重置工具、回执、用量或空闲计时。
+      if (resumeAttempt !== undefined && (p.type !== 'retry' || p.subtype !== 'resuming'))
+        throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
+      if (p.type === 'connection' || p.type === 'retry') {
+        if (p.session_id !== session) fail('SESSION_MISMATCH')
+        if (p.type === 'connection') {
+          if (p.subtype === 'reconnected' && noticeFields(p)) return
+          if (
+            p.subtype === 'reconnecting' &&
+            count(p.attempt) &&
+            p.attempt > 0 &&
+            (p.endpoint_url === undefined || typeof p.endpoint_url === 'string') &&
+            noticeFields(p, 'attempt', 'endpoint_url')
+          )
+            return
+        } else if (count(p.attempt) && p.attempt > 0) {
+          if (
+            p.subtype === 'starting' &&
+            typeof p.is_resume === 'boolean' &&
+            noticeFields(p, 'attempt', 'is_resume')
+          ) {
+            // 从头生成可能用新编号重复调用工具。回环请求和 stdout 事件可能先后到达。
+            if (!p.is_resume && (shown || seenCalls.size || channel.hasCursorCalls))
+              throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
+            if (p.is_resume) resumeAttempt = p.attempt
+            return
+          }
+          if (
+            p.subtype === 'resuming' &&
+            p.attempt === resumeAttempt &&
+            count(p.checkpoint_turn_count) &&
+            noticeFields(p, 'attempt', 'checkpoint_turn_count')
+          ) {
+            resumeAttempt = undefined
+            return
+          }
+        }
+        throw fault('STREAM_INVALID_EVENT', { last: p.type })
+      }
       if (p.type === 'thinking') {
         if (p.subtype === 'delta' && typeof p.text === 'string' && p.text.trim()) input.progress?.()
         return
       }
       if (p.type === 'usage' && p.subtype === 'model_call') {
         if (typeof p.model_call_id !== 'string' || !p.model_call_id || p.model_call_id.length > 256)
-          fail('STREAM_INVALID_EVENT')
+          throw fault('STREAM_INVALID_EVENT', { last: 'usage' })
         const counts = textUsage(p.usage ?? p, 'cursor')
         if (counts) calls.set(p.model_call_id, counts)
         return
@@ -252,6 +303,7 @@ export function cursorEvents(
       fail('STREAM_INVALID_EVENT')
     },
     finish() {
+      if (resumeAttempt !== undefined) throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
       if (!complete) fail(pending() ? 'TOOL_SEQUENCE' : 'RESULT_MISSING')
       if (total) input.usage?.({ ...total, aggregate: true })
       else for (const usage of calls.values()) input.usage?.(usage)

@@ -779,7 +779,7 @@ test('配对选择只适用于当次请求，组员共用配置且保留单机�
   await view.press({ text: '号码一致，允许' })
   assert.deepEqual(actions[0], { type: 'decide', id: 'a', accept: true, code: p.code, groupId: 'g' })
   assert.ok(!view.find(device('甲')))
-  assert.ok(view.find({ text: '1/1 在线' }))
+  assert.ok(view.find({ text: '1/1' }))
   await view.toggle({ type: 'Collapsible', label: '研发' })
   await view.press(device('甲'))
   assert.ok(!view.find(add))
@@ -805,7 +805,7 @@ test('分组可添加旧工作机并编辑中转模型，设备入组后旧授�
   s.host.devices = [{ id: 'a', name: '甲', online: true, access: { pi: '*' } }]
   s.host.relayModels = [{ id: 'relay-one', name: '演示中转' }]
   const { view, actions, post } = await render(s)
-  assert.ok(view.find({ text: '0/0 在线' }))
+  assert.ok(view.find({ text: '0/0' }))
   assert.ok(!view.find(device('甲')))
   await view.press({ text: '配置' })
   await view.select({ label: '添加组员' }, 'a')
@@ -1654,7 +1654,7 @@ test('分组默认收起，保留在线数、配置和今日合计，更新或�
   const beta = device('工作机 beta')
   assert.ok(!view.find(alpha))
   assert.ok(!view.find(beta))
-  assert.ok(view.find({ text: '1/2 在线' }))
+  assert.ok(view.find({ text: '1/2' }))
   assert.ok(view.find({ text: '今日合计 已知 0.06M Token' }))
   await view.toggle(group)
   assert.ok(view.find(alpha))
@@ -1687,8 +1687,8 @@ test('分组默认收起，保留在线数、配置和今日合计，更新或�
   assert.ok(view.find({ text: '今日合计 1.00M Token' }))
   assert.ok(!view.find(alpha))
   assert.ok(!view.find(beta))
-  assert.ok(view.find({ text: '0/1 在线' }))
-  assert.ok(view.find({ text: '1/1 在线' }))
+  assert.ok(view.find({ text: '0/1' }))
+  assert.ok(view.find({ text: '1/1' }))
   await view.toggle({ type: 'Collapsible', label: '未分组' })
   assert.ok(view.find(beta))
   assert.ok(!view.find(alpha))
@@ -1720,16 +1720,16 @@ test('分组标题实时显示在线数和总数，独立展开后刷新仍保�
   const { view, post, actions } = await render(s)
   const first = device('电脑0')
   const last = device('电脑6')
-  assert.ok(view.find({ text: '5/6 在线' }))
-  assert.ok(view.find({ text: '0/1 在线' }))
+  assert.ok(view.find({ text: '5/6' }))
+  assert.ok(view.find({ text: '0/1' }))
   assert.ok(!view.find(first) && !view.find(last))
   await view.toggle({ type: 'Collapsible', label: '开发组' })
   s.host.devices[5].online = true
   s.host.devices[6].online = true
   s.host.groups[0].name = '新开发组'
   await post()
-  assert.ok(view.find({ text: '6/6 在线' }))
-  assert.ok(view.find({ text: '1/1 在线' }))
+  assert.ok(view.find({ text: '6/6' }))
+  assert.ok(view.find({ text: '1/1' }))
   assert.ok(view.find(first) && !view.find(last))
   s.host.groups = []
   for (const d of s.host.devices) delete d.groupId

@@ -14,6 +14,7 @@ import type { DiagnosticStore } from './diagnostic-store.ts'
 export const messages = {
   CURSOR_TOOL_UNSUPPORTED: 'Cursor 请求了当前版本不支持的工具，已停止本轮。',
   CURSOR_INTERACTION_INVALID: 'Cursor 的交互请求或回执不匹配，已停止本轮。',
+  CURSOR_RETRY_BLOCKED: 'Cursor 重试可能重复执行操作，已停止本轮。请先核对工作机上的结果。',
   MODEL_MISMATCH: '中心未确认所选模型或推理档位，请重新读取模型。',
   SESSION_MISMATCH: '智能体返回的会话与本次请求不符。',
   ECHO_MISMATCH: '智能体未确认本轮输入，已停止。',
@@ -102,7 +103,7 @@ const enums = {
   stage:
     'start catalog connect auth handshake stream model tool approval exec transmit update download verify install rollback reconnect settings runtime close rpc',
   mode: 'native text mcp api codex',
-  last: 'init user thinking assistant usage tool_call interaction_query result command ready handshake complete turn approval rpc delta error tool child other',
+  last: 'init user thinking assistant usage tool_call interaction_query connection retry result command ready handshake complete turn approval rpc delta error tool child other',
   tool: 'read write delete ls grep search shell fs.read fs.write fs.delete fs.list webSearch webFetch other mcp edit',
   stoppedBy: 'plugin user peer process provider policy timeout unknown',
   signal: 'SIGTERM SIGKILL SIGINT SIGABRT SIGSEGV SIGHUP SIGPIPE',

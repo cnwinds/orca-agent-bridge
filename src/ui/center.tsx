@@ -369,7 +369,7 @@ function branch(s: State, group: DeviceGroup | null, members: Device[]) {
             />
           </Box>
           <Box direction="row" gap="xs" align="center" shrink={false}>
-            {note(online + '/' + members.length + ' 在线')}
+            {note(online + '/' + members.length)}
             {group && (
               <Button
                 size="sm"

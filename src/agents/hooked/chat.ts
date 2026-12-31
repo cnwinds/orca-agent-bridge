@@ -39,7 +39,7 @@ export class HookedChat implements WorkChat {
   private closed = false
   private submitted = false
   private running?: Promise<void>
-  private cancel?: () => void
+  private cancel?: (reason?: Fault) => void
   constructor(host: Host, config: Config) {
     if (!host.workspace || !verified(config.dir, config.profile)) throw new HookUnavailable()
     this.host = host
@@ -88,7 +88,7 @@ export class HookedChat implements WorkChat {
       this.host,
       this.files,
       profile,
-      () => this.cancel?.(),
+      (reason) => this.cancel?.(reason),
       this.config.dispatch
     )
     try {
@@ -141,7 +141,7 @@ export class HookedChat implements WorkChat {
           }
         )
       }
-      this.cancel = () => stop(fault('INTERRUPTED', { stoppedBy: 'plugin' }))
+      this.cancel = (reason) => stop(reason ?? fault('INTERRUPTED', { stoppedBy: 'plugin' }))
       const abort = () => stop(fault('CANCELLED', { stoppedBy: 'user' }))
       const timer = setTimeout(() => stop(fault('HANDSHAKE_TIMEOUT', { stoppedBy: 'timeout' })), 15000)
       const parseFailure = (e: unknown, fallback: Code = 'STREAM_INVALID_EVENT') =>

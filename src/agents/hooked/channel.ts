@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { posix, win32 } from 'node:path'
 import { isWorkOp } from '../../core/work-ops.ts'
-import { fault } from '../../core/diagnostics.ts'
+import { fault, type Fault } from '../../core/diagnostics.ts'
 import { record, type Packet, type Host } from '../process-chat.ts'
 
 export type Identity = { version: string; hashes: Record<string, string> }
@@ -84,7 +84,7 @@ export class HookChannel {
   private readonly identity: Identity
   private readonly files: WorkFiles
   private readonly host: Host
-  private readonly fail: () => void
+  private readonly fail: (reason?: Fault) => void
   private readonly dispatch?: Dispatch
   private readonly server = createServer(
     { requestTimeout: 15000, headersTimeout: 10000 },
@@ -100,9 +100,16 @@ export class HookChannel {
   private serial: Promise<void> = Promise.resolve()
   private pending = 0
   private readonly receipts: Receipt[] = []
+  private readonly cursorCalls = new Set<string>()
   private activate?: () => void
 
-  constructor(host: Host, files: WorkFiles, identity: Identity, fail: () => void, dispatch?: Dispatch) {
+  constructor(
+    host: Host,
+    files: WorkFiles,
+    identity: Identity,
+    fail: (reason?: Fault) => void,
+    dispatch?: Dispatch
+  ) {
     this.host = host
     this.files = files
     this.identity = identity
@@ -123,10 +130,13 @@ export class HookChannel {
   onReady(send: () => void) {
     this.activate = send
   }
-  private reject() {
+  get hasCursorCalls() {
+    return this.cursorCalls.size > 0
+  }
+  private reject(reason?: Fault) {
     if (this.state === 'closed') return
     this.close()
-    this.fail()
+    this.fail(reason)
   }
   close() {
     this.state = 'closed'
@@ -208,6 +218,12 @@ export class HookChannel {
       ++this.pending > 80
     )
       throw Error()
+    // 回环请求可能早于 stdout 的工具事件。入队前占用编号，消费回执后也不能重用。
+    if (!this.dispatch) {
+      if (!id.trim()) return this.reject(fault('TOOL_SEQUENCE', { stage: 'tool' }))
+      if (this.cursorCalls.has(id)) return this.reject(fault('CURSOR_RETRY_BLOCKED', { stage: 'tool' }))
+      this.cursorCalls.add(id)
+    }
     res.once('close', () => {
       if (!res.writableFinished) this.reject()
     })
