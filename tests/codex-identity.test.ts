@@ -135,6 +135,18 @@ test('模型目录只有明确的认证失败才要求登录，普通请求失�
   await assert.rejects(fixture(t, {}).catalog.models(), /无法核对/)
 })
 
+test('目录区分模型服务拒绝、限流与无关的数字编号', async (t) => {
+  for (const [hint, code] of [
+    ['403 Forbidden', 'PROVIDER_DENIED'],
+    ['HTTP 429', 'RATE_LIMIT'],
+    ['error assigning request 1403 or 1429', 'REQUEST_FAILED']
+  ]) {
+    const { catalog, env } = fixture(t)
+    env.LIST_ERROR = hint
+    await assert.rejects(catalog.models(), { code })
+  }
+})
+
 test('登录不符、无法核对或空白选择都在绑定执行器和取目录前终止，错误不含邮箱', async (t) => {
   for (const [actual, expected] of [
     [{ ...account, email: 'someone@example.test' }, selected],

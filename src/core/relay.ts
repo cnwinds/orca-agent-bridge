@@ -7,6 +7,7 @@ import type { Link } from './transport.ts'
 import type { Usage } from './usage.ts'
 import type { Counts } from './meter.ts'
 import { denied } from './access.ts'
+import { knownCode, messages, validRef, type Code } from './diagnostics.ts'
 
 type Packet = Record<string, unknown>
 type Entry = { id: string; name: string; agent: Provider; row: BridgeModel; upstream: CenterClient }
@@ -107,6 +108,7 @@ export class RelayDirectory {
 
 // 只转发已绑定的会话消息。目录、历史删除、更新与用量查询始终在各自的连接上结束。
 export class RelaySession {
+  private ref?: string
   private upstream?: ReturnType<CenterClient['forward']>
   private phase: 'opening' | 'ready' | 'checking' | 'busy' | 'closed' = 'opening'
   private checking?: AbortController
@@ -135,10 +137,12 @@ export class RelaySession {
   }
   start(packet: Packet) {
     const { agent, row, upstream } = this.entry
+    this.ref = validRef(packet.ref) ? packet.ref : undefined
     this.upstream = upstream.forward(agent, (p) => this.reply(p))
     // 不传递工作机给出的线程编号，避免恢复中转机或其他下游的线程。
     this.upstream.send({
       kind: 'start',
+      ...(this.ref && { ref: this.ref }),
       relayed: true,
       model: row.model,
       workspace: packet.workspace,
@@ -169,9 +173,13 @@ export class RelaySession {
       this.stop()
     }
   }
-  fail(text: string) {
+  fail(text: string, code?: Code) {
     if (this.phase === 'closed') return
-    this.send({ kind: 'event', event: { type: 'closed', text } })
+    this.send({
+      kind: 'event',
+      event: { type: 'closed', text },
+      ...(code && this.ref && { diagnostic: { code, ref: this.ref } })
+    })
     this.stop()
   }
   private finish(result: 'complete' | 'failure' | 'interrupted') {
@@ -180,7 +188,8 @@ export class RelaySession {
   }
   private reply(packet: Packet | null) {
     if (this.phase === 'closed') return
-    if (!packet || !this.allowed()) return this.fail('上游连接已断开或已撤回授权。')
+    if (!packet) return this.fail('与上游中心的连接已断开。', 'CONNECTION_LOST')
+    if (!this.allowed()) return this.fail('上游已撤回授权。', 'ACCESS_REVOKED')
     if (packet.kind === 'relayUsage') {
       const ticket = typeof packet.round === 'string' && this.turns.get(packet.round)
       const counts = readCounts(packet.counts)
@@ -198,7 +207,13 @@ export class RelaySession {
           event: { type: 'ready', model: wire(this.entry.id), fullAccess: false, effort: e.effort }
         })
       }
-      if (e.type === 'closed') return this.fail('上游已结束会话，请重新选择可用模型。')
+      if (e.type === 'closed') {
+        // 只使用同一请求的受信错误码重建提示，不把上游关闭原因原文转发给下游。
+        const d = packet.diagnostic as Packet | undefined
+        if (this.ref && d?.ref === this.ref && knownCode(d.code) && relayErrors.has(d.code))
+          return this.fail('上游中心已结束会话。' + messages[d.code], d.code)
+        return this.fail('上游中心已结束会话。')
+      }
       if (e.type === 'complete' || e.type === 'failure') {
         this.finish(e.type)
         this.phase = 'ready'
@@ -209,6 +224,7 @@ export class RelaySession {
   receive(packet: Packet) {
     if (!this.allowed()) return this.fail(denied)
     if (packet.kind === 'prompt') {
+      this.ref = validRef(packet.ref) ? packet.ref : undefined
       if (
         this.phase !== 'ready' ||
         (packet.model !== undefined && packet.model !== wire(this.entry.id)) ||
@@ -265,6 +281,23 @@ export class RelaySession {
     this.upstream!.send({ ...packet, model: row.model, round, relaySteps: this.usage?.relaySteps })
   }
 }
+const relayErrors = new Set<Code>([
+  'SESSION_LIMIT',
+  'ACCESS_REVOKED',
+  'ACCESS_DENIED',
+  'AUTH_FAILED',
+  'PROVIDER_DENIED',
+  'TIMEOUT',
+  'CONNECTION_LOST',
+  'CENTER_RUNTIME_FAILED',
+  'PROCESS_START',
+  'PROCESS_EXITED',
+  'MODEL_UNAVAILABLE',
+  'USAGE_LIMIT',
+  'RATE_LIMIT',
+  'POLICY_LIMIT',
+  'EXECUTOR_FAILED'
+])
 export function readCounts(raw: unknown): Counts | undefined {
   if (!raw || typeof raw !== 'object') return
   const value = raw as Counts

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { lineReader } from '../../core/lines.ts'
 import { Fault, fault, type Code, type Details } from '../../core/diagnostics.ts'
-import { HookUnavailable, type WorkChat } from '../types.ts'
+import { AgentError, HookUnavailable, type WorkChat } from '../types.ts'
 import { record, type Host, type Input, type Packet } from '../process-chat.ts'
 import { HookChannel, WorkFiles, type Dispatch } from './channel.ts'
 import { preload } from './preload.ts'
@@ -74,7 +74,7 @@ export class HookedChat implements WorkChat {
         throw new HookUnavailable()
       }
       this.host.lost(e instanceof Fault ? e : fault('SESSION_FAILED'))
-      throw Error('原生会话已中断。')
+      throw new AgentError('原生会话已中断。')
     } finally {
       this.running = undefined
       this.cancel = undefined

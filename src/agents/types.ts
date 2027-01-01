@@ -30,6 +30,15 @@ export class ToolRefused extends Error {}
 // 只允许在首轮尚未交付消息时报告。执行途中失败不能再发送一次。
 export class HookUnavailable extends Error {}
 
+// 适配器生成的固定提示，可以原样展示。外部异常不得使用此类型，避免带出原始内容。
+export class AgentError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'AgentError'
+  }
+}
+export const isAgentError = (value: unknown): value is AgentError => value instanceof AgentError
+
 export type TextAgent = {
   id: string
   name: string

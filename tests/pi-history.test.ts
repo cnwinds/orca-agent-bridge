@@ -227,6 +227,7 @@ test('重新打开会话后沿用模型和强度，中心保存的部分不重�
   again.select('· GPT-6.3-Astra')
   const packet = await again.turn('第三问', '第三答')
   assert.equal(again.opened[0].thread, 'thread-1')
+  assert.doesNotMatch(JSON.stringify(again.frames), /未能恢复原会话/)
   assert.ok(!packet.context.includes('第一问'), '中心已有第一轮')
   assert.match(packet.context, /第二问[^]*第二答/)
   again.server.close()
@@ -238,6 +239,11 @@ test('重新打开会话后沿用模型和强度，中心保存的部分不重�
   })
   assert.equal(lost.rpc('get_state').data.model.name, '🔗 Codex · GPT-6.3-Astra')
   const full = await lost.turn('第四问', '第四答')
+  assert.ok(
+    lost.frames.some(
+      (p) => p.type === 'tool_execution_end' && /未能恢复原会话/.test(p.result.content[0].text)
+    )
+  )
   for (const text of ['第一问', '第二答', '第三答']) assert.ok(full.context.includes(text), text)
   lost.server.close()
 

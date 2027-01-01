@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { WorkMcp } from '../antigravity/mcp.ts'
 import type { Counts } from '../core/meter.ts'
 import { record, type Host, type Input, type Packet } from './process-chat.ts'
-import type { WorkChat } from './types.ts'
+import { AgentError, type WorkChat } from './types.ts'
 
 type Options = {
   binary: string
@@ -56,7 +56,7 @@ class OpenCodeChat implements WorkChat {
   async send(input: Input) {
     await this.settled
     input.signal.throwIfAborted()
-    if (this.closed || !this.context) throw Error(this.options.messages.failed)
+    if (this.closed || !this.context) throw new AgentError(this.options.messages.failed)
     await this.check(input.model, input.effort)
     input.signal.throwIfAborted()
     const done = this.turn(input, this.context.env)
@@ -139,7 +139,7 @@ class OpenCodeChat implements WorkChat {
             signal: signal ?? undefined,
             stoppedBy: error ? 'plugin' : 'process'
           })
-        if (error || code !== 0 || !finished) reject(Error(error || failed))
+        if (error || code !== 0 || !finished) reject(new AgentError(error || failed))
         else resolve()
       })
       input.signal.addEventListener('abort', abort, { once: true })

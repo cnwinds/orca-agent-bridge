@@ -1,5 +1,14 @@
 import type { Diagnostic } from './protocol.ts'
 type Row = Diagnostic & { message: string }
+
+// Windows 进程退出状态可能以有符号或无符号的 32 位值返回。
+export function exitLabel(exit?: number) {
+  if (exit === undefined) return
+  const status = exit >>> 0
+  return exit >= 0x80000000 || status >>> 28 === 0xc
+    ? '0x' + status.toString(16).toUpperCase()
+    : String(exit)
+}
 // 只输出对定位有用的脱敏字段，不包含设备名、设备伪名与任何额外属性。
 export function summarizeRow(row: Row) {
   const fields: [string, unknown][] = [
@@ -22,11 +31,14 @@ export function summarizeRow(row: Row) {
     ['最后事件', row.last],
     ['工具', row.tool],
     ['停止方', row.stoppedBy],
-    ['退出码', row.exit],
+    ['退出码', exitLabel(row.exit)],
     ['信号', row.signal],
     ['HTTP', row.http],
     ['工作机原版本', row.installed],
     ['目标', row.target],
+    ['Windows 内部版本', row.windowsBuild],
+    ['运行环境步骤', row.runtimeStep],
+    ['运行环境错误', row.runtimeReason],
     ['失败步骤', row.updateStep],
     ['回滚前步骤', row.failedStep],
     ['系统错误码', row.systemCode],

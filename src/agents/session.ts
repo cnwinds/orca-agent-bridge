@@ -15,7 +15,7 @@ import { Fault, type Trace } from '../core/diagnostics.ts'
 import { isWorkOp } from '../core/work-ops.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { LeakGuard, leaked } from './leak.ts'
-import { HookUnavailable, ToolRefused, type TextAgent, type WorkChat } from './types.ts'
+import { AgentError, HookUnavailable, ToolRefused, type TextAgent, type WorkChat } from './types.ts'
 
 type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
@@ -199,15 +199,16 @@ export class TextSession implements AgentSession {
     const { catalog } = this.opts
     const name = model ?? (this.opts.model || catalog.model)
     const row = catalog.data.find((row) => row.model === name)
-    if (!row || !name || !safeModel(name)) throw Error('中心未提供该模型。')
+    if (!row || !name || !safeModel(name)) throw new AgentError('中心未提供该模型。')
     const level =
       effort ?? (name === catalog.model ? catalog.effort : undefined) ?? row.defaultReasoningEffort
-    if (level !== undefined && !supportsEffort(row, level)) throw Error('模型不支持该推理强度。')
+    if (level !== undefined && !supportsEffort(row, level))
+      throw new AgentError('模型不支持该推理强度。')
     return { model: name, effort: level }
   }
 
   async start() {
-    if (this.ready || this.closed) throw Error('会话状态无效。')
+    if (this.ready || this.closed) throw new AgentError('会话状态无效。')
     const selection = this.select()
     this.ready = true
     this.opts.emit({ type: 'ready', ...selection, fullAccess: this.opts.fullAccess })
@@ -467,7 +468,7 @@ export class TextSession implements AgentSession {
     turn?: string
   ) {
     if (!this.ready || this.closed || this.current || !turn || !text.trim() || text.length > textLimit)
-      throw Error('请在有效会话内发送一条不为空且长度合适的消息。')
+      throw new AgentError('请在有效会话内发送一条不为空且长度合适的消息。')
     const selection = this.select(model, effort)
     const { adapter, tools } = this.opts
     const first = !this.attempted
@@ -533,6 +534,7 @@ export class TextSession implements AgentSession {
         trace?.fail('TIMEOUT', { stoppedBy: 'timeout', stage: reason === timeout ? 'tool' : 'model' })
       else if (reason === limited) trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })
       else if (signal.aborted) trace?.fail('CANCELLED', { stoppedBy: 'user' })
+      else trace?.fail('REQUEST_FAILED')
       if (reason === timeout || reason === idleTimeout) {
         this.close()
         this.opts.fatal(reason === idleTimeout ? idleMessage : toolTimeoutMessage)
@@ -544,7 +546,9 @@ export class TextSession implements AgentSession {
           text:
             reason instanceof Fault
               ? reason.message
-              : (reasons.get(reason) ?? '中心模型请求失败，请检查登录、可用模型和网络。')
+              : reason instanceof AgentError
+                ? reason.message
+                : (reasons.get(reason) ?? '中心模型请求失败，请检查可用模型和网络。')
         })
       }
     } finally {
@@ -558,7 +562,7 @@ export class TextSession implements AgentSession {
   }
 
   approve() {
-    throw Error('仅允许工作机处理审批。')
+    throw new AgentError('仅允许工作机处理审批。')
   }
   cancel() {
     this.current?.abort()

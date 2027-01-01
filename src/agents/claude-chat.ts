@@ -6,6 +6,7 @@ import { nativePrompt, workTools } from '../antigravity/mcp.ts'
 import type { Counts } from '../core/meter.ts'
 import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { opened, ProcessChat, record, type Host, type Input, type Packet } from './process-chat.ts'
+import { AgentError } from './types.ts'
 
 type Options = {
   binary: string
@@ -102,7 +103,7 @@ class ClaudeChat extends ProcessChat {
   private async control(request: Packet, timeout?: number) {
     const id = randomUUID()
     const reply = await this.request(id, { type: 'control_request', request_id: id, request }, timeout)
-    if (reply.subtype !== 'success') throw Error(this.options.messages.failed)
+    if (reply.subtype !== 'success') throw new AgentError(this.options.messages.failed)
   }
 
   protected handle(msg: Packet) {

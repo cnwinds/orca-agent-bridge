@@ -27,7 +27,7 @@ type Options = {
   workspace: string
   fullAccess: boolean
   active: () => boolean
-  request: (a: Ask, answer: (ok: boolean) => void) => void
+  request: (a: Ask, answer: (ok: boolean, expired?: boolean) => void) => void
   event: (e: CommandEvent) => void
   // 未指定时自动查找 rg，null 强制使用 Node 搜索实现。
   rg?: string | null
@@ -44,7 +44,6 @@ const limit = 1024 * 1024
 const hidden = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/
 const uri = (path: string) => pathToFileURL(path).href
 const cancelled = '工具调用已取消或工作区授权已失效。'
-
 function target(root: string, path: string, directory = false) {
   if (directory && path === '.') return root
   const parts = path.split(/[\\/]/)
@@ -239,7 +238,12 @@ export class WorkTools {
               command: preview,
               reason: '仅本次写入，确认后重新核对文件。'
             },
-            (ok) => (ok === true ? resolve() : reject(new ToolError('工作机拒绝写入。')))
+            (ok, expired) =>
+              ok === true && !expired
+                ? resolve()
+                : reject(
+                    new ToolError(expired ? '工作机审批超时未确认，文件未写入。' : '工作机拒绝写入。')
+                  )
           )
         })
         check()
@@ -399,19 +403,19 @@ export class WorkTools {
           clearTimeout(timeout)
           const remaining = deadline - performance.now()
           if (remaining <= 0) return finish('命令等待超时。')
-          request(ask, (ok) => {
+          request(ask, (ok, expired) => {
             if (done || answered) return
             answered = true
-            declined = ok !== true
-            if (ok && collector && !verifiedLauncher(collector))
+            declined = ok !== true && expired !== true
+            if (ok === true && expired !== true && collector && !verifiedLauncher(collector))
               return finish('命令输出启动器校验失败，请重新安装插件。')
             deadline = performance.now() + remaining
             timeout = setTimeout(expire, remaining)
-            answer(!declined && live())
+            answer(ok === true && expired !== true && live(), expired === true)
           })
         },
-        failed: () => finish('工作机执行器无法启动或连接中断。'),
-        publish(raw) {
+        failed: (why) => finish(why),
+        publish(raw, rejection) {
           if (done) return
           if (!live()) return finish(cancelled, 'cancelled')
           const msg = raw as {
@@ -423,7 +427,7 @@ export class WorkTools {
           }
           if (msg.error)
             return finish(
-              declined ? '工作机拒绝执行命令。' : '命令启动失败，请检查执行器和沙箱。',
+              declined ? '工作机拒绝执行命令。' : (rejection ?? '命令启动失败，请检查执行器和沙箱。'),
               declined ? 'rejected' : 'failed'
             )
           if (msg.id === 1) {

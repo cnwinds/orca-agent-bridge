@@ -8,6 +8,23 @@ import { builtin } from '../src/cli/packages.ts'
 import { signFeed, type CliRelease } from '../src/cli/feed.ts'
 import { pluginVersion } from '../src/core/version.ts'
 import { versions } from '../src/cli/versions.ts'
+import { fault } from '../src/core/diagnostics.ts'
+
+test('有登录字样的普通错误和设备拒绝不能把服务状态标成需要登录', async (t) => {
+  const { cli } = await fixture(t)
+  const row = cli.view.items.find((r) => r.id === 'pi')!
+  row.status = 'ready'
+  cli.catalogResult('pi', Error('请检查登录、网络和配置。'))
+  assert.equal(row.status, 'ready')
+  cli.catalogResult('pi', fault('AUTH_FAILED'))
+  assert.equal(row.status, 'login')
+  cli.catalogResult('pi', fault('ACCESS_DENIED'))
+  assert.equal(row.status, 'ready')
+  cli.catalogResult('pi', fault('AUTH_FAILED'))
+  cli.catalogResult('pi')
+  assert.equal(row.status, 'ready')
+  assert.match(row.message, /已成功/)
+})
 
 const keys = generateKeyPairSync('ed25519')
 const key = keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')

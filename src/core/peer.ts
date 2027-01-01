@@ -37,6 +37,7 @@ export class Peer {
   retry?: NodeJS.Timeout
   delay = 3000
   syncing = Promise.resolve()
+  syncError = ''
   synced = 0
   ticket = 0
   retrySync?: NodeJS.Timeout
@@ -135,6 +136,7 @@ export class Peer {
     this.catalog({})
     delete this.view.configuring
     delete this.view.agents
+    delete this.view.catalogErrors
     delete this.view.usage
     delete this.view.canRelay
     this.view.status = this.view.saved ? 'offline' : 'idle'

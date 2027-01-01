@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { Diagnostics } from './diagnostics.ts'
+import { catalogCode, fault, type Diagnostics, type Code } from './diagnostics.ts'
 import { verifiedAgy } from '../antigravity/catalog.ts'
 import { record, safeModel, safeId } from './center.ts'
 import type { UpdateClient } from '../update/channel.ts'
@@ -16,6 +16,7 @@ type ClientOptions = {
   link: Link
   state: State
   binary: string
+  runtimeError?: string
   changed: () => void
   updates?: UpdateClient
   secondaryVersion?: string
@@ -57,13 +58,10 @@ export class CenterClient {
   // 为下游会话单独分配编号。只有会话数据经此通道，不创建本机执行器。
   forward(service: Provider, receive: (packet: Record<string, unknown> | null) => void) {
     this.checkAccess(service)
-    if (
-      this.stopped ||
-      !this.options.state.client.canRelay ||
-      !this.concurrent ||
-      this.forwarding.size + this.sessions.size >= this.limit
-    )
-      throw Error('上游未授权转发或已达会话上限。')
+    if (this.stopped) throw fault('CONNECTION_LOST')
+    if (!this.options.state.client.canRelay) throw fault('ACCESS_DENIED')
+    if (!this.concurrent || this.forwarding.size + this.sessions.size >= this.limit)
+      throw fault('SESSION_LIMIT')
     const sid = randomUUID()
     this.forwarding.set(sid, receive)
     const send = (packet: Record<string, unknown>) => {
@@ -85,7 +83,7 @@ export class CenterClient {
   }
   private checkAccess(id: Provider) {
     const offered = this.options.state.client.agents
-    if (!offered) throw Error('中心尚未返回设备权限，请检查连接并将中心升级到 0.8.1。')
+    if (!offered) throw Error('中心尚未返回设备权限，请等待同步或检查连接。')
     if (!offered.includes(id) || (id === 'antigravity' && !this.hasAgy)) throw Error(denied)
   }
   async nativeProviders() {
@@ -111,55 +109,48 @@ export class CenterClient {
     this.checkAccess(service)
     const agy = service === 'antigravity'
     const agent = agy || service === 'codex' ? undefined : service
-    if (this.stopped || this.probe || (this.sessions.size && !this.concurrent))
-      throw Error('请先结束现有会话。')
+    if (this.stopped) throw fault('CONNECTION_LOST')
+    if (this.probe) throw Error('本机正在同步中心模型，请等待同步完成。')
+    if (this.sessions.size && !this.concurrent)
+      throw Error('当前中心不支持会话期间读取模型，请先结束现有会话。')
     return new Promise((resolve, reject) => {
       const id = randomUUID()
       const trace = this.options.diagnostics?.begin('work', 'catalog', { agent: service })
-      const finish = (data?: unknown, packet?: Record<string, unknown>) => {
+      const finish = (data?: unknown, packet?: Record<string, unknown>, local?: Code) => {
         if (this.probe?.id !== id) return
         this.probe = undefined
         clearTimeout(timer)
-        if (!packet || packet.error || packet.agent !== agent) trace?.fail('CATALOG_FAILED')
-        if (packet?.agent !== agent || (packet?.error && !agy)) {
-          reject(
-            Error(
-              typeof packet?.error === 'string'
-                ? packet.error.slice(0, 260)
-                : '获取中心模型失败，请核对智能体和设备授权。'
-            )
-          )
-          return
+        const fail = (code: Code) => {
+          trace?.fail(code, code === 'CATALOG_TIMEOUT' ? { stoppedBy: 'timeout' } : {})
+          reject(fault(code))
         }
-        if (agy && (packet?.agy !== true || packet.version !== verifiedAgy || packet.error)) {
-          trace?.fail('CATALOG_FAILED')
-          reject(
-            Error(
-              typeof packet?.error === 'string'
-                ? packet.error.slice(0, 260)
-                : '中心未能提供 Antigravity 模型，请检查版本和登录。'
-            )
-          )
-          return
+        if (!packet) return fail(local ?? 'CONNECTION_LOST')
+        if (packet.error !== undefined) {
+          const d = packet.diagnostic
+          if (trace && record(d) && d.ref === trace.ref && catalogCode(d.code)) return fail(d.code)
+          // 兼容未附带诊断编号的旧中心，只识别已知的固定提示。
+          if (packet.error === denied) return fail('ACCESS_DENIED')
+          if (packet.error === '中心正在处理其他请求。') return fail('CATALOG_BUSY')
+          return fail('CATALOG_FAILED')
         }
-        if (!agy && packet?.agy === true) {
-          trace?.fail('PROTOCOL_INVALID')
-          reject(Error('中心返回了错误的模型来源。'))
-          return
-        }
+        if (
+          packet.agent !== agent ||
+          (agy ? packet.agy !== true || packet.version !== verifiedAgy : packet.agy === true)
+        )
+          return fail('PROTOCOL_INVALID')
         try {
           this.checkAccess(service)
+        } catch {
+          return fail('ACCESS_REVOKED')
+        }
+        try {
           resolve(cleanCatalog(data))
         } catch {
-          trace?.fail('CATALOG_FAILED')
-          reject(Error('读取中心模型失败，请检查中心登录和连接后重新授权。'))
+          fail('CATALOG_INVALID')
         }
       }
       const timer = setTimeout(
-        () => {
-          trace?.fail('TIMEOUT', { stoppedBy: 'timeout' })
-          finish()
-        },
+        () => finish(undefined, undefined, 'CATALOG_TIMEOUT'),
         agent ? 35000 : agy ? 22000 : 10500
       )
       this.probe = { id, finish }
@@ -290,6 +281,9 @@ export class CenterClient {
       {
         get binary() {
           return source.binary
+        },
+        get runtimeError() {
+          return source.runtimeError
         },
         changed,
         send: (packet) => link.send(packet),

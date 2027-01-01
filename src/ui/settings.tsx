@@ -71,7 +71,7 @@ function accountStatus(agent: PoolAgent, a: Account) {
 }
 
 function accounts(s: State, agent: PoolAgent) {
-  const { enabled, ids, accounts = [] } = poolOf(s, agent)
+  const { enabled, ids, accounts = [], error } = poolOf(s, agent)
   const codex = agent === 'codex'
   const editing = read(pool)
   const opened = editing?.agent === agent
@@ -89,7 +89,10 @@ function accounts(s: State, agent: PoolAgent) {
   return (
     <Collapsible
       key={agent}
-      title={agentNames[agent] + (enabled ? ' · 使用 ' + used + ' 个登录' : ' · 默认登录')}
+      title={
+        agentNames[agent] +
+        (error ? ' · 读取失败' : enabled ? ' · 使用 ' + used + ' 个登录' : ' · 默认登录')
+      }
       open={opened}
       disabled={!opened && pending}
       onChange={(v) => {
@@ -111,14 +114,18 @@ function accounts(s: State, agent: PoolAgent) {
               }
             />
           ))}
-          {enabled && missing > 0 && note(missing + ' 个选中的登录已失效，保存后移除。', 'warning')}
+          {error && note(error, 'warning')}
+          {!error &&
+            enabled &&
+            missing > 0 &&
+            note(missing + ' 个选中的登录已失效，保存后移除。', 'warning')}
           {tooMany && note('最多选择 32 个。', 'danger')}
           <Row wrap gap="xs">
             <Button
               size="sm"
               variant="solid"
               tone="accent"
-              disabled={pending || !chosen.length || tooMany || !changed}
+              disabled={pending || !!error || !chosen.length || tooMany || !changed}
               onPress={() => save(true, chosen)}
             >
               {enabled ? '保存' : '启用分配'}

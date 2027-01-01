@@ -1,4 +1,5 @@
-import type { Provider } from '../protocol.ts'
+import { agentNames, type Provider } from '../protocol.ts'
+import { Fault, messages } from './diagnostics.ts'
 import { denied } from './access.ts'
 import type { CenterClient } from './client.ts'
 import type { ModelCatalog } from './models.ts'
@@ -9,7 +10,8 @@ export type Windows = Partial<Record<Provider, ModelCatalog>>
 export async function nativeCatalogs(
   center: Pick<CenterClient, 'nativeModels' | 'nativeProviders'>,
   selected: Provider[],
-  current: () => boolean
+  current: () => boolean,
+  failures: Partial<Record<Provider, string>> = {}
 ): Promise<Windows> {
   const windows: Windows = {}
   let failure: unknown
@@ -19,12 +21,19 @@ export async function nativeCatalogs(
       windows[id] = await center.nativeModels(id)
     } catch (e) {
       failure = e
+      failures[id] =
+        e instanceof Fault
+          ? e.message
+          : e instanceof Error && e.message === denied
+            ? denied
+            : messages.CATALOG_FAILED
     }
   }
   const available = Object.keys(windows) as Provider[]
   if (!available.length) {
     if (selected.length === 1 && failure instanceof Error) throw failure
-    throw Error('没有可用的中心模型，请检查中心的登录和设备权限。')
+    const first = selected.find((id) => failures[id])
+    throw Error('没有可用的中心模型。' + (first ? agentNames[first] + '：' + failures[first] : ''))
   }
   const latest = await center.nativeProviders()
   if (available.some((id) => !latest.includes(id))) throw Error(denied)

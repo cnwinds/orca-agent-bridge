@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import {
+  agentNames,
   providerIds,
   type Diagnostic,
   type DiagnosticQuery,
@@ -8,6 +9,8 @@ import {
 } from '../protocol.ts'
 import { pluginVersion } from './version.ts'
 import { safeUpdateDetails, updateMessage } from '../update/detail.ts'
+import { runtimeDetails, runtimeMessage } from './runtime-diagnostic.ts'
+import { systemCode } from './runtime-io.ts'
 import type { DiagnosticStore } from './diagnostic-store.ts'
 
 // 不从异常文字合成摘要。代码和模板是面板、复制及两端协议共用的白名单。
@@ -29,7 +32,7 @@ export const messages = {
   STREAM_INVALID_JSON: '智能体返回的事件不是有效的 JSON。',
   STREAM_TOO_LARGE: '智能体输出超过限制。',
   RESULT_MISSING: '智能体结束时没有完整结果，请核对已执行的步骤。',
-  PROCESS_EXITED: '智能体进程意外退出，请核对 CLI 和登录状态。',
+  PROCESS_EXITED: '智能体进程意外退出，请查看退出码或终止信号。',
   PROCESS_START: '智能体进程未能启动，请核对安装与权限。',
   PROCESS_INPUT: '智能体输入通道已关闭。',
   HANDSHAKE_TIMEOUT: '智能体握手超时。',
@@ -38,10 +41,11 @@ export const messages = {
   TIMEOUT: '操作超时，请检查连接和智能体状态。',
   CANCELLED: '本轮已由用户取消。',
   AUTH_FAILED: '登录不可用，请在中心核对登录状态。',
+  PROVIDER_DENIED: '模型服务拒绝了请求，请在中心核对服务权限。',
   ACCESS_DENIED: '当前设备或模型未获授权。',
   ACCESS_REVOKED: '设备授权已变更，会话已结束。',
   SESSION_LIMIT: '同时进行的会话数已达上限。',
-  MODEL_UNAVAILABLE: '当前没有支持所选模型的可用登录。',
+  MODEL_UNAVAILABLE: '所选模型当前不可用，请在中心重新读取模型。',
   USAGE_LIMIT: '当前账号用量已达上限。',
   POLICY_LIMIT: '本轮受到设备用量策略限制。',
   RATE_LIMIT: '服务暂时限流，请稍后再试。',
@@ -51,10 +55,16 @@ export const messages = {
   SESSION_FAILED: '会话未能启动或继续。',
   CONNECTION_LOST: '与另一端的连接已断开。',
   CONNECT_FAILED: '未能连接中心，请核对配对和网络。',
-  CATALOG_FAILED: '读取模型失败，请核对服务登录和版本。',
+  LISTEN_FAILED: '中心无法监听所选网卡，请检查本机私网地址及端口占用。',
+  CATALOG_FAILED: '未能读取中心模型列表，请在中心重新读取该服务的模型。',
+  CATALOG_BUSY: '中心正在读取模型，请等待当前请求完成后重试。',
+  CATALOG_INVALID: '中心返回的模型目录无效，请核对服务和插件版本。',
+  CATALOG_TIMEOUT: '等待中心返回模型列表超时，请稍后重试。',
+  CENTER_RUNTIME_FAILED: '中心的运行环境准备失败，请在中心查看该服务的运行环境。',
   EXECUTOR_FAILED: '工作机执行器或执行通道异常。',
   PROTOCOL_INVALID: '设备桥协议校验失败，已停止操作。',
   UPDATE_FAILED: '工作机报告更新失败，未提供可识别的阶段。',
+  DEVICE_UPDATE_REQUEST_FAILED: '中心未能发起更新，请检查设备在线状态和更新条件。',
   UPDATE_DOWNLOAD: '更新包下载失败。',
   UPDATE_TIMEOUT: '更新请求或接收超时。',
   UPDATE_INVALID: '更新包内容、版本或签名校验失败，已保留原版本。',
@@ -62,15 +72,39 @@ export const messages = {
     '插件安装失败。工作机未提供具体步骤。请在工作机用新版正式包的 check-update 检查安装来源，再核对文件占用和 Orca 权限。',
   UPDATE_ROLLBACK: '插件回滚未能完成，请检查安装目录中的原副本。',
   UPDATE_RECONNECT: '未确认更新后重连，请检查工作机版本。',
-  RUNTIME_FAILED: '本机执行器准备失败。',
+  RUNTIME_FAILED: '本机运行环境准备失败，请查看「运行环境」中的详情。',
   SETTINGS_FAILED: '设备桥操作或配置保存失败。',
   INTERRUPTED: '会话中断，无法确认最终结果。'
 } as const
 export type Code = keyof typeof messages
 export function diagnosticMessage(row: Pick<Diagnostic, 'code'> & Partial<Diagnostic>) {
   const fallback = messages[row.code as Code]
+  if (row.code === 'CONNECT_FAILED' || row.code === 'LISTEN_FAILED') {
+    const code = systemCode({ code: row.systemCode })
+    const hint = networkHints.get(code)
+    return (hint ?? fallback) + (code ? '（' + code + '）' : '')
+  }
+  if (
+    row.code === 'RUNTIME_FAILED' &&
+    (row.runtimeStep || row.systemCode || row.http || row.exit !== undefined || row.signal)
+  )
+    return runtimeMessage(
+      row,
+      row.agent === 'codex' ? 'Codex CLI' : row.agent ? agentNames[row.agent] : '本机运行环境'
+    )
   return row.code.startsWith('UPDATE_') ? updateMessage(row.code, row, fallback) : fallback
 }
+const networkHints = new Map([
+  ['ECONNREFUSED', '中心地址拒绝连接，请核对监听地址和端口。'],
+  ['ECONNRESET', '与中心的连接被重置。'],
+  ['ETIMEDOUT', '连接中心超时。'],
+  ['ENETUNREACH', '当前网络无法到达中心。'],
+  ['EHOSTUNREACH', '当前网络无法到达中心。'],
+  ['EADDRINUSE', '中心端口占用，请更换端口。'],
+  ['EADDRNOTAVAIL', '所选本机地址已不可用，请重新选择网卡。'],
+  ['EACCES', '系统拒绝使用此地址或端口，请检查权限。'],
+  ['EPERM', '系统拒绝使用此地址或端口，请检查权限。']
+])
 export type Details = Partial<
   Omit<Diagnostic, 'at' | 'ref' | 'code' | 'level' | 'version' | 'device' | 'side'>
 >
@@ -85,6 +119,34 @@ export class Fault extends Error {
 }
 export const fault = (code: Code, details?: Details) => new Fault(code, details)
 export const knownCode = (v: unknown): v is Code => typeof v === 'string' && Object.hasOwn(messages, v)
+// 目录请求只接受和本次请求相关的错误。不得把对端发来的任意文本或其它操作的码当成诊断。
+const catalogCodes = new Set<Code>([
+  'CATALOG_FAILED',
+  'CATALOG_BUSY',
+  'CATALOG_INVALID',
+  'CATALOG_TIMEOUT',
+  'CENTER_RUNTIME_FAILED',
+  'ACCESS_DENIED',
+  'ACCESS_REVOKED',
+  'AUTH_FAILED',
+  'MODEL_UNAVAILABLE',
+  'USAGE_LIMIT',
+  'RATE_LIMIT',
+  'CONNECTION_LOST',
+  'PROCESS_EXITED',
+  'PROCESS_START',
+  'PROCESS_INPUT',
+  'STREAM_INVALID_JSON',
+  'STREAM_TOO_LARGE',
+  'STREAM_INVALID_EVENT',
+  'PROTOCOL_INVALID',
+  'TIMEOUT',
+  'REQUEST_FAILED',
+  'API_FAILED',
+  'CANCELLED',
+  'PROVIDER_DENIED'
+])
+export const catalogCode = (v: unknown): v is Code => knownCode(v) && catalogCodes.has(v)
 export const validRef = (v: unknown): v is string =>
   typeof v === 'string' && /^ERR-[A-F0-9]{16}$/.test(v)
 export function newRef() {
@@ -152,6 +214,11 @@ export function sanitize(raw: unknown): Diagnostic | undefined {
   if (r.code.startsWith('UPDATE_')) {
     if (version(r.installed)) out.installed = r.installed
     Object.assign(out, safeUpdateDetails(r.code, r))
+  } else if (r.code === 'RUNTIME_FAILED') {
+    Object.assign(out, runtimeDetails(r))
+  } else if (r.code === 'CONNECT_FAILED' || r.code === 'LISTEN_FAILED') {
+    const code = systemCode({ code: r.systemCode })
+    if (code) out.systemCode = code
   } else {
     if (typeof r.exit === 'number' && Number.isInteger(r.exit) && Math.abs(r.exit) <= 4294967295)
       out.exit = r.exit

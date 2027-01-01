@@ -628,6 +628,25 @@ test('host models 返回模型、准备中返回 preparing 并校验智能体与
     return next
   })
   assert.equal((login.result as { status: string }).status, 'login')
+  for (const [message, expected] of [
+    [
+      'Codex CLI 读取版本失败。进程退出码 0xC0000135。Windows 缺少 DLL（STATUS_DLL_NOT_FOUND）。',
+      /0xC0000135.*STATUS_DLL_NOT_FOUND/
+    ],
+    ['系统错误 /private/hidden', /^运行环境准备失败，请用 runtime show 查看详情。$/]
+  ] as const) {
+    await rejects(prepState, ['models', 'codex'], expected, (base, action) => {
+      if (action.type !== 'hostModels') return
+      const next = structuredClone(base)
+      delete next.host.catalog
+      next.cli = {
+        items: [{ id: 'codex', status: 'error', version: '0.177.4', policy: 'stable', message }],
+        message: '',
+        checking: false
+      }
+      return next
+    })
+  }
   await rejects(prepState, ['models', 'pi'], /准备失败/, (base, action) => {
     if (action.type !== 'hostModels') return
     const next = structuredClone(base)

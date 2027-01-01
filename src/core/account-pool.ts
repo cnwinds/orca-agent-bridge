@@ -1,4 +1,7 @@
 import type { PoolState } from '../protocol.ts'
+import { Fault } from './diagnostics.ts'
+
+export class PoolUnavailable extends Error {}
 import { cleanCatalog, type BridgeModel, type ModelCatalog } from './models.ts'
 
 export type PoolChoice = Pick<PoolState, 'enabled' | 'ids'>
@@ -56,7 +59,7 @@ export class AccountPool<R, B extends Bound> {
     this.lifetime = lifetime
   }
   private get unavailable() {
-    return '中心没有可用的 ' + this.source.name + '，请检查中心登录和分配设置。'
+    return '中心没有可用的 ' + this.source.name + '，请核对分配设置和可用额度。'
   }
   get enabled() {
     return this.choice.enabled
@@ -180,6 +183,7 @@ export class AccountPool<R, B extends Bound> {
     check()
     const available = rows.filter((r) => choice.ids.includes(r.key) && this.remaining(r, Date.now()) > 0)
     const results: Candidate<R, B>[] = []
+    const failures: unknown[] = []
     let next = 0
     // 限制并行的本机 CLI 数量，单一登录失效不影响其他账号。
     const worker = async () => {
@@ -188,14 +192,22 @@ export class AccountPool<R, B extends Bound> {
         const row = available[next++]
         try {
           results.push({ row, bound: await this.models(row) })
-        } catch {
-          /* 目录不可用 */
+        } catch (e) {
+          failures.push(e)
         }
       }
     }
     await Promise.all(Array.from({ length: Math.min(4, available.length) }, worker))
     check()
-    if (!results.length) throw Error(this.unavailable)
+    if (!results.length) {
+      const first = failures[0]
+      if (first instanceof Fault && failures.every((e) => e instanceof Fault && e.code === first.code))
+        throw first
+      if (failures.length) throw new PoolUnavailable('中心没有可用的模型目录，请在中心重新读取。')
+      if (rows.some((r) => choice.ids.includes(r.key)))
+        throw new PoolUnavailable('中心选中的登录没有可用额度，请核对额度和分配设置。')
+      throw new PoolUnavailable(this.unavailable)
+    }
     return results
   }
   private rank(list: Candidate<R, B>[]) {
@@ -218,7 +230,7 @@ export class AccountPool<R, B extends Bound> {
     const rev = this.revision
     const list = this.rank(await this.candidates(signal, false))
     if (rev !== this.revision) throw Error(changed)
-    if (!list.length) throw Error(this.unavailable)
+    if (!list.length) throw new PoolUnavailable(this.unavailable)
     const { model, effort } = list[0].bound.catalog
     // 同名模型只占一个名额，避免多个相似目录耗尽原生窗口的 2000 项上限。
     const models = new Map<string, BridgeModel>()
@@ -251,7 +263,9 @@ export class AccountPool<R, B extends Bound> {
     )
     const selected = (prefer && available.find(({ row }) => prefer(row.value))) || available[0]
     if (!selected)
-      throw Error('当前没有可用的 ' + this.source.name + ' 支持该模型，请换模型或检查中心配置。')
+      throw new PoolUnavailable(
+        '当前没有可用的 ' + this.source.name + ' 支持该模型，请换模型或检查中心配置。'
+      )
     const { key } = selected.row
     const quotaKey = this.quotaKey(selected.row)
     if (!this.source.quota) this.last.set(key, ++this.sequence)

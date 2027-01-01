@@ -14,7 +14,7 @@ import {
 import { cleanEnv } from '../core/platform.ts'
 import type { Counts } from '../core/meter.ts'
 import { openClaude } from './claude-chat.ts'
-import type { TextAgent } from './types.ts'
+import { AgentError, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
@@ -31,7 +31,7 @@ import { selectedCli } from '../cli/active.ts'
 import { versions } from '../cli/versions.ts'
 const version = versions.claude
 const unavailable = '中心未找到已验证的 Claude Code ' + version + '，请检查本机安装。'
-const login = '中心没有可用 Claude 模型，请在中心启动 claude 并登录。'
+const login = '中心没有可用 Claude 模型，请在中心核对 Claude 返回的模型列表。'
 const failed = '中心 Claude 未完成本次请求，请检查登录及模型可用性。'
 const mismatch = '中心 Claude 的模型或推理强度与所选值不一致，已停止请求。'
 const cancelled = 'Claude 请求已取消。'
@@ -69,14 +69,15 @@ function localPath(path: string) {
     /[\x00-\x1f]/.test(path) ||
     (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path))
   )
-    throw Error(unavailable)
+    throw new AgentError(unavailable)
   return path
 }
 
 function realFile(path: string): { path: string; info: Stats } {
   const actual = realpathSync.native(localPath(path))
   const info = lstatSync(actual)
-  if (!info.isFile() || (process.platform !== 'win32' && !(info.mode & 0o111))) throw Error(unavailable)
+  if (!info.isFile() || (process.platform !== 'win32' && !(info.mode & 0o111)))
+    throw new AgentError(unavailable)
   return { path: actual, info }
 }
 
@@ -124,7 +125,7 @@ export function resolveLauncher(env: NodeJS.ProcessEnv): ClaudeLauncher {
       /* PATH 中可能有不完整或过期的安装。 */
     }
   }
-  throw Error(unavailable)
+  throw new AgentError(unavailable)
 }
 
 function normalizeLauncher(launcher: ClaudeLauncher): ClaudeLauncher {
@@ -165,7 +166,7 @@ function ensureEmptyCwd(cwd: string) {
     if (!isAbsolute(cwd) || relative(realpathSync.native(cwd), cwd) !== '' || readdirSync(cwd).length)
       throw Error()
   } catch {
-    throw Error(dirRequired)
+    throw new AgentError(dirRequired)
   }
 }
 
@@ -325,7 +326,7 @@ function probeVersion(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal
 ): Promise<void> {
-  if (signal?.aborted) return Promise.reject(Error(cancelled))
+  if (signal?.aborted) return Promise.reject(new AgentError(cancelled))
   return new Promise((resolve, reject) => {
     const child = spawn(launcher.binary, [...(launcher.prefixArgs ?? []), '--version'], {
       cwd,
@@ -356,15 +357,15 @@ function probeVersion(
     child.once('close', (code) => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(Error(cancelled))
-      if (error) return reject(Error(error))
+      if (signal?.aborted) return reject(new AgentError(cancelled))
+      if (error) return reject(new AgentError(error))
       const text = out.trim()
       const expected = selectedCli('claude')?.version ?? version
       if (
         code !== 0 ||
         !(text === expected || text.startsWith(expected + ' ') || text.startsWith(expected + '('))
       )
-        return reject(Error(unavailable))
+        return reject(new AgentError(unavailable))
       resolve()
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -377,7 +378,7 @@ function listModels(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal
 ): Promise<Directory> {
-  if (signal?.aborted) return Promise.reject(Error(cancelled))
+  if (signal?.aborted) return Promise.reject(new AgentError(cancelled))
   return new Promise((resolve, reject) => {
     const child = spawn(
       launcher.binary,
@@ -465,9 +466,9 @@ function listModels(
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(Error(cancelled))
-      if (error) return reject(Error(error))
-      if (!directory) return reject(Error(code === 0 ? login : failed))
+      if (signal?.aborted) return reject(new AgentError(cancelled))
+      if (error) return reject(new AgentError(error))
+      if (!directory) return reject(new AgentError(code === 0 ? login : failed))
       resolve(directory)
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -498,7 +499,7 @@ function runClaude(
   input: Input,
   expected: string
 ): Promise<string> {
-  if (input.signal.aborted) return Promise.reject(Error(cancelled))
+  if (input.signal.aborted) return Promise.reject(new AgentError(cancelled))
   ensureEmptyCwd(input.cwd)
   return new Promise((resolve, reject) => {
     const child = spawn(
@@ -560,17 +561,17 @@ function runClaude(
       clearTimeout(force)
       clearTimeout(timer)
       input.signal.removeEventListener('abort', abort)
-      if (input.signal.aborted) return reject(Error(cancelled))
-      if (error) return reject(Error(error))
-      if (code !== 0) return reject(Error(failed))
+      if (input.signal.aborted) return reject(new AgentError(cancelled))
+      if (error) return reject(new AgentError(error))
+      if (code !== 0) return reject(new AgentError(failed))
       let value: unknown
       try {
         value = JSON.parse(out.trim())
       } catch {
-        return reject(Error(failed))
+        return reject(new AgentError(failed))
       }
-      if (!record(value) || value.type !== 'result') return reject(Error(failed))
-      if (!matchesModel(value, expected, input.model)) return reject(Error(mismatch))
+      if (!record(value) || value.type !== 'result') return reject(new AgentError(failed))
+      if (!matchesModel(value, expected, input.model)) return reject(new AgentError(mismatch))
       if (
         value.subtype !== 'success' ||
         value.is_error !== false ||
@@ -578,19 +579,20 @@ function runClaude(
         !value.result.trim() ||
         Buffer.byteLength(value.result) > 1024 * 1024
       )
-        return reject(Error(failed))
-      if (value.num_turns !== undefined && value.num_turns !== 1) return reject(Error(failed))
+        return reject(new AgentError(failed))
+      if (value.num_turns !== undefined && value.num_turns !== 1) return reject(new AgentError(failed))
       if (Array.isArray(value.permission_denials) && value.permission_denials.length)
-        return reject(Error(failed))
+        return reject(new AgentError(failed))
       const stats = record(value.subagent_stats) ? value.subagent_stats : undefined
-      if (stats && stats.spawned !== undefined && stats.spawned !== 0) return reject(Error(failed))
+      if (stats && stats.spawned !== undefined && stats.spawned !== 0)
+        return reject(new AgentError(failed))
       if (input.usage) {
         const counts = usageOf(value.usage)
         if (counts) {
           try {
             input.usage(counts)
           } catch {
-            return reject(Error(failed))
+            return reject(new AgentError(failed))
           }
         }
       }
@@ -610,14 +612,15 @@ export function createClaude(
     launcher ? normalizeLauncher(launcher) : (selectedCli('claude') ?? resolveLauncher(environment))
   function resolve(model: string, effort?: string) {
     const row = safeModel(model) && current?.catalog.data.find((item) => item.model === model)
-    if (!current || !row || (effort !== undefined && !supportsEffort(row, effort))) throw Error(mismatch)
+    if (!current || !row || (effort !== undefined && !supportsEffort(row, effort)))
+      throw new AgentError(mismatch)
     return current.resolved.get(model) ?? model
   }
   return {
     id: 'claude',
     name: 'Claude',
     async models(signal) {
-      if (signal?.aborted) throw Error(cancelled)
+      if (signal?.aborted) throw new AgentError(cancelled)
       // 目录可以在会话进行中刷新。拿到新目录之前沿用旧目录，不影响正在使用的会话。
       const resolved = select()
       const cwd = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), 'bridge-claude-')))
@@ -631,8 +634,8 @@ export function createClaude(
       }
     },
     async run(input) {
-      if (input.signal.aborted) throw Error(cancelled)
-      if (!input.prompt.trim()) throw Error(mismatch)
+      if (input.signal.aborted) throw new AgentError(cancelled)
+      if (!input.prompt.trim()) throw new AgentError(mismatch)
       const expected = resolve(input.model, input.effort)
       return await runClaude(select(), environment, input, expected)
     },

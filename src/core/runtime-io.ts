@@ -1,7 +1,27 @@
 import { setTimeout as delay } from 'node:timers/promises'
+import type { Diagnostic } from '../protocol.ts'
+
+export type RuntimeDetails = Pick<
+  Diagnostic,
+  | 'runtimeStep'
+  | 'runtimeReason'
+  | 'windowsBuild'
+  | 'systemCode'
+  | 'exit'
+  | 'signal'
+  | 'http'
+  | 'cli'
+  | 'target'
+>
 
 // 只有本机固定文案能直接送到面板。系统异常可能携带路径、命令行或代理参数。
-export class RuntimeError extends Error {}
+export class RuntimeError extends Error {
+  readonly details: RuntimeDetails
+  constructor(message: string, details: RuntimeDetails = {}) {
+    super(message)
+    this.details = details
+  }
+}
 
 const codes = new Set([
   'EBUSY',
@@ -23,13 +43,20 @@ const codes = new Set([
   'EAGAIN',
   'ENOMEM',
   'ENOEXEC',
+  'EFTYPE',
+  'EADDRINUSE',
+  'EADDRNOTAVAIL',
+  'ECONNABORTED',
+  'EHOSTUNREACH',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_NOT_YET_VALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
   'ETIMEDOUT',
   'ECONNRESET',
   'ECONNREFUSED',
   'ENOTFOUND',
   'EAI_AGAIN',
   'ENETUNREACH',
-  'EHOSTUNREACH',
   'CERT_HAS_EXPIRED',
   'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
   'SELF_SIGNED_CERT_IN_CHAIN',

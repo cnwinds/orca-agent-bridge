@@ -1,4 +1,4 @@
-import type { Code, Details } from './diagnostics.ts'
+import { Fault, fault, type Code, type Details } from './diagnostics.ts'
 import { pluginVersion } from './version.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -44,7 +44,8 @@ type Approval = { rpcId: RpcId; event: Prompt }
 type Child = { name: string; startedAt: number; running: boolean; turn?: string }
 
 // 只有 Codex 确认缺少 ChatGPT 登录或认证失败时才引导登录。
-export class CodexLoginRequired extends Error {}
+export class CodexError extends Error {}
+export class CodexLoginRequired extends CodexError {}
 
 const RPC_TIMEOUT_MS = 30_000
 const APPROVAL_TIMEOUT_MS = 3 * 60_000
@@ -169,12 +170,15 @@ function confirmedWorkspace(
 
 function errorCode(value: unknown): Code {
   const hint = object(value) ? text(value.message) : ''
+  if (object(value) && value.codexErrorInfo === 'usageLimitExceeded') return 'USAGE_LIMIT'
+  if (object(value) && value.codexErrorInfo === 'rateLimitExceeded') return 'RATE_LIMIT'
   if (
     /\b(401|unauthori[sz]ed|sign[ -]?in|not logged in|(?:login|authentication) required)\b/i.test(hint)
   )
     return 'AUTH_FAILED'
-  if (/403|forbidden/i.test(hint)) return 'ACCESS_DENIED'
-  if (/429|rate.limit|usage.limit|quota/i.test(hint)) return 'RATE_LIMIT'
+  if (/\b(403|forbidden)\b/i.test(hint)) return 'PROVIDER_DENIED'
+  if (/\b(429|rate[ _-]?limit(?:ed|ing)?)\b/i.test(hint)) return 'RATE_LIMIT'
+  if (/\b(usage[ _-]?limit|quota) (?:reached|exceeded)\b/i.test(hint)) return 'USAGE_LIMIT'
   if (/model.*(not found|unsupported|not supported|does not exist)/i.test(hint))
     return 'MODEL_UNAVAILABLE'
   return 'REQUEST_FAILED'
@@ -182,8 +186,9 @@ function errorCode(value: unknown): Code {
 function errorMessage(method: string, value: unknown, code = errorCode(value)): string {
   // 不转交错误正文，网关或进程可能在其中回显令牌、路径甚至上游请求。
   if (code === 'AUTH_FAILED') return '中心端 Codex 登录失效，请在中心重新登录。'
-  if (code === 'ACCESS_DENIED') return '服务拒绝了请求，请检查中心授权和模型权限。'
-  if (code === 'RATE_LIMIT') return '模型额度或速率受限，请稍后再试。'
+  if (code === 'PROVIDER_DENIED') return '服务拒绝了请求，请检查中心授权和模型权限。'
+  if (code === 'RATE_LIMIT') return '模型服务暂时限流，请稍后再试。'
+  if (code === 'USAGE_LIMIT') return '当前账号的模型用量已达上限。'
   if (code === 'MODEL_UNAVAILABLE') return '中心端不支持所选模型，请尝试默认模型。'
   const hint = object(value) ? text(value.message) : ''
   if (method === 'thread/delete' && /no rollout found|not found/i.test(hint)) return missingThread
@@ -339,11 +344,11 @@ export class CodexSession implements AgentSession {
           includeHidden: false,
           ...(cursor ? { cursor } : {})
         })
-        if (!Array.isArray(page.data)) throw Error('中心模型列表不可用。')
+        if (!Array.isArray(page.data)) throw fault('CATALOG_INVALID')
         rows.push(...page.data.slice(0, 100))
         const next = text(page.nextCursor)
         if (!next) break
-        if (cursors.has(next) || i === 19) throw Error('中心模型目录分页异常。')
+        if (cursors.has(next) || i === 19) throw fault('CATALOG_INVALID')
         cursors.add(next)
         cursor = next
       }
@@ -442,7 +447,7 @@ export class CodexSession implements AgentSession {
         environments
       })
       if (!confirmed(reply, resumed) || !object(reply.thread)) {
-        throw new Error('Codex 未确认目标工作区、模型来源或所选权限，已停止会话。')
+        throw new CodexError('Codex 未确认目标工作区、模型来源或所选权限，已停止会话。')
       }
       this.threadId = text(reply.thread.id)
       if (resumed) {
@@ -460,8 +465,8 @@ export class CodexSession implements AgentSession {
       })
     } catch (error) {
       this.close()
-      if (error instanceof Error && !('code' in error)) throw error
-      throw new Error('无法启动中心的 Codex，请检查版本和执行权限。')
+      if (error instanceof Fault || (error instanceof Error && !('code' in error))) throw error
+      throw fault('PROCESS_START')
     }
   }
 
@@ -470,7 +475,7 @@ export class CodexSession implements AgentSession {
     if (!testEndpoint || expectedEmail !== undefined) {
       const current = await this.rpc('account/read', { refreshToken: false })
       if (current.account !== null && (!object(current.account) || !text(current.account.type))) {
-        throw Error('无法核对 Codex 返回的账号信息，请重新读取。')
+        throw new CodexError('无法核对 Codex 返回的账号信息，请重新读取。')
       }
       if (!object(current.account) || current.account.type !== 'chatgpt') {
         this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
@@ -483,14 +488,14 @@ export class CodexSession implements AgentSession {
           text(current.account.email).toLowerCase() !== expected
         ) {
           this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
-          throw new Error('无法确认中心选定的 Codex 账号，请在中心检查登录。')
+          throw new CodexError('无法确认中心选定的 Codex 账号，请在中心检查登录。')
         }
       }
       this.identityValid = this.quota.verify(current)
     }
     // 配置表只在中心进程内取名，禁用逐项合并的 MCP。仅显式隔离测试才校验模拟地址。
     const { config } = await this.rpc('config/read', { includeLayers: false })
-    if (!object(config)) throw new Error('无法核对 Codex 配置。')
+    if (!object(config)) throw new CodexError('无法核对 Codex 配置。')
     const provider = text(config.model_provider) || 'openai'
     if (testEndpoint) {
       const p = object(config.model_providers) && config.model_providers[provider]
@@ -498,7 +503,7 @@ export class CodexSession implements AgentSession {
         throw new Error('模拟服务未绑定到预期的本地地址。')
       }
     } else if (provider !== 'openai') {
-      throw new Error('中心当前配置了其他模型服务，请使用标准的 ChatGPT 登录环境。')
+      throw new CodexError('中心当前配置了其他模型服务，请使用标准的 ChatGPT 登录环境。')
     }
     const mcpServers = Object.fromEntries(
       Object.keys(object(config.mcp_servers) ? config.mcp_servers : {}).map((key) => [
@@ -590,7 +595,13 @@ export class CodexSession implements AgentSession {
             stoppedBy: 'provider'
           })
         const message = errorMessage(req.method, msg.error, code)
-        req.reject(code === 'AUTH_FAILED' ? new CodexLoginRequired(message) : Error(message))
+        req.reject(
+          code === 'AUTH_FAILED'
+            ? new CodexLoginRequired(message)
+            : 'catalogOnly' in this.opts && req.method !== 'thread/delete'
+              ? fault(code)
+              : new CodexError(message)
+        )
       } else {
         // 通知可能与应答同批到达，不能等到 await 恢复后才登记本轮。
         if (req.method === 'turn/start' && this.turn && !this.turn.id && object(msg.result.turn)) {
@@ -1085,7 +1096,7 @@ export class CodexSession implements AgentSession {
     if (this.closed) return
     this.trace()?.fail(code, { mode: 'codex', canContinue: false, stoppedBy: 'plugin', ...details })
     const started = !!this.threadId
-    this.close(reason)
+    this.close(reason, 'catalogOnly' in this.opts ? fault(code, details) : new CodexError(reason))
     if (started) {
       try {
         this.opts.emit?.({ type: 'closed', text: reason })
@@ -1095,14 +1106,14 @@ export class CodexSession implements AgentSession {
     }
   }
 
-  close(reason = '中心会话已关闭。'): void {
+  close(reason = '中心会话已关闭。', failure?: Error): void {
     if (this.closed) return
     this.closed = true
     this.finish()
     this.children.clear()
     for (const { timer, reject } of this.pending.values()) {
       clearTimeout(timer)
-      reject(new Error(reason))
+      reject(failure ?? new Error(reason))
     }
     this.pending.clear()
     const child = this.proc

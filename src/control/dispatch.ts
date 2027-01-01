@@ -3,7 +3,7 @@ import { providerIds, type State, type DiagnosticQuery } from '../protocol.ts'
 import type { Controller } from '../core/controller.ts'
 import type { Workspace } from '../core/sessions.ts'
 import type { Dispatch } from './channel.ts'
-import { CommandError, type Context } from './common.ts'
+import { CommandError, safeError, type Context } from './common.ts'
 import { groupSelector, hostCommand } from './host.ts'
 import { workCommand } from './work.ts'
 
@@ -15,13 +15,6 @@ type ControlHost = {
 
 // Orca 部分工作区的原始编号包含绝对路径。管理命令只展示可以回传的本地编号。
 const projectId = (id: string) => 'project-' + createHash('sha256').update(id).digest('hex').slice(0, 24)
-
-function safeError(message: string) {
-  return /^[\u4e00-\u9fffA-Za-z0-9 .，、。()：「」-]{1,320}$/.test(message) &&
-    /[\u4e00-\u9fff]/.test(message)
-    ? message
-    : '操作未完成，请检查插件状态和诊断记录。'
-}
 
 function status(s: State) {
   const {

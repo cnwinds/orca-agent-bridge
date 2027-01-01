@@ -14,7 +14,8 @@ import { cursorProfile, verified } from '../agents/hooked/profiles.ts'
 import { binaryPath as kiroBinary } from '../agents/kiro.ts'
 import { versions } from './versions.ts'
 import { selectedCli, type Executable } from './active.ts'
-import type { CliId } from '../protocol.ts'
+import { agentNames, type CliId } from '../protocol.ts'
+import { probeError, processError } from '../core/runtime-diagnostic.ts'
 
 const run = promisify(execFile)
 export const external: Partial<Record<CliId, string>> = {
@@ -42,7 +43,10 @@ export async function probe(id: CliId, exe: Executable, signal: AbortSignal) {
     await probeBinary(exe.binary, signal, exe.version)
     return
   }
-  const dir = await mkdtemp(join(tmpdir(), 'bridge-cli-check-'))
+  const name = id === 'node' ? 'Node.js' : agentNames[id]
+  const dir = await mkdtemp(join(tmpdir(), 'bridge-cli-check-')).catch((e) => {
+    throw processError('temp', e, name)
+  })
   const env: NodeJS.ProcessEnv = {
     HOME: dir,
     USERPROFILE: dir,
@@ -80,9 +84,13 @@ export async function probe(id: CliId, exe: Executable, signal: AbortSignal) {
       signal,
       killSignal: 'SIGKILL',
       encoding: 'utf8'
+    }).catch((e) => {
+      signal.throwIfAborted()
+      throw processError(arg === '--version' ? 'version' : 'help', e, name)
     })
     return (arg === '--help' ? r.stdout + '\n' + r.stderr : r.stdout).trim()
   }
+  let failed = false
   try {
     const value = (await invoke('--version')).split(/\s+/)
     const actual =
@@ -91,7 +99,11 @@ export async function probe(id: CliId, exe: Executable, signal: AbortSignal) {
         : id === 'kiro' && value[0] === 'kiro-cli'
           ? value[1]
           : value[0]
-    if (actual !== exe.version) throw Error('版本与兼容清单不一致。')
+    if (actual !== exe.version) {
+      if (/^\d{1,8}\.\d{1,8}\.\d{1,8}$/.test(actual))
+        throw probeError('version', 'mismatch', { cli: actual, target: exe.version }, name)
+      throw probeError('version', !value[0] ? 'empty' : 'invalid', {}, name)
+    }
     const flags: Partial<Record<CliId, string[]>> = {
       pi: ['--mode', '--no-session', '--offline'],
       claude: ['--output-format', '--strict-mcp-config'],
@@ -99,10 +111,16 @@ export async function probe(id: CliId, exe: Executable, signal: AbortSignal) {
     }
     if (flags[id]) {
       const help = await invoke('--help')
-      if (!flags[id]!.every((f) => help.includes(f))) throw Error('CLI 启动参数不兼容。')
+      if (!flags[id]!.every((f) => help.includes(f)))
+        throw probeError('help', help ? 'invalid' : 'empty', {}, name)
     }
+  } catch (e) {
+    failed = true
+    throw e
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 })
+    await rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }).catch((e) => {
+      if (!failed) throw processError('package_cleanup', e, name)
+    })
   }
 }
 

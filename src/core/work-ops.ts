@@ -39,7 +39,7 @@ export type WorkOpRuntime = {
   fullAccess: boolean
   signal: AbortSignal
   check: () => void
-  request: (ask: Ask, answer: (ok: boolean) => void) => void
+  request: (ask: Ask, answer: (ok: boolean, expired?: boolean) => void) => void
   shell: (command: string, cwd: string, timeoutMs: number) => Promise<ShellResult>
   readOutput?: (ref: { id: string; offset: number }) => string | undefined
   rg: string | null
@@ -329,12 +329,18 @@ function askApproval(
     }
     if (rt.signal.aborted) return abort()
     rt.signal.addEventListener('abort', abort, { once: true })
-    rt.request({ kind, id: randomUUID(), cwd: rt.workspace, command, reason }, (ok) => {
+    rt.request({ kind, id: randomUUID(), cwd: rt.workspace, command, reason }, (ok, expired) => {
       if (done) return
       done = true
       rt.signal.removeEventListener('abort', abort)
-      if (ok === true) resolvePromise()
-      else reject(new WorkOpError('rejected', '工作机拒绝操作。'))
+      if (ok === true && expired !== true) resolvePromise()
+      else
+        reject(
+          new WorkOpError(
+            'rejected',
+            expired === true ? '工作机审批超时未确认，操作未执行。' : '工作机拒绝操作。'
+          )
+        )
     })
   }).then(() => rt.check())
 }

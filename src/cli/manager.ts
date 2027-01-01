@@ -4,7 +4,9 @@ import type { Action, CliId, CliItem, State } from '../protocol.ts'
 import { pluginVersion } from '../core/version.ts'
 import { CodexLoginRequired } from '../core/codex.ts'
 import { prepareRuntime, runtimeDirectory } from '../core/runtime.ts'
-import { RuntimeError } from '../core/runtime-io.ts'
+import { RuntimeError, systemCode, type RuntimeDetails } from '../core/runtime-io.ts'
+import { probeError } from '../core/runtime-diagnostic.ts'
+import { Fault } from '../core/diagnostics.ts'
 import { newer } from '../update/release.ts'
 import { versions } from './versions.ts'
 import { selectedCli, stageCli, useCli, type Executable } from './active.ts'
@@ -24,6 +26,7 @@ export type Environment = {
   load: () => Promise<unknown>
   save: (s: Saved) => Promise<void>
   notify: () => void
+  failed?: (item: CliItem, details: RuntimeDetails) => void
   busy: () => boolean
   root?: string
   // 仅测试夹具注入，Worker 从不接受面板或网络指定的密钥与程序。
@@ -37,14 +40,16 @@ const resumed = Symbol('session resumed')
 function savedItem({ policy, current, previous }: CliItem) {
   return { policy, ...(current && { current }), ...(previous && { previous }) }
 }
-function message(e: unknown) {
-  if (e instanceof RuntimeError) return e.message
+function message(e: unknown, fallback = '运行环境检查未完成，请查看本机诊断日志。') {
+  if (e instanceof RuntimeError || e instanceof Fault) return e.message
+  const code = systemCode(e)
+  if (code) return fallback + '（' + code + '）'
   return e instanceof Error &&
     !('code' in e) &&
     /^[\u4e00-\u9fffA-Za-z0-9 .，、。()：-]{1,180}$/.test(e.message) &&
     /[\u4e00-\u9fff]/.test(e.message)
     ? e.message
-    : '运行环境检查失败，请检查安装、网络和磁盘空间。'
+    : fallback
 }
 
 export class CliManager {
@@ -99,7 +104,13 @@ export class CliManager {
       for (const row of this.view.items) {
         if (!row.manual) state.items[row.id] = savedItem(update?.id === row.id ? update : row)
       }
-      await this.env.save(state)
+      try {
+        await this.env.save(state)
+      } catch (e) {
+        const save = probeError('save', 'failed', { systemCode: systemCode(e) }, '运行环境')
+        if (save.details.systemCode) throw save
+        throw new RuntimeError(message(e, save.message), save.details)
+      }
       if (update && activate) {
         // 存储期间可能取消、重新开始会话或替换文件。保持回退写入和启用在同一串行队列中。
         try {
@@ -150,7 +161,10 @@ export class CliManager {
     return feeds
   }
   async init() {
-    const s = (await this.env.load().catch(() => undefined)) as Partial<Saved> | undefined
+    const s = (await this.env.load().catch(() => {
+      this.view.message = '未能读取运行环境设置，请核对本机存储。'
+      return undefined
+    })) as Partial<Saved> | undefined
     if (s?.bridge === pluginVersion) {
       if (Number.isSafeInteger(s.sequence) && s.sequence! >= 0) this.sequence = s.sequence!
       if (Array.isArray(s.feeds))
@@ -225,7 +239,7 @@ export class CliManager {
       this.view.message = '已核验兼容清单，序号 ' + feed.sequence + '。'
       for (const row of this.view.items) this.updateTarget(row)
     } catch (e) {
-      this.view.message = message(e)
+      this.view.message = message(e, '兼容清单检查未完成，保留原有版本。')
     } finally {
       this.view.checking = false
       this.notify()
@@ -248,10 +262,13 @@ export class CliManager {
     } else if (action.op === 'cancel') this.jobs.get(row.id)?.abort.abort()
     else if (action.op === 'login') {
       const current = selectedCli(row.id)
-      row.message =
+      const guide =
         current?.source === 'managed'
           ? loginCommand(row.id, current)
           : (logins[row.id] ?? '此程序无需登录。')
+      // 登录指引不能替换上一次安装失败的原因。
+      if (row.status === 'error') row.loginHelp = guide
+      else row.message = guide
     } else if (action.op === 'rollback') {
       if (!row.previous || this.jobs.has(row.id)) throw Error('暂无可回滚的版本。')
       void this.ensure(row.id, true, row.previous).catch(() => {})
@@ -272,15 +289,14 @@ export class CliManager {
   catalogResult(id: string, failure?: unknown) {
     const row = this.view.items.find((r) => r.id === id)
     if (!row || !['ready', 'login'].includes(row.status)) return
+    // “检查登录”、版本不符、设备未授权、模型为空都不等同于确认需要登录。
     const needsLogin =
-      id === 'codex'
-        ? failure instanceof CodexLoginRequired
-        : failure instanceof Error &&
-          /登录|未认证|未授权|not logged in|authentication required/i.test(failure.message)
+      failure instanceof CodexLoginRequired ||
+      (failure instanceof Fault && failure.code === 'AUTH_FAILED')
     if (needsLogin) {
       row.status = 'login'
       row.message = '请先在中心机完成登录，再次读取模型。'
-    } else if (row.status === 'login' && (!failure || id === 'codex')) {
+    } else if (row.status === 'login') {
       row.status = 'ready'
       row.message = failure ? '启动自检通过。请重新读取模型。' : '已成功读取模型。'
     }
@@ -349,6 +365,7 @@ export class CliManager {
     }
     row.status = 'checking'
     row.message = ''
+    delete row.loginHelp
     delete row.received
     delete row.total
     this.notify()
@@ -423,10 +440,12 @@ export class CliManager {
       row.policy = initial.policy
       if (fallback) row.source = fallback.source
       row.status = fallback ? 'ready' : signal.aborted ? 'idle' : 'error'
+      const details = e instanceof RuntimeError ? e.details : { systemCode: systemCode(e) }
       row.message =
-        (signal.aborted ? '操作已取消。' : row.manual ? external[id]! : message(e)) +
+        (signal.aborted ? '操作已取消。' : message(e, row.manual ? external[id] : undefined)) +
         (fallback ? '已保留上次可用版本。' : '')
-      if (!fallback) throw Error(row.message)
+      if (!signal.aborted) this.env.failed?.(row, details)
+      if (!fallback) throw new RuntimeError(row.message, details)
     } finally {
       const recheck = this.jobs.get(id)?.recheck
       this.jobs.delete(id)

@@ -2,7 +2,9 @@ import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { gzipSync } from 'node:zlib'
-import { tmpdir } from 'node:os'
+import os, { tmpdir } from 'node:os'
+import { checkManagedWindows } from '../src/core/runtime-diagnostic.ts'
+import { RuntimeError } from '../src/core/runtime-io.ts'
 import { join } from 'node:path'
 import {
   mkdir,
@@ -117,6 +119,38 @@ test('六种官方包均锁定完整包与所需文件的摘要、大小及偏�
     assert.ok(names.has('codex-package.json'))
   }
 })
+test('仅对已核实的 Windows x64 托管包执行系统接口检查', () => {
+  const check = (release: string, target = '0.177.4', arch = 'win32-x64') =>
+    checkManagedWindows(arch, target, release)
+  assert.throws(() => check('10.0.17762'), /17762.*17763/)
+  check('10.0.17763')
+  check('10.0.22000')
+  check('unknown')
+  check('10.0.14393', '0.177.5')
+  check('10.0.14393', '0.177.4', 'win32-arm64')
+  check('6.1.7601', '0.177.4', 'linux-x64')
+})
+
+test(
+  'Windows 14393 在写目录、下载和启动托管程序之前给出系统兼容性提示',
+  { skip: platform !== 'win32-x64' },
+  async (t) => {
+    const { deps, dir, stats } = await fixture(t)
+    t.mock.method(os, 'release', () => '10.0.14393')
+    await assert.rejects(makePreparer(deps)(session(), noop), (e) => {
+      assert.ok(e instanceof RuntimeError)
+      assert.match(e.message, /Windows.*14393.*0\.177\.4.*1809.*17763/)
+      assert.doesNotMatch(e.message, /版本不符|exec-server|app-server/)
+      assert.equal(e.details.windowsBuild, 14393)
+      return true
+    })
+    assert.deepEqual(await readdir(dir), [])
+    assert.deepEqual(stats, { calls: 0, probes: 0 })
+    deps.lookup = async () => ({ binary: 'system-codex', version })
+    assert.equal((await makePreparer(deps)(session(), noop)).source, 'system')
+  }
+)
+
 test('优先复用兼容系统安装，不访问网络或创建缓存', async (t) => {
   const { deps, dir, stats } = await fixture(t)
   deps.lookup = async () => ({ binary: 'system-codex', version })

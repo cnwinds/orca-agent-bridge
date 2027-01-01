@@ -11,7 +11,7 @@ import { codexEmailOwner, type QuotaSnapshot, type Meter } from './meter.ts'
 import type { Link } from './transport.ts'
 import { AntigravitySession } from '../antigravity/session.ts'
 import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
-import { CodexLoginRequired, CodexSession } from './codex.ts'
+import { CodexError, CodexLoginRequired, CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
 import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
@@ -23,7 +23,17 @@ import { codexQuotaKey, type AccountLease, type CodexPool } from './codex-pool.t
 import { isRelay, safeModel, safeEffort, type ModelCatalog } from './models.ts'
 import { contextLimit, fits, isImage, textLimit, type Extra, type Image } from './input.ts'
 import { Threads, type SavedThread } from './threads.ts'
-import { type Diagnostics, type Trace, type Code, validRef, Fault } from './diagnostics.ts'
+import {
+  type Diagnostics,
+  type Trace,
+  type Code,
+  validRef,
+  Fault,
+  messages,
+  catalogCode,
+  fault
+} from './diagnostics.ts'
+import { RuntimeError } from './runtime-io.ts'
 
 export type Runtime = {
   ensureCli?: (agent: Provider) => Promise<void>
@@ -65,7 +75,8 @@ import { createOpenCode } from '../agents/opencode.ts'
 import { createKiro } from '../agents/kiro.ts'
 import { createTextApi } from '../agents/text-api.ts'
 import { pi } from '../agents/pi.ts'
-import type { TextAgent } from '../agents/types.ts'
+import { AgentError, type TextAgent } from '../agents/types.ts'
+import { PoolUnavailable } from './account-pool.ts'
 
 function adapter(config: Runtime, id: ExtraAgent): TextAgent {
   const configured = config.adapters?.[id]
@@ -96,6 +107,28 @@ function poolFor(config: Runtime, id: Provider) {
   if (id === 'cursor' || id === 'pi') return config.profilePools?.[id]
 }
 
+export function catalogFailure(error: unknown): Code {
+  if (error instanceof PoolUnavailable) return 'MODEL_UNAVAILABLE'
+  if (error instanceof CodexLoginRequired) return 'AUTH_FAILED'
+  if (error instanceof RuntimeError) return 'CENTER_RUNTIME_FAILED'
+  if (error instanceof Fault && catalogCode(error.code))
+    return error.code === 'TIMEOUT' ? 'CATALOG_TIMEOUT' : error.code
+  if (error instanceof Error && error.message === denied) return 'ACCESS_DENIED'
+  return 'CATALOG_FAILED'
+}
+
+// 跨设备只传递桥内生成的提示。系统错误、子进程输出和服务端原文可能含私有数据。
+function sessionFailure(e: unknown, fallback: 'SESSION_FAILED' | 'REQUEST_FAILED'): [string, Code] {
+  if (e instanceof Fault) return [e.message, e.code]
+  if (e instanceof AgentError) return [e.message, fallback]
+  if (e instanceof PoolUnavailable) return [e.message, 'MODEL_UNAVAILABLE']
+  if (e instanceof CodexLoginRequired) return [messages.AUTH_FAILED, 'AUTH_FAILED']
+  if (e instanceof CodexError) return [e.message, fallback]
+  if (e instanceof RuntimeError) return [messages.CENTER_RUNTIME_FAILED, 'CENTER_RUNTIME_FAILED']
+  if (e instanceof Error && e.message === denied) return [denied, 'ACCESS_DENIED']
+  return [messages[fallback], fallback]
+}
+
 export async function hostCatalog(
   config: Runtime,
   id: Provider,
@@ -117,7 +150,7 @@ export async function hostCatalog(
 // Orca 查询失败仍允许系统登录。系统也未登录时，不能据此判断 Orca 中没有账号。
 function loginFailure(error: unknown, unavailable = false) {
   return unavailable && error instanceof CodexLoginRequired
-    ? Error('暂时无法读取 Orca 的 Codex 账号，请稍后重试。')
+    ? new CodexError('暂时无法读取 Orca 的 Codex 账号，请稍后重试。')
     : error
 }
 
@@ -161,10 +194,18 @@ export async function codexCatalog(config: Runtime, signal: AbortSignal, row?: A
     ...login(config, row)
   })
   const abort = () => probe.close()
-  const timer = setTimeout(abort, 8000)
+  let expired = false
+  const timer = setTimeout(() => {
+    expired = true
+    probe.close()
+  }, 8000)
   signal.addEventListener('abort', abort, { once: true })
   try {
     return await probe.models()
+  } catch (error) {
+    if (expired) throw fault('CATALOG_TIMEOUT', { stoppedBy: 'timeout' })
+    signal.throwIfAborted()
+    throw error
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', abort)
@@ -246,14 +287,22 @@ export function serveConnection(link: Link, runtime: Runtime) {
   let refreshUsage: (() => void) | undefined
   async function list(sid: string, id: Provider, ref?: unknown) {
     const trace = config.diagnostics?.begin('center', 'catalog', { agent: id }, link.id, ref)
-    const reply = (fields: Record<string, unknown>) => {
+    const reply = (fields: { catalog?: ModelCatalog; failure?: Code }, error?: unknown) => {
       if (closed) {
         trace?.fail(link.revoked ? 'ACCESS_REVOKED' : 'CONNECTION_LOST')
         return
       }
-      if (!allowed(id)) trace?.fail('ACCESS_DENIED')
-      else if (fields.error) trace?.fail('CATALOG_FAILED')
-      if (!allowed(id)) return link.send({ kind: 'nativeModels', sid, error: denied })
+      const failure = !allowed(id) ? 'ACCESS_DENIED' : fields.failure
+      if (failure) {
+        const diagnostic = trace?.fail(failure, error instanceof Fault ? error.details : {})
+        return link.send({
+          kind: 'nativeModels',
+          sid,
+          ...(failure !== 'ACCESS_DENIED' && extraAgent(id) && { agent: id }),
+          error: failure === 'ACCESS_DENIED' ? denied : messages[failure],
+          ...(validRef(ref) && diagnostic && { diagnostic })
+        })
+      }
       link.send({
         kind: 'nativeModels',
         sid,
@@ -265,7 +314,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
         ...fields
       })
     }
-    if (!allowed(id)) return reply({ error: denied })
+    if (!allowed(id)) return reply({ failure: 'ACCESS_DENIED' })
     function combined(local?: ModelCatalog) {
       const relays = forwarded(id)
       if (!relays.length) return local
@@ -273,7 +322,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
       return { ...local, data, model: local?.model ?? data[0].model }
     }
     if (!direct(id)) return reply({ catalog: combined() })
-    if (lookup) return reply({ error: '中心正在处理其他请求。' })
+    if (lookup) return reply({ failure: 'CATALOG_BUSY' })
     const controller = new AbortController()
     lookup = { id, controller }
     try {
@@ -290,16 +339,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
       }
       reply({ catalog: combined(restrict(entry.value, link.access?.[id])) })
     } catch (e) {
-      if (e instanceof Fault) trace?.fail(e.code, e.details)
       if (forwarded(id).length) return reply({ catalog: combined() })
-      reply({
-        error:
-          e instanceof Error && e.message === denied
-            ? denied
-            : id === 'codex' && config.codexPool?.enabled
-              ? '中心没有可用的 Codex 模型，请检查账号、登录和剩余额度。'
-              : '读取中心模型失败，请在中心检查该服务的安装、登录和授权。'
-      })
+      reply({ failure: catalogFailure(e) }, e)
     } finally {
       lookup = undefined
     }
@@ -362,8 +403,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
           link.id,
           packet.ref
         )
-        const refuse = (text = denied) => {
-          const diagnostic = trace?.fail(text === denied ? 'ACCESS_DENIED' : 'SESSION_LIMIT')
+        const refuse = (text = denied, code: Code = 'ACCESS_DENIED') => {
+          const diagnostic = trace?.fail(code)
           link.send({
             kind: 'event',
             sid,
@@ -382,7 +423,10 @@ export function serveConnection(link: Link, runtime: Runtime) {
         )
           return refuse()
         if (sessions.size >= sessionLimit)
-          return refuse('这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。')
+          return refuse(
+            '这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。',
+            'SESSION_LIMIT'
+          )
         if (isRelay(packet.model)) {
           if (
             !config.relay ||
@@ -395,8 +439,15 @@ export function serveConnection(link: Link, runtime: Runtime) {
               sessions.delete(sid)
             )
             sessions.set(sid, route)
-          } catch {
-            refuse()
+          } catch (e) {
+            if (e instanceof Fault && e.code === 'SESSION_LIMIT')
+              return refuse('上游中心不支持并发或会话数已达上限。', e.code)
+            if (
+              (e instanceof Fault && e.code === 'ACCESS_DENIED') ||
+              (e instanceof Error && e.message === denied)
+            )
+              return refuse()
+            return refuse('无法向上游中心发起会话，请检查中转连接。', 'CONNECTION_LOST')
           }
           return
         }
@@ -441,20 +492,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
             catalog
           })
           .catch((e) => {
-            trace?.fail(
-              e instanceof Fault
-                ? e.code
-                : e?.message === denied
-                  ? 'ACCESS_DENIED'
-                  : /没有可用/.test(e?.message)
-                    ? 'MODEL_UNAVAILABLE'
-                    : 'SESSION_FAILED'
-            )
-            central.fail(
-              e instanceof Error && /[\u4e00-\u9fff]/.test(e.message) && !('code' in e)
-                ? e.message
-                : '无法启动中心会话，请检查智能体的登录与版本。'
-            )
+            if (e instanceof Fault) trace?.fail(e.code, e.details)
+            central.fail(...sessionFailure(e, 'SESSION_FAILED'))
           })
         return
       }
@@ -614,10 +653,7 @@ class Central {
       else await agent.send(text, effort, model, extra)
     } catch (e) {
       if (e instanceof Fault) this.trace?.fail(e.code, e.details)
-      if (!checking.signal.aborted && !this.ended)
-        this.fail(
-          this.work ? '智能体会话或模型不可用，请检查中心配置。' : '对话启动失败，请检查中心环境。'
-        )
+      if (!checking.signal.aborted && !this.ended) this.fail(...sessionFailure(e, 'REQUEST_FAILED'))
     } finally {
       if (this.checking === checking) this.checking = undefined
     }
@@ -721,7 +757,7 @@ class Central {
     const id = this.provider
     if (id !== 'codex') {
       if (!nativeControls || !catalog) throw Error(denied)
-      this.timer = setTimeout(() => this.fail('中心智能体准备超时。'), 45000)
+      this.timer = setTimeout(() => this.fail('中心智能体准备超时。', 'TIMEOUT'), 45000)
       const pool = id === 'pi' || id === 'cursor' ? config.profilePools?.[id] : undefined
       let selected: TextAgent | undefined
       if (pool?.enabled) {
@@ -761,7 +797,7 @@ class Central {
       await this.agent.start()
       return
     }
-    this.timer = setTimeout(() => this.fail('中心准备超时，请检查 Codex 的版本和登录。'), 45000)
+    this.timer = setTimeout(() => this.fail('中心准备 Codex 会话超时。', 'TIMEOUT'), 45000)
     const { threads } = config
     const owner = { device: this.link.id, workspace, full: fullAccess }
     let saved = chat && thread ? threads?.find(thread, owner) : undefined
@@ -814,8 +850,8 @@ class Central {
         return
       }
       this.peer = peer
-      peer.on('error', () => this.fail('中心执行通道出错。'))
-      peer.on('close', () => this.fail('中心执行通道已断开。'))
+      peer.on('error', () => this.fail('中心执行通道出错。', 'EXECUTOR_FAILED'))
+      peer.on('close', () => this.fail('中心执行通道已断开。', 'EXECUTOR_FAILED'))
       peer.on('message', (data, binary) => {
         try {
           if (binary) throw Error()
@@ -823,11 +859,11 @@ class Central {
           if (!record(request) || typeof request.method !== 'string') throw Error()
           if (!this.ended) this.link.send({ kind: 'exec', sid: this.sid, request })
         } catch {
-          this.fail('执行器协议不兼容，已停止会话。')
+          this.fail('执行器协议不兼容，已停止会话。', 'PROTOCOL_INVALID')
         }
       })
     })
-    server.on('error', () => this.fail('无法建立本地执行通道。'))
+    server.on('error', () => this.fail('无法建立本地执行通道。', 'EXECUTOR_FAILED'))
     await new Promise<void>((resolve, reject) => {
       server.once('listening', resolve)
       server.once('error', reject)

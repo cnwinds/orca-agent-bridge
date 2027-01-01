@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkMcp } from '../antigravity/mcp.ts'
 import { lineReader } from '../core/lines.ts'
-import type { TextAgent, WorkChat } from './types.ts'
+import { AgentError, type TextAgent, type WorkChat } from './types.ts'
 
 export type Host = Parameters<NonNullable<TextAgent['open']>>[0]
 export type Input = Parameters<WorkChat['send']>[0]
@@ -55,7 +55,7 @@ export abstract class ProcessChat implements WorkChat {
   protected abstract interrupt(): Promise<unknown>
 
   protected launch(binary: string, args: string[], env: NodeJS.ProcessEnv) {
-    if (this.closed) throw Error(this.cancelled)
+    if (this.closed) throw new AgentError(this.cancelled)
     const child = (this.child = spawn(binary, args, {
       cwd: this.cwd,
       env,
@@ -93,7 +93,7 @@ export abstract class ProcessChat implements WorkChat {
   }
 
   protected write(data: Packet) {
-    if (!this.child || this.closed) throw Error(this.failed)
+    if (!this.child || this.closed) throw new AgentError(this.failed)
     this.child.stdin.write(JSON.stringify(data) + '\n')
   }
 
@@ -104,7 +104,7 @@ export abstract class ProcessChat implements WorkChat {
         clearTimeout(timer)
         this.pending.delete(id)
         if (reply) resolve(reply)
-        else reject(Error(this.failed))
+        else reject(new AgentError(this.failed))
       }
       this.pending.set(id, finish)
       try {
@@ -131,7 +131,7 @@ export abstract class ProcessChat implements WorkChat {
   async send(input: Input) {
     await this.settled
     input.signal.throwIfAborted()
-    if (this.closed) throw Error(this.failed)
+    if (this.closed) throw new AgentError(this.failed)
     await this.prepare(input)
     input.signal.throwIfAborted()
     let run!: Run
@@ -145,7 +145,7 @@ export abstract class ProcessChat implements WorkChat {
           this.run = undefined
           if (error && run.mismatched)
             this.host.trace?.()?.fail('MODEL_MISMATCH', { stoppedBy: 'plugin' })
-          if (error) reject(Error(error))
+          if (error) reject(new AgentError(error))
           else resolve()
         }
       }

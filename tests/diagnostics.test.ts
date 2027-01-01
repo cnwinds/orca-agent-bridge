@@ -15,6 +15,7 @@ import { HookedChat } from '../src/agents/hooked/chat.ts'
 import { HookChannel } from '../src/agents/hooked/channel.ts'
 import { cursorEvents } from '../src/agents/hooked/cursor-events.ts'
 import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
+import { processError } from '../src/core/runtime-diagnostic.ts'
 import { diagnosticSummary } from '../src/core/diagnostic-copy.ts'
 import { Diagnostics, deviceKey, sanitize, validRef, type Code } from '../src/core/diagnostics.ts'
 import { deviceUpdates } from '../src/update/device.ts'
@@ -22,6 +23,25 @@ import { UpdateClient } from '../src/update/channel.ts'
 import type { UpdateState } from '../src/protocol.ts'
 
 const marker = 'never-print-private'
+test('运行环境诊断摘要只包含已知步骤、退出码和安全字段', async () => {
+  const d = local()
+  const failure = processError('version', { code: 0xc0000135, stderr: marker })
+  d.begin('work', 'runtime', { agent: 'codex' }).fail('RUNTIME_FAILED', failure.details)
+  d.begin('work', 'runtime', { agent: 'codex' }).fail('RUNTIME_FAILED', {
+    runtimeStep: marker,
+    runtimeReason: marker,
+    systemCode: marker,
+    signal: marker,
+    windowsBuild: -100,
+    exit: NaN
+  })
+  const page = await d.query({}, [])
+  assert.equal(page.total, 2)
+  const summary = await diagnosticSummary(d, page.rows)
+  assert.match(summary, /0xC0000135.*DLL/)
+  assert.match(summary, /退出码  0xC0000135/)
+  assert.doesNotMatch(JSON.stringify(page) + summary, /never-print-private|NaN/)
+})
 const local = () => new Diagnostics(new DiagnosticStore(undefined, sanitize))
 const sample = { type: 'system', subtype: 'init', session_id: 'example', model: marker }
 const echo = { type: 'user', message: { role: 'user', content: [{ type: 'text', text: marker }] } }

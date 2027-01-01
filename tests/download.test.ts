@@ -1,8 +1,17 @@
 import { test, type TestContext } from 'node:test'
 import { strict as assert } from 'node:assert'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import https from 'node:https'
 import { tmpdir } from 'node:os'
@@ -10,6 +19,7 @@ import { join } from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
 import { checkServerIdentity } from 'node:tls'
 import { downloadVerified } from '../src/core/download.ts'
+import { RuntimeError } from '../src/core/runtime-io.ts'
 
 const base = 'https://registry.npmjs.org/@openai/codex/-/codex-0.177.4-'
 const url = base + 'win32-x64.tgz'
@@ -222,7 +232,15 @@ for (const waiting of [true, false]) {
     reply.wait = waiting
     reply.stream = new PassThrough()
     t.mock.timers.enable({ apis: ['setTimeout'] })
-    const result = assert.rejects(run(), waiting ? /连接 npm 超时/ : /读取安装包超时/)
+    const result = assert.rejects(run(), (error: unknown) => {
+      assert.ok(error instanceof RuntimeError)
+      assert.match(error.message, waiting ? /连接 npm 超时/ : /读取安装包超时/)
+      assert.deepEqual(error.details, {
+        runtimeStep: waiting ? 'download_connect' : 'download_receive',
+        runtimeReason: 'timeout'
+      })
+      return true
+    })
     await requested
     await new Promise((resolve) => setImmediate(resolve))
     t.mock.timers.tick(31_000)
@@ -230,3 +248,222 @@ for (const waiting of [true, false]) {
     assert.ok(!existsSync(file))
   })
 }
+
+test('HTTP 状态和异常响应写入受限详情，不泄露响应内容', async (t) => {
+  const { run, reply, file } = setup(t)
+  const cases: [Reply, Record<string, unknown>, RegExp][] = [
+    [
+      { status: 302, headers: { location: 'http://invalid.example/' } },
+      { runtimeStep: 'download_connect', runtimeReason: 'http', http: 302 },
+      /HTTP 302.*重定向/
+    ],
+    [
+      { status: 206 },
+      { runtimeStep: 'download_connect', runtimeReason: 'http', http: 206 },
+      /HTTP 206.*重定向/
+    ],
+    [{ status: 999 }, { runtimeStep: 'download_connect', runtimeReason: 'http' }, /未返回完整安装包/],
+    [{ authorized: false }, { runtimeStep: 'download_connect', runtimeReason: 'tls' }, /证书/],
+    [
+      { headers: { 'content-encoding': 'gzip' } },
+      { runtimeStep: 'download_connect', runtimeReason: 'invalid' },
+      /编码/
+    ],
+    [
+      { headers: { 'content-length': '1e2' } },
+      { runtimeStep: 'download_connect', runtimeReason: 'invalid' },
+      /长度/
+    ],
+    [
+      { headers: { 'content-length': '268435457' } },
+      { runtimeStep: 'download_connect', runtimeReason: 'limit' },
+      /256 MiB/
+    ],
+    [
+      { headers: { 'content-length': '1' } },
+      { runtimeStep: 'download_receive', runtimeReason: 'invalid' },
+      /超出声明/
+    ],
+    [{ complete: false }, { runtimeStep: 'download_verify', runtimeReason: 'incomplete' }, /数据不完整/],
+    [
+      { stream: Readable.from([Buffer.from('corrupted')]) },
+      { runtimeStep: 'download_verify', runtimeReason: 'integrity' },
+      /SHA-512/
+    ]
+  ]
+  for (const [bad, details, pattern] of cases) {
+    for (const key of Object.keys(reply)) Reflect.deleteProperty(reply, key)
+    Object.assign(reply, bad)
+    await assert.rejects(run(), (error: unknown) => {
+      assert.ok(error instanceof RuntimeError)
+      assert.deepEqual(error.details, details)
+      assert.match(error.message, pattern)
+      assert.ok(!error.message.includes('invalid.example'))
+      assert.ok(!error.message.includes('999'))
+      return true
+    })
+    assert.ok(!existsSync(file))
+  }
+})
+
+test('TLS、网络与磁盘阶段写入安全系统码，未知码和私有文本不透传', async (t) => {
+  const { run, reply, file, dir, calls } = setup(t)
+  reply.error = Object.assign(new Error('DO_NOT_LEAK CERT'), { code: 'CERT_HAS_EXPIRED' })
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, {
+      runtimeStep: 'download_connect',
+      runtimeReason: 'tls',
+      systemCode: 'CERT_HAS_EXPIRED'
+    })
+    assert.match(error.message, /下载连接中断.*CERT_HAS_EXPIRED/)
+    assert.ok(!error.message.includes('DO_NOT_LEAK'))
+    return true
+  })
+  delete reply.error
+  reply.error = Object.assign(new Error('DO_NOT_LEAK'), { code: 'ECONNRESET' })
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, {
+      runtimeStep: 'download_connect',
+      runtimeReason: 'network',
+      systemCode: 'ECONNRESET'
+    })
+    assert.match(error.message, /ECONNRESET/)
+    assert.ok(!error.message.includes('DO_NOT_LEAK'))
+    return true
+  })
+  delete reply.error
+  reply.error = Object.assign(new Error('DO_NOT_LEAK'), { code: 'EUNKNOWN_PRIVATE' })
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, { runtimeStep: 'download_connect', runtimeReason: 'network' })
+    assert.ok(!error.message.includes('EUNKNOWN_PRIVATE'))
+    assert.ok(!error.message.includes('DO_NOT_LEAK'))
+    return true
+  })
+  delete reply.error
+  reply.stream = Readable.from(
+    (async function* () {
+      yield Buffer.from('a')
+      throw Object.assign(new Error('DO_NOT_LEAK'), { code: 'ENOTFOUND' })
+    })()
+  )
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, {
+      runtimeStep: 'download_receive',
+      runtimeReason: 'network',
+      systemCode: 'ENOTFOUND'
+    })
+    assert.match(error.message, /下载中断.*ENOTFOUND/)
+    assert.ok(!error.message.includes('DO_NOT_LEAK'))
+    return true
+  })
+  delete reply.stream
+  assert.equal(calls.length, 4)
+
+  writeFileSync(file, '原文件')
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, {
+      runtimeStep: 'download_prepare',
+      runtimeReason: 'target',
+      systemCode: 'EEXIST'
+    })
+    assert.match(error.message, /已存在.*EEXIST/)
+    return true
+  })
+  assert.equal(readFileSync(file, 'utf8'), '原文件')
+  rmSync(file)
+  rmSync(dir, { recursive: true, force: true })
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, {
+      runtimeStep: 'download_prepare',
+      runtimeReason: 'disk',
+      systemCode: 'ENOENT'
+    })
+    assert.match(error.message, /无法创建临时安装包.*ENOENT/)
+    assert.ok(!error.message.includes(dir))
+    return true
+  })
+})
+
+test('下载前已取消时记录取消阶段和原因，不泄露取消参数', async (t) => {
+  const { run, control } = setup(t)
+  control.abort(Error('DO_NOT_LEAK'))
+  await assert.rejects(run(), (error: unknown) => {
+    assert.ok(error instanceof RuntimeError)
+    assert.deepEqual(error.details, {
+      runtimeStep: 'download_prepare',
+      runtimeReason: 'cancelled'
+    })
+    assert.match(error.message, /已取消/)
+    assert.ok(!error.message.includes('DO_NOT_LEAK'))
+    return true
+  })
+})
+
+test(
+  '清理临时安装包失败不会盖住首个下载错误',
+  { skip: process.platform !== 'win32' && process.getuid?.() === 0 },
+  async (t) => {
+    const { run, reply, file, dir } = setup(t)
+    const stream = new PassThrough()
+    reply.stream = stream
+    let child: ChildProcess | undefined
+    let started = false
+    let locked!: () => void
+    let unlockError!: (error: Error) => void
+    const ready = new Promise<void>((resolve, reject) => {
+      locked = resolve
+      unlockError = reject
+    })
+    const result = run(url, integrity, (n) => {
+      if (n !== 0 || started) return
+      started = true
+      if (process.platform === 'win32') {
+        const script =
+          "$s=[System.IO.File]::Open('" +
+          file.replace(/'/g, "''") +
+          "',[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,[System.IO.FileShare]::None); Write-Output READY; Start-Sleep -Seconds 30; $s.Close()"
+        child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+          stdio: ['ignore', 'pipe', 'ignore']
+        })
+        let out = ''
+        child.stdout?.on('data', (chunk) => {
+          out += chunk
+          if (out.includes('READY')) locked()
+        })
+        child.on('error', unlockError)
+      } else {
+        chmodSync(dir, 0o500)
+        locked()
+      }
+    })
+    await ready
+    stream.destroy(Object.assign(new Error('DO_NOT_LEAK'), { code: 'ECONNRESET' }))
+    try {
+      await assert.rejects(result, (error: unknown) => {
+        assert.ok(error instanceof RuntimeError)
+        assert.match(error.message, /下载中断/)
+        assert.ok(!error.message.includes('清理临时安装包失败'))
+        assert.ok(!error.message.includes('DO_NOT_LEAK'))
+        assert.deepEqual(error.details, {
+          runtimeStep: 'download_receive',
+          runtimeReason: 'network',
+          systemCode: 'ECONNRESET'
+        })
+        return true
+      })
+    } finally {
+      if (child) {
+        const exited = new Promise<void>((resolve) => child!.once('exit', () => resolve()))
+        child.kill()
+        await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 1000))])
+      }
+      if (process.platform !== 'win32') chmodSync(dir, 0o700)
+    }
+  }
+)

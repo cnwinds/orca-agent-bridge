@@ -185,6 +185,7 @@ test('就绪后只说明在 Pi Chat 选择中心模型，缺少的服务单独�
   s.client.configuring = false
   s.native = next.native
   s.client.agents = ['codex', 'pi', 'claude']
+  s.client.catalogErrors = { claude: '等待中心返回模型列表超时，请稍后重试。' }
   await post()
   assert.ok(view.find({ text: '已就绪' }))
   assert.ok(view.find({ label: '模型使用说明' }))
@@ -193,6 +194,8 @@ test('就绪后只说明在 Pi Chat 选择中心模型，缺少的服务单独�
   assert.ok(view.find({ text: '新建 Pi Chat，选择带 🔗 的模型。' }))
   assert.ok(view.find({ text: 'Codex、Pi' }))
   assert.ok(view.find({ text: /^Claude 暂不可用/ }))
+  assert.ok(view.find({ text: /^Claude 暂不可用.*超时/ }))
+  assert.ok(!view.find({ text: /^Claude .*登录/ }))
   assert.ok(!view.find({ text: /Codex Chat|Antigravity Chat|Command|一键配置|授权/ }))
   assert.ok(!view.find({ type: 'Textarea' }))
   // 后台重新同步时不清空已经可用的内容。

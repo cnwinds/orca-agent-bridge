@@ -5,7 +5,8 @@ import { join, resolve, delimiter, isAbsolute, parse, relative, sep, basename, d
 import { homedir, networkInterfaces, tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { CODEX_VERSION } from './releases.ts'
-import { fileBusy, RuntimeError, systemCode, withCode } from './runtime-io.ts'
+import { fileBusy, RuntimeError, systemCode } from './runtime-io.ts'
+import { probeError, processError, type ProbeStep } from './runtime-diagnostic.ts'
 import { isPrivateAddress } from './transport.ts'
 
 export function privateInterfaces(network = networkInterfaces()) {
@@ -172,7 +173,7 @@ async function probeOnce(
   const timeout = AbortSignal.timeout(limit)
   const watch = signal ? AbortSignal.any([signal, timeout]) : timeout
   let cwd: string | undefined
-  let stage = '检查主程序'
+  let stage: ProbeStep = 'binary'
   try {
     if (
       !absoluteLocal(binary) ||
@@ -189,12 +190,12 @@ async function probeOnce(
       throw Error()
     await checkFormat(path)
     // 版本与帮助命令即使缺少同目录的执行组件也能成功。
-    stage = '检查执行组件'
+    stage = 'host'
     const host = join(dirname(path), codeModeHost(win))
     if (!lstatSync(host).isFile()) throw Error()
     await checkFormat(host)
     watch.throwIfAborted()
-    stage = '创建探测目录'
+    stage = 'temp'
     cwd = await mkdtemp(join(realpathSync.native(tmpdir()), 'device-probe-'))
     // 工作机不要求登录。探测进程不继承真实主目录、密钥、代理或工作区配置。
     const env: NodeJS.ProcessEnv = {
@@ -230,26 +231,37 @@ async function probeOnce(
           (err, out) => (err ? reject(err) : accept(out.trim()))
         )
       })
-    stage = '读取版本'
-    if ((await run(['--version'])) !== version) throw Error()
-    stage = '检查 exec-server'
+    stage = 'version'
+    const reported = await run(['--version'])
+    if (reported !== version) {
+      const actual = /^codex-cli (\d{1,8}\.\d{1,8}\.\d{1,8})$/.exec(reported)?.[1]
+      if (actual) throw probeError(stage, 'mismatch', { cli: actual, target: expected })
+      throw probeError(stage, reported ? 'invalid' : 'empty')
+    }
+    stage = 'executor'
     const executor = await run(['exec-server', '--help'])
     if (!/\bcodex exec-server\b/.test(executor) || !/(?:^|\s)--listen(?:\s|=|$)/.test(executor))
-      throw Error()
-    stage = '检查 app-server'
-    if (!/\bcodex app-server\b/.test(await run(['app-server', '--help']))) throw Error()
+      throw probeError(stage, executor ? 'invalid' : 'empty')
+    stage = 'server'
+    const server = await run(['app-server', '--help'])
+    if (!/\bcodex app-server\b/.test(server)) throw probeError(stage, server ? 'invalid' : 'empty')
     watch.throwIfAborted()
     return { binary: path, version }
   } catch (error) {
     signal?.throwIfAborted()
-    if (timeout.aborted || systemCode(error) === 'ETIMEDOUT') {
-      const code = timeout.aborted ? 'PROBE_TIMEOUT' : 'ETIMEDOUT'
-      throw new TransientProbeError('Codex CLI 探测超时（' + stage + '，' + code + '）。')
+    if (error instanceof RuntimeError) throw error
+    const code = systemCode(error)
+    const child = error as { killed?: boolean; signal?: string } | undefined
+    const timedOut =
+      timeout.aborted || code === 'ETIMEDOUT' || (child?.killed && child.signal === 'SIGKILL')
+    if (timedOut || fileBusy(error)) {
+      const failure = probeError(stage, timedOut ? 'timeout' : 'busy', {
+        systemCode: timeout.aborted ? 'PROBE_TIMEOUT' : code || 'ETIMEDOUT'
+      })
+      throw new TransientProbeError(failure.message, failure.details)
     }
-    const message = 'Codex CLI ' + stage + '失败。'
-    if (fileBusy(error))
-      throw new TransientProbeError(withCode(message + '请检查文件占用或权限。', error))
-    throw new RuntimeError(systemCode(error) ? withCode(message, error) : message + incompatible)
+    if ((stage === 'binary' || stage === 'host') && !code) throw probeError(stage, 'invalid')
+    throw processError(stage, error)
   } finally {
     if (cwd) await rm(cwd, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
   }

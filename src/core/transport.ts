@@ -2,6 +2,8 @@ import { randomBytes, randomInt, randomUUID, timingSafeEqual, X509Certificate } 
 import { isIPv4, type Socket } from 'node:net'
 import * as tls from 'node:tls'
 import { generate } from 'selfsigned'
+import { systemCode } from './runtime-io.ts'
+import { fault } from './diagnostics.ts'
 import {
   reducesModels,
   type Access,
@@ -288,9 +290,12 @@ class Channel implements Link {
     return this.closed || this.socket.destroyed
   }
 
-  limit(ms: number) {
+  limit(ms: number, expired?: () => void) {
     clearTimeout(this.deadline)
-    this.deadline = setTimeout(() => this.close(), ms)
+    this.deadline = setTimeout(() => {
+      expired?.()
+      this.close()
+    }, ms)
     this.deadline.unref()
   }
 
@@ -552,9 +557,7 @@ export class Hub {
         if (!existing) {
           added.push(server)
           await new Promise<void>((resolve, reject) => {
-            server.once('error', () =>
-              reject(Error('中心无法监听所选网卡，请检查本机私网地址及端口占用。'))
-            )
+            server.once('error', (e) => reject(fault('LISTEN_FAILED', { systemCode: systemCode(e) })))
             server.once('close', () => reject(Error('中心已关闭')))
             server.listen({ host: ip, port, exclusive: true }, resolve)
           })
@@ -1134,8 +1137,15 @@ export async function connect(
       minVersion: 'TLSv1.3',
       rejectUnauthorized: false
     })
-    const channel = new Channel(socket)
     let status = '无法连接中心，请检查设备地址和网络'
+    let socketCode = ''
+    socket.once('error', (e) => {
+      socketCode = systemCode(e)
+    })
+    const channel = new Channel(socket)
+    channel.limit(HELLO_MS, () => {
+      status = '等待中心完成连接握手超时。'
+    })
     const abort = () => {
       status = '已取消连接'
       channel.close()
@@ -1143,12 +1153,18 @@ export async function connect(
     signal.addEventListener('abort', abort, { once: true })
     channel.onClose(() => {
       signal.removeEventListener('abort', abort)
-      reject(new Error(status))
+      reject(socketCode ? fault('CONNECT_FAILED', { systemCode: socketCode }) : new Error(status))
     })
     socket.once('secureConnect', () => {
       try {
-        status = '中心证书指纹不匹配，请重新核对设备'
-        if (peer(socket) !== pin) return channel.close()
+        status =
+          socket.alpnProtocol !== PROTOCOL || socket.isSessionReused()
+            ? '中心设备连接协议不匹配'
+            : '中心证书缺失或超出有效期，请检查证书和系统时间。'
+        if (peer(socket) !== pin) {
+          status = '中心证书指纹不匹配，请重新核对设备'
+          return channel.close()
+        }
         let checked = false
         channel.handshake = (packet) => {
           const host = deviceName(packet.host)
@@ -1161,7 +1177,9 @@ export async function connect(
           ) {
             checked = true
             status = '中心拒绝、申请超时或连接中断'
-            channel.limit(PENDING_MS + HELLO_MS)
+            channel.limit(PENDING_MS + HELLO_MS, () => {
+              status = '等待中心确认配对超时。'
+            })
             pending(packet.code, host)
             return
           }

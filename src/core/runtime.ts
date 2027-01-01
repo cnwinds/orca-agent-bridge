@@ -12,12 +12,13 @@ import {
   statfs,
   type FileHandle
 } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import os, { homedir } from 'node:os'
 import { dirname, join, relative, isAbsolute, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip } from 'node:zlib'
 import { codeModeHost, probeCodex, probeBinary, type NativeRuntime } from './platform.ts'
 import { CODEX_VERSION, RELEASES } from './releases.ts'
+import { checkManagedWindows } from './runtime-diagnostic.ts'
 import { downloadVerified } from './download.ts'
 import { fileBusy, retryBusy, RuntimeError, systemCode, withCode } from './runtime-io.ts'
 import type { RuntimeStatus } from '../protocol.ts'
@@ -45,16 +46,38 @@ const corrupt = '专用执行器文件不完整或已变化。'
 const unsafe = '专用执行器目录不安全，请检查是否存在链接或权限异常。'
 const noSpace = '磁盘可用空间不足，请清理空间后重试。'
 const missing = (e: unknown) => (e as NodeJS.ErrnoException)?.code === 'ENOENT'
-function managedError(error: unknown, stage: string) {
-  if (error instanceof RuntimeError) return error
+const installSteps = {
+  创建专用目录: 'package_prepare',
+  启动探测: 'package_probe',
+  校验已有文件: 'package_verify',
+  检查磁盘空间: 'package_space',
+  创建安装临时目录: 'package_prepare',
+  下载安装包: 'package_download',
+  解压安装包: 'package_extract',
+  校验安装文件: 'package_verify',
+  备份旧目录: 'package_install',
+  恢复旧目录: 'package_install',
+  移动安装目录: 'package_install',
+  复核安装文件: 'package_verify',
+  清理临时目录: 'package_cleanup'
+} as const
+function managedError(error: unknown, stage: keyof typeof installSteps) {
+  if (error instanceof RuntimeError && error.details.runtimeStep) return error
   const code = systemCode(error)
+  const details = {
+    runtimeStep: installSteps[stage],
+    runtimeReason: stage === '备份旧目录' ? 'backup' : stage === '恢复旧目录' ? 'restore' : 'failed',
+    ...(code && { systemCode: code })
+  }
+  if (error instanceof RuntimeError)
+    return new RuntimeError(error.message, { ...details, ...error.details })
   const hint =
     code === 'ENOSPC' || code === 'EDQUOT'
       ? noSpace
       : fileBusy(error) || code === 'EACCES' || code === 'EPERM' || code === 'EROFS'
         ? '请检查文件占用或目录权限。'
         : '请重试。'
-  return new RuntimeError(withCode('无法准备 Codex。' + stage + '失败。' + hint, error))
+  return new RuntimeError(withCode('无法准备 Codex。' + stage + '失败。' + hint, error), details)
 }
 
 export function runtimeDirectory() {
@@ -255,12 +278,13 @@ export function makePreparer(deps: Dependencies): PrepareRuntime {
     }
     const release = deps.packages[platform]
     if (!release) throw Error('暂不支持此操作系统或处理器架构。')
+    checkManagedWindows(platform, CODEX_VERSION, os.release())
     checkPlan(release)
     const root = deps.directory()
     const target = join(root, folder)
     const url = 'https://registry.npmjs.org/@openai/codex/-/codex-' + folder + '.tgz'
     const move = deps.move ?? rename
-    let stage = '创建专用目录'
+    let stage: keyof typeof installSteps = '创建专用目录'
     const ready = async (): Promise<PreparedRuntime> => {
       stage = '启动探测'
       update('verifying', '正在检查 Codex CLI 版本和服务器命令。')
@@ -281,7 +305,8 @@ export function makePreparer(deps: Dependencies): PrepareRuntime {
       const disk = await statfs(root)
       const need =
         release.size + release.files.reduce((total, file) => total + file.size, 0) + 16 * 1024 * 1024
-      if (disk.bavail * disk.bsize < need) throw new RuntimeError(noSpace)
+      if (disk.bavail * disk.bsize < need)
+        throw new RuntimeError(noSpace, { runtimeStep: 'package_space', runtimeReason: 'noSpace' })
       stage = '创建安装临时目录'
       const staging = await retryBusy(() => mkdtemp(join(root, '.prepare-')), signal)
       const archive = join(staging, 'package.tgz')

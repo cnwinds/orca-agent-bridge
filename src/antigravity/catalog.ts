@@ -80,7 +80,7 @@ export function modelCatalog(rows: Raw[], selected = ''): ModelCatalog {
       if (effort) row.defaultReasoningEffort = effort
     }
   }
-  if (!models.size) throw Error('Antigravity 未返回模型，请在中心检查 agy 登录。')
+  if (!models.size) throw Error('Antigravity 未返回可用模型，请在中心核对 agy 模型列表。')
   return cleanCatalog({ data: [...models.values()] })
 }
 export function chooseModel(catalog: ModelCatalog, requested: string, effort?: string) {

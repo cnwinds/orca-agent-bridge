@@ -17,6 +17,7 @@ import {
   type PiDirectory
 } from './pi-cli.ts'
 import { opened, ProcessChat, record, type Host, type Input, type Packet } from './process-chat.ts'
+import { AgentError } from './types.ts'
 
 const variable = 'ORCA_BRIDGE_WORK_URL'
 
@@ -97,11 +98,11 @@ class PiChat extends ProcessChat {
 
   async start() {
     const { model, effort, windows } = this.host
-    if (this.directory && !this.directory.current()) throw Error(profileChanged)
+    if (this.directory && !this.directory.current()) throw new AgentError(profileChanged)
     const { binary, entry, sdk } = launcher()
     const slash = model.indexOf('/')
     if (slash <= 0 || !safeModel(model) || !safeModel(model.slice(slash + 1)) || !model.slice(slash + 1))
-      throw Error(mismatch)
+      throw new AgentError(mismatch)
     const script = join(this.root, 'bridge.mjs')
     // 托管包仅含核验过的 bundle。直接注册内联扩展，避免文件扩展加载器额外解析 jiti。
     const source = sdk
@@ -140,7 +141,7 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     try {
       this.models = catalog(reply.models, state)
     } catch {
-      throw Error(login)
+      throw new AgentError(login)
     }
     this.model = model
     this.effort = effort
@@ -150,20 +151,20 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
 
   private check(model: string, effort?: string) {
     const row = this.models?.data.find((m) => m.model === model)
-    if (!row || (effort && !supportsEffort(row, effort))) throw Error(mismatch)
+    if (!row || (effort && !supportsEffort(row, effort))) throw new AgentError(mismatch)
   }
 
   private async verify(model: string, effort?: string) {
     const state = await this.rpc('get_state')
     if (identifier(state.model) !== model || (effort && state.thinkingLevel !== effort))
-      throw Error(mismatch)
+      throw new AgentError(mismatch)
     return state
   }
 
   private async rpc(type: string, extra: Packet = {}, timeout?: number): Promise<Packet> {
     const id = type + '-' + ++this.next
     const reply = await this.request(id, { type, id, ...extra }, timeout)
-    if (reply.success !== true || reply.command !== type) throw Error(failed)
+    if (reply.success !== true || reply.command !== type) throw new AgentError(failed)
     return record(reply.data) ? reply.data : {}
   }
 
@@ -198,7 +199,7 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
   }
 
   protected async prepare({ model, effort }: Input) {
-    if (this.directory && !this.directory.current()) throw Error(profileChanged)
+    if (this.directory && !this.directory.current()) throw new AgentError(profileChanged)
     this.check(model, effort)
     if (model !== this.model) {
       const slash = model.indexOf('/')

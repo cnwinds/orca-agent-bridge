@@ -14,10 +14,11 @@ import { initialState } from '../protocol.ts'
 import { listenAddresses, privateInterfaces, usableRoot } from './platform.ts'
 import { connect, Hub, invitationPin, type SecretStore } from './transport.ts'
 import { provider, grant } from './access.ts'
-import { serveConnection, hostCatalog, codexCatalog, type Runtime } from './center.ts'
+import { serveConnection, hostCatalog, codexCatalog, catalogFailure, type Runtime } from './center.ts'
 import { Usage } from './usage.ts'
 import { copySummary, diagnosticSummary } from './diagnostic-copy.ts'
-import { Diagnostics, sanitize } from './diagnostics.ts'
+import { Diagnostics, Fault, sanitize } from './diagnostics.ts'
+import { RuntimeError, systemCode } from './runtime-io.ts'
 import { DiagnosticStore } from './diagnostic-store.ts'
 import { dirname, join } from 'node:path'
 import { CodexPool, type AccountReader } from './codex-pool.ts'
@@ -87,9 +88,15 @@ export type Services = {
   notify: (state: State) => void
 }
 function friendly(e: unknown) {
-  return e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
+  if (e instanceof Fault || e instanceof RuntimeError) return e.message
+  const code = systemCode(e)
+  if (code) return '操作未完成，系统返回 ' + code + '。'
+  return e instanceof Error &&
+    !('code' in e) &&
+    /[\u4e00-\u9fff]/.test(e.message) &&
+    !/[\r\n\\]|(?:^|\s)\/\S|:\/\/|[?&]\w+=/.test(e.message)
     ? e.message.slice(0, 480)
-    : '操作失败，请检查工作区、系统钥匙串和连接状态。'
+    : '操作未完成，请查看本机诊断记录。'
 }
 function label(s: unknown) {
   if (
@@ -116,7 +123,6 @@ export class Controller {
   private syncing: Promise<void> = Promise.resolve()
   private changing = new Set<string>()
   private accessTicket = 0
-  private syncError = ''
   private installed?: Installed
   private chats?: ChatFiles
   private closed = false
@@ -145,7 +151,22 @@ export class Controller {
           !!cfg.cliSessions?.size ||
           this.peers.some((p) => !!p.sessions?.size) ||
           this.s.updates.status === 'installing',
-        notify: () => this.cliChanged()
+        notify: () => this.cliChanged(),
+        failed: (row, details) => {
+          if (this.closed) return
+          this.diagnostics
+            .begin(
+              row.id === 'codex' && (!this.s.host.running || this.peers.some((p) => p.link))
+                ? 'work'
+                : 'center',
+              'runtime',
+              {
+                ...(row.id !== 'node' && { agent: row.id }),
+                target: row.version
+              }
+            )
+            .fail('RUNTIME_FAILED', details)
+        }
       })
       this.s.cli = this.cli.view
       cfg.ensureCli = async (agent) => {
@@ -269,7 +290,9 @@ export class Controller {
       .catch((e) => {
         if (this.closed) return
         this.s.runtime = { status: 'error', source: '', received: 0, total: 0, message: friendly(e) }
-        this.diagnostics.begin('work', 'runtime').fail('RUNTIME_FAILED')
+        this.diagnostics
+          .begin('work', 'runtime', { agent: 'codex' })
+          .fail('RUNTIME_FAILED', e instanceof RuntimeError ? e.details : { systemCode: systemCode(e) })
         this.update()
       })
       .finally(() => {
@@ -287,10 +310,6 @@ export class Controller {
     if (this.closed || !this.cli) return
     const row = this.cli.view.items.find((v) => v.id === 'codex')!
     const status = row.status === 'pending' ? 'checking' : row.status === 'login' ? 'ready' : row.status
-    if (status === 'error' && this.s.runtime.status !== 'error')
-      this.diagnostics
-        .begin('work', 'runtime', { agent: 'codex', target: row.version })
-        .fail('RUNTIME_FAILED')
     this.s.runtime = {
       status,
       source: row.source ?? '',
@@ -537,14 +556,17 @@ export class Controller {
         }
         let failure: unknown
         let windows: Windows = {}
+        const errors: Partial<Record<Provider, string>> = {}
         if (offered.length) {
           try {
-            windows = await nativeCatalogs(center, offered, current)
+            windows = await nativeCatalogs(center, offered, current, errors)
           } catch (e) {
             failure = e
           }
         }
         if (!current()) return
+        if (Object.keys(errors).length) view.catalogErrors = errors
+        else delete view.catalogErrors
         const complete = Object.keys(windows).length === offered.length
         if (p.sessions?.size)
           for (const agent of offered)
@@ -555,12 +577,12 @@ export class Controller {
         await this.publish()
         if (!current()) return
         if (failure) throw failure
-        if (this.syncError && this.s.error === this.syncError) this.s.error = ''
-        this.syncError = ''
+        if (p.syncError && this.s.error === p.syncError) this.s.error = ''
+        p.syncError = ''
         if (!complete) this.retrySync(p)
       } catch (e) {
         if (current()) {
-          this.s.error = this.syncError = friendly(e)
+          this.s.error = p.syncError = friendly(e)
           this.retrySync(p)
         }
       } finally {
@@ -783,6 +805,7 @@ export class Controller {
         }
         const runtime = this.cfg
         const cli = this.cli
+        const state = this.s
         const center = (p.center = new CenterClient({
           link,
           diagnostics: this.diagnostics,
@@ -790,6 +813,9 @@ export class Controller {
           get binary() {
             if (cli && !cli.available('codex')) return ''
             return runtime.binary
+          },
+          get runtimeError() {
+            return state.runtime.status === 'error' ? state.runtime.message : undefined
           },
           updates: p.updater,
           secondaryVersion: this.noUpdate.current,
@@ -856,7 +882,9 @@ export class Controller {
       })
       .catch((e) => {
         if (this.closed || p.attempt !== a) return
-        this.diagnostics.begin('work', 'connect').fail('CONNECT_FAILED')
+        this.diagnostics
+          .begin('work', 'connect')
+          .fail('CONNECT_FAILED', e instanceof Fault ? e.details : { systemCode: systemCode(e) })
         this.s.error = friendly(e)
         this.offline(p)
       })
@@ -1115,10 +1143,13 @@ export class Controller {
           )
           .fail(
             catalog
-              ? 'CATALOG_FAILED'
+              ? catalogFailure(e)
               : action.type === 'updateDevice'
-                ? 'UPDATE_FAILED'
-                : 'SETTINGS_FAILED'
+                ? 'DEVICE_UPDATE_REQUEST_FAILED'
+                : e instanceof Fault
+                  ? e.code
+                  : 'SETTINGS_FAILED',
+            e instanceof Fault ? e.details : {}
           )
         this.s.error = friendly(e)
       }

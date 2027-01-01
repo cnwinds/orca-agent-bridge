@@ -18,7 +18,7 @@ import { tmpdir } from 'node:os'
 import { join, isAbsolute, relative } from 'node:path'
 import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
-import { ToolRefused, type TextAgent } from './types.ts'
+import { AgentError, ToolRefused, type TextAgent } from './types.ts'
 import { HookedChat } from './hooked/chat.ts'
 import { cursorProfile, verified } from './hooked/profiles.ts'
 import { cursorHook } from './hooked/cursor-hook.ts'
@@ -113,21 +113,21 @@ function localPath(path: string) {
     /[:%"!&|^<>\r\n]/.test(path.slice(2)) ||
     relative(path, realpathSync.native(path))
   )
-    throw Error(missing)
+    throw new AgentError(missing)
   return path
 }
 
 export function cursorRoot(env: NodeJS.ProcessEnv) {
-  if (process.platform !== 'win32' || !env.LOCALAPPDATA) throw Error(missing)
+  if (process.platform !== 'win32' || !env.LOCALAPPDATA) throw new AgentError(missing)
   const base = localPath(join(env.LOCALAPPDATA, 'cursor-agent'))
-  if (!lstatSync(base).isDirectory()) throw Error(missing)
+  if (!lstatSync(base).isDirectory()) throw new AgentError(missing)
   return base
 }
 
 // 指纹只在中心使用。绑定路径、文件身份和内容；同名替换或原地改写都需重新选择。
 function stamp(info: BigIntStats) {
   if (!info.isFile() || info.nlink !== 1n || info.size < 1n || info.size > 1024n * 1024n)
-    throw Error(changed)
+    throw new AgentError(changed)
   return [info.dev, info.ino, info.birthtimeNs, info.mtimeNs, info.size].join(':')
 }
 export function cursorCommand(env: NodeJS.ProcessEnv, name = defaultCommand): Command {
@@ -155,7 +155,7 @@ export function cursorCommand(env: NodeJS.ProcessEnv, name = defaultCommand): Co
       closeSync(fd)
     }
   } catch {
-    throw Error(missing)
+    throw new AgentError(missing)
   }
 }
 
@@ -173,7 +173,7 @@ function paths(env: NodeJS.ProcessEnv, selected: Command) {
       sys: join(env.SystemRoot, 'System32')
     }
   } catch {
-    throw Error(changed)
+    throw new AgentError(changed)
   }
 }
 type Query = { prompt: string; row: Choice; usage?: (counts: Counts) => void }
@@ -184,7 +184,7 @@ function prepare(env: NodeJS.ProcessEnv, selected: Command, root: string, script
     (!script && readdirSync(root).length) ||
     /["\r\n*]/.test(root)
   )
-    throw Error(failed)
+    throw new AgentError(failed)
   const cwd = join(root, 'empty')
   const cfg = join(root, '.cursor')
   if (!script) mkdirSync(cwd)
@@ -244,10 +244,10 @@ function invoke(
   what: 'version' | 'list' | Query,
   signal?: AbortSignal
 ): Promise<string> {
-  if (signal?.aborted) throw Error(interrupted)
+  if (signal?.aborted) throw new AgentError(interrupted)
   const { launcher, sys, cwd, childEnv } = prepare(env, selected, root)
   const query = typeof what === 'object' ? what : undefined
-  if (query && !safeID(query.row.id)) throw Error(mismatch)
+  if (query && !safeID(query.row.id)) throw new AgentError(mismatch)
   const flags = query
     ? '--print --trust --mode ask --single-turn --output-format stream-json --model ' + query.row.id
     : what === 'version'
@@ -367,12 +367,12 @@ function invoke(
           if (summary) query.usage({ ...summary, aggregate: true })
           else for (const counts of calls.values()) query.usage(counts)
         } catch {
-          return reject(Error(failed))
+          return reject(new AgentError(failed))
         }
       }
       if (error === toolBlocked && !signal?.aborted) return reject(new ToolRefused(error))
       if (error || code !== 0 || signal?.aborted || (query && !result))
-        return reject(Error(error || failed))
+        return reject(new AgentError(error || failed))
       resolve(query ? result : partial)
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -396,7 +396,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     requiresTools: 2,
     async models(signal) {
       const selected = command ?? cursorCommand(env)
-      if ((await probe(selected, 'version', signal)).trim() !== version) throw Error(missing)
+      if ((await probe(selected, 'version', signal)).trim() !== version) throw new AgentError(missing)
       const directory = cursorDirectory(await probe(selected, 'list', signal))
       directory.catalog.toolMode = verified(paths(env, selected).runtime, cursorProfile)
         ? 'native'
@@ -406,7 +406,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     },
     async open(host) {
       const bound = current
-      if (!bound) throw Error(mismatch)
+      if (!bound) throw new AgentError(mismatch)
       const { selected, directory } = bound
       let resume = ''
       return new HookedChat(host, {
@@ -415,7 +415,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
         source: cursorHook,
         launch(root, _cwd, script, channel, input) {
           const row = directory.variants.get(key(input.model, input.effort))
-          if (!row || !safeID(row.id)) throw Error(mismatch)
+          if (!row || !safeID(row.id)) throw new AgentError(mismatch)
           const { launcher, sys, childEnv } = prepare(env, selected, root, script)
           const flags =
             '--disable-auto-update --disable-indexing --print --trust --output-format stream-json --model ' +
@@ -443,7 +443,8 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     },
     async run(input) {
       const row = current?.directory.variants.get(key(input.model, input.effort))
-      if (!current || !row || !safeID(input.model) || !input.prompt.trim()) throw Error(mismatch)
+      if (!current || !row || !safeID(input.model) || !input.prompt.trim())
+        throw new AgentError(mismatch)
       return await invoke(
         env,
         current.selected,

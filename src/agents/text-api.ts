@@ -3,7 +3,7 @@ import { request } from 'node:https'
 import { cleanCatalog, safeModel } from '../core/models.ts'
 import { agentNames } from '../protocol.ts'
 import { openApi } from './api-chat.ts'
-import type { TextAgent } from './types.ts'
+import { AgentError, type TextAgent } from './types.ts'
 
 type Api = 'gemini' | 'kimi'
 type Json = Record<string, unknown>
@@ -37,7 +37,7 @@ const call: Call = async (url, headers, signal, body) => {
               http === 401
                 ? 'AUTH_FAILED'
                 : http === 403
-                  ? 'ACCESS_DENIED'
+                  ? 'PROVIDER_DENIED'
                   : http === 429
                     ? 'RATE_LIMIT'
                     : 'API_FAILED',
@@ -80,7 +80,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
   const variable = gemini ? 'GEMINI_API_KEY' : 'MOONSHOT_API_KEY'
   async function query(path: string, signal: AbortSignal, body?: Json) {
     const key = env[variable]?.trim()
-    if (!key) throw Error('请在中心设置 ' + variable + ' 并重启 Orca。')
+    if (!key) throw new AgentError('请在中心设置 ' + variable + ' 并重启 Orca。')
     try {
       signal.throwIfAborted()
       const result = await send(
@@ -94,7 +94,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
       return result
     } catch (e) {
       if (e instanceof Fault) throw e
-      throw Error(
+      throw new AgentError(
         name + (signal.aborted ? ' 请求已取消或超时。' : ' 服务不可用，请检查中心的 API 密钥和模型。')
       )
     }
@@ -127,7 +127,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
   }
   function check(model: string, effort?: string) {
     if (!safeModel(model) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model) || effort)
-      throw Error('模型或推理强度不可用。')
+      throw new AgentError('模型或推理强度不可用。')
   }
   const ask = (model: string, body: Json, parent: AbortSignal) => {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(180000)])
@@ -135,7 +135,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
       ? query('models/' + model + ':generateContent', signal, body)
       : query('chat/completions', signal, { model, ...body })
   }
-  const failure = () => Error(name + ' 未返回完整的纯文本回复。')
+  const failure = () => new AgentError(name + ' 未返回完整的纯文本回复。')
   return {
     id,
     name,

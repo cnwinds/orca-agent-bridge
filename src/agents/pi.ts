@@ -21,7 +21,7 @@ import {
   type PiDirectory
 } from './pi-cli.ts'
 import { openPi } from './pi-chat.ts'
-import type { TextAgent } from './types.ts'
+import { AgentError, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 
@@ -52,8 +52,8 @@ async function invoke(
   signal?: AbortSignal,
   input?: Input
 ): Promise<ModelCatalog | string> {
-  if (signal?.aborted) throw Error(cancelled)
-  if (directory && !directory.current()) throw Error(profileChanged)
+  if (signal?.aborted) throw new AgentError(cancelled)
+  if (directory && !directory.current()) throw new AgentError(profileChanged)
   const { binary, entry } = launcher()
   const args = [entry, ...flags]
   if (directory) args.push('--agent-dir', directory.path)
@@ -66,7 +66,7 @@ async function invoke(
       !input.model.slice(slash + 1) ||
       (input.effort !== undefined && !levels.includes(input.effort))
     )
-      throw Error(mismatch)
+      throw new AgentError(mismatch)
     args.push('--provider', input.model.slice(0, slash), '--model', input.model.slice(slash + 1))
     if (input.effort) args.push('--thinking', input.effort)
   }
@@ -74,7 +74,7 @@ async function invoke(
     if (!isAbsolute(cwd) || relative(realpathSync.native(cwd), cwd) !== '' || readdirSync(cwd).length)
       throw Error()
   } catch {
-    throw Error('Pi 需要独立的空临时目录。')
+    throw new AgentError('Pi 需要独立的空临时目录。')
   }
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
@@ -218,8 +218,8 @@ async function invoke(
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(Error(cancelled))
-      if (error || result === undefined) return reject(Error(error || failed))
+      if (signal?.aborted) return reject(new AgentError(cancelled))
+      if (error || result === undefined) return reject(new AgentError(error || failed))
       resolve(result)
     })
     signal?.addEventListener('abort', abort, { once: true })

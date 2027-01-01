@@ -40,6 +40,9 @@ export type Diagnostic = {
   updateStep?: string
   failedStep?: string
   systemCode?: string
+  runtimeStep?: string
+  runtimeReason?: string
+  windowsBuild?: number
 }
 export type DiagnosticQuery = {
   since?: number
@@ -189,6 +192,7 @@ export type CliItem = {
   received?: number
   total?: number
   login?: string
+  loginHelp?: string
   previous?: string
   policy: CliPolicy
 }
@@ -252,6 +256,7 @@ export type ClientState = {
   canRelay?: boolean
   configuring?: boolean
   agents?: Provider[]
+  catalogErrors?: Partial<Record<Provider, string>>
   status: 'idle' | 'connecting' | 'pending' | 'online' | 'offline'
   code: string
   host: string

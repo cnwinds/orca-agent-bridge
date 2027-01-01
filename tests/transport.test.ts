@@ -191,6 +191,17 @@ test('更换、过期、篡改或已消费的邀请不能连接，拒绝申请�
   await assert.rejects(connect(client, '我的电脑', current, refusePair, signal), /邀请/)
 })
 
+test('监听已关闭时保留拒绝连接码，不误报成设备授权或证书指纹问题', async (t) => {
+  const { hub, client, signal } = await setup(t)
+  const invitation = hub.invite().invitation
+  await hub.stop()
+  await assert.rejects(connect(client, '工作机', invitation, refusePair, signal), (e) => {
+    assert.match(String(e), /ECONNREFUSED/)
+    assert.doesNotMatch(String(e), /指纹|授权|失效|127\.0\.0\.1/)
+    return true
+  })
+})
+
 test(
   '连接存续中拒绝借旧的邀请复用，中心重启可以续连，撤销后立即踢出',
   { timeout: 10_000 },

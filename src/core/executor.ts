@@ -6,6 +6,7 @@ import { basename, isAbsolute, join, normalize, resolve, relative, sep } from 'n
 import { ordinaryPart } from './edit.ts'
 import { fileURLToPath } from 'node:url'
 import { toolEnv, within } from './platform.ts'
+import { processError } from './runtime-diagnostic.ts'
 import type { Approval } from '../protocol.ts'
 
 export type Ask = Approval
@@ -75,8 +76,9 @@ type ExecutorOptions = {
   trace?: (text: string) => void
   binary: string
   workspace: string
-  publish: (data: unknown) => void
-  request: (a: Ask, answer: (ok: boolean) => void) => void
+  // 只有桥内的拒绝分支可以填写第二个参数。子进程的原文不可用于工具提示。
+  publish: (data: unknown, rejection?: string) => void
+  request: (a: Ask, answer: (ok: boolean, expired?: boolean) => void) => void
   failed: (message: string) => void
 }
 
@@ -115,11 +117,11 @@ export class LocalExecutor {
       throw e
     }
     this.child.stderr.resume()
-    this.child.on('error', () => this.fail('无法启动本机执行器，请检查 Codex CLI。'))
+    this.child.on('error', (error) => this.fail(processError('execStart', error, '本机 Codex').message))
     this.child.stdin.on('error', () => this.fail('本机执行器连接中断。'))
-    this.child.on('close', () => {
+    this.child.on('close', (code, signal) => {
       clear()
-      this.fail('本机执行器已退出，请检查 Codex 版本。')
+      this.fail(processError('execStart', { code, signal }, '本机 Codex').message)
     })
     this.child.stdout.setEncoding('utf8')
     this.child.stdout.on('data', (chunk: string) => {
@@ -185,7 +187,7 @@ export class LocalExecutor {
     const p = (message.params || {}) as Payload
     const id = message.id
     const reject = (why: string, code = -32001) => {
-      if (id !== undefined) this.opts.publish({ id, error: { code, message: why } })
+      if (id !== undefined) this.opts.publish({ id, error: { code, message: why } }, why)
     }
     const root = this.opts.workspace
     if (!this.init && method !== 'initialize') return this.fail('执行器初始化顺序错误。')
@@ -321,11 +323,11 @@ export class LocalExecutor {
     // 子任务会同时执行命令，由会话依次显示，每条都单独确认。
     this.opts.request(
       { id: randomUUID(), command, cwd, reason: '请核对执行器收到的完整命令。' },
-      (ok) => {
+      (ok, expired) => {
         if (this.ended) return
         if (turn !== this.turnId) return reject('本轮审批已失效')
-        if (ok && this.running) execute()
-        else reject('本机拒绝执行')
+        if (ok === true && expired !== true && this.running) execute()
+        else reject(expired === true ? '本机审批超时未确认，命令未执行。' : '本机拒绝执行')
       }
     )
   }

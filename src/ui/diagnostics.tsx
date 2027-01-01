@@ -30,7 +30,7 @@ import {
   type Provider,
   type State
 } from '../protocol'
-import { summarizePage, summarizeRow } from '../diagnostic-summary'
+import { exitLabel, summarizePage, summarizeRow } from '../diagnostic-summary'
 import { note, withHelp } from './parts'
 import { openedHelp, receive } from './store'
 
@@ -302,11 +302,14 @@ function detailItems(row: DiagRow): KeyValueItem[] {
   add('最后事件', row.last)
   add('工具', row.tool)
   add('停止方', row.stoppedBy)
-  add('退出码', row.exit)
+  add('退出码', exitLabel(row.exit))
   add('信号', row.signal)
   add('HTTP', row.http)
   add('工作机原版本', row.installed)
   add('目标', row.target)
+  add('Windows 内部版本', row.windowsBuild)
+  add('运行环境步骤', row.runtimeStep)
+  add('运行环境错误', row.runtimeReason)
   add('失败步骤', row.updateStep)
   add('回滚前步骤', row.failedStep)
   add('系统错误码', row.systemCode)

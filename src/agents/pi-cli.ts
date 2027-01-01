@@ -10,6 +10,7 @@ import {
   type BridgeModel,
   type ModelCatalog
 } from '../core/models.ts'
+import { AgentError } from './types.ts'
 
 export type Packet = Record<string, unknown>
 export type PiDirectory = { path: string; current: () => boolean }
@@ -17,7 +18,7 @@ const version = versions.pi
 const packageName = '@earendil-works/pi-coding-agent'
 export const levels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const unavailable = '中心未找到已验证的 Pi ' + version + '，请在运行环境中检查 Pi 和 Node.js。'
-export const login = '中心没有可用 Pi 模型，请在中心启动 pi 并通过 /login 登录。'
+export const login = '中心没有可用 Pi 模型，请在中心核对 Pi 返回的模型列表。'
 export const failed = '中心 Pi 未完成本次请求，请检查登录及模型可用性。'
 export const mismatch = '中心 Pi 的模型或推理强度与所选值不一致，已停止请求。'
 export const cancelled = 'Pi 请求已取消。'
@@ -78,7 +79,7 @@ export function systemPi() {
   } catch {
     /* 不回传中心安装路径或异常原文。 */
   }
-  throw Error(unavailable)
+  throw new AgentError(unavailable)
 }
 
 export function identifier(value: unknown) {

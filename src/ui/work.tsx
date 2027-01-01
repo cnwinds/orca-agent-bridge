@@ -354,7 +354,8 @@ function activity({ id, agent, model, label, effort, project, center, ...session
 
 function ready(s: State) {
   const available = s.native.providers ?? []
-  const missing = s.client.agents?.filter((id) => !available.includes(id)) ?? []
+  const missing =
+    s.client.agents?.filter((id) => !available.includes(id) || s.client.catalogErrors?.[id]) ?? []
   const names = (ids: typeof available) => ids.map((id) => agentNames[id]).join('、')
   return (
     <Stack gap="xs">
@@ -366,7 +367,14 @@ function ready(s: State) {
         )}
       {s.client.canRelay &&
         withHelp('二次分享', '可在「中心」页给其他工作机勾选直连模型。', note('此中心已允许二次分享。'))}
-      {missing.length > 0 && note(names(missing) + ' 暂不可用，请检查中心的登录。', 'warning')}
+      {missing.map((id) =>
+        note(
+          agentNames[id] +
+            (available.includes(id) ? ' 本次同步失败，暂用原目录。' : ' 暂不可用。') +
+            (s.client.catalogErrors?.[id] ?? '请稍后刷新模型。'),
+          'warning'
+        )
+      )}
     </Stack>
   )
 }

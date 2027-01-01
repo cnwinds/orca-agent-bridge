@@ -10,6 +10,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { CODEX_VERSION } from '../src/core/releases.ts'
 import { RuntimeError } from '../src/core/runtime-io.ts'
+import { processError, probeError } from '../src/core/runtime-diagnostic.ts'
 import { pluginVersion } from '../src/core/version.ts'
 import { signFeed, type CliRelease } from '../src/cli/feed.ts'
 import { versions } from '../src/cli/versions.ts'
@@ -236,6 +237,53 @@ test('托管探测阶段与安全错误码到达工作机面板，失败只记�
   assert.equal(log.diagnostics?.total, 1)
   assert.equal(log.diagnostics?.rows[0].target, CODEX_VERSION)
   assert.equal(attempts, 2)
+})
+
+test('兼容性、启动和下载失败的安全字段从准备任务到面板与诊断保持一致', async (t) => {
+  const failures = [
+    probeError('windows', 'unsupported', { target: '0.177.4', windowsBuild: 14393 }),
+    processError('version', { code: -1073741515, stderr: '私密内容' }),
+    new RuntimeError('下载服务返回 HTTP 503。', {
+      runtimeStep: 'download_connect',
+      runtimeReason: 'http',
+      http: 503
+    }),
+    new RuntimeError('下载写入失败（ENOSPC）。', {
+      runtimeStep: 'download_write',
+      runtimeReason: 'disk',
+      systemCode: 'ENOSPC'
+    })
+  ]
+  let i = 0
+  const c = track(
+    t,
+    work({
+      ...store().env,
+      fetch: noNetwork,
+      acquire: async () => {
+        throw failures[i++]
+      }
+    })
+  )
+  await c.init('')
+  for (const failure of failures) {
+    await ok(c, { type: 'retryRuntime' })
+    const s = await until(
+      () => c.snapshot(),
+      (s) => s.runtime.status === 'error' && s.runtime.message === failure.message,
+      '工作机准备失败'
+    )
+    assert.equal(item(s, 'codex').message, failure.message)
+    const { diagnostics } = await ok(c, { type: 'diagnostics', query: { code: 'RUNTIME_FAILED' } })
+    assert.equal(diagnostics?.total, i)
+    const latest = diagnostics!.rows.find((row) => row.runtimeStep === failure.details.runtimeStep)!
+    assert.equal(latest.runtimeReason, failure.details.runtimeReason)
+    if (i <= 2) assert.equal(latest.message, failure.message)
+    if (i === 2) assert.match(latest.message, /0xC0000135.*DLL/)
+    if (i === 3) assert.match(latest.message, /HTTP 503/)
+    if (i === 4) assert.match(latest.message, /写入.*ENOSPC/)
+    assert.doesNotMatch(JSON.stringify(latest), /私密内容|版本不符|exec-server/)
+  }
 })
 
 test('新服务默认关闭：启动后全部待命，不准备任何运行环境也不写存储', async (t) => {

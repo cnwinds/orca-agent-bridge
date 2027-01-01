@@ -2,7 +2,7 @@ import type { Action, Device, DeviceLimit, Grant, Provider, State, UsageSettings
 import { providerIds } from '../protocol.ts'
 import { grant, provider } from '../core/access.ts'
 import type { Context } from './common.ts'
-import { CommandError } from './common.ts'
+import { CommandError, safeError } from './common.ts'
 
 export const HOST_HELP = [
   '中心命令',
@@ -451,11 +451,7 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
         }
       }
       const item = next.cli?.items.find((row) => row.id === agent)
-      if (
-        item &&
-        !item.current &&
-        ['checking', 'downloading', 'verifying', 'pending', 'idle'].includes(item.status)
-      ) {
+      if (item && ['checking', 'downloading', 'verifying', 'pending', 'idle'].includes(item.status)) {
         return {
           agent,
           status: 'preparing',
@@ -469,8 +465,8 @@ export async function hostCommand(ctx: Context, args: string[]): Promise<unknown
           message: '请先在中心完成登录，再重新读取模型。'
         }
       if (item?.status === 'error')
-        throw new CommandError('运行环境准备失败，请检查安装、网络和磁盘空间。')
-      throw new CommandError('未读取到模型列表，请检查运行环境和登录状态后重试。')
+        throw new CommandError(safeError(item.message, '运行环境准备失败，请用 runtime show 查看详情。'))
+      throw new CommandError('未读取到模型列表，请在中心重新读取该服务的模型。')
     }
     case 'access': {
       if (rest.length !== 3) throw new CommandError('access 需要设备编号、智能体和 off|all|模型列表。')

@@ -23,7 +23,7 @@ import type { Input as NativeInput } from './process-chat.ts'
 import type { HookChannel } from './hooked/channel.ts'
 import { cleanCatalog, safeModel, type BridgeModel, type ModelCatalog } from '../core/models.ts'
 import type { Counts } from '../core/meter.ts'
-import { HookUnavailable, ToolRefused, type TextAgent } from './types.ts'
+import { AgentError, HookUnavailable, ToolRefused, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
@@ -38,7 +38,7 @@ type Element = { raw: Packet; children: Map<string, Packet> }
 const version = dshProfile.version
 const packageName = '@comate/zulu'
 const unavailable = '中心未找到已验证的 DSH ' + version + '，请检查本机 Comate 安装和 Node.js。'
-const noModels = '中心没有可用 DSH 模型，请检查本机登录。'
+const noModels = '中心没有可用 DSH 模型，请在中心核对 DSH 返回的模型列表。'
 const failed = '中心 DSH 未完成本次请求，请检查登录及模型可用性。'
 const mismatch = '中心 DSH 的模型或请求方式与所选值不一致，已停止请求。'
 const cancelled = 'DSH 请求已取消。'
@@ -48,7 +48,7 @@ const needEmpty = 'DSH 需要独立的空临时目录。'
 const maxOutput = 32 * 1024 * 1024
 const maxText = 1024 * 1024
 const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
-const failure = (why: string) => (why === toolBlocked ? new ToolRefused(why) : Error(why))
+const failure = (why: string) => (why === toolBlocked ? new ToolRefused(why) : new AgentError(why))
 const count = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
 
 function localPath(path: string) {
@@ -109,7 +109,7 @@ function launcher(environment: NodeJS.ProcessEnv) {
   } catch {
     /* 不回传中心安装路径或异常原文。 */
   }
-  throw Error(unavailable)
+  throw new AgentError(unavailable)
 }
 
 function prepare(runtime: string, native = false) {
@@ -222,7 +222,7 @@ function parseModels(text: string): ModelCatalog {
       supportedReasoningEfforts: []
     })
   }
-  if (!data.length) throw Error(noModels)
+  if (!data.length) throw new AgentError(noModels)
   return cleanCatalog({ data })
 }
 
@@ -312,7 +312,7 @@ function invoke(
   input?: Input,
   onUsage?: (counts: Counts) => void
 ): Promise<ModelCatalog | string> {
-  if (signal?.aborted) throw Error(cancelled)
+  if (signal?.aborted) throw new AgentError(cancelled)
   const { binary, script } = launcher(environment)
   // Zulu 1.8.1 的 run 读取 -q 参数。通过 stdin 在进程内补入文本，避免在
   // 系统命令行中暴露提示词，并避免 Windows 的命令行长度上限。
@@ -397,15 +397,15 @@ function invoke(
         try {
           result = parseModels(output)
         } catch {
-          return reject(Error(noModels))
+          return reject(new AgentError(noModels))
         }
         return resolve(result)
       }
-      if (!input || !completed) return reject(Error(failed))
-      if (modelId !== input.model) return reject(Error(mismatch))
-      if (assistants.size !== 1) return reject(Error(failed))
+      if (!input || !completed) return reject(new AgentError(failed))
+      if (modelId !== input.model) return reject(new AgentError(mismatch))
+      if (assistants.size !== 1) return reject(new AgentError(failed))
       const assistant = [...assistants.values()][0]
-      if (assistant.status !== 'success') return reject(Error(failed))
+      if (assistant.status !== 'success') return reject(new AgentError(failed))
       let text = ''
       for (const element of assistant.elements.values()) {
         const children = element.children.size
@@ -415,19 +415,20 @@ function invoke(
             : []
         for (const child of children) {
           if (child.type === 'TEXT') {
-            if (child.end !== true || typeof child.content !== 'string') return reject(Error(failed))
+            if (child.end !== true || typeof child.content !== 'string')
+              return reject(new AgentError(failed))
             text += child.content
           } else if (child.type === 'REASON' || child.type === 'THINKING') {
             continue
-          } else return reject(Error(failed))
+          } else return reject(new AgentError(failed))
         }
       }
-      if (!text.trim() || Buffer.byteLength(text) > maxText) return reject(Error(failed))
+      if (!text.trim() || Buffer.byteLength(text) > maxText) return reject(new AgentError(failed))
       if (assistant.usage && onUsage) {
         try {
           onUsage(assistant.usage)
         } catch {
-          return reject(Error(failed))
+          return reject(new AgentError(failed))
         }
       }
       resolve(text)
@@ -461,15 +462,15 @@ function invoke(
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(Error(cancelled))
+      if (signal?.aborted) return reject(new AgentError(cancelled))
       if (error) return reject(failure(error))
-      if (code !== 0) return reject(Error(failed))
+      if (code !== 0) return reject(new AgentError(failed))
       if (mode === 'run' && partial && !stopping) handleLine(partial)
       if (stopping) return reject(failure(error || failed))
       try {
         finish()
       } catch {
-        reject(Error(failed))
+        reject(new AgentError(failed))
       }
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -499,7 +500,7 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
     if (local.has(name)) return
     if (!dshNames.includes(name)) throw fault('TOOL_DENIED', { stage: 'tool', tool: 'other' })
     const id = String(tool.toolId ?? tool.id ?? '')
-    if (!id) throw Error(toolBlocked)
+    if (!id) throw new AgentError(toolBlocked)
     if (seen.has(id)) {
       if (seen.get(id) !== name) throw fault('TOOL_SEQUENCE', { stage: 'tool' })
       return
@@ -512,22 +513,22 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
     let text = ''
     let thinking = 0
     for (const assistant of messages.values()) {
-      if (final && assistant.status !== 'success') throw Error(failed)
+      if (final && assistant.status !== 'success') throw new AgentError(failed)
       for (const el of assistant.elements.values()) {
         const children = el.children.size ? [...el.children.values()] : [el.raw]
         for (const child of children) {
           if (child.type === 'TEXT' && typeof child.content === 'string') {
-            if (final && child.end !== true) throw Error(failed)
+            if (final && child.end !== true) throw new AgentError(failed)
             text += child.content
           } else if (child.type === 'TOOL') {
             if (final || child.toolState === 'executed') checkTool(child)
           } else if (child.type === 'REASON' || child.type === 'THINKING') {
             if (typeof child.content === 'string') thinking += child.content.trimEnd().length
-          } else if (final) throw Error(failed)
+          } else if (final) throw new AgentError(failed)
         }
       }
     }
-    if (!text.startsWith(shown) || Buffer.byteLength(text) > maxText) throw Error(failed)
+    if (!text.startsWith(shown) || Buffer.byteLength(text) > maxText) throw new AgentError(failed)
     if (model && thinking > thoughtLength) {
       thoughtLength = thinking
       input.progress?.()
@@ -549,7 +550,7 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
           'pending-approvals'
         ].includes(String(type))
       )
-        throw Error(failed)
+        throw new AgentError(failed)
       const status = record(value.conversationInfo) ? value.conversationInfo.status : undefined
       if (
         status === 'Failed' ||
@@ -624,7 +625,7 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
     },
     async open(host) {
       const catalog = current
-      if (!catalog) throw Error(mismatch)
+      if (!catalog) throw new AgentError(mismatch)
       const { binary, script } = launcher(environment)
       const dir = dirname(dirname(script))
       const profile = verifiedDshProfile(dir)
@@ -636,7 +637,8 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
         source: dshHook,
         dispatch: dshOperation,
         launch(root, cwd, preload, channel, input) {
-          if (input.effort || !catalog.data.some((r) => r.model === input.model)) throw Error(mismatch)
+          if (input.effort || !catalog.data.some((r) => r.model === input.model))
+            throw new AgentError(mismatch)
           prepare(root, true)
           const env = childEnv(environment, root)
           env.COMATE_AGENT_THREAD = 'main'
@@ -688,11 +690,11 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
     },
     async run(input) {
       if (!current || !safeModel(input.model) || !input.model || input.model === 'auto')
-        throw Error(mismatch)
-      if (!current.data.some((row) => row.model === input.model)) throw Error(mismatch)
-      if (input.effort !== undefined) throw Error(mismatch)
-      if (!input.prompt.trim()) throw Error(failed)
-      if (!emptyDir(input.cwd)) throw Error(needEmpty)
+        throw new AgentError(mismatch)
+      if (!current.data.some((row) => row.model === input.model)) throw new AgentError(mismatch)
+      if (input.effort !== undefined) throw new AgentError(mismatch)
+      if (!input.prompt.trim()) throw new AgentError(failed)
+      if (!emptyDir(input.cwd)) throw new AgentError(needEmpty)
       return (await withRuntime((runtime) =>
         invoke(
           environment,

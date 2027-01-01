@@ -8,7 +8,7 @@ import { cleanCatalog } from '../core/models.ts'
 import { versions } from '../cli/versions.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { kiroModel, openKiro, type KiroChatOptions } from './kiro-chat.ts'
-import type { TextAgent } from './types.ts'
+import { AgentError, type TextAgent } from './types.ts'
 
 type Invoke = (
   args: string[],
@@ -144,7 +144,9 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
     try {
       return binaryPath()
     } catch {
-      throw Error('无法启动 Kiro 原生会话，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
+      throw new AgentError(
+        '无法启动 Kiro 原生会话，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。'
+      )
     }
   }
   return {
@@ -163,17 +165,17 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
           })
         })
       } catch {
-        throw Error('无法读取 Kiro 模型，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
+        throw new AgentError('无法读取 Kiro 模型，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
       }
     },
     async run(input) {
-      if (!model(input.model) || input.effort) throw Error('Kiro 模型或强度无效。')
+      if (!model(input.model) || input.effort) throw new AgentError('Kiro 模型或强度无效。')
       try {
         const text = await execute(input.signal, input)
         if (!text) throw Error()
         return text
       } catch {
-        throw Error(
+        throw new AgentError(
           input.signal.aborted ? 'Kiro 请求已取消。' : 'Kiro 未返回文本，请检查登录和所选模型。'
         )
       }

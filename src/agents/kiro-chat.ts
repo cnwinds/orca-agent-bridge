@@ -11,7 +11,7 @@ import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { safeModel } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { record, type Host, type Input, type Packet } from './process-chat.ts'
-import type { WorkChat } from './types.ts'
+import { AgentError, type WorkChat } from './types.ts'
 
 export type KiroSpawn = (
   binary: string,
@@ -149,7 +149,7 @@ class KiroChat implements WorkChat {
   }
 
   async start() {
-    if (!kiroModel(this.host.model) || this.host.effort) throw Error(invalid)
+    if (!kiroModel(this.host.model) || this.host.effort) throw new AgentError(invalid)
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-kiro-chat-')))
     this.cwd = join(this.root, 'work')
     this.home = join(this.root, 'home')
@@ -163,7 +163,7 @@ class KiroChat implements WorkChat {
     env.DO_NOT_TRACK = '1'
     this.env = env
     const url = await this.server.listen()
-    if (this.closed) throw Error(cancelled)
+    if (this.closed) throw new AgentError(cancelled)
     this.name = 'bridge-' + randomUUID()
     this.profile = JSON.stringify({
       name: this.name,
@@ -205,15 +205,15 @@ class KiroChat implements WorkChat {
       )
         return
     } catch {}
-    throw Error(mismatch)
+    throw new AgentError(mismatch)
   }
 
   async send(input: Input) {
     await this.settled
-    if (input.signal.aborted) throw Error(cancelled)
-    if (this.closed || !this.name) throw Error(failed)
-    if (!kiroModel(input.model) || input.effort) throw Error(invalid)
-    if (!input.text.trim()) throw Error(failed)
+    if (input.signal.aborted) throw new AgentError(cancelled)
+    if (this.closed || !this.name) throw new AgentError(failed)
+    if (!kiroModel(input.model) || input.effort) throw new AgentError(invalid)
+    if (!input.text.trim()) throw new AgentError(failed)
     this.checkWorkspace()
     const done = this.turn(input)
     this.settled = done.catch(() => {})
@@ -249,7 +249,7 @@ class KiroChat implements WorkChat {
           stdio: 'pipe'
         })
       } catch {
-        reject(Error(failed))
+        reject(new AgentError(failed))
         return
       }
       this.child = child
@@ -467,7 +467,7 @@ class KiroChat implements WorkChat {
             stop(failed)
           }
         }
-        if (input.signal.aborted) return reject(Error(cancelled))
+        if (input.signal.aborted) return reject(new AgentError(cancelled))
         if (error || code !== 0 || !finished)
           trace?.fail(
             cause ?? (code === 3 ? 'MCP_FAILED' : code !== 0 ? 'PROCESS_EXITED' : 'RESULT_MISSING'),
@@ -477,9 +477,9 @@ class KiroChat implements WorkChat {
               stoppedBy: error ? 'plugin' : 'process'
             }
           )
-        if (error) return reject(Error(error))
-        if (code === 3) return reject(Error(mcpFailed))
-        if (code !== 0 || !finished) return reject(Error(failed))
+        if (error) return reject(new AgentError(error))
+        if (code === 3) return reject(new AgentError(mcpFailed))
+        if (code !== 0 || !finished) return reject(new AgentError(failed))
         let rest = ''
         if (finalText && finalText.length > streamed.length && finalText.startsWith(streamed))
           rest = finalText.slice(streamed.length)
@@ -489,7 +489,7 @@ class KiroChat implements WorkChat {
           try {
             input.delta(rest)
           } catch {
-            return reject(Error(failed))
+            return reject(new AgentError(failed))
           }
         }
         if (observedSession) this.sessionId = observedSession

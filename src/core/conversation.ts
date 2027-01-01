@@ -32,6 +32,7 @@ export type ConversationOptions = {
 }
 type Channel = {
   binary: string
+  runtimeError?: string
   send: (packet: Record<string, unknown>) => void
   backlog: () => number
   changed: () => void
@@ -83,7 +84,7 @@ export class Conversation {
   private turn = ''
   private timer?: NodeJS.Timeout
   // 依次交给用户确认，只有第一项显示在侧栏。
-  private asks: { ask: Ask; answer: (ok: boolean) => void }[] = []
+  private asks: { ask: Ask; answer: (ok: boolean, expired?: boolean) => void }[] = []
   private approvalTimer?: NodeJS.Timeout
   private attaching = false
   private cancelling = false
@@ -121,7 +122,10 @@ export class Conversation {
     const channel = this.channel
     try {
       if (agent === 'codex' && !channel.binary)
-        return this.fail('工作机执行器尚未就绪，请在运行环境中检查修复 Codex。', 'EXECUTOR_FAILED')
+        return this.fail(
+          channel.runtimeError || '工作机执行器尚未就绪，请在运行环境中检查修复 Codex。',
+          'EXECUTOR_FAILED'
+        )
       // 结构化操作只向有对应适配器的会话开放。
       if (agent !== 'codex')
         this.work = new WorkTools({
@@ -152,7 +156,14 @@ export class Conversation {
           request: (a, answer) => (this.ended ? answer(false) : this.ask(a, answer)),
           failed: (why) => this.fail(why, 'EXECUTOR_FAILED')
         })
-      this.timer = setTimeout(() => this.fail('等待中心启动超时。', 'TIMEOUT'), 50000)
+    } catch {
+      return this.fail(
+        agent === 'codex' ? '工作机无法启动本机 Codex 执行器。' : '工作机无法初始化项目工具。',
+        'EXECUTOR_FAILED'
+      )
+    }
+    this.timer = setTimeout(() => this.fail('等待中心启动超时。', 'TIMEOUT'), 50000)
+    try {
       this.transmit({
         kind: 'start',
         ...(this.trace && { ref: this.trace.ref }),
@@ -165,7 +176,7 @@ export class Conversation {
         ...serviceFlag(agent)
       })
     } catch {
-      this.fail('无法启动本机执行器或连接中心。', 'EXECUTOR_FAILED')
+      this.fail('无法向中心发送启动请求，请检查连接。', 'CONNECTION_LOST')
     }
   }
 
@@ -359,7 +370,7 @@ export class Conversation {
     )
   }
 
-  private ask(ask: Ask, answer: (ok: boolean) => void) {
+  private ask(ask: Ask, answer: (ok: boolean, expired?: boolean) => void) {
     if (this.view.status !== 'busy' || this.cancelling || this.asks.length >= maxAsks)
       return answer(false)
     this.asks.push({ ask, answer })
@@ -398,7 +409,7 @@ export class Conversation {
     clearTimeout(this.approvalTimer)
     this.asks.shift()
     this.view.approval = null
-    current.answer(accept === true)
+    current.answer(accept === true && expired !== true, expired === true)
     this.show()
     this.channel.changed()
   }

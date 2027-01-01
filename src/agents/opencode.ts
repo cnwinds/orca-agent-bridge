@@ -25,7 +25,7 @@ import { cleanEnv } from '../core/platform.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
 import { nativePrompt } from '../antigravity/mcp.ts'
 import { openOpenCode } from './opencode-chat.ts'
-import type { TextAgent } from './types.ts'
+import { AgentError, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
@@ -36,7 +36,7 @@ const version = versions.opencode
 const packageName = 'opencode-ai'
 const agentName = 'bridge'
 const unavailable = '中心未找到已验证的 OpenCode ' + version + '，请在运行环境中检查 OpenCode。'
-const login = '中心没有可用 OpenCode 模型，请在中心登录 OpenCode 账号。'
+const login = '中心没有可用 OpenCode 模型，请在中心核对 OpenCode 返回的模型列表。'
 const failed = '中心 OpenCode 未完成本次请求，请检查登录及模型可用性。'
 const mismatch = '中心 OpenCode 的模型或推理强度与所选值不一致，已停止请求。'
 const cancelled = 'OpenCode 请求已取消。'
@@ -87,7 +87,7 @@ export function systemOpenCode() {
       /* 继续检查其他全局安装目录，不回传路径或异常原文。 */
     }
   }
-  throw Error(unavailable)
+  throw new AgentError(unavailable)
 }
 
 type Work = { url: string; windows: boolean }
@@ -182,7 +182,7 @@ function context(
     writeFileSync(join(configDir, 'opencode.json'), text)
     return { root, env: childEnv(environment, configRoot, text) }
   } catch {
-    throw Error(failed)
+    throw new AgentError(failed)
   }
 }
 
@@ -298,7 +298,7 @@ function usageCounts(tokens: Packet): Counts | undefined {
 }
 
 function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): Promise<string> {
-  if (signal?.aborted) return Promise.reject(Error(cancelled))
+  if (signal?.aborted) return Promise.reject(new AgentError(cancelled))
   let binary: string
   try {
     binary = launcher().binary
@@ -342,9 +342,9 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(Error(cancelled))
-      if (error) return reject(Error(error))
-      if (code !== 0) return reject(Error(failed))
+      if (signal?.aborted) return reject(new AgentError(cancelled))
+      if (error) return reject(new AgentError(error))
+      if (code !== 0) return reject(new AgentError(failed))
       resolve(output)
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -356,14 +356,14 @@ async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promis
   try {
     cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-')))
   } catch {
-    throw Error(failed)
+    throw new AgentError(failed)
   }
   try {
     const output = await listModels(env, cwd, signal)
     try {
       return catalog(parseModels(output))
     } catch {
-      throw Error(login)
+      throw new AgentError(login)
     }
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
@@ -371,7 +371,7 @@ async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promis
 }
 
 function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
-  if (signal.aborted) return Promise.reject(Error(cancelled))
+  if (signal.aborted) return Promise.reject(new AgentError(cancelled))
   let binary: string
   try {
     binary = launcher().binary
@@ -475,9 +475,9 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
       clearTimeout(force)
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
-      if (signal.aborted) return reject(Error(cancelled))
-      if (error) return reject(Error(error))
-      if (code !== 0 || result === undefined) return reject(Error(failed))
+      if (signal.aborted) return reject(new AgentError(cancelled))
+      if (error) return reject(new AgentError(error))
+      if (code !== 0 || result === undefined) return reject(new AgentError(failed))
       resolve(result)
     })
     signal.addEventListener('abort', abort, { once: true })
@@ -495,9 +495,9 @@ async function check(env: NodeJS.ProcessEnv, model: string, effort?: string, sig
     !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(model.slice(0, slash)) ||
     (effort !== undefined && !safeEffort(effort))
   )
-    throw Error(mismatch)
+    throw new AgentError(mismatch)
   const row = (await loadCatalog(env, signal)).data.find((m) => m.model === model)
-  if (!row || (effort !== undefined && !supportsEffort(row, effort))) throw Error(mismatch)
+  if (!row || (effort !== undefined && !supportsEffort(row, effort))) throw new AgentError(mismatch)
 }
 
 export type OpenCodeOptions = { providers?: Record<string, unknown> }
@@ -510,7 +510,7 @@ export function createOpenCode(
     id: 'opencode',
     name: 'OpenCode',
     async models(signal) {
-      if (signal?.aborted) throw Error(cancelled)
+      if (signal?.aborted) throw new AgentError(cancelled)
       const ctx = context(environment, options.providers)
       try {
         return await loadCatalog(ctx.env, signal)
@@ -519,8 +519,8 @@ export function createOpenCode(
       }
     },
     async run(input) {
-      if (input.signal.aborted) throw Error(cancelled)
-      if (!emptyDirectory(input.cwd)) throw Error('OpenCode 需要独立的空临时目录。')
+      if (input.signal.aborted) throw new AgentError(cancelled)
+      if (!emptyDirectory(input.cwd)) throw new AgentError('OpenCode 需要独立的空临时目录。')
       const ctx = context(environment, options.providers)
       try {
         await check(ctx.env, input.model, input.effort, input.signal)

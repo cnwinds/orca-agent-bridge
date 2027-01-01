@@ -137,6 +137,7 @@ function runtimeItem(item: CliItem) {
       )}
       {expanded && (
         <Box background="muted" padding="sm" radius="sm" gap="xs">
+          {item.loginHelp && note(item.loginHelp)}
           {!showMessage &&
             !active &&
             (status !== 'idle' || item.message === item.login) &&

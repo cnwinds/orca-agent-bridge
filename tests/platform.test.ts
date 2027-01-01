@@ -44,7 +44,18 @@ const outputs: Record<string, string> = {
   'app-server --help': 'Usage: codex app-server [OPTIONS]\n'
 }
 
-type FakeReply = string | Error
+type FakeReply = string | Error | { error: Error; stdout?: string }
+
+function childError(message: string, fields: Record<string, unknown> = {}) {
+  return Object.assign(new Error(message), fields)
+}
+
+function safeFailure(err: Error, marker: string, root: string, file: string) {
+  assert.match(err.message, /Codex CLI/)
+  assert.ok(!err.message.includes(marker), '错误不应包含异常或输出文本')
+  assert.ok(!err.message.includes(root), '错误不应包含隔离目录')
+  assert.ok(!err.message.includes(file), '错误不应包含程序路径')
+}
 
 function fixture(
   t: TestContext,
@@ -72,8 +83,9 @@ function fixture(
     else reply = rule
     if (reply === undefined) reply = outputs[arg]
     if (reply === undefined) done(new Error('未预期调用'), '')
+    else if (typeof reply === 'string') done(null, reply)
     else if (reply instanceof Error) done(reply, '')
-    else done(null, reply)
+    else done(reply.error, reply.stdout ?? '')
   }
   t.mock.method(childProcess, 'execFile', fake)
   t.after(() => {
@@ -452,4 +464,222 @@ test('未列入安全名单的系统错误码和原始错误内容不会出现�
     ['--version']
   )
   assert.ok(!existsSync(String(calls[0].opts.cwd)))
+})
+
+test('读取版本非零退出保留阶段和退出码，不重试也不泄露异常、输出或路径', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-exit'
+  const error = childError('spawn ' + file + ' ' + marker, {
+    code: 101,
+    signal: null,
+    stdout: marker,
+    stderr: marker
+  })
+  rules.set(file, { '--version': { error, stdout: marker + '\n' } })
+  let retries = 0
+  await assert.rejects(
+    probeBinary(file, undefined, CODEX_VERSION, () => retries++),
+    (err: Error) => {
+      safeFailure(err, marker, root, file)
+      assert.match(err.message, /读取版本/)
+      assert.match(err.message, /退出/)
+      assert.match(err.message, /101/)
+      assert.ok(!/exec-server|app-server/.test(err.message))
+      return true
+    }
+  )
+  assert.equal(retries, 0)
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version']
+  )
+  assert.ok(!existsSync(String(calls[0].opts.cwd)))
+})
+
+test('帮助阶段非零退出和未知错误保留阶段，不重试也不泄露异常、输出或路径', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-help'
+  for (const arg of ['exec-server --help', 'app-server --help']) {
+    const stage = arg.split(' ')[0]
+    const expected =
+      stage === 'exec-server'
+        ? ['--version', 'exec-server --help']
+        : ['--version', 'exec-server --help', 'app-server --help']
+    const failures: [() => Error, RegExp[]][] = [
+      [
+        () =>
+          childError('spawn ' + file + ' ' + marker, {
+            code: 101,
+            signal: null,
+            stdout: marker,
+            stderr: marker
+          }),
+        [/退出/, /101/]
+      ],
+      [() => childError('spawn ' + file + ' ' + marker), [/失败/]]
+    ]
+    for (const [make, checks] of failures) {
+      rules.set(file, { [arg]: { error: make(), stdout: marker + '\n' } })
+      let retries = 0
+      const before = calls.length
+      await assert.rejects(
+        probeBinary(file, undefined, CODEX_VERSION, () => retries++),
+        (err: Error) => {
+          safeFailure(err, marker, root, file)
+          assert.match(err.message, new RegExp(stage))
+          for (const check of checks) assert.match(err.message, check)
+          return true
+        }
+      )
+      assert.equal(retries, 0)
+      assert.deepEqual(
+        calls.slice(before).map((c) => c.arg),
+        expected
+      )
+      assert.ok(calls.slice(before).every(({ opts }) => !existsSync(String(opts.cwd))))
+    }
+  }
+})
+
+test(
+  'Windows NTSTATUS 退出保留大写十六进制并提示 DLL 或入口，不重试也不泄露输出或路径',
+  { skip: !win },
+  async (t) => {
+    const { root, create, calls, rules } = fixture(t)
+    const file = create(root)
+    const marker = 'secret-01810-status'
+    const cases: [number, string, RegExp][] = [
+      [0xc0000135, '0xC0000135', /DLL/],
+      [-1073741515, '0xC0000135', /DLL/],
+      [0xc0000139, '0xC0000139', /入口/]
+    ]
+    for (const [code, hex, hint] of cases) {
+      const error = childError('spawn ' + file + ' ' + marker, {
+        code,
+        signal: null,
+        stdout: marker,
+        stderr: marker
+      })
+      rules.set(file, { '--version': { error, stdout: marker } })
+      let retries = 0
+      const before = calls.length
+      await assert.rejects(
+        probeBinary(file, undefined, CODEX_VERSION, () => retries++),
+        (err: Error) => {
+          safeFailure(err, marker, root, file)
+          assert.match(err.message, /读取版本/)
+          assert.ok(err.message.includes(hex))
+          assert.ok(!err.message.includes(hex.toLowerCase()))
+          assert.match(err.message, hint)
+          assert.match(err.message, /退出/)
+          assert.ok(!/exec-server|app-server/.test(err.message))
+          return true
+        }
+      )
+      assert.equal(retries, 0)
+      assert.deepEqual(
+        calls.slice(before).map((c) => c.arg),
+        ['--version']
+      )
+      assert.ok(!existsSync(String(calls[before].opts.cwd)))
+    }
+  }
+)
+
+test('进程被信号终止时保留信号名，不重试也不泄露异常、输出或路径', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-signal'
+  const error = childError('spawn ' + file + ' ' + marker, {
+    code: null,
+    signal: 'SIGTERM',
+    stdout: marker,
+    stderr: marker
+  })
+  rules.set(file, { '--version': { error, stdout: marker } })
+  let retries = 0
+  await assert.rejects(
+    probeBinary(file, undefined, CODEX_VERSION, () => retries++),
+    (err: Error) => {
+      safeFailure(err, marker, root, file)
+      assert.match(err.message, /读取版本/)
+      assert.match(err.message, /SIGTERM/)
+      assert.ok(!/exec-server|app-server/.test(err.message))
+      return true
+    }
+  )
+  assert.equal(retries, 0)
+  assert.deepEqual(
+    calls.map((c) => c.arg),
+    ['--version']
+  )
+  assert.ok(!existsSync(String(calls[0].opts.cwd)))
+})
+
+test('版本输出不符有版本提示，空输出提示未返回，均不暗示帮助命令也不重试', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-output'
+  const mismatch = /版本[^。]*(?:不符|不一致|不匹配)|(?:不符|不一致|不匹配)[^。]*版本/
+  const cases: [string, string, RegExp, RegExp | undefined, boolean][] = [
+    ['--version', 'codex-cli 0.1.0', mismatch, undefined, true],
+    ['--version', '', /未返回/, /读取版本/, true],
+    ['exec-server --help', '', /未返回/, /exec-server/, false]
+  ]
+  for (const [arg, text, expected, stage, versionStage] of cases) {
+    rules.set(file, { [arg]: text })
+    let retries = 0
+    const before = calls.length
+    await assert.rejects(
+      probeBinary(file, undefined, CODEX_VERSION, () => retries++),
+      (err: Error) => {
+        safeFailure(err, marker, root, file)
+        assert.match(err.message, expected)
+        if (stage) assert.match(err.message, stage)
+        if (versionStage) assert.ok(!/exec-server|app-server/.test(err.message))
+        return true
+      }
+    )
+    assert.equal(retries, 0)
+    assert.deepEqual(
+      calls.slice(before).map((c) => c.arg),
+      arg === '--version' ? ['--version'] : ['--version', 'exec-server --help']
+    )
+    assert.ok(calls.slice(before).every(({ opts }) => !existsSync(String(opts.cwd))))
+  }
+})
+
+test('读取版本未知错误不暗示帮助命令，不重试也不泄露异常、输出或路径', async (t) => {
+  const { root, create, calls, rules } = fixture(t)
+  const file = create(root)
+  const marker = 'secret-01810-unknown'
+  const errors = [
+    childError('spawn ' + file + ' ' + marker, { stdout: marker, stderr: marker }),
+    childError('spawn ' + file + ' ESECRET01810 ' + marker, {
+      code: 'ESECRET01810',
+      stdout: marker,
+      stderr: marker
+    })
+  ]
+  for (const error of errors) {
+    rules.set(file, { '--version': { error, stdout: marker } })
+    let retries = 0
+    const before = calls.length
+    await assert.rejects(
+      probeBinary(file, undefined, CODEX_VERSION, () => retries++),
+      (err: Error) => {
+        safeFailure(err, marker, root, file)
+        assert.match(err.message, /读取版本/)
+        assert.ok(!err.message.includes('ESECRET01810'))
+        assert.ok(!/exec-server|app-server/.test(err.message))
+        return true
+      }
+    )
+    assert.equal(retries, 0)
+    assert.equal(calls.length, before + 1)
+    assert.equal(calls[before].arg, '--version')
+    assert.ok(!existsSync(String(calls[before].opts.cwd)))
+  }
 })
