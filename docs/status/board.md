@@ -1,5 +1,7 @@
 # 个人设备桥任务看板
 
+**0.19.6 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.6)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/53094750461)。Windows 中心按原 Git 来源升级。三台在线工作机从 0.19.5 自动升级并重连，均回报 0.19.6。旧版 Windows 工作机已确认插件版本，托管 Codex 的兼容性提示尚待现场复测。见[验收记录](../联调与验收.md#错误反馈与系统兼容性)。
+
 **0.19.6 · 错误反馈**　Windows x64 托管 Codex 0.177.4 下载前检查系统接口所需的内部版本。运行环境、中心目录和会话保留可确认的失败步骤，区分登录、设备授权、服务拒绝、超时与进程退出。独立复核和回归覆盖下载、命令行、面板、中转及审批，见[验收记录](../联调与验收.md#错误反馈与系统兼容性)。
 
 **0.19.5 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.5)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/52972652409)。Windows 中心已升级并重载，一台 Linux 工作机由中心传包从 0.19.1 升级，保留原文件夹来源并重连。[双端验收记录](../联调与验收.md#cursor-重连与工具回执)。
