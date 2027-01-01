@@ -97,6 +97,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
 
   let plan: (body: Body, child: boolean) => Out[] | Promise<Out[]> = () => [{ text: '好' }]
   let inputTokens = 1
+  let dropNextStream = false
   let failed: unknown
   let count = 0
   const api = createServer(async (req, res) => {
@@ -108,6 +109,19 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       const body: Body = JSON.parse(
         (req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw).toString('utf8')
       )
+      if (dropNextStream) {
+        dropNextStream = false
+        const waiting = await until('等待模型响应', (s) =>
+          s.sessions.some((row) => row.responseWait?.phase === 'waiting')
+        )
+        const state = waiting.sessions.find((row) => row.responseWait)?.responseWait
+        assert.ok(state && state.elapsedSeconds >= 15 && state.attempt === undefined)
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_drop","status":"in_progress","output":[]}}\n\n'
+        )
+        return
+      }
       const n = ++count
       const child = JSON.stringify(body.input).includes('"recipient":"/root/scout"')
       const items = (await plan(body, child)).map((out, i) => {
@@ -200,7 +214,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       'env_key = "MOCK_ORCA_PROBE"',
       'wire_api = "responses"',
       'request_max_retries = 0',
-      'stream_max_retries = 0'
+      'stream_max_retries = 3'
     ].join('\n')
   )
   const env = {
@@ -611,6 +625,29 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         )
         t.diagnostic('真实 Codex 在审批期间收到中转插话，工具返回后的同轮请求含补充要求')
         t.diagnostic('真实 Codex 同窗直连和中转切换通过，未夹带原对话，命令由末端审批并执行')
+
+        // 在首段文字前关闭响应流。由真实 CLI 重试，桥只同步状态，不重发消息。
+        dropNextStream = true
+        plan = async () => {
+          const current = await until('重试状态', (s) =>
+            s.sessions.some((row) => row.responseWait?.phase === 'retrying' && row.responseWait.attempt)
+          )
+          const session = current.sessions.find((row) => row.responseWait)!
+          assert.equal(session.center, '中转站')
+          assert.equal(session.responseWait?.attempt, 1)
+          assert.equal(session.responseWait?.maxAttempts, 3)
+          assert.ok(session.responseWait.elapsedSeconds >= 15)
+          return [{ text: '已恢复' }]
+        }
+        const retried = await forwarded.prompt('断流后继续')
+        if (failed) throw failed
+        assert.equal(retried.text, '已恢复')
+        assert.deepEqual(
+          retried.events.filter((e) => e.type.startsWith('auto_retry_')).map((e) => e.type),
+          ['auto_retry_start', 'auto_retry_end']
+        )
+        assert.ok(!work.snapshot().sessions.some((row) => row.responseWait))
+        t.diagnostic('真实 Codex 响应流重试通过中转同步到工作机和 Pi，恢复后清除')
 
         // 只提高回环响应中的用量，交给真实 Codex 决定何时发起压缩。
         inputTokens = 130000

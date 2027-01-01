@@ -268,8 +268,8 @@ export function serveConnection(link: Link, runtime: Runtime) {
       release: automatic || legacyRequest ? publisher.version : '',
       ...(!autoUpdate && { managedRelease: publisher.version }),
       autoUpdate,
-      // 只表示本连接的传包策略。旧版忽略此字段，路径和审批始终留在工作机。
-      ...(reported?.canSwitchSource && link.updateSource !== 'original' && { centerPackage: true }),
+      // 工作机声明支持后，手动和自动更新都由中心传包。旧版仍按原协议处理。
+      ...(reported?.canSwitchSource && { centerPackage: true }),
       ...(policyOnly && { policyOnly: true }),
       deviceUpdates: 1,
       ...(config.usage && { ownUsage: 1 }),
@@ -837,7 +837,7 @@ class Central {
         kind: 'event',
         sid: this.sid,
         event,
-        ...(event.type === 'compaction' && { turn: this.clientTurn }),
+        ...((event.type === 'compaction' || event.type === 'responseWait') && { turn: this.clientTurn }),
         ...(this.shared && diagnostic && { diagnostic })
       })
     } catch {
@@ -1145,7 +1145,11 @@ class Central {
         packet.text,
         packet.effort,
         model,
-        { images, context },
+        {
+          images,
+          context,
+          ...(this.clientTurn && packet.responseWait === 1 && { responseWait: true })
+        },
         this.work ? (packet.turn as string) : undefined
       )
     } else if (

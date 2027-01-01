@@ -14,7 +14,7 @@ import {
 } from '../core/input.ts'
 import { isRelay, type BridgeModel } from '../core/models.ts'
 import { paragraphGap } from '../core/paragraph.ts'
-import type { Provider } from '../protocol.ts'
+import { agentNames, type Provider } from '../protocol.ts'
 import { attachedPaths, readAttachments } from './attachments.ts'
 import { ChatLog, transcript, type Exchange } from './chat-log.ts'
 import { adjustable, effortFor, ignoresLevel, levelOf, levels } from './hosted.ts'
@@ -117,6 +117,7 @@ type Turn = {
   // 已交给中心，或正在逐张发送图片。
   sending: boolean
   compacting?: boolean
+  retrying?: { attempt?: number; maxAttempts?: number }
   steerTurn?: string
   steering?: { id: string; images: Image[]; submitted: boolean }
   text: string
@@ -356,7 +357,16 @@ export function createPiServer(
     write({ type: 'compaction_end', aborted, willRetry: false })
   }
 
+  // 只报告上游已经在做的重试。活动结束时清除提示，结果由本轮结算。
+  function endRetry(t: Turn) {
+    if (!t.retrying) return
+    const { attempt } = t.retrying
+    t.retrying = undefined
+    write({ type: 'auto_retry_end', success: true, ...(attempt && { attempt }) })
+  }
+
   function finish(t: Turn, result: string, error = '', usageLimited = false) {
+    endRetry(t)
     endCompaction(t)
     turn = undefined
     if (subagents.size)
@@ -413,7 +423,10 @@ export function createPiServer(
   function close() {
     if (closed) return
     closed = true
-    if (turn) endCompaction(turn)
+    if (turn) {
+      endRetry(turn)
+      endCompaction(turn)
+    }
     turn = undefined
     drain()
     if (owned) target.stop()
@@ -434,6 +447,23 @@ export function createPiServer(
     }
     if (!t || !t.sending) return
     if (e.type === 'steering') return steering(t, e)
+    if (e.type === 'responseWait') {
+      if (e.phase !== 'retrying') return endRetry(t)
+      if (!owner || t.cancelling || t.compacting) return
+      const { attempt, maxAttempts } = e
+      if (t.retrying && t.retrying.attempt === attempt && t.retrying.maxAttempts === maxAttempts) return
+      t.retrying = { attempt, maxAttempts }
+      const detail = attempt
+        ? '第 ' + attempt + ' 次重试' + (maxAttempts ? '，最多 ' + maxAttempts + ' 次' : '')
+        : ''
+      write({
+        type: 'auto_retry_start',
+        ...(attempt && { attempt }),
+        ...(maxAttempts && { maxAttempts }),
+        errorMessage: agentNames[owner] + ' 正在重试' + (detail ? '，' + detail : '')
+      })
+      return
+    }
     if (e.type === 'compaction') {
       if (e.phase !== 'started') {
         endCompaction(t, e.phase === 'aborted')
@@ -441,6 +471,7 @@ export function createPiServer(
         return
       }
       if (owner !== 'codex' || t.cancelling || t.compacting) return
+      endRetry(t)
       t.compacting = true
       write({ type: 'compaction_start' })
       return
@@ -458,6 +489,7 @@ export function createPiServer(
       return finish(t, '', e.text || '中心模型请求失败。', limited)
     }
     if (t.cancelling) return
+    if (e.type === 'command' || (e.type === 'delta' && e.text.trim())) endRetry(t)
     if (e.type === 'delta' && e.text) {
       // Codex 按消息编号分段，子任务的命令可能夹在同一句话里。
       const afterStep = owner !== 'codex' && t.logged === t.text.length
@@ -682,6 +714,7 @@ export function createPiServer(
     if (p.type === 'abort') {
       if (turn && !turn.cancelling) {
         turn.cancelling = true
+        endRetry(turn)
         endCompaction(turn)
         if (turn.sending) target.cancel()
       }

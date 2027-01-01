@@ -2,6 +2,8 @@
 export type Image = { mimeType: string; data: string }
 export type Extra = {
   images?: Image[]
+  // 仅对声明支持的工作机发送本轮响应状态。
+  responseWait?: boolean
   // 恢复会话时补充的早先对话。单独传送，便于各服务放到合适的位置。
   context?: string
 }

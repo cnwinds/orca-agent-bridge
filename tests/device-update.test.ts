@@ -201,7 +201,7 @@ test('0.19.1 不自动触发换源，手动仍能更新文件夹版，其他新�
   await until('原文件夹安装仍可在中心发起', () => old.status().phase === 'waiting')
 })
 
-test('默认自动传包，只有 Git 安装的工作机首次切换来源，不需要手动指令', async (t) => {
+test('自动更新统一传包，只有 Git 安装的工作机首次切换来源', async (t) => {
   const { center, pair, installs } = await setup(t, '0.19.3')
   assert.equal(center.snapshot().host.autoUpdate, true)
   const github = await pair('git-installed', '0.19.2', 'git')
@@ -215,10 +215,6 @@ test('默认自动传包，只有 Git 安装的工作机首次切换来源，不
   }
   assert.equal(github.status().canSwitchSource, true)
   assert.equal(github.status().source, 'folder')
-  assert.match(
-    (await center.act({ type: 'setUpdateSource', id: github.id, source: 'original' })).error,
-    /更新进行中/
-  )
   assert.equal(folder.status().source, 'folder')
   await until('中心传包后自动安装', () => installs.length === 2)
   const next = key.signed('0.19.3')
@@ -232,35 +228,34 @@ test('默认自动传包，只有 Git 安装的工作机首次切换来源，不
   )
 })
 
-test('按设备保存更新来源，关闭自动更新后手动请求也只传对应的包或证明', async (t) => {
-  const { center, pair, installs, device, server } = await setup(t, '0.19.3')
+test('关闭自动更新后，手动请求也向 Git 和文件夹工作机传送完整签名包', async (t) => {
+  const { center, pair, installs } = await setup(t, '0.19.8')
   await act(center, { type: 'setAutoUpdate', enabled: false })
-  const git = await pair('explicit', '0.19.2', 'git')
-  const pkg = await pair('default', '0.19.2', 'git')
-  const choose = (id: string, source: 'original' | 'center') =>
-    act(center, { type: 'setUpdateSource', id, source })
-  await choose(git.id, 'original')
-  await choose(pkg.id, 'original')
-  await choose(pkg.id, 'center')
-  assert.equal(device(git.id).updateSource, 'original')
-  assert.equal(device(pkg.id).updateSource, undefined)
-  for (const d of [git, pkg]) await act(center, request(d.id, '0.19.2', '0.19.3'))
+  const git = await pair('git-manual', '0.19.7', 'git')
+  const folder = await pair('folder-manual', '0.19.7', 'folder')
+  for (const d of [git, folder]) {
+    assert.equal(d.status().phase, 'available')
+    await act(center, request(d.id, '0.19.7', '0.19.8'))
+  }
   await until('两台独立安装', () => installs.length === 2)
-  const next = key.signed('0.19.3')
+  const next = key.signed('0.19.8')
   assert.deepEqual(
     installs.find((i) => i.dir === git.pluginDir),
-    { dir: git.pluginDir, idle: true, data: new Map(), git: key.proof(next) }
+    {
+      dir: git.pluginDir,
+      idle: true,
+      data: next,
+      switchFromGit: true
+    }
   )
   assert.deepEqual(
-    installs.find((i) => i.dir === pkg.pluginDir),
-    { dir: pkg.pluginDir, idle: true, data: next, switchFromGit: true }
+    installs.find((i) => i.dir === folder.pluginDir),
+    {
+      dir: folder.pluginDir,
+      idle: true,
+      data: next
+    }
   )
-  await center.shutdown()
-  const restarted = await server.boot('0.19.3')
-  if (!restarted.snapshot().host.running) await start(restarted, host)
-  const ds = restarted.snapshot().host.devices
-  assert.equal(ds.find((d) => d.id === git.id)?.updateSource, 'original')
-  assert.equal(ds.find((d) => d.id === pkg.id)?.updateSource, undefined)
 })
 
 test('两个签名中心同时在线，断开并移除首个配对后仍可由另一个中心手动安装', async (t) => {

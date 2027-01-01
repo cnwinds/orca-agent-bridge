@@ -318,10 +318,24 @@ function compactionText({ elapsedSeconds, timeoutSeconds }: NonNullable<Session[
   return '已等待 ' + elapsedSeconds + ' 秒 · 最长 ' + limit
 }
 
+function responseWaitText({
+  elapsedSeconds,
+  attempt,
+  maxAttempts
+}: NonNullable<Session['responseWait']>) {
+  const parts = ['已等待 ' + elapsedSeconds + ' 秒']
+  if (attempt !== undefined) {
+    parts.push('第 ' + attempt + ' 次重试')
+    if (maxAttempts !== undefined) parts.push('最多 ' + maxAttempts + ' 次')
+  }
+  return parts.join(' · ')
+}
+
 function activity({ id, agent, model, label, effort, project, center, ...session }: Session) {
-  const { status, approval, waitSeconds, fullAccess, compaction } = session
+  const { status, approval, waitSeconds, fullAccess, compaction, responseWait } = session
   const running = status === 'busy'
   const place = [center, project + (fullAccess ? ' · 完全访问' : '')].filter(Boolean).join(' · ')
+  const waiting = !approval && !compaction && !waitSeconds && responseWait ? responseWait : undefined
   return (
     <Stack key={id} gap="xs">
       <Text size="sm" weight="medium">
@@ -343,7 +357,11 @@ function activity({ id, agent, model, label, effort, project, center, ...session
                     ? '正在压缩上下文'
                     : waitSeconds
                       ? '排队中 · ' + waitSeconds + ' 秒'
-                      : '正在处理'
+                      : waiting
+                        ? waiting.phase === 'retrying'
+                          ? '正在重试'
+                          : '正在等待模型响应'
+                        : '正在处理'
               }
             />
           )}
@@ -361,6 +379,7 @@ function activity({ id, agent, model, label, effort, project, center, ...session
         </Row>
       )}
       {running && compaction && !approval && note(compactionText(compaction))}
+      {running && waiting && note(responseWaitText(waiting))}
     </Stack>
   )
 }

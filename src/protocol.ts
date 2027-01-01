@@ -170,7 +170,6 @@ export function defaultLimit(): DeviceLimit {
 }
 export type Device = {
   groupId?: string
-  updateSource?: 'original'
   alias?: string
   canRelay?: boolean
   relays?: string[]
@@ -246,6 +245,12 @@ export type PoolState = {
   error?: string
 }
 export type Approval = { kind?: 'edit'; id: string; command: string; cwd: string; reason: string }
+export type ResponseWait = {
+  phase: 'waiting' | 'retrying'
+  elapsedSeconds: number
+  attempt?: number
+  maxAttempts?: number
+}
 // 一个 Pi Chat 窗口对应一个会话。会话绑定窗口所在的项目，与侧栏当前项目无关。
 export type Session = {
   center?: string
@@ -261,6 +266,7 @@ export type Session = {
   fullAccess: boolean
   waitSeconds?: number
   compaction?: { elapsedSeconds: number; timeoutSeconds: number }
+  responseWait?: ResponseWait
   approval: Approval | null
 }
 export type ClientState = {
@@ -359,7 +365,6 @@ export type Action =
   | { type: 'loadCodexAccounts' }
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
-  | { type: 'setUpdateSource'; id: string; source: 'center' | 'original' }
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }

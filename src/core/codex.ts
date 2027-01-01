@@ -10,6 +10,7 @@ import { commandEvent } from './commands.ts'
 import { recordCommand } from './tool-diagnostic.ts'
 import { dataUrl, withContext, type Extra, type Image } from './input.ts'
 import { lineReader } from './lines.ts'
+import { ResponseClock, retryReader } from './response-wait.ts'
 import { paragraphGap } from './paragraph.ts'
 import { CodexQuota, CodexUsage, type Meter, type QuotaSnapshot } from './meter.ts'
 type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint' | 'expectedEmail'> & {
@@ -28,6 +29,8 @@ type Pending = {
   timer: NodeJS.Timeout
 }
 type Turn = {
+  response?: ResponseClock
+  retrying?: boolean
   steering?: (result: JsonObject) => void
   report?: Meter['usage']
   id?: string
@@ -285,12 +288,24 @@ export class CodexSession implements AgentSession {
     ]
     const proc = (this.proc = spawn(opts.binary, args, {
       cwd: opts.cwd,
-      env: { ...opts.env, CODEX_EXEC_SERVER_URL: 'none' },
+      env: {
+        ...opts.env,
+        RUST_LOG: (opts.env.RUST_LOG || 'warn') + ',codex_core::responses_retry=warn',
+        CODEX_EXEC_SERVER_URL: 'none'
+      },
       shell: false,
       windowsHide: true,
       stdio: 'pipe'
     }))
-    proc.stderr.resume()
+    proc.stderr.setEncoding('utf8')
+    proc.stderr.on(
+      'data',
+      retryReader((id, attempt, max) => {
+        const turn = this.turn
+        if (turn?.id === id && !this.closed && !turn.cancelling && !turn.outcome)
+          this.retry(turn, attempt, max)
+      })
+    )
     proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。', 'PROCESS_INPUT'))
     proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。', 'PROCESS_OUTPUT'))
     proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。', 'PROCESS_OUTPUT'))
@@ -689,7 +704,7 @@ export class CodexSession implements AgentSession {
     prompt: string,
     effort?: string,
     model?: string,
-    { images = [], context }: Extra = {}
+    { images = [], context, responseWait }: Extra = {}
   ): Promise<void> {
     if (model !== undefined && (!safeModel(model) || !model)) throw Error('模型名称无效。')
     if (effort !== undefined && !safeEffort(effort)) throw Error('无效的推理强度。')
@@ -697,6 +712,7 @@ export class CodexSession implements AgentSession {
     if (this.turn) throw new Error('本轮仍在进行。')
     if (!prompt.trim()) throw new Error('消息为空。')
     const current: Turn = {
+      ...(responseWait && { response: new ResponseClock((event) => this.emit(event)) }),
       text: '',
       cancelling: false,
       steps: new Set(),
@@ -736,6 +752,9 @@ export class CodexSession implements AgentSession {
     const turn = this.turn
     if (!turn) return
     const command = turn.steps.size > 0
+    if (command || turn.compaction || turn.cancelling || turn.outcome || this.approvals.length)
+      turn.response?.pause()
+    else turn.response?.progress()
     if (!command && turn.compaction) return
     const timeoutMs = command ? STEP_TIMEOUT_MS : IDLE_TIMEOUT_MS
     this.idle = setTimeout(() => {
@@ -751,12 +770,33 @@ export class CodexSession implements AgentSession {
     }, timeoutMs)
   }
 
+  private retry(turn: Turn, attempt?: number, max?: number) {
+    turn.retrying = true
+    this.trace()?.note({ last: 'retry', connection: 'retrying' })
+    this.trace()?.step?.('retrying')
+    turn.response?.retry(attempt, max)
+  }
+
   // 只认实际进展。重连通知、用量快照、空片段和任意 item/started 都不能延长等待。
   private track(turn: Turn, method: string, p: JsonObject) {
     if (turn.cancelling) return
-    if (method === 'error' && p.willRetry === true) {
-      this.trace()?.note({ last: 'retry', connection: 'retrying' })
-      this.trace()?.step?.('retrying')
+    const main = p.threadId === this.threadId
+    if (method === 'error' && p.willRetry === true && main) {
+      // app-server 和 stderr 可能先后报告同一次重试。只认 CLI 自身的完整计数格式。
+      const counts = object(p.error) && /^Reconnecting\.\.\. (\d+)\/(\d+)$/.exec(text(p.error.message))
+      if (counts) this.retry(turn, Number(counts[1]), Number(counts[2]))
+      else this.retry(turn)
+    }
+    if (
+      main &&
+      turn.retrying &&
+      ((method === 'item/agentMessage/delta' && text(p.delta).trim()) ||
+        (method === 'item/started' && object(p.item) && p.item.type === 'commandExecution') ||
+        (method === 'turn/completed' && object(p.turn) && p.turn.status === 'completed'))
+    ) {
+      turn.retrying = false
+      this.trace()?.note({ connection: 'reconnected' })
+      this.trace()?.step?.('reconnected')
     }
     if (method === 'item/agentMessage/delta' && text(p.delta).trim() && !turn.steps.size) this.watch()
     if (!object(p.item) || !text(p.item.id)) return
@@ -963,6 +1003,7 @@ export class CodexSession implements AgentSession {
     if (method === 'error' && p.willRetry === false && p.turnId === turn.id)
       return this.recordLimit(turn, p.error)
     if (method === 'turn/completed' && object(p.turn)) {
+      turn.response?.pause()
       if (p.turn.status === 'failed') this.recordLimit(turn, p.turn.error)
       if (turn.cancelling || p.turn.status === 'interrupted') {
         turn.outcome = { type: 'failure', text: '本轮已取消。' }
@@ -1190,6 +1231,7 @@ export class CodexSession implements AgentSession {
 
   // 子任务会同时提出请求，逐个显示。等待时间从显示时算起。
   private prompt(rpcId: RpcId, event: Prompt): void {
+    this.turn?.response?.pause()
     this.approvals.push({ rpcId, event })
     if (this.approvals.length === 1) this.show()
   }
@@ -1213,12 +1255,15 @@ export class CodexSession implements AgentSession {
     if (approval.event.type === 'edit') this.editResult(approval.rpcId, accept === true)
     else this.write({ id: approval.rpcId, result: { decision: accept === true ? 'accept' : 'decline' } })
     this.show()
+    if (!this.approvals.length && !this.turn.steps.size && !this.turn.compaction)
+      this.turn.response?.progress()
   }
 
   cancel(): void {
     const turn = this.turn
     if (!turn || turn.cancelling || this.closed) return
     turn.cancelling = true
+    turn.response?.pause()
     clearTimeout(this.approvalTimer)
     for (const { rpcId, event } of this.approvals.splice(0)) {
       if (event.type === 'edit') this.editResult(rpcId, false)
@@ -1257,6 +1302,7 @@ export class CodexSession implements AgentSession {
   private finish(): void {
     clearTimeout(this.idle)
     clearTimeout(this.turn?.compaction?.timer)
+    this.turn?.response?.pause()
     clearTimeout(this.approvalTimer)
     this.approvals = []
     this.turn = undefined

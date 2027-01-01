@@ -403,7 +403,7 @@ export function settingsPage(s: State) {
       {s.host.running && networkSettings(s)}
       {withHelp(
         '自动更新工作机',
-        '只控制本中心。支持的工作机默认在空闲时接收中心签名包，首次更新后沿用本地目录。可在设备详情中改为沿用原来源。旧版过渡请查看设备详情。',
+        '只控制本中心。中心向工作机发送签名包，工作机空闲后安装。关闭后仍可在设备详情中手动更新。',
         <Switch
           label="自动更新工作机"
           checked={s.host.autoUpdate}

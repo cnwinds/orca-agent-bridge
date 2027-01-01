@@ -49,8 +49,9 @@ async function stopHost(server) {
     await once(server, 'exit', { signal: AbortSignal.timeout(10000) })
 }
 
-const migrate = process.argv.includes('--migrate')
-const gitInstall = migrate || process.argv.includes('--git')
+// --migrate 连续两次自动传包，--git 先切到手动传包，再验证后续自动更新。
+const automaticOnly = process.argv.includes('--migrate')
+const gitInstall = automaticOnly || process.argv.includes('--git')
 const pluginKey = gitInstall ? 'cnwinds.device-bridge' : 'local.device-bridge'
 const gitUrl = 'https://github.com/cnwinds/orca-agent-bridge'
 // 仅旧测试副本带此入口。按真实安装后的 import.meta.url 定位 Worker，环境和 CLI 路径完全由宿主提供。
@@ -192,7 +193,7 @@ async function trialWorker(source, profile) {
             stage = '等待签名包就绪'
             await until(s => s.updates.status === 'ready')
             publish('verified')
-            if (!${migrate}) {
+            if (!${automaticOnly}) {
             stage = '等待中心关闭自动更新'
             await until(s=>s.updates.mode==='center' && s.updates.status==='idle')
             publish('paused')
@@ -280,20 +281,6 @@ async function temporaryPackage(profile) {
     readFileSync(new URL('../src/update/release.ts', import.meta.url), 'utf8').replace(releaseKey, key)
   )
   const verifier = await import(releaseModule)
-  // 用同一个临时公钥调用 CI 的签署逻辑，不读取正式密钥。
-  const gitModule = await compile(
-    readFileSync(new URL('../src/update/git.ts', import.meta.url), 'utf8').replace(
-      './release.ts',
-      releaseModule
-    )
-  )
-  const signer = await import(
-    await compile(
-      readFileSync(new URL('./sign-dist.mjs', import.meta.url), 'utf8')
-        .replace('../src/update/release.ts', releaseModule)
-        .replace('../src/update/git.ts', gitModule)
-    )
-  )
   return {
     key,
     oldVersion,
@@ -301,13 +288,12 @@ async function temporaryPackage(profile) {
     oldData: signed(oldVersion),
     newData: signed(manifest.version),
     signed,
-    proof: (data, commit) => signer.signGitInstall(data, commit, keys.privateKey),
     verifier
   }
 }
 
 // 测试中心只监听回环地址。设备凭据只进内存，使用本次临时签名对应的公钥。
-async function temporaryCenter(root, pluginDir, key, mock) {
+async function temporaryCenter(root, pluginDir, key) {
   const output = join(root, 'test-center.mjs')
   await build({
     entryPoints: [join(import.meta.dirname, '../src/core/controller.ts')],
@@ -323,15 +309,11 @@ async function temporaryCenter(root, pluginDir, key, mock) {
       {
         name: 'temporary-key',
         setup(b) {
-          if (mock)
-            b.onLoad({ filter: /[\\/]update[\\/]proof\.ts$/ }, ({ path }) => ({
-              contents: readFileSync(path, 'utf8').replace(
-                "import { get } from 'node:https'",
-                `import {get as original} from 'node:https'
-              const get=(url,opts,cb)=>original(new URL(url.pathname,${JSON.stringify(mock.endpoint)}),{...opts,ca:${JSON.stringify(mock.cert)}},cb)`
-              ),
-              loader: 'ts'
-            }))
+          // 首次安装完成后，更新只允许使用中心的签名包。
+          b.onLoad({ filter: /[\\/]update[\\/]proof\.ts$/ }, () => ({
+            contents: "export async function gitProof() { throw Error('工作机意外请求 Git 安装凭证') }",
+            loader: 'ts'
+          }))
           b.onLoad({ filter: /[\\/]update[\\/]release\.ts$/ }, ({ path }) => ({
             contents: readFileSync(path, 'utf8').replace(releaseKey, key),
             loader: 'ts'
@@ -399,12 +381,7 @@ async function requestUpgrade(center, marker, oldVersion, newVersion, source, mi
   const pending = await until('工作机配对', (h) => existsSync(marker('code')) && h.pending[0])
   assert.ok(pending.code === readFileSync(marker('code'), 'utf8'), '测试配对码不符')
   const id = pending.id
-  if (gitInstall && !migrate) await act({ type: 'setAutoUpdate', enabled: false })
   await act({ type: 'decide', id, accept: true })
-  if (gitInstall && !migrate) {
-    await act({ type: 'setUpdateSource', id, source: 'original' })
-    await act({ type: 'setAutoUpdate', enabled: true })
-  }
   await act({ type: 'setAccess', id, agent: 'pi', models: '*' })
   const device = (h) => h.devices.find((d) => d.id === id)
   const request = { type: 'updateDevice', id, current: oldVersion, target: newVersion }
@@ -424,7 +401,7 @@ async function requestUpgrade(center, marker, oldVersion, newVersion, source, mi
   assert.equal(ready.update.managed, true)
   assert.equal(ready.update.canUpdate, false)
   assert.deepEqual(ready.access, { pi: '*' })
-  if (!migrate) {
+  if (!automaticOnly) {
     await act({ type: 'setAutoUpdate', enabled: false })
     await until('取消待安装包', (h) => existsSync(marker('paused')) && device(h)?.update?.canUpdate)
     console.log('通过 首次配对默认自动更新，中心关闭策略后工作机取消待安装包。')
@@ -444,8 +421,8 @@ async function requestUpgrade(center, marker, oldVersion, newVersion, source, mi
   console.log('通过 中心发起设备更新，临时工作机完成 TLS 接收与验签，忙碌时未重载。')
   if (gitInstall) {
     await writeFile(marker('resume'), '1', { flag: 'wx' })
-    assert.equal(busy.update.source, migrate ? 'folder' : 'git')
-    assert.equal(busy.update.percent, migrate ? 100 : 0)
+    assert.equal(busy.update.source, 'folder')
+    assert.equal(busy.update.percent, 100)
     assert.ok(!busy.update.needsSourceChange)
   } else {
     // 让真实安装器读不到原包，在同一条 TLS 连接上核对错误详情和恢复后的重试。
@@ -553,13 +530,9 @@ async function main() {
     const { verifier, oldVersion, newVersion } = bundle
     assert.equal(verifier.verifyRelease(verifier.readRelease(source)), oldVersion)
     assert.equal(verifier.verifyRelease(verifier.readRelease(release)), newVersion)
-    const commits = new Map(),
-      proofs = new Map()
-    let mock,
-      publishGit,
-      proofRequests = 0
+    let initialCommit
     const opts = { cwd: home, env, windowsHide: true }
-    // 只在隔离宿主中把官方仓库和 Release 签名附件映射到独立的回环 HTTPS 服务。
+    // 只在隔离宿主中把首次安装的官方仓库映射到独立的回环 HTTPS 服务。
     const origin = join(root, 'origin')
     let initial = source
     if (gitInstall) {
@@ -599,27 +572,11 @@ async function main() {
       }
       const commit = await addCommit(source)
       await git('--git-dir=' + origin, 'tag', 'v' + oldVersion, commit)
-      commits.set(oldVersion, commit)
-      publishGit = async (version) => {
-        const sha = await addCommit(release)
-        await git('--git-dir=' + origin, 'tag', 'v' + version, sha)
-        commits.set(version, sha)
-        proofs.set(
-          '/cnwinds/orca-agent-bridge/releases/download/v' + version + '/git-install.json',
-          bundle.proof(verifier.readRelease(release), sha)
-        )
-      }
-      await publishGit(newVersion)
+      initialCommit = commit
       const identity = await newIdentity(true)
       const ca = join(home, 'test-ca.pem')
       await writeFile(ca, identity.cert, { flag: 'wx' })
       localGit = serveHttps(identity, (req, res) => {
-        if (req.method === 'GET' && proofs.has(req.url)) {
-          proofRequests++
-          if (proofRequests === 1) res.writeHead(503).end()
-          else res.writeHead(200).end(proofs.get(req.url))
-          return
-        }
         const refs = req.method === 'GET' && req.url === '/info/refs?service=git-upload-pack'
         if (!refs && !(req.method === 'POST' && req.url === '/git-upload-pack')) {
           res.writeHead(404).end()
@@ -647,9 +604,8 @@ async function main() {
       await git('config', '--global', 'url.' + endpoint + '.insteadOf', gitUrl)
       await git('config', '--global', 'http.' + endpoint + '.sslCAInfo', ca)
       initial = gitUrl + '#' + commit
-      mock = { endpoint, cert: identity.cert }
     }
-    center = await temporaryCenter(root, release, bundle.key, mock)
+    center = await temporaryCenter(root, release, bundle.key)
     let runtime
     async function cli(...args) {
       const response = await run(orca, [...args, '--environment', 'local', '--json'], {
@@ -734,9 +690,9 @@ async function main() {
     assert.equal((await cli('status')).runtime.runtimeId, runtime)
     await writeFile(marker('begin'), '1', { flag: 'wx' })
     await cli('plugin', 'install', initial, '--approve', approval.approvalFingerprint)
-    if (migrate) {
+    if (gitInstall) {
       localGit.close()
-      console.log('通过 Git 首次安装，已停止隔离 Git 与签名附件服务。')
+      console.log('通过 Git 首次安装，已停止隔离 Git 服务。')
     }
     let migratedFolder
     async function running(version) {
@@ -750,7 +706,7 @@ async function main() {
       assert.equal(item?.version, version)
       assert.equal(item.status, 'running')
       if (!gitInstall) assert.equal(item.source.reference, source)
-      else if (migrate && version !== oldVersion) {
+      else if (version !== oldVersion) {
         assert.equal(item.source.kind, 'local-path')
         const path = item.source.reference
         assert.equal(dirname(path), profile)
@@ -761,7 +717,7 @@ async function main() {
       } else {
         assert.equal(item.source.kind, 'git')
         assert.equal(item.source.reference, gitUrl)
-        assert.equal(item.source.resolvedCommit, commits.get(version))
+        assert.equal(item.source.resolvedCommit, initialCommit)
       }
       assert.match(item.source.contentHash, /^[0-9a-f]{64}$/)
       const dir = join(profile, 'plugins', pluginKey, item.source.contentHash)
@@ -851,14 +807,12 @@ async function main() {
     const id = center.snapshot().host.devices[0].id
     let finalVersion = newVersion
     if (gitInstall) {
-      assert.equal(proofRequests, migrate ? 0 : 2)
       const { address, port } = center.snapshot().host
       const name = center.snapshot().name
       assert.equal((await center.act({ type: 'stopHost' })).error, '')
       finalVersion = newVersion.replace(/\d+$/, (part) => String(Number(part) + 1))
       for (const [file, bytes] of bundle.signed(finalVersion))
         await writeFile(join(release, file), bytes)
-      if (!migrate) await publishGit(finalVersion)
       assert.equal((await center.act({ type: 'setAutoUpdate', enabled: true })).error, '')
       assert.equal(
         (await center.act({ type: 'startHost', address, port, name, autoStart: false })).error,
@@ -880,11 +834,10 @@ async function main() {
       }
       assert.ok(ok, '第二次中心更新未完成')
       await running(finalVersion)
-      assert.equal(proofRequests, migrate ? 0 : 3)
       console.log(
-        migrate
+        automaticOnly
           ? '通过 Git 首装后两次自动更新，首次切到本地目录，第二次沿用同一目录，保留配对和权限。'
-          : '通过 Git 连续两次升级，按签名提交安装、重试临时故障，保留原仓库、配对和权限。'
+          : '通过 Git 首装后手动和自动传包，首次切到本地目录，第二次沿用同一目录，保留配对和权限。'
       )
     }
     assert.equal((await cli('status')).runtime.runtimeId, runtime)

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { nativePrompt, workTools } from '../antigravity/mcp.ts'
 import type { Counts } from '../core/meter.ts'
+import { retryCounts } from '../core/response-wait.ts'
 import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { opened, ProcessChat, record, type Host, type Input, type Packet } from './process-chat.ts'
 import { AgentError } from './types.ts'
@@ -120,6 +121,8 @@ class ClaudeChat extends ProcessChat {
       if (tools.join() !== names.join()) return this.kill()
       this.accept?.()
       this.accept = undefined
+    } else if (msg.type === 'system' && msg.subtype === 'api_retry') {
+      run.input.retry?.(...retryCounts(msg.attempt, msg.max_retries))
     } else if (msg.type === 'stream_event') {
       const e = msg.event
       if (!record(e) || e.type !== 'content_block_delta' || !record(e.delta)) return

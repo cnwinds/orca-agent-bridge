@@ -391,8 +391,12 @@ test('从原生降级后连续处理 16 个工具，每步接近 15 分钟也没
     }
   )
   await session.start()
-  await session.send('任务', undefined, undefined, undefined, 'one')
+  await session.send('任务', undefined, undefined, { responseWait: true }, 'one')
   assert.equal(calls.length, 16)
+  assert.deepEqual(
+    events.filter((e) => e.type === 'responseWait').map((e) => e.phase),
+    Array.from({ length: 17 }, () => ['waiting', 'cleared']).flat()
+  )
   assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
   assert.deepEqual(fatal, [])
   session.close()
@@ -423,8 +427,12 @@ test('原生流式输出和推理增量刷新计时，审批和命令独立计�
     })
   )
   await session.start()
-  await session.send('任务', undefined, undefined, undefined, 'one')
+  await session.send('任务', undefined, undefined, { responseWait: true }, 'one')
   assert.equal(calls.length, 1)
+  assert.deepEqual(
+    events.filter((e) => e.type === 'responseWait').map((e) => e.phase),
+    ['waiting', 'cleared', 'waiting', 'cleared', 'waiting', 'cleared', 'waiting', 'cleared']
+  )
   assert.deepEqual(events.at(-1), { type: 'complete', text: '开始\n\n完成' })
   t.mock.timers.tick(20 * minute)
   assert.deepEqual(fatal, [])
@@ -455,9 +463,13 @@ test('原生连续 15 分钟无进展才超时，空白、用量和旧轮次迟�
   )
   await session.start()
   await session.send('第一轮', undefined, undefined, undefined, 'one')
-  const running = session.send('第二轮', undefined, undefined, undefined, 'two')
+  const running = session.send('第二轮', undefined, undefined, { responseWait: true }, 'two')
   const input = await entered.promise
   t.mock.timers.tick(14 * minute)
+  previous.retry?.(9)
+  input.retry?.(1, 6)
+  input.retryEnd?.()
+  input.retry?.(2, 6)
   previous.delta('迟到')
   previous.progress?.()
   input.delta('  \n')
@@ -469,6 +481,10 @@ test('原生连续 15 分钟无进展才超时，空白、用量和旧轮次迟�
   await running
   assert.equal(fatal.length, 1)
   assert.match(fatal[0], /15 分钟/)
+  assert.deepEqual(
+    events.filter((e) => e.type === 'responseWait').map((e) => e.phase),
+    ['waiting', 'retrying', 'cleared', 'retrying', 'cleared']
+  )
   assert.doesNotMatch(JSON.stringify(events), /迟到/)
 })
 

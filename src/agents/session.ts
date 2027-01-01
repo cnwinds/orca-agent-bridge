@@ -382,6 +382,8 @@ export class TextSession implements AgentSession {
           usage,
           steerReady,
           progress: () => watch.progress(),
+          retry: (attempt, max) => watch.retry(attempt, max),
+          retryEnd: () => watch.retryEnd(),
           delta: (part) => show(guard.push(part))
         }),
         signal
@@ -392,6 +394,7 @@ export class TextSession implements AgentSession {
       signal.throwIfAborted()
       if (!leaked) {
         if (!active.shown.trim()) throw invalid
+        watch.close()
         this.opts.emit({ type: 'complete', text: active.shown.slice(beforeSteer) })
         return
       }
@@ -484,6 +487,7 @@ export class TextSession implements AgentSession {
       if (!call) {
         if (next) continue
         append(this.history, { user: clip(text, 5000), assistant: clip(reply, 8000) }, 48000)
+        this.watch?.close()
         this.opts.emit({ type: 'delta', text: reply })
         if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
         return
@@ -531,25 +535,21 @@ export class TextSession implements AgentSession {
       typeof packet.output !== 'string' ||
       (packet.error !== undefined && typeof packet.error !== 'boolean')
     ) {
-      this.opts
-        .trace?.()
-        ?.fail('PROTOCOL_INVALID', {
-          stage: 'tool',
-          toolPhase: 'invalid',
-          toolReason: 'invalid_response',
-          confirmed: false
-        })
+      this.opts.trace?.()?.fail('PROTOCOL_INVALID', {
+        stage: 'tool',
+        toolPhase: 'invalid',
+        toolReason: 'invalid_response',
+        confirmed: false
+      })
       return this.current?.abort(new Fault('PROTOCOL_INVALID', { stage: 'tool' }))
     }
     if (packet.output.length >= (this.opts.adapter.requiresTools === 2 ? 7 * 1024 * 1024 : 2000000)) {
-      this.opts
-        .trace?.()
-        ?.fail('STREAM_TOO_LARGE', {
-          stage: 'tool',
-          toolPhase: 'invalid',
-          toolReason: 'limit_exceeded',
-          confirmed: false
-        })
+      this.opts.trace?.()?.fail('STREAM_TOO_LARGE', {
+        stage: 'tool',
+        toolPhase: 'invalid',
+        toolReason: 'limit_exceeded',
+        confirmed: false
+      })
       return this.current?.abort(tooLarge)
     }
     this.pending = undefined
@@ -564,7 +564,7 @@ export class TextSession implements AgentSession {
     text: string,
     effort?: string,
     model?: string,
-    { images = [], context = '' }: Extra = {},
+    { images = [], context = '', responseWait }: Extra = {},
     turn?: string
   ) {
     if (!this.ready || this.closed || this.current || !turn || !text.trim() || text.length > textLimit)
@@ -579,9 +579,11 @@ export class TextSession implements AgentSession {
     if (!native && context) this.earlier = context
     const controller = (this.current = new AbortController())
     const { signal } = controller
-    const watch = (this.watch = new TurnWatch((stage) =>
-      controller.abort(stage === 'model' ? idleTimeout : timeout)
+    const watch = (this.watch = new TurnWatch(
+      (stage) => controller.abort(stage === 'model' ? idleTimeout : timeout),
+      responseWait ? this.opts.emit : undefined
     ))
+    signal.addEventListener('abort', () => watch.close(), { once: true })
     try {
       // 迟到的回报只能交给发出时绑定的轮次。没有绑定能力的旧计量器忽略过期回包。
       const meter = this.opts.meter
@@ -626,6 +628,7 @@ export class TextSession implements AgentSession {
       }
       await this.exchange(input, controller)
     } catch (e) {
+      watch.close()
       if (this.closed) return
       const reason = signal.aborted ? signal.reason : e
       const trace = this.opts.trace?.()

@@ -62,7 +62,8 @@ async function setup(
   t: TestContext,
   respond: (request: Request, i: number) => Reply,
   tool?: (data: Tool, session: TextSession) => void,
-  meter?: Meter
+  meter?: Meter,
+  retry?: { enabled: boolean; maxRetries: number; baseDelayMs: number }
 ) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-chat-fixture-')))
   const agent = join(home, '.pi', 'agent')
@@ -133,7 +134,12 @@ async function setup(
   )
   writeFileSync(
     join(agent, 'settings.json'),
-    JSON.stringify({ defaultProvider: 'fixture', defaultModel: 'one', defaultTools: ['read', 'bash'] })
+    JSON.stringify({
+      defaultProvider: 'fixture',
+      defaultModel: 'one',
+      defaultTools: ['read', 'bash'],
+      retry
+    })
   )
   for (const file of ['SYSTEM.md', 'APPEND_SYSTEM.md', 'AGENTS.md'])
     writeFileSync(join(agent, file), 'DO_NOT_FORWARD_INTERNAL_DETAILS')
@@ -195,6 +201,27 @@ const reply =
   (output: string, error = false) =>
   (data: Tool, session: TextSession) =>
     setImmediate(() => session.result({ ...data, output, error }))
+
+test('真实 Pi 上游暂时不可用时按本轮配置报告重试上限，不传原始错误', { timeout: 60000 }, async (t) => {
+  const f = await setup(
+    t,
+    (_, i) => (i < 3 ? { status: 503 } : { text: ['恢复'] }),
+    undefined,
+    undefined,
+    { enabled: true, maxRetries: 6, baseDelayMs: 50 }
+  )
+  if (!f) return
+  await f.session.send('测试', undefined, model, { responseWait: true }, 'retry')
+  const states = f.events.filter((e) => e.type === 'responseWait')
+  const first = states.find((e) => e.phase === 'retrying')
+  assert.ok(first && first.phase === 'retrying')
+  assert.equal(first.attempt, 1)
+  assert.equal(first.maxAttempts, 6)
+  assert.equal(states.at(-1)?.phase, 'cleared')
+  assert.deepEqual(f.events.at(-1), { type: 'complete', text: '恢复' })
+  assert.equal(f.calls.length, 0)
+  assert.doesNotMatch(JSON.stringify(f.events), /DO_NOT_FORWARD_INTERNAL_DETAILS/)
+})
 
 test(
   '原生工具只声明四项，结果按标准工具消息返回，多轮沿用同一进程和上下文',

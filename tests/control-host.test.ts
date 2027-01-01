@@ -251,14 +251,6 @@ function applyAction(base: State, action: Action): State {
     case 'setAutoUpdate':
       host.autoUpdate = action.enabled
       break
-    case 'setUpdateSource': {
-      const device = host.devices.find((row) => row.id === action.id)
-      if (device) {
-        if (action.source === 'original') device.updateSource = 'original'
-        else delete device.updateSource
-      }
-      break
-    }
     case 'updateDevice': {
       const device = host.devices.find((row) => row.id === action.id)
       if (device?.update) device.update = { ...device.update, phase: 'requesting' }
@@ -337,7 +329,7 @@ test('中心帮助与未知命令不泄露输入', async () => {
   )
   assert.match(HOST_HELP, /host groups  查看设备分组/)
   assert.match(HOST_HELP, /host update <设备编号>  请求工作机空闲时更新/)
-  assert.match(HOST_HELP, /host update-source <设备编号> center\|original  指定该设备的更新包来源/)
+  assert.doesNotMatch(HOST_HELP, /update-source/)
   assert.match(HOST_HELP, /host group-create <名称> \[设备编号\]/)
   assert.match(HOST_HELP, /host group-delete <组编号> confirm/)
   assert.match(HOST_HELP, /host group-set <设备编号> <组编号\|none>/)
@@ -984,53 +976,18 @@ test('host update 仅在可更新时请求工作机更新', async () => {
   assert.equal(retried.actions.length, 1)
 })
 
-test('host update-source 严格参数、离线保存、恢复与旧版告知', async () => {
-  const state = baseState()
-  state.host.devices[0].update!.canSwitchSource = true
-  const set = await call(state, ['update-source', idA.slice(0, 12), 'original'])
-  assert.deepEqual(set.actions, [{ type: 'setUpdateSource', id: idA, source: 'original' }])
-  assert.deepEqual(set.result, { id: idA, name: '公司机', source: 'original', supported: true })
-  serializable(set.result)
-  const restored = await call(state, ['update-source', idA, 'center'])
-  assert.deepEqual(restored.actions, [{ type: 'setUpdateSource', id: idA, source: 'center' }])
-  assert.deepEqual(restored.result, { id: idA, name: '公司机', source: 'center', supported: true })
-  serializable(restored.result)
-  await rejects(state, ['update-source', idA, 'git'], /center 或 original/)
-  await rejects(state, ['update-source', idA, 'folder'], /不接受其他值/)
-  await rejects(state, ['update-source', idA, 'CENTER'], /center 或 original/)
-  await rejects(state, ['update-source', idA], /需要/)
-  await rejects(state, ['update-source', idA, 'center', 'extra'], /需要/)
-  await rejects(state, ['update-source', idA.slice(0, 11), 'center'], /12 位/)
-  await rejects(state, ['update-source', 'd'.repeat(12), 'center'], /未找到/)
-
-  const offline = baseState()
-  offline.host.running = false
-  const saved = await call(offline, ['update-source', idB.slice(0, 12), 'original'])
-  assert.deepEqual(saved.actions, [{ type: 'setUpdateSource', id: idB, source: 'original' }])
-  assert.deepEqual(saved.result, {
-    id: idB,
-    name: '家用机',
-    source: 'original',
-    supported: false,
-    notice: '该工作机当前不支持指定更新来源，升级到支持版本前将按原流程更新。'
-  })
-  serializable(saved.result)
-  const legacy = baseState()
-  const legacySet = await call(legacy, ['update-source', idA, 'center'])
-  assert.equal((legacySet.result as { supported: boolean }).supported, false)
-  assert.match((legacySet.result as { notice: string }).notice, /按原流程更新/)
-
+test('host 不再接受更新来源设置，旧设备信息不影响手动传包', async () => {
   const summary = baseState()
-  summary.host.devices[0].updateSource = 'original'
+  Object.assign(summary.host.devices[0], { updateSource: 'original' })
+  for (const source of ['center', 'original'])
+    await rejects(summary, ['update-source', idA, source], /未知中心命令/)
   const listed = await call(summary, ['devices'])
   const rows = (listed.result as { devices: Record<string, unknown>[] }).devices
-  assert.equal(rows[0].updateSource, 'original')
+  assert.equal('updateSource' in rows[0], false)
   assert.equal('updateSource' in rows[1], false)
   serializable(listed.result)
 
-  const legacyUpdate = baseState()
-  legacyUpdate.host.devices[0].updateSource = 'original'
-  const updated = await call(legacyUpdate, ['update', idA.slice(0, 12)])
+  const updated = await call(summary, ['update', idA.slice(0, 12)])
   assert.deepEqual(updated.actions, [
     { type: 'updateDevice', id: idA, current: '0.17.0', target: '0.17.1' }
   ])
@@ -1192,9 +1149,6 @@ test('host 拒绝多余参数且不调用 act', async () => {
     ['approve', pendingId, '123456', groupA, 'extra'],
     ['auto-update', 'on', 'extra'],
     ['update', idA, 'extra'],
-    ['update-source', idA],
-    ['update-source', idA, 'maybe'],
-    ['update-source', idA, 'center', 'extra'],
     ['usage', idA, 'extra'],
     ['usage', 'off', 'hourly=10'],
     ['usage', 'smart', 'hourly=10', 'extra'],

@@ -27,6 +27,8 @@ function eventsSetup(
 ) {
   const deltas: string[] = []
   const usages: Counts[] = []
+  const retries: Array<{ attempt?: number; maxAttempts?: number; args: number }> = []
+  let retryEnds = 0
   let progress = 0
   let saved = ''
   const input: Input = {
@@ -35,7 +37,11 @@ function eventsSetup(
     signal: new AbortController().signal,
     delta: (part) => deltas.push(part),
     progress: () => void progress++,
-    usage: (counts) => usages.push(counts)
+    usage: (counts) => usages.push(counts),
+    retry: (...args: [attempt?: number, maxAttempts?: number]) => {
+      retries.push({ attempt: args[0], maxAttempts: args[1], args: args.length })
+    },
+    retryEnd: () => void retryEnds++
   }
   const receipts = (options.receipts ?? ['read']).map((row) =>
     typeof row === 'string' ? { name: row, id: 'c1' } : row
@@ -61,6 +67,8 @@ function eventsSetup(
   return {
     deltas,
     usages,
+    retries,
+    retryEnds: () => retryEnds,
     progress: () => progress,
     saved: () => saved,
     packet,
@@ -289,12 +297,16 @@ test('Cursor 只忽略重连后已经核对过且完全相同的单次完成通�
   s.packet(done)
   throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
   s.packet(reconnecting)
+  assert.deepEqual(s.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
   s.packet(reconnected)
+  assert.equal(s.retryEnds(), 1)
   throwsCode(
     () => s.packet({ ...done, tool_call: { readToolCall: { result: { other: true } } } }),
     'TOOL_SEQUENCE'
   )
   s.packet(done)
+  assert.deepEqual(s.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
+  assert.equal(s.retryEnds(), 1)
   throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
   throwsCode(() => s.packet(toolCall('started')), 'TOOL_SEQUENCE')
   s.packet(result({}))
@@ -322,6 +334,11 @@ test('Cursor 重连和检查点恢复保留正文、工具回执、网页拒绝�
   s.packet(webStart('fetch'))
   s.packet(webQuery('fetch', 1, 'w1'))
   for (const p of [reconnecting, retry, checkpoint, reconnected]) s.packet(p)
+  assert.deepEqual(s.retries, [
+    { attempt: 1, maxAttempts: undefined, args: 1 },
+    { attempt: 1, maxAttempts: undefined, args: 1 }
+  ])
+  assert.equal(s.retryEnds(), 1)
   assert.equal(s.progress(), 0)
   assert.equal(s.saved(), '')
   assert.deepEqual(s.deltas, ['之前'])
@@ -382,6 +399,120 @@ test('Cursor 只接受本轮回显之后的有效通知，检查点必须匹配�
   throwsCode(() => s.packet({ ...checkpoint, checkpoint_turn_count: -1 }), 'STREAM_INVALID_EVENT')
   throwsCode(() => s.packet(result({})), 'CURSOR_RETRY_BLOCKED')
   throwsCode(() => s.finish(), 'CURSOR_RETRY_BLOCKED')
+})
+
+test('Cursor 连接重试报告当前次数，恢复连接时清除且不推断上限', () => {
+  const s = startedTurn()
+  s.packet(reconnecting)
+  s.packet({ ...reconnecting, attempt: 2, timestamp_ms: 101 })
+  assert.deepEqual(s.retries, [
+    { attempt: 1, maxAttempts: undefined, args: 1 },
+    { attempt: 2, maxAttempts: undefined, args: 1 }
+  ])
+  assert.equal(s.retryEnds(), 0)
+  s.packet(reconnected)
+  assert.equal(s.retryEnds(), 1)
+  s.packet(reconnected)
+  assert.equal(s.retryEnds(), 1)
+  assert.deepEqual(
+    s.retries.map((row) => row.attempt),
+    [1, 2]
+  )
+  s.packet(result({}))
+  s.finish()
+})
+
+test('Cursor 重试开始报告当前次数，检查点恢复只清除不重复计数', () => {
+  const s = startedTurn()
+  s.packet({ ...retry, attempt: 2 })
+  assert.deepEqual(s.retries, [{ attempt: 2, maxAttempts: undefined, args: 1 }])
+  assert.equal(s.retryEnds(), 0)
+  s.packet({ ...checkpoint, attempt: 2 })
+  assert.deepEqual(s.retries, [{ attempt: 2, maxAttempts: undefined, args: 1 }])
+  assert.equal(s.retryEnds(), 1)
+  s.packet(assistant('继续'))
+  s.packet(result({}))
+  s.finish()
+  assert.deepEqual(s.deltas, ['继续'])
+})
+
+test('Cursor 从头重试报告次数，已有输出或工具后阻止且不报告', () => {
+  const restart = { ...retry, is_resume: false }
+  const ok = startedTurn()
+  ok.packet(reconnecting)
+  ok.packet(restart)
+  assert.deepEqual(
+    ok.retries.map((row) => row.attempt),
+    [1, 1]
+  )
+  ok.packet(reconnected)
+  assert.equal(ok.retryEnds(), 1)
+  ok.packet(result({}))
+  ok.finish()
+  const tool = startedTurn()
+  tool.packet(toolCall('started'))
+  throwsCode(() => tool.packet(restart), 'CURSOR_RETRY_BLOCKED')
+  assert.deepEqual(tool.retries, [])
+  assert.equal(tool.retryEnds(), 0)
+  const visible = startedTurn()
+  visible.packet(assistant('已有内容'))
+  throwsCode(() => visible.packet(restart), 'CURSOR_RETRY_BLOCKED')
+  assert.deepEqual(visible.retries, [])
+  assert.equal(visible.retryEnds(), 0)
+})
+
+test('Cursor 非法连接和重试包不报告次数也不清除', () => {
+  const before = eventsSetup('检查')
+  before.packet(init())
+  throwsCode(() => before.packet(reconnecting), 'ECHO_MISMATCH')
+  assert.deepEqual(before.retries, [])
+  assert.equal(before.retryEnds(), 0)
+  for (const p of [
+    { ...reconnecting, session_id: 'different' },
+    { ...reconnecting, subtype: 'unknown' },
+    { ...reconnecting, attempt: 0 },
+    { ...reconnecting, attempt: -1 },
+    { ...reconnecting, attempt: 1.5 },
+    { ...reconnecting, endpoint_url: {} },
+    { ...reconnecting, extra: true },
+    { ...reconnected, session_id: 'different' },
+    { ...reconnected, tool_call: {} },
+    { ...retry, session_id: 'different' },
+    { ...retry, is_resume: 'true' },
+    { ...retry, attempt: 0 },
+    { ...retry, subtype: 'unknown' },
+    { ...retry, extra: true },
+    checkpoint
+  ]) {
+    const s = startedTurn()
+    assert.throws(() => s.packet(p))
+    assert.deepEqual(s.retries, [])
+    assert.equal(s.retryEnds(), 0)
+  }
+  const pending = startedTurn()
+  pending.packet(retry)
+  assert.deepEqual(pending.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
+  throwsCode(() => pending.packet({ ...checkpoint, attempt: 2 }), 'STREAM_INVALID_EVENT')
+  throwsCode(() => pending.packet({ ...checkpoint, checkpoint_turn_count: -1 }), 'STREAM_INVALID_EVENT')
+  assert.deepEqual(pending.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
+  assert.equal(pending.retryEnds(), 0)
+  throwsCode(() => pending.finish(), 'CURSOR_RETRY_BLOCKED')
+  assert.equal(pending.retryEnds(), 0)
+})
+
+test('Cursor 重连后拒绝重放仍保持原有语义', () => {
+  const s = startedTurn()
+  const done = toolCall('completed')
+  s.packet(toolCall('started'))
+  s.packet(done)
+  s.packet(reconnecting)
+  s.packet(reconnected)
+  s.packet(done)
+  throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
+  assert.deepEqual(s.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
+  assert.equal(s.retryEnds(), 1)
+  s.packet(result({}))
+  s.finish()
 })
 
 test('cursorEvents：模型确认失败与坏会话标识都拒绝', () => {

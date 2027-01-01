@@ -1164,14 +1164,9 @@ export class Controller {
           : 'center'
         const device =
           'id' in action &&
-          [
-            'setAccess',
-            'setDeviceGroup',
-            'setDeviceLimit',
-            'updateDevice',
-            'setUpdateSource',
-            'revoke'
-          ].includes(action.type)
+          ['setAccess', 'setDeviceGroup', 'setDeviceLimit', 'updateDevice', 'revoke'].includes(
+            action.type
+          )
             ? action.id
             : undefined
         const trace =
@@ -1213,7 +1208,6 @@ export class Controller {
         'setDeviceLimit',
         'setName',
         'setAutoUpdate',
-        'setUpdateSource',
         'setCodexPool',
         'setProfilePool'
       ].includes(a.type)
@@ -1319,9 +1313,6 @@ export class Controller {
         if (models.length && this.cli) void this.cfg.ensureCli?.(a.agent).catch(() => {})
         break
       }
-      case 'setUpdateSource':
-        await this.hub.setUpdateSource(a.id, a.source)
-        break
       case 'updateDevice':
         this.hub.updateDevice(a.id, a.current, a.target)
         break

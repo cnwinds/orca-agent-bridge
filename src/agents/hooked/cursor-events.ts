@@ -82,8 +82,19 @@ export function cursorEvents(
   const seenCalls = new Set<string>()
   const seenQueries = new Set<number>()
   let resumeAttempt: number | undefined
+  let retrying = false
   let total: Counts | undefined
   const pending = () => started.size + web.size
+  // 只报告事件里确认的次数，不推断上限；恢复前没有重试时不重复清除。
+  const reportRetry = (attempt: number) => {
+    retrying = true
+    input.retry?.(attempt)
+  }
+  const clearRetry = () => {
+    if (!retrying) return
+    retrying = false
+    input.retryEnd?.()
+  }
   const peekTool = (p: Packet): WebTool | 'other' => {
     if (p.query_type === 'webSearchRequestQuery') return 'webSearch'
     if (p.query_type === 'webFetchRequestQuery') return 'webFetch'
@@ -160,6 +171,7 @@ export function cursorEvents(
         if (p.type === 'connection') {
           if (p.subtype === 'reconnected' && noticeFields(p)) {
             generation++
+            clearRetry()
             return
           }
           if (
@@ -168,8 +180,10 @@ export function cursorEvents(
             p.attempt > 0 &&
             (p.endpoint_url === undefined || typeof p.endpoint_url === 'string') &&
             noticeFields(p, 'attempt', 'endpoint_url')
-          )
+          ) {
+            reportRetry(p.attempt)
             return
+          }
         } else if (count(p.attempt) && p.attempt > 0) {
           if (
             p.subtype === 'starting' &&
@@ -180,6 +194,7 @@ export function cursorEvents(
             if (!p.is_resume && (shown || seenCalls.size || channel.hasCursorCalls))
               throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
             if (p.is_resume) resumeAttempt = p.attempt
+            reportRetry(p.attempt)
             return
           }
           if (
@@ -190,6 +205,7 @@ export function cursorEvents(
           ) {
             resumeAttempt = undefined
             generation++
+            clearRetry()
             return
           }
         }

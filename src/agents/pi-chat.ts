@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url'
 import { nativePrompt, toolSchemas } from '../antigravity/mcp.ts'
 import type { Image } from '../core/input.ts'
 import { textUsage } from '../core/meter.ts'
+import { retryCounts } from '../core/response-wait.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
 import {
@@ -213,6 +214,10 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     if (msg.type === 'extension_ui_request' || msg.type === 'extension_error') return this.kill()
     const run = this.run
     if (!run) return
+    if (msg.type === 'auto_retry_start' || msg.type === 'summarization_retry_scheduled')
+      return run.input.retry?.(...retryCounts(msg.attempt, msg.maxAttempts))
+    if (msg.type === 'auto_retry_end' || msg.type === 'summarization_retry_finished')
+      return run.input.retryEnd?.()
     if (msg.type === 'agent_start' || msg.type === 'turn_start') {
       this.blockedEcho = false
       return

@@ -2,7 +2,7 @@
 import type { AgentsEvent, CodexEvent, CommandEvent } from '../core/api.ts'
 import type { Extra, Image } from '../core/input.ts'
 import type { ModelCatalog } from '../core/models.ts'
-import type { Provider } from '../protocol.ts'
+import type { Provider, ResponseWait } from '../protocol.ts'
 
 // lost 表示中心会话已结束而窗口仍可使用，下一条消息会重新接入。closed 表示授权已撤回。
 export type NativeEvent =
@@ -11,6 +11,7 @@ export type NativeEvent =
   | CommandEvent
   | AgentsEvent
   | { type: 'compaction'; phase: 'started' | 'completed' | 'aborted' }
+  | ({ type: 'responseWait' } & (ResponseWait | { phase: 'cleared' }))
   | Extract<CodexEvent, { type: 'failure' }>
   | { type: 'delta' | 'complete' | 'lost' | 'closed'; text: string }
   // notice 只是当时的提示，不写入聊天记录。

@@ -255,6 +255,51 @@ test('使用中显示服务和模型，可停止，排队时显示倒计时并�
   await clean(view)
 })
 
+test('等待模型时显示时长，明确重试才显示次数，压缩、排队和审批优先', async () => {
+  const s = active()
+  const [session] = s.sessions
+  session.status = 'busy'
+  session.responseWait = { phase: 'waiting', elapsedSeconds: 36 }
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ label: '正在等待模型响应' }))
+  assert.ok(view.find({ text: '已等待 36 秒' }))
+  assert.ok(!view.find({ text: /第 .* 次重试/ }))
+  session.responseWait = { phase: 'retrying', elapsedSeconds: 300 }
+  await post()
+  assert.ok(view.find({ label: '正在重试' }))
+  assert.ok(view.find({ text: '已等待 300 秒' }))
+  session.agent = 'cursor'
+  session.responseWait = { ...session.responseWait, attempt: 7 }
+  await post()
+  assert.ok(view.find({ text: '已等待 300 秒 · 第 7 次重试' }))
+  assert.ok(!view.find({ text: /最多 .* 次/ }))
+  session.agent = 'codex'
+  session.responseWait = { ...session.responseWait, attempt: 1, maxAttempts: 5 }
+  await post()
+  assert.ok(view.find({ text: '已等待 300 秒 · 第 1 次重试 · 最多 5 次' }))
+  session.waitSeconds = 5
+  await post()
+  assert.ok(view.find({ label: '排队中 · 5 秒' }))
+  assert.ok(!view.find({ label: '正在重试' }))
+  delete session.waitSeconds
+  session.compaction = { elapsedSeconds: 6, timeoutSeconds: 1800 }
+  await post()
+  assert.ok(view.find({ label: '正在压缩上下文' }))
+  assert.ok(!view.find({ text: /第 1 次重试/ }))
+  delete session.compaction
+  session.approval = { id: 'test', command: 'pwd', cwd: session.path, reason: '' }
+  await post()
+  assert.ok(!view.find({ label: '正在重试' }))
+  session.approval = null
+  await post()
+  await view.press({ text: '停止' })
+  assert.deepEqual(actions, [{ type: 'cancel', id: session.id }])
+  delete session.responseWait
+  await post()
+  assert.ok(view.find({ label: '正在处理' }))
+  await clean(view)
+})
+
 test('忙碌且压缩时显示已等和超时秒数，不虚构百分比，完成后恢复原文案', async () => {
   const s = active()
   const [session] = s.sessions
@@ -1127,7 +1172,7 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
   await clean(view)
 })
 
-test('中心按安装来源显示更新，旧版可一次确认切换或保留 Git 安装', async () => {
+test('旧版工作机显示真实安装状态并引导确认中心传包', async () => {
   const s = running()
   const base = { version: '0.9.1', target: '0.9.2', percent: 43, canUpdate: false }
   s.host.devices = [
@@ -1168,21 +1213,14 @@ test('中心按安装来源显示更新，旧版可一次确认切换或保留 G
   }
   await post()
   assert.ok(view.find({ text: '从中心更新' }))
-  assert.equal(
-    view.find({ label: '工作机 Git 升级地址' })?.props.code,
-    'https://github.com/cnwinds/orca-agent-bridge#v0.19.3'
-  )
-  assert.ok(
-    view.find({
-      text: '0.19.1 从中心更新时，文件夹版直接安装，Git 版需在工作机确认一次。要保留 Git 可使用下方地址升级。'
-    })
-  )
+  assert.ok(!view.find({ label: '工作机 Git 升级地址' }))
+  assert.ok(view.find({ text: '0.19.1 文件夹版可直接安装，Git 版需在工作机确认一次。' }))
   d.update = { ...base, phase: 'waiting', needsSourceChange: true }
   await post()
   assert.ok(view.find({ text: '工作机插件 v0.9.1 · 待旧版工作机处理' }))
   assert.ok(
     view.find({
-      text: '请在旧版工作机点「确认切换并安装」，以后由中心传包。要保留 Git，请点「暂不更新」并用下方地址升级。'
+      text: '请在旧版工作机点「确认切换并安装」，以后由中心传包。'
     })
   )
   await view.press(back)
@@ -1191,93 +1229,32 @@ test('中心按安装来源显示更新，旧版可一次确认切换或保留 G
   await clean(view)
 })
 
-test('中心可按设备指定更新来源，默认中心传包，离线可改，更新中禁用，旧版沿用原流程', async () => {
+test('设备详情移除更新来源，仍能查看状态、修改备注和手动更新', async () => {
   const s = running()
-  const base = { version: '0.19.4', target: '0.19.5', percent: 0, canUpdate: true }
-  s.host.devices = [
-    {
-      id: 'd',
-      name: '工作机',
-      access: { pi: '*' },
-      online: false,
-      update: { ...base, phase: 'offline', source: 'git', canSwitchSource: true }
-    }
-  ]
-  let release!: () => void
-  const held = new Promise<void>((resolve) => (release = resolve))
-  const { view, actions, snapshot } = await renderDiag(s, async (action) => {
-    if (action.type === 'setUpdateSource' && actions.length === 1) await held
-    s.rev++
-    return snapshot()
-  })
-  const post = async () => {
-    s.rev++
-    await view.post('bridge.changed', snapshot())
-  }
-  await view.press(device('工作机'))
-  const choice = { label: '更新来源' }
-  assert.deepEqual(
-    (view.find(choice)?.props.options as { value: string; label: string }[]).map((o) => [
-      o.value,
-      o.label
-    ]),
-    [
-      ['center', '中心传包'],
-      ['original', '沿用原来源']
-    ]
-  )
-  assert.equal(view.valueOf(choice), 'center')
-  // 设备离线也可设置；请求进行中沿用锁定状态禁用切换。
-  const first = view.select(choice, 'original')
-  await waitFor(() => view.find(choice)?.props.disabled === true)
-  assert.deepEqual(actions, [{ type: 'setUpdateSource', id: 'd', source: 'original' }])
-  release()
-  await first
-  s.host.devices[0].updateSource = 'original'
-  await post()
-  assert.equal(view.find(choice)?.props.disabled, false)
-  assert.equal(view.valueOf(choice), 'original')
-  await view.select(choice, 'center')
-  assert.deepEqual(actions.at(-1), { type: 'setUpdateSource', id: 'd', source: 'center' })
-  s.host.devices[0].updateSource = undefined
-  await post()
-  assert.equal(view.valueOf(choice), 'center')
-
+  const base = { version: '0.19.7', target: '0.19.8', percent: 0, canUpdate: true }
+  s.host.devices = [{ id: 'd', name: '工作机', access: {}, online: false }]
   const d = s.host.devices[0]
+  Object.assign(d, { updateSource: 'original' })
+  const { view, actions, post } = await render(s)
+  await view.press(device('工作机'))
+  function checkDetails() {
+    assert.ok(!view.find({ label: '更新来源' }))
+    assert.ok(!view.find({ text: /更新来源|沿用原来源|不支持由中心指定来源/ }))
+    assert.ok(view.find({ text: '设备备注' }))
+  }
+  checkDetails()
   d.online = true
-  for (const phase of ['requesting', 'downloading', 'waiting', 'installing'] as const) {
-    d.update = { ...base, phase, source: 'folder', canSwitchSource: true, canUpdate: false }
-    await post()
-    assert.equal(view.find(choice)?.props.disabled, true, phase)
-  }
-  d.update = { ...base, phase: 'available', source: 'folder', canSwitchSource: true }
+  d.update = { ...base, phase: 'current', target: base.version, canUpdate: false }
   await post()
-  assert.equal(view.find(choice)?.props.disabled, false)
-
-  // 旧版不支持指定来源，两种选择都继续原流程，保留 0.19.1 指引。
-  d.updateSource = 'original'
-  d.update = {
-    ...base,
-    version: '0.19.1',
-    target: '0.19.3',
-    phase: 'available',
-    source: 'git',
-    manualFolderOnly: true
-  }
+  checkDetails()
+  assert.ok(view.find({ text: '工作机插件 v0.19.7 · 已是最新' }))
+  d.update = { ...base, phase: 'available', canSwitchSource: true }
   await post()
-  assert.equal(view.find(choice)?.props.disabled, false)
-  assert.ok(view.find({ text: '当前工作机版本不支持由中心指定来源，仍按原流程更新。' }))
-  assert.ok(view.find({ text: '从中心更新' }))
-  assert.equal(
-    view.find({ label: '工作机 Git 升级地址' })?.props.code,
-    'https://github.com/cnwinds/orca-agent-bridge#v0.19.3'
-  )
-  await view.select(choice, 'center')
-  assert.deepEqual(actions.at(-1), { type: 'setUpdateSource', id: 'd', source: 'center' })
-  s.host.devices[0].updateSource = undefined
-  await post()
-  assert.ok(view.find({ text: '当前工作机版本不支持由中心指定来源，仍按原流程更新。' }))
-  assert.ok(view.find({ text: '从中心更新' }))
+  checkDetails()
+  await view.press({ type: 'Button', text: '更新' })
+  assert.deepEqual(actions, [
+    { type: 'updateDevice', id: 'd', current: base.version, target: base.target }
+  ])
   await clean(view)
 })
 

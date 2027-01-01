@@ -236,6 +236,33 @@ const toolNames = (body: Body) =>
     .map((name) => name.replace(/^(?:mcp__bridge__|bridge_)/, ''))
     .sort()
 
+test('真实 OpenCode 内部处理 503 时，未收到重试事件不猜测次数', { timeout: 90000 }, async (t) => {
+  const f = await cli(t, 'opencode', (_, i) => (i === 0 ? { status: 503 } : { text: '完成' }))
+  if (!f) return
+  await f.session.send('重试测试', undefined, f.model, { responseWait: true }, 'retry')
+  assert.equal(f.requests.length, 2)
+  assert.ok(!f.events.some((e) => e.type === 'responseWait' && e.phase === 'retrying'))
+  assert.deepEqual(f.events.at(-1), { type: 'complete', text: '完成' })
+  assert.doesNotMatch(JSON.stringify(f.events), new RegExp(secret))
+  assert.equal(f.calls.length, 0)
+})
+
+test('真实 Claude Code 上游重试通过系统通知传递，错误详情不进入状态', { timeout: 90000 }, async (t) => {
+  const f = await cli(t, 'claude', (_, i) => (i === 0 ? { status: 529 } : { text: '完成' }))
+  if (!f) return
+  await f.session.send('重试测试', undefined, f.model, { responseWait: true }, 'retry')
+  const states = f.events.filter((e) => e.type === 'responseWait')
+  const retry = states.find((e) => e.phase === 'retrying')
+  assert.ok(retry && retry.phase === 'retrying')
+  assert.equal(retry.attempt, 1)
+  assert.ok(retry.maxAttempts && retry.maxAttempts >= retry.attempt)
+  assert.equal(f.requests.length, 2)
+  assert.equal(states.at(-1)?.phase, 'cleared')
+  assert.deepEqual(f.events.at(-1), { type: 'complete', text: '完成' })
+  assert.doesNotMatch(JSON.stringify(f.events), new RegExp(secret))
+  assert.equal(f.calls.length, 0)
+})
+
 for (const kind of ['claude', 'opencode'] as const) {
   // OpenCode 的工具名没有 mcp__ 前缀。
   const name = (tool: string) => (kind === 'claude' ? tool : 'bridge_' + tool)

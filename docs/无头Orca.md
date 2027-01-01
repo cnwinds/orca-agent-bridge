@@ -144,6 +144,8 @@ bridge work approve "$approvalId"
 # 如需停止会话，使用 bridge work cancel "$sessionId"
 ```
 
+工作机的 `work sessions` 在各服务等待模型响应满 15 秒或收到明确重试通知时返回 `responseWait`。`phase` 为 `waiting` 或 `retrying`，`elapsedSeconds` 是已等待的秒数。上游报告当前次数时提供 `attempt`，同时报告上限时才有 `maxAttempts`。恢复、执行工具或结束后移除 `responseWait`。
+
 只有信任中心和项目时才考虑完全访问。先用 `work select`、`work project` 核对中心和项目，再显式执行 `bridge work full-access on "$grantId"`。这会允许直接执行命令和修改项目文件。关闭时重新读取当前项目的 `grantId`，再执行 `bridge work full-access off "$grantId"`。切换项目或授权后旧标识失效。中转请求仍需末端审批。
 
 ## 4. 运维
@@ -159,7 +161,7 @@ bridge work approve "$approvalId"
 | 限额 | `host usage smart reserve=20 weekend=25 auto=on hourly=60 steps=13`、`host limit <设备> daily=80 weight=2 paused=off`。仅统计模式不拦截请求 |
 | 版本维护 | `runtime refresh`、`runtime check <程序>`、`runtime policy <程序> stable\|pinned\|beta`、`runtime cancel <程序>`、`runtime rollback <程序>` |
 | 工作机更新 | `host auto-update on`、`host update <设备>`。工作机从 0.18.8 起允许所有已配对中心独立管理更新。首次升级需使用原主中心或本机。插件更新后也应同步管理脚本与文档 |
-| 安装来源 | `host update-source <设备> center` 默认由中心传包。支持该策略的 Git 工作机在下次升级时自动切到本地目录。`host update-source <设备> original` 沿用当前安装来源，已经切到文件夹时不会切回 Git。设置可离线保存。旧版工作机先看[升级须知](../README.md#升级须知) |
+| 工作机传包 | 支持的工作机统一接收中心签名包，手动和自动更新使用相同流程。旧设备的来源设置不再生效，旧版过渡见[升级须知](../README.md#升级须知) |
 | 排错 | `refresh`、`status`、`diagnostics`、`diagnostics agent=pi offset=20`。检查同一用户、同一配置、插件是否处于 running、管理脚本和插件是否匹配。插件停在 idle 时可在维护窗口重新启动 serve |
 | 停用 | `host revoke <设备>` 撤销设备。`host stop` 停止中心并关闭自动启动。`disable confirm` 只关闭本机管理入口，重新执行 `init` 可恢复 |
 

@@ -72,7 +72,7 @@ test('Antigravity 只按当前会话的模型增量和工作机结果计时，�
       params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } }
     })
   }
-  const first = agent.send('开始', undefined, undefined, {}, 'first')
+  const first = agent.send('开始', undefined, undefined, { responseWait: true }, 'first')
   t.mock.timers.tick(840_000)
   chunk('推理片段', 'agent_thought_chunk')
   t.mock.timers.tick(840_000)
@@ -82,10 +82,17 @@ test('Antigravity 只按当前会话的模型增量和工作机结果计时，�
   t.mock.timers.tick(840_000)
   acp.packet({ id: prompt, result: { stopReason: 'end_turn' } })
   await first
-  assert.deepEqual(events, [
-    { type: 'delta', text: '答复' },
-    { type: 'complete', text: '答复' }
-  ])
+  assert.deepEqual(
+    events.filter((e) => e.type === 'responseWait').map((e) => e.phase),
+    ['waiting', 'cleared', 'waiting', 'cleared', 'waiting', 'cleared', 'waiting', 'cleared']
+  )
+  assert.deepEqual(
+    events.filter((e) => e.type !== 'responseWait'),
+    [
+      { type: 'delta', text: '答复' },
+      { type: 'complete', text: '答复' }
+    ]
+  )
   const next = agent.send('下一轮', undefined, undefined, {}, 'next')
   t.mock.timers.tick(899_999)
   chunk('无关', 'agent_message_chunk', 'other')

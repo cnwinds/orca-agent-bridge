@@ -353,6 +353,43 @@ test('sessions 仅在有压缩状态时输出已等和超时秒数', async () =>
   assert.ok(!JSON.stringify(result).includes('secret'))
 })
 
+test('sessions 仅在有等待或重试状态时输出 responseWait，且只含公开字段', async () => {
+  const s = state({
+    sessions: [
+      session({
+        id: 'session-1',
+        status: 'busy',
+        responseWait: {
+          phase: 'retrying',
+          elapsedSeconds: 35,
+          attempt: 2,
+          maxAttempts: 5,
+          token: 'secret'
+        } as Session['responseWait']
+      }),
+      session({
+        id: 'session-2',
+        status: 'busy',
+        responseWait: { phase: 'waiting', elapsedSeconds: 8 }
+      }),
+      session({ id: 'session-3', status: 'busy' })
+    ]
+  })
+  const { result } = await call(s, ['sessions'])
+  const [retrying, waiting, plain] = (result as { sessions: Record<string, unknown>[] }).sessions
+  assert.deepEqual(retrying.responseWait, {
+    phase: 'retrying',
+    elapsedSeconds: 35,
+    attempt: 2,
+    maxAttempts: 5
+  })
+  assert.deepEqual(waiting.responseWait, { phase: 'waiting', elapsedSeconds: 8 })
+  assert.ok(!('attempt' in (waiting.responseWait as Record<string, unknown>)))
+  assert.ok(!('maxAttempts' in (waiting.responseWait as Record<string, unknown>)))
+  assert.ok(!('responseWait' in plain))
+  assert.ok(!JSON.stringify(result).includes('secret'))
+})
+
 test('approval 是唯一输出待批内容的命令，目录只显示项目名', async () => {
   const ask = {
     kind: 'edit' as const,

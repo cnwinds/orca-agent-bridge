@@ -27,7 +27,6 @@ export type Link = {
   relays?: string[]
   revoked?: boolean
   autoUpdate?: boolean
-  updateSource?: 'original'
   announce?: (policyOnly?: boolean) => void
   updateStatus?: (info: DeviceUpdate) => void
   requestUpdate?: (current: string, target: string) => void
@@ -46,7 +45,6 @@ type Endpoint = { address: string; port: number; pin: string }
 type Invite = Endpoint & { token: string; expires: number }
 type RecordOfDevice = Omit<Device, 'online' | 'usage' | 'update'> & { accessVersion: 1 }
 type SavedDevice = Pick<Device, 'name' | 'id'> & {
-  updateSource?: unknown
   groupId?: unknown
   accessVersion?: unknown
   access?: unknown
@@ -252,7 +250,6 @@ class Channel implements Link {
   relays?: string[]
   revoked?: boolean
   autoUpdate?: boolean
-  updateSource?: 'original'
   announce?: (policyOnly?: boolean) => void
   updateStatus?: (info: DeviceUpdate) => void
   requestUpdate?: (current: string, target: string) => void
@@ -472,7 +469,6 @@ export class Hub {
         access: row.groupId ? {} : access,
         accessVersion: 1,
         ...(row.groupId && { groupId: row.groupId }),
-        ...(row.updateSource === 'original' && { updateSource: 'original' }),
         ...(alias ? { alias } : {}),
         ...(canRelay ? { canRelay: true } : {}),
         ...(!row.groupId && relays.length ? { relays } : {})
@@ -704,7 +700,6 @@ export class Hub {
         access: restoreAccess(access),
         name,
         online: this.online.has(id),
-        ...(device.updateSource && { updateSource: device.updateSource }),
         ...(groupId && { groupId }),
         ...(alias ? { alias } : {}),
         ...(canRelay ? { canRelay: true } : {}),
@@ -756,21 +751,6 @@ export class Hub {
       throw Error('工作机未连接，请在设备上线后重试。')
     if (!link.requestUpdate) throw Error('该工作机还不支持中心更新。')
     link.requestUpdate(current, target)
-  }
-
-  setUpdateSource(id: string, source: 'center' | 'original') {
-    return this.update(async () => {
-      if (source !== 'center' && source !== 'original') throw Error('更新来源无效。')
-      const device = this.device(id)
-      if ((device.updateSource ?? 'center') === source) return
-      const phase = this.versions.get(id)?.phase
-      if (phase && ['requesting', 'downloading', 'waiting', 'installing'].includes(phase))
-        throw Error('更新进行中，请稍后再修改来源。')
-      const next = { ...device }
-      if (source === 'original') next.updateSource = source
-      else delete next.updateSource
-      await this.commit(new Map(this.approved).set(id, next))
-    })
   }
 
   private hello(id: string, channel: Channel, packet: Packet) {
@@ -849,7 +829,6 @@ export class Hub {
       channel.canRelay = device.canRelay === true
       channel.relays = [...(relays ?? [])]
       channel.autoUpdate = this.autoUpdate
-      channel.updateSource = device.updateSource
       channel.open(id, name)
       this.connected(channel)
       this.changed()
@@ -882,9 +861,7 @@ export class Hub {
       const old = { access: link.access ?? {}, relays: link.relays }
       const enabled = device.canRelay === true
       const tightened = (link.canRelay && !enabled) || reducesModels(old, next)
-      const policyOnly = !tightened && link.canRelay === enabled && !reducesModels(next, old)
-      if (policyOnly && link.updateSource === device.updateSource) continue
-      link.updateSource = device.updateSource
+      if (!tightened && link.canRelay === enabled && !reducesModels(next, old)) continue
       link.access = restoreAccess(next.access)
       link.relays = [...(next.relays ?? [])]
       link.canRelay = enabled
@@ -894,7 +871,7 @@ export class Hub {
         link.close()
       } else {
         try {
-          link.announce?.(policyOnly)
+          link.announce?.()
         } catch {
           link.close()
         }

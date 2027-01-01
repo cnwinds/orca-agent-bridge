@@ -422,6 +422,35 @@ test('0.8 已开启总开关时保留设备原来的范围，新版缺少权限�
   )
 })
 
+test('旧更新来源在重连后失效，保存设备时清除旧字段并保留分组和权限', async (t) => {
+  const { center, client, hub, links, accept, signal } = await setup(t)
+  const { invitation } = hub.invite()
+  const port = unpack(invitation).port
+  const first = await accept(invitation)
+  const { id } = hub.devices()[0]
+  await hub.setAccess(id, 'pi', ['demo'])
+  const groupId = await hub.createGroup('开发', id)
+  first.close()
+  await hub.stop()
+  const key = 'bridge-allowed'
+  const saved = JSON.parse((await center.get(key))!)
+  saved.devices[0].updateSource = 'original'
+  await center.set(key, JSON.stringify(saved))
+  await hub.start('127.0.0.1', port, '我的中心')
+  const resumed = await connect(client, '我的电脑', null, refusePair, signal)
+  const [device] = hub.devices()
+  assert.equal(device.groupId, groupId)
+  assert.deepEqual(device.access, { pi: ['demo'] })
+  assert.equal('updateSource' in device, false)
+  assert.equal('updateSource' in links.at(-1)!, false)
+  await hub.renameDevice(id, '新备注')
+  const next = JSON.parse((await center.get(key))!)
+  assert.equal('updateSource' in next.devices[0], false)
+  assert.equal(next.devices[0].groupId, groupId)
+  assert.deepEqual(next.groups, saved.groups)
+  resumed.close()
+})
+
 test('迁移写入失败或记录版本不兼容时不提供连接，也不覆盖原记录', async (t) => {
   const { hub, center } = await setup(t)
   await hub.stop()

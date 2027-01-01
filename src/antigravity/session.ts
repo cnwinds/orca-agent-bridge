@@ -371,7 +371,7 @@ export class AntigravitySession implements AgentSession {
     text: string,
     effort?: string,
     model?: string,
-    { images = [], context }: Extra = {},
+    { images = [], context, responseWait }: Extra = {},
     turn?: string
   ) {
     if (!this.catalog || !turn || this.turn || this.closed) throw Error()
@@ -379,7 +379,10 @@ export class AntigravitySession implements AgentSession {
     this.cancelled = false
     this.text = ''
     this.turn = turn
-    this.watch = new TurnWatch((stage) => this.fatal('TIMEOUT', { stage, stoppedBy: 'timeout' }))
+    this.watch = new TurnWatch(
+      (stage) => this.fatal('TIMEOUT', { stage, stoppedBy: 'timeout' }),
+      responseWait ? this.opts.emit : undefined
+    )
     try {
       if ((model || effort) && this.selected !== prev.id) await this.select(prev.id)
       if (!this.cancelled) {
@@ -396,8 +399,10 @@ export class AntigravitySession implements AgentSession {
         if (!this.cancelled && !['end_turn', 'cancelled', 'max_tokens'].includes(String(r.stopReason)))
           throw fault('STREAM_INVALID_EVENT', { stage: 'rpc', last: 'result' })
       }
+      this.watch.close()
       if (!this.closed) this.opts.emit({ type: 'complete', text: this.text })
     } catch (e) {
+      this.watch.close()
       if (!this.closed) {
         if (this.cancelled) this.opts.emit({ type: 'complete', text: this.text })
         else {
@@ -423,6 +428,7 @@ export class AntigravitySession implements AgentSession {
   cancel() {
     if (!this.turn || this.closed) return
     this.cancelled = true
+    this.watch?.close()
     this.call?.finish()
     try {
       this.write({ method: 'session/cancel', params: { sessionId: this.session } })

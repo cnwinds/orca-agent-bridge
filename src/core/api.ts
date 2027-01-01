@@ -1,6 +1,7 @@
 import type { Extra, Image } from './input.ts'
 import type { Meter } from './meter.ts'
 import type { Code, Trace } from './diagnostics.ts'
+import type { ResponseWait } from '../protocol.ts'
 
 // 中心仅允许工作机请求本人在此电脑上的会话，不暴露通用 RPC。
 export type CommandEvent = {
@@ -26,10 +27,15 @@ export type CompactionEvent = {
   sequence: number
   timeoutSeconds: number
 }
+export type ResponseWaitEvent = { type: 'responseWait'; sequence: number } & (
+  | ResponseWait
+  | { phase: 'cleared' }
+)
 export type CodexEvent =
   | CommandEvent
   | AgentsEvent
   | CompactionEvent
+  | ResponseWaitEvent
   | { type: 'edit'; id: string; path: string; before: string; after: string }
   | {
       type: 'ready'

@@ -8,13 +8,14 @@ import { isWorkOp } from './work-ops.ts'
 import { beginTool, toolOutcome, safeTool, recordCommand, executorPacket } from './tool-diagnostic.ts'
 import type { NativeEvent, Opened } from '../native/types.ts'
 import type { Provider, Session } from '../protocol.ts'
-import type { AgentsEvent, CodexEvent, CompactionEvent } from './api.ts'
+import type { AgentsEvent, CodexEvent, CompactionEvent, ResponseWaitEvent } from './api.ts'
 import { record, safeId } from './center.ts'
 import { commandEvent } from './commands.ts'
 import { prepareEdit } from './edit.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
 import { fitsSteer, legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
 import { within } from './platform.ts'
+import { idleMs } from './turn-watch.ts'
 
 export type ConversationOptions = {
   diagnostics?: Diagnostics
@@ -87,6 +88,8 @@ export class Conversation {
   private steerId = ''
   private compactionSequence = 0
   private compactionTimer?: NodeJS.Timeout
+  private waitSequence = 0
+  private responseTimer?: NodeJS.Timeout
   private timer?: NodeJS.Timeout
   // 依次交给用户确认，只有第一项显示在侧栏。
   private asks: { ask: Ask; answer: (ok: boolean, expired?: boolean) => void }[] = []
@@ -230,6 +233,10 @@ export class Conversation {
         }
         return
       }
+      if (packet.event.type === 'responseWait') {
+        if (this.turn && packet.turn === this.turn) this.responseWait(packet.event as ResponseWaitEvent)
+        return
+      }
       if (packet.event.type === 'compaction') {
         if (this.turn && packet.turn === this.turn) this.compaction(packet.event as CompactionEvent)
         return
@@ -275,6 +282,7 @@ export class Conversation {
         })
       return
     }
+    this.clearResponseWait()
     const finish = beginTool(this.trace, tool, 'requested')
     const reply = (output: string, error: boolean, reason?: string) => {
       if (this.ended || turn !== this.turn || this.cancelling) return
@@ -306,6 +314,68 @@ export class Conversation {
     )
   }
 
+  private responseWait(event: ResponseWaitEvent) {
+    const { view } = this
+    const { phase, sequence } = event
+    if (
+      view.status !== 'busy' ||
+      this.cancelling ||
+      !Number.isSafeInteger(sequence) ||
+      sequence <= this.waitSequence
+    )
+      return
+    if (phase === 'cleared') {
+      this.waitSequence = sequence
+      this.clearResponseWait()
+      return
+    }
+    const { elapsedSeconds, attempt, maxAttempts } = event
+    if (
+      view.compaction ||
+      view.approval ||
+      (phase !== 'waiting' && phase !== 'retrying') ||
+      !Number.isSafeInteger(elapsedSeconds) ||
+      elapsedSeconds < 0 ||
+      elapsedSeconds > idleMs / 1000 ||
+      (attempt !== undefined &&
+        (phase !== 'retrying' || !Number.isSafeInteger(attempt) || attempt < 1)) ||
+      (maxAttempts !== undefined &&
+        (attempt === undefined || !Number.isSafeInteger(maxAttempts) || maxAttempts < attempt))
+    )
+      return
+    this.waitSequence = sequence
+    clearInterval(this.responseTimer)
+    const initial = Math.max(view.responseWait?.elapsedSeconds ?? 0, elapsedSeconds)
+    const status = {
+      phase,
+      elapsedSeconds: initial,
+      ...(attempt !== undefined && { attempt }),
+      ...(maxAttempts !== undefined && { maxAttempts })
+    }
+    view.responseWait = status
+    const started = performance.now()
+    const timer = setInterval(() => {
+      if (this.responseTimer !== timer || !view.responseWait) return
+      const seconds = initial + Math.floor((performance.now() - started) / 1000)
+      if (seconds === view.responseWait.elapsedSeconds) return
+      view.responseWait = { ...status, elapsedSeconds: seconds }
+      this.channel.changed()
+    }, 1000)
+    this.responseTimer = timer
+    timer.unref()
+    this.channel.changed()
+    this.options.event({ type: 'responseWait', ...status })
+  }
+
+  private clearResponseWait() {
+    if (!this.view.responseWait) return
+    clearInterval(this.responseTimer)
+    this.responseTimer = undefined
+    delete this.view.responseWait
+    this.channel.changed()
+    this.options.event({ type: 'responseWait', phase: 'cleared' })
+  }
+
   // 中心负责超时和终止。工作机用单调时钟刷新本地状态，不跨机比较时间或发送心跳。
   private compaction({ phase, sequence, timeoutSeconds }: CompactionEvent) {
     const { view } = this
@@ -331,6 +401,7 @@ export class Conversation {
     )
       return
     this.compactionSequence = sequence
+    this.clearResponseWait()
     view.compaction = { elapsedSeconds: 0, timeoutSeconds }
     const started = performance.now()
     const timer = setInterval(() => {
@@ -391,6 +462,13 @@ export class Conversation {
     }
     if ((this.work || view.fullAccess) && (e.type === 'approval' || e.type === 'edit'))
       return this.fail('权限协议不一致，已停止完全访问。', 'PROTOCOL_INVALID')
+    if (
+      e.type === 'command' ||
+      e.type === 'approval' ||
+      e.type === 'edit' ||
+      (e.type === 'delta' && typeof e.text === 'string' && e.text.trim())
+    )
+      this.clearResponseWait()
     if (e.type === 'edit') return this.edit(e)
     if (e.type === 'approval') return this.command(e)
     if (e.type === 'agents') return this.options.event(roster(e))
@@ -549,6 +627,8 @@ export class Conversation {
     this.steering = false
     this.steerId = ''
     this.endCompaction()
+    this.clearResponseWait()
+    this.waitSequence = 0
     this.compactionSequence = 0
     this.work?.cancel()
     this.cancelling = false
@@ -595,6 +675,7 @@ export class Conversation {
       ...(images.length && { images: images.length }),
       ...(context && { context }),
       turn: (this.turn = randomUUID()),
+      responseWait: 1,
       ...(effort ? { effort } : {}),
       ...(model ? { model } : {})
     })
@@ -640,6 +721,7 @@ export class Conversation {
     this.trace?.fail('CANCELLED', { stoppedBy: 'user' })
     this.cancelling = true
     this.endCompaction()
+    this.clearResponseWait()
     this.work?.cancel()
     this.executor?.turn(false)
     clearTimeout(this.approvalTimer)
@@ -651,6 +733,7 @@ export class Conversation {
   // 会话自行结束，需要告知窗口。
   disconnected() {
     this.endCompaction()
+    this.clearResponseWait()
     this.trace?.fail('CONNECTION_LOST', { stoppedBy: 'peer' })
   }
   private describe(text: string, code: Code) {
@@ -674,6 +757,7 @@ export class Conversation {
     this.trace?.fail('INTERRUPTED', { stoppedBy: 'unknown' })
     this.ended = true
     this.endCompaction()
+    this.clearResponseWait()
     clearTimeout(this.timer)
     clearTimeout(this.approvalTimer)
     this.asks = []

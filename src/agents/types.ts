@@ -21,6 +21,9 @@ export type WorkChat = {
     delta: (text: string) => void
     // 模型正在生成非正文增量，仅通知进展，不传递内容。
     progress?: () => void
+    // 只由上游明示的重试事件触发。重试与重连不算模型进展。
+    retry?: (attempt?: number, maxAttempts?: number) => void
+    retryEnd?: () => void
     steerReady?: () => void
     usage?: (counts: Counts) => void
   }) => Promise<void>

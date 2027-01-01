@@ -396,6 +396,65 @@ test('普通错误文字、设备限额和取消都不会触发自动换号', as
   assert.equal(f.opened.length, 1)
 })
 
+test('Codex 重试是临时活动，不冒充工具、写历史或重发消息，恢复和取消都结束提示', async (t) => {
+  const f = setup(root(t))
+  t.after(() => f.server.close())
+  f.select('· GPT-6.3-Astra')
+  await f.say('测试')
+  const entries = f.rpc('get_entries').data
+  const retries = () => f.frames.filter((x) => x.type.startsWith('auto_retry_'))
+  f.server.event({ type: 'responseWait', phase: 'waiting', elapsedSeconds: 15 })
+  assert.deepEqual(retries(), [])
+  const retry = () =>
+    f.server.event({
+      type: 'responseWait',
+      phase: 'retrying',
+      elapsedSeconds: 300,
+      attempt: 1,
+      maxAttempts: 5
+    })
+  retry()
+  retry()
+  assert.deepEqual(retries(), [
+    {
+      type: 'auto_retry_start',
+      attempt: 1,
+      maxAttempts: 5,
+      errorMessage: 'Codex 正在重试，第 1 次重试，最多 5 次'
+    }
+  ])
+  assert.equal(f.sent.length, 1)
+  assert.deepEqual(f.rpc('get_entries').data, entries)
+  f.server.event({ type: 'delta', text: '已恢复' })
+  f.server.event({ type: 'responseWait', phase: 'cleared' })
+  assert.equal(retries().length, 2)
+  assert.equal(retries()[1].type, 'auto_retry_end')
+  retry()
+  f.rpc('abort')
+  f.server.event({ type: 'failure', text: '取消' })
+  assert.equal(retries().length, 4)
+  assert.equal(retries().at(-1)?.type, 'auto_retry_end')
+  assert.equal(f.sent.length, 1)
+})
+
+test('切换适配器后重试活动标明当前服务，次数和上限按实际信息独立显示', async (t) => {
+  const f = setup(root(t))
+  t.after(() => f.server.close())
+  for (const [model, counts, message] of [
+    ['Cursor · auto-1', { attempt: 7 }, 'Cursor 正在重试，第 7 次重试'],
+    ['plain', { attempt: 2, maxAttempts: 8 }, 'Pi 正在重试，第 2 次重试，最多 8 次'],
+    ['plain', {}, 'Pi 正在重试']
+  ] as const) {
+    f.select(model)
+    await f.say('测试')
+    f.server.event({ type: 'responseWait', phase: 'retrying', elapsedSeconds: 3, ...counts })
+    assert.deepEqual(f.frames.at(-1), { type: 'auto_retry_start', ...counts, errorMessage: message })
+    f.server.event({ type: 'complete', text: '完成' })
+    assert.equal(f.frames.filter((x) => x.type.startsWith('auto_retry_')).at(-1)?.type, 'auto_retry_end')
+  }
+  assert.equal(f.sent.length, 3)
+})
+
 test('压缩只更新原生活动，不追加聊天条目、伪造用量或提前发送排队消息', async (t) => {
   const f = setup(root(t))
   t.after(() => f.server.close())

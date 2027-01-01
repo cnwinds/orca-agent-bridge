@@ -195,6 +195,20 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
                   timeoutSeconds: s.compaction.timeoutSeconds
                 }
               }
+            : {}),
+          ...(s.responseWait
+            ? {
+                responseWait: {
+                  phase: s.responseWait.phase,
+                  elapsedSeconds: s.responseWait.elapsedSeconds,
+                  ...(s.responseWait.attempt !== undefined
+                    ? { attempt: s.responseWait.attempt }
+                    : {}),
+                  ...(s.responseWait.maxAttempts !== undefined
+                    ? { maxAttempts: s.responseWait.maxAttempts }
+                    : {})
+                }
+              }
             : {})
         }))
       }
