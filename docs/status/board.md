@@ -1,6 +1,6 @@
 # 个人设备桥任务看板
 
-**0.19.8 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.8)通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/53127537378)。安装标签、ZIP 和 Git 安装凭证已交叉核验。见[发布验收](../联调与验收.md#0198-发布与升级)。
+**0.19.8 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.8)通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/53127537378)。Windows 中心在旧版空闲窗口升级，重载期间未新增中断记录。三台工作机自动升级并回报 0.19.8，一台 0.19.1 工作机已收包，待本机确认来源切换。见[发布验收](../联调与验收.md#0198-发布与升级)。
 
 **0.19.8 · 工具诊断与 Cursor 回执**　工作机、中心和中转保留请求编号与当轮权限。诊断面板和复制摘要显示工具阶段、失败原因、退出码、连接状态及最近步骤。Cursor 单独核对后台命令拒绝，重连时识别已经核对过的相同完成通知。见[工具诊断验收](../联调与验收.md#工具诊断验收)。
 
