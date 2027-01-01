@@ -1,5 +1,7 @@
 # 个人设备桥任务看板
 
+**0.19.7 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.7)通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/53104797216)。Windows 中心和三台自动更新工作机已回报 0.19.7。中心重载中断了一轮远端请求。工作机安装前的空闲检查不保护中心重载，详见[验收记录](../联调与验收.md#账号列表查询超时)。
+
 **0.19.7 · 账号查询和会话诊断**　中心读取完整账号列表每次最多等 8 秒，仅在超时后重试一次。目录与会话保留读取超时、调用失败、响应无效等具体原因。设置页刷新失败会记录诊断。补充 Pi、Cursor 配置访问和其他适配器的错误分类，见[验证记录](../联调与验收.md#账号列表查询超时)。
 
 **0.19.6 发布**　[正式版](https://github.com/cnwinds/orca-agent-bridge/releases/tag/v0.19.6)已通过[签名发布](https://github.com/cnwinds/orca-agent-bridge/actions/runs/53094750461)。Windows 中心按原 Git 来源升级。三台在线工作机从 0.19.5 自动升级并重连，均回报 0.19.6。旧版 Windows 工作机已确认插件版本，托管 Codex 的兼容性提示尚待现场复测。见[验收记录](../联调与验收.md#错误反馈与系统兼容性)。
