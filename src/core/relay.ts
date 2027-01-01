@@ -7,7 +7,7 @@ import type { Link } from './transport.ts'
 import type { Usage } from './usage.ts'
 import type { Counts } from './meter.ts'
 import { denied } from './access.ts'
-import { knownCode, messages, validRef, type Code } from './diagnostics.ts'
+import { knownCode, messages, preparationCodes, validRef, type Code } from './diagnostics.ts'
 
 type Packet = Record<string, unknown>
 type Entry = { id: string; name: string; agent: Provider; row: BridgeModel; upstream: CenterClient }
@@ -153,7 +153,7 @@ export class RelaySession {
     })
   }
   check() {
-    if (!this.allowed()) this.fail(denied)
+    if (!this.allowed()) this.fail(denied, 'ACCESS_REVOKED')
   }
   disconnected() {
     this.stop()
@@ -200,7 +200,7 @@ export class RelaySession {
       const e = packet.event as Packet
       if (e.type === 'ready') {
         if (this.phase !== 'opening' || e.model !== this.entry.row.model || e.fullAccess === true)
-          return this.fail(denied)
+          return this.fail(denied, 'ACCESS_DENIED')
         this.phase = 'ready'
         return this.send({
           kind: 'event',
@@ -222,7 +222,7 @@ export class RelaySession {
     this.send(packet)
   }
   receive(packet: Packet) {
-    if (!this.allowed()) return this.fail(denied)
+    if (!this.allowed()) return this.fail(denied, 'ACCESS_REVOKED')
     if (packet.kind === 'prompt') {
       this.ref = validRef(packet.ref) ? packet.ref : undefined
       if (
@@ -230,12 +230,12 @@ export class RelaySession {
         (packet.model !== undefined && packet.model !== wire(this.entry.id)) ||
         (packet.effort !== undefined && !safeEffort(packet.effort))
       )
-        return this.fail(denied)
+        return this.fail(denied, 'ACCESS_DENIED')
       void this.prompt(packet).catch(() => this.fail('中转请求失败。'))
       return
     }
     if (!['result', 'agyResult', 'approve', 'cancel', 'image'].includes(String(packet.kind)))
-      return this.fail(denied)
+      return this.fail(denied, 'ACCESS_DENIED')
     if (packet.kind === 'cancel' && this.phase === 'checking') {
       this.checking?.abort()
       this.upstream!.send({ kind: 'cancel' })
@@ -263,7 +263,7 @@ export class RelaySession {
       })
       if (checking.signal.aborted || !this.allowed()) {
         result.releaseUnsent?.()
-        if (!checking.signal.aborted) this.fail(denied)
+        if (!checking.signal.aborted) this.fail(denied, 'ACCESS_DENIED')
         return
       }
       if (result.error) {
@@ -282,6 +282,14 @@ export class RelaySession {
   }
 }
 const relayErrors = new Set<Code>([
+  ...preparationCodes,
+  'SESSION_UNCONFIRMED',
+  'SESSION_CLOSED',
+  'CATALOG_TIMEOUT',
+  'CATALOG_INVALID',
+  'CATALOG_EMPTY',
+  'PROCESS_INPUT',
+  'PROCESS_OUTPUT',
   'SESSION_LIMIT',
   'ACCESS_REVOKED',
   'ACCESS_DENIED',

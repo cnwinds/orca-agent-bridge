@@ -1103,10 +1103,19 @@ export class Controller {
     const doOne = this.queue.then(async () => {
       if (this.closed) throw Error('插件正在停止。')
       this.s.error = ''
+      // 查询开始前计时，避免慢查询失败后才创建记录而显示耗时为零。
+      const catalog = action.type === 'hostModels'
+      const agent =
+        catalog || action.type === 'loadProfiles' || action.type === 'setProfilePool'
+          ? action.agent
+          : action.type === 'loadCodexAccounts' || action.type === 'setCodexPool'
+            ? 'codex'
+            : undefined
+      const query =
+        agent && this.diagnostics.begin('center', catalog ? 'catalog' : 'settings', { agent })
       try {
         await this.perform(action)
       } catch (e) {
-        const catalog = action.type === 'hostModels'
         if (catalog) this.cli?.catalogResult(action.agent, e)
         const side = [
           'setFullAccess',
@@ -1134,23 +1143,24 @@ export class Controller {
           ].includes(action.type)
             ? action.id
             : undefined
-        this.diagnostics
-          .begin(
+        const trace =
+          query ??
+          this.diagnostics.begin(
             side,
-            catalog ? 'catalog' : action.type === 'updateDevice' ? 'update' : 'settings',
-            catalog ? { agent: action.agent } : {},
+            action.type === 'updateDevice' ? 'update' : 'settings',
+            {},
             device
           )
-          .fail(
-            catalog
-              ? catalogFailure(e)
-              : action.type === 'updateDevice'
-                ? 'DEVICE_UPDATE_REQUEST_FAILED'
-                : e instanceof Fault
-                  ? e.code
-                  : 'SETTINGS_FAILED',
-            e instanceof Fault ? e.details : {}
-          )
+        trace.fail(
+          catalog
+            ? catalogFailure(e)
+            : action.type === 'updateDevice'
+              ? 'DEVICE_UPDATE_REQUEST_FAILED'
+              : e instanceof Fault
+                ? e.code
+                : 'SETTINGS_FAILED',
+          e instanceof Fault ? e.details : {}
+        )
         this.s.error = friendly(e)
       }
       this.update()

@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { assertReadFailed, faults } from './profile-faults.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -199,4 +200,82 @@ test('真实 Pi 按配置隔离同名服务的模型和并发请求，显式目�
   unlinkSync(join(dir('.pi', 'profiles', 'work'), 'auth.json'))
   await assert.rejects(list()[1].adapter.models(), /中心没有可用 Pi 模型/)
   assert.equal(calls.length, 2)
+})
+
+test('Pi 配置目录缺失或没有符合要求的配置时返回空列表', (t) => {
+  const { home, dir, list } = fixture(t)
+  assert.deepEqual(list(), [])
+  const emptyHome = dir('empty-home')
+  assert.deepEqual(discoverPiProfiles({ HOME: emptyHome }), [])
+  assert.deepEqual(discoverPiProfiles({ HOME: join(home, 'absent') }), [])
+  writeFileSync(join(dir('.pi', 'agent'), 'settings.json'), '{}')
+  assert.deepEqual(list(), [])
+})
+
+test('Pi 目录枚举或关键元数据访问失败且无可用配置时报告故障', (t) => {
+  const { home, dir, profiles, list } = fixture(t)
+  for (const [method, target, code] of [
+    ['lstatSync', home, 'EACCES'],
+    ['lstatSync', join(home, '.pi'), 'EPERM'],
+    ['lstatSync', profiles, 'EIO'],
+    ['realpathSync', home, 'EACCES'],
+    ['readdirSync', profiles, 'EIO']
+  ] as const) {
+    const restore = faults(t, [{ method, match: (path) => path === target, code }])
+    assertReadFailed(list, home)
+    restore()
+  }
+  const work = dir('.pi', 'profiles', 'work')
+  const auth = join(work, 'auth.json')
+  writeFileSync(auth, '{}')
+  for (const [method, code] of [
+    ['lstatSync', 'EACCES'],
+    ['realpathSync', 'EIO']
+  ] as const) {
+    const restore = faults(t, [{ method, match: (path) => path === auth, code }])
+    assertReadFailed(list, home)
+    restore()
+  }
+})
+
+test('Pi 部分配置可读时保留已有配置', (t) => {
+  const { dir, profiles, list } = fixture(t)
+  const agent = dir('.pi', 'agent')
+  writeFileSync(join(agent, 'auth.json'), '{}')
+  let restore = faults(t, [
+    { method: 'readdirSync', match: (path) => path === profiles, code: 'EACCES' }
+  ])
+  assert.deepEqual(
+    list().map((p) => p.label),
+    ['默认']
+  )
+  restore()
+  restore = faults(t, [{ method: 'lstatSync', match: (path) => path === agent, code: 'EIO' }])
+  const work = dir('.pi', 'profiles', 'work')
+  writeFileSync(join(work, 'auth.json'), '{}')
+  assert.deepEqual(
+    list().map((p) => p.label),
+    ['work']
+  )
+  restore()
+  const other = dir('.pi', 'profiles', 'other')
+  writeFileSync(join(other, 'auth.json'), '{}')
+  restore = faults(t, [{ method: 'lstatSync', match: (path) => path === work, code: 'EACCES' }])
+  assert.deepEqual(
+    list().map((p) => p.label),
+    ['默认', 'other']
+  )
+  restore()
+})
+
+test('Pi 运行中复核读取失败时严格判定失效并关闭权限', async (t) => {
+  const { dir, list, run } = fixture(t)
+  const agent = dir('.pi', 'agent')
+  const auth = join(agent, 'auth.json')
+  writeFileSync(auth, '{}')
+  const [profile] = list()
+  assert.ok(profile)
+  faults(t, [{ method: 'lstatSync', match: (path) => path === auth, code: 'EACCES' }])
+  await assert.rejects(profile.adapter.models(), /Pi 配置已变化/)
+  await assert.rejects(run(profile), /Pi 配置已变化/)
 })

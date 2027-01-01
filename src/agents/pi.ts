@@ -52,8 +52,8 @@ async function invoke(
   signal?: AbortSignal,
   input?: Input
 ): Promise<ModelCatalog | string> {
-  if (signal?.aborted) throw new AgentError(cancelled)
-  if (directory && !directory.current()) throw new AgentError(profileChanged)
+  if (signal?.aborted) throw new AgentError(cancelled, 'CANCELLED')
+  if (directory && !directory.current()) throw new AgentError(profileChanged, 'PROFILE_CHANGED')
   const { binary, entry } = launcher()
   const args = [entry, ...flags]
   if (directory) args.push('--agent-dir', directory.path)
@@ -66,7 +66,7 @@ async function invoke(
       !input.model.slice(slash + 1) ||
       (input.effort !== undefined && !levels.includes(input.effort))
     )
-      throw new AgentError(mismatch)
+      throw new AgentError(mismatch, 'MODEL_MISMATCH')
     args.push('--provider', input.model.slice(0, slash), '--model', input.model.slice(slash + 1))
     if (input.effort) args.push('--thinking', input.effort)
   }
@@ -86,7 +86,7 @@ async function invoke(
     })
     let state: Packet | undefined
     let result: ModelCatalog | string | undefined
-    let error = ''
+    let error: Error | undefined
     let requested = false
     let counted = false
     let accepted = false
@@ -95,12 +95,12 @@ async function invoke(
     let bytes = 0
     let stopping = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop('中心 Pi 请求超时。'), input ? 180000 : 15000)
-    const abort = () => stop(cancelled)
-    function stop(why = '') {
+    const timer = setTimeout(() => stop('中心 Pi 请求超时。', 'TIMEOUT'), input ? 180000 : 15000)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
-      error = why
+      if (why) error = new AgentError(why, diagnostic)
       clearTimeout(timer)
       if (why) child.kill('SIGKILL')
       else child.stdin.end()
@@ -120,24 +120,25 @@ async function invoke(
             (identifier(state.model) !== input.model ||
               (input.effort && state.thinkingLevel !== input.effort))
           )
-            return stop(mismatch)
+            return stop(mismatch, 'MODEL_MISMATCH')
           return send('get_available_models')
         }
         if (msg.id === 'get_available_models' && state && !requested) {
           // CLI 启动期间配置可能被移除或替换，发送提示前再次核对。
-          if (directory && !directory.current()) return stop(profileChanged)
+          if (directory && !directory.current()) return stop(profileChanged, 'PROFILE_CHANGED')
           let models: ModelCatalog
           try {
             models = catalog(msg.data.models, state)
           } catch {
-            return stop(login)
+            return stop(login, 'CATALOG_INVALID')
           }
           if (!input) {
             result = models
             return stop()
           }
           const row = models.data.find((m) => m.model === input.model)
-          if (!row || (input.effort && !supportsEffort(row, input.effort))) return stop(mismatch)
+          if (!row || (input.effort && !supportsEffort(row, input.effort)))
+            return stop(mismatch, 'MODEL_MISMATCH')
           requested = true
           return send('prompt', { message: input.prompt })
         }
@@ -169,7 +170,7 @@ async function invoke(
           answer.provider + '/' + answer.model !== input.model ||
           (input.effort && answer.thinkingLevel !== input.effort)
         )
-          return stop(mismatch)
+          return stop(mismatch, 'MODEL_MISMATCH')
         // 本次 run 只允许单条助手回复，不能再把更新帧或结算帧重复计入。
         if (requested && !counted && input.usage) {
           const usage = textUsage(answer.usage, 'pi')
@@ -218,8 +219,8 @@ async function invoke(
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(new AgentError(cancelled))
-      if (error || result === undefined) return reject(new AgentError(error || failed))
+      if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error || result === undefined) return reject(error ?? new AgentError(failed))
       resolve(result)
     })
     signal?.addEventListener('abort', abort, { once: true })

@@ -121,7 +121,7 @@ export class CenterClient {
         this.probe = undefined
         clearTimeout(timer)
         const fail = (code: Code) => {
-          trace?.fail(code, code === 'CATALOG_TIMEOUT' ? { stoppedBy: 'timeout' } : {})
+          trace?.fail(code)
           reject(fault(code))
         }
         if (!packet) return fail(local ?? 'CONNECTION_LOST')
@@ -151,7 +151,8 @@ export class CenterClient {
       }
       const timer = setTimeout(
         () => finish(undefined, undefined, 'CATALOG_TIMEOUT'),
-        agent ? 35000 : agy ? 22000 : 10500
+        // Codex 先读取账号（最多两次 8 秒），再探测模型（每批最多 8 秒）。
+        agy ? 22000 : 35000
       )
       this.probe = { id, finish }
       try {

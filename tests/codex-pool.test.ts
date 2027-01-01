@@ -52,7 +52,7 @@ test('系统未登录时仅使用 Orca 当前托管账号，额度未知不妨�
     () => {},
     signal
   )
-  assert.deepEqual(await pool.defaultLogin(signal), { account: current, unavailable: false })
+  assert.deepEqual(await pool.defaultLogin(signal), { account: current })
   assert.deepEqual(pool.preferences, { enabled: false, ids: [] })
   assert.doesNotMatch(JSON.stringify(pool.snapshot()), /active|fixture|current@/)
   rows.push(account('system'))
@@ -61,7 +61,7 @@ test('系统未登录时仅使用 Orca 当前托管账号，额度未知不妨�
   current.active = false
   assert.equal((await pool.defaultLogin(signal)).account, undefined)
   rows.length = 0
-  assert.deepEqual(await pool.defaultLogin(signal), { account: undefined, unavailable: false })
+  assert.deepEqual(await pool.defaultLogin(signal), { account: undefined })
 })
 
 test('并发默认登录合并查询，不等待额度发现，也不替换已有的分配快照', async () => {
@@ -102,7 +102,9 @@ test('默认登录读取失败时沿用系统，读取期间启用分配或取�
     () => {},
     signal
   )
-  assert.deepEqual(await failed.defaultLogin(signal), { account: undefined, unavailable: true })
+  const result = await failed.defaultLogin(signal)
+  assert.equal(result.account, undefined)
+  assert.equal(result.failure?.code, 'ACCOUNT_READ_FAILED')
   for (const cancel of [true, false]) {
     const gate = deferred()
     const ctrl = new AbortController()
@@ -137,7 +139,7 @@ test('按最紧的已知额度窗口排序，只有周额度的套餐仍可用�
   const specific = await pool.acquire('system', signal)
   assert.equal(specific.home, undefined)
   assert.equal(specific.email, rows[0].email)
-  await assert.rejects(pool.acquire('high', signal), /没有可用/)
+  await assert.rejects(pool.acquire('high', signal), { code: 'MODEL_UNAVAILABLE' })
   specific.release()
   rows[0].session = 98
   const next = await pool.acquire('shared', signal)
@@ -206,11 +208,29 @@ test('未知、过期、异常和耗尽的额度均不探测模型，不回退�
     return models(r, s)
   })
   pool.configure({ enabled: true, ids: ids.slice(0, -1) })
-  await assert.rejects(pool.catalog(signal), /没有可用/)
-  await assert.rejects(pool.acquire('', signal), /没有可用/)
+  await assert.rejects(pool.catalog(signal), { code: 'QUOTA_UNKNOWN' })
+  await assert.rejects(pool.acquire('', signal), { code: 'QUOTA_UNKNOWN' })
   assert.equal(calls, 0)
   assert.equal(JSON.stringify(pool.preferences).includes('example.invalid'), false)
   assert.equal(JSON.stringify(pool.snapshot()).includes('/fixture/'), false)
+})
+test('区分空名单、零额度、额度未知、设备策略与模型不匹配', async () => {
+  const rows = [account('one', 0)]
+  const { pool } = await poolOf(rows)
+  await assert.rejects(pool.catalog(signal), { code: 'POOL_EXHAUSTED' })
+  rows[0] = account('one')
+  await assert.rejects(pool.acquire('', signal), { code: 'QUOTA_UNKNOWN' })
+  rows[0] = account('one', 75)
+  await assert.rejects(
+    pool.acquire('shared', signal, () => false),
+    { code: 'POLICY_LIMIT' }
+  )
+  await assert.rejects(
+    pool.acquire('absent', signal, () => false),
+    { code: 'MODEL_UNAVAILABLE' }
+  )
+  rows.length = 0
+  await assert.rejects(pool.acquire('', signal), { code: 'POOL_EMPTY' })
 })
 test('账号取消、同槽位改登、新增登录均不会继承旧授权；单账号模型探测失败不影响其他账号', async () => {
   const rows = [account('broken', 99), account('good', 55)]
@@ -303,6 +323,9 @@ test('只有中心确认并保存成功后启用，重启保留，读取失败�
   const failed = await other.c.act({ type: 'loadCodexAccounts' })
   assert.doesNotMatch(JSON.stringify(failed), /私人信息|foo@/)
   assert.ok(failed.host.codexPool.error)
+  const page = (await other.c.act({ type: 'diagnostics', query: { agent: 'codex' } })).diagnostics!
+  assert.equal(page.rows[0].code, 'ACCOUNT_READ_FAILED')
+  assert.equal(page.rows[0].stage, 'settings')
   await assert.rejects(other.cfg.codexPool!.acquire('', signal), /无法读取/)
   const off = await other.c.act({ type: 'setCodexPool', enabled: false, ids: [] })
   assert.equal(off.host.codexPool.enabled, false)

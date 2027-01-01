@@ -93,7 +93,11 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
       if (process.env.KIRO_API_KEY) env.KIRO_API_KEY = process.env.KIRO_API_KEY
       const command = (args: string[], text?: string) => run(args, cwd, env, signal, text)
       const [namePart, actual] = (await command(['--version'])).trim().split(/\s+/)
-      if (namePart !== 'kiro-cli' || actual !== versions.kiro) throw Error()
+      if (namePart !== 'kiro-cli' || actual !== versions.kiro)
+        throw new AgentError(
+          '请在中心检查 Kiro CLI 版本，要求 ' + versions.kiro + '。',
+          'CENTER_RUNTIME_FAILED'
+        )
       if (!input) return await command(['chat', '--list-models', '--format', 'json'])
       const name = 'bridge-' + randomUUID()
       writeFileSync(
@@ -131,6 +135,12 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
       )
       signal.throwIfAborted()
       return result.trim()
+    } catch (error) {
+      if (signal.aborted)
+        throw timeout.aborted && signal.reason === timeout.reason
+          ? new AgentError('中心 Kiro 请求超时。', 'TIMEOUT')
+          : new AgentError('Kiro 请求已取消。', 'CANCELLED')
+      throw error
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {})
     }
@@ -155,7 +165,9 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
     async models(signal) {
       try {
         const result = JSON.parse(await execute(signal))
-        if (!Array.isArray(result.models)) throw Error()
+        if (!Array.isArray(result?.models))
+          throw new AgentError('Kiro 返回的模型列表格式异常。', 'CATALOG_INVALID')
+        if (!result.models.length) throw new AgentError('Kiro 返回的模型列表为空。', 'CATALOG_EMPTY')
         return cleanCatalog({
           model: result.default_model,
           data: result.models.flatMap((row: unknown) => {
@@ -164,17 +176,20 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
             return [{ model: row.model_id }]
           })
         })
-      } catch {
+      } catch (error) {
+        if (error instanceof AgentError) throw error
         throw new AgentError('无法读取 Kiro 模型，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
       }
     },
     async run(input) {
-      if (!model(input.model) || input.effort) throw new AgentError('Kiro 模型或强度无效。')
+      if (!model(input.model) || input.effort)
+        throw new AgentError('Kiro 模型或强度无效。', 'MODEL_MISMATCH')
       try {
         const text = await execute(input.signal, input)
         if (!text) throw Error()
         return text
-      } catch {
+      } catch (error) {
+        if (error instanceof AgentError) throw error
         throw new AgentError(
           input.signal.aborted ? 'Kiro 请求已取消。' : 'Kiro 未返回文本，请检查登录和所选模型。'
         )

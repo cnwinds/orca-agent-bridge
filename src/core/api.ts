@@ -1,6 +1,6 @@
 import type { Extra } from './input.ts'
 import type { Meter } from './meter.ts'
-import type { Trace } from './diagnostics.ts'
+import type { Code, Trace } from './diagnostics.ts'
 
 // 中心仅允许工作机请求本人在此电脑上的会话，不暴露通用 RPC。
 export type CommandEvent = {
@@ -59,7 +59,7 @@ export type StartOptions = {
   model: string
   cwd: string
   env: NodeJS.ProcessEnv
-  emit: (event: CodexEvent) => void
+  emit: (event: CodexEvent, failure?: Code) => void
 }
 
 export interface AgentSession {

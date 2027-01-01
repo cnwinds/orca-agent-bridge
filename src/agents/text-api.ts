@@ -80,7 +80,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
   const variable = gemini ? 'GEMINI_API_KEY' : 'MOONSHOT_API_KEY'
   async function query(path: string, signal: AbortSignal, body?: Json) {
     const key = env[variable]?.trim()
-    if (!key) throw new AgentError('请在中心设置 ' + variable + ' 并重启 Orca。')
+    if (!key) throw new AgentError('请在中心设置 ' + variable + ' 并重启 Orca。', 'API_NOT_CONFIGURED')
     try {
       signal.throwIfAborted()
       const result = await send(
@@ -95,7 +95,12 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
     } catch (e) {
       if (e instanceof Fault) throw e
       throw new AgentError(
-        name + (signal.aborted ? ' 请求已取消或超时。' : ' 服务不可用，请检查中心的 API 密钥和模型。')
+        name + (signal.aborted ? ' 请求已取消或超时。' : ' 服务不可用，请检查中心的 API 密钥和模型。'),
+        signal.aborted
+          ? signal.reason?.name === 'TimeoutError'
+            ? 'TIMEOUT'
+            : 'CANCELLED'
+          : 'API_FAILED'
       )
     }
   }
@@ -127,7 +132,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
   }
   function check(model: string, effort?: string) {
     if (!safeModel(model) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model) || effort)
-      throw new AgentError('模型或推理强度不可用。')
+      throw new AgentError('模型或推理强度不可用。', 'MODEL_MISMATCH')
   }
   const ask = (model: string, body: Json, parent: AbortSignal) => {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(180000)])

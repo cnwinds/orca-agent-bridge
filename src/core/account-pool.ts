@@ -1,7 +1,5 @@
 import type { PoolState } from '../protocol.ts'
-import { Fault } from './diagnostics.ts'
-
-export class PoolUnavailable extends Error {}
+import { Fault, fault } from './diagnostics.ts'
 import { cleanCatalog, type BridgeModel, type ModelCatalog } from './models.ts'
 
 export type PoolChoice = Pick<PoolState, 'enabled' | 'ids'>
@@ -14,17 +12,16 @@ type Entry<R> = { value: R; key: string }
 type Candidate<R, B> = { row: Entry<R>; bound: B }
 type Details = Omit<NonNullable<PoolState['accounts']>[number], 'busy' | 'id'>
 type Source<R, B> = {
-  name: string
+  readFailure(error: unknown): Fault
   read(): R[] | Promise<R[]>
   key(row: R): string
   quotaKey?(row: R): string
   describe(row: R, now: number): Details
   probe(row: R, signal: AbortSignal): Promise<B>
   // 只有提供可信用量的服务按额度计权。其他服务在相同占用时轮转。
-  quota?(row: R, now: number): { remaining: number; weekly?: number }
+  quota?(row: R, now: number): { remaining?: number; weekly?: number }
 }
 const cacheTime = 60_000
-const changed = '中心的分配设置已变化，请重新连接。'
 function validIds(ids: unknown): ids is string[] {
   return (
     Array.isArray(ids) &&
@@ -57,9 +54,6 @@ export class AccountPool<R, B extends Bound> {
     this.source = source
     this.notify = notify
     this.lifetime = lifetime
-  }
-  private get unavailable() {
-    return '中心没有可用的 ' + this.source.name + '，请核对分配设置和可用额度。'
   }
   get enabled() {
     return this.choice.enabled
@@ -112,10 +106,11 @@ export class AccountPool<R, B extends Bound> {
         this.loadedAt = Date.now()
         return rows
       })
-      .catch(() => {
+      .catch((error) => {
         this.rows = undefined
-        this.error = '无法读取本机 ' + this.source.name + '，请检查后刷新。'
-        throw Error(this.error)
+        const failure = this.source.readFailure(error)
+        this.error = failure.message
+        throw failure
       })
       .finally(() => {
         this.loading = undefined
@@ -123,11 +118,11 @@ export class AccountPool<R, B extends Bound> {
       })
     return this.loading
   }
-  refresh() {
+  async refresh() {
     this.catalogs.clear()
-    return this.discover()
+    await this.load(true)
   }
-  // 仅枚举账号，不启动智能体，也不打断其他工作机正在使用的模型目录缓存。
+  // 后台发现不阻断启动。用户主动刷新时由控制器记录失败。
   async discover() {
     try {
       await this.load(true)
@@ -169,19 +164,32 @@ export class AccountPool<R, B extends Bound> {
   }
   private remaining(row: Entry<R>, now: number) {
     if ((this.limited.get(this.quotaKey(row)) ?? 0) > now) return 0
-    return this.source.quota?.(row.value, now).remaining ?? 1
+    return this.source.quota ? (this.source.quota(row.value, now).remaining ?? 0) : 1
+  }
+  private noQuota(rows: Entry<R>[]) {
+    const now = Date.now()
+    // 缺失、过期的快照不代表额度已耗尽，也不能用于分配。
+    const unknown = rows.some(
+      (r) =>
+        (this.limited.get(this.quotaKey(r)) ?? 0) <= now &&
+        this.source.quota?.(r.value, now).remaining === undefined
+    )
+    return fault(unknown ? 'QUOTA_UNKNOWN' : 'POOL_EXHAUSTED')
   }
   private async candidates(signal: AbortSignal, fresh: boolean): Promise<Candidate<R, B>[]> {
     const choice = this.choice
     const check = () => {
       signal.throwIfAborted()
       this.lifetime.throwIfAborted()
-      if (choice !== this.choice || !this.enabled) throw Error(changed)
+      if (choice !== this.choice || !this.enabled) throw fault('POOL_CHANGED')
     }
     check()
     const rows = await this.load(fresh)
     check()
-    const available = rows.filter((r) => choice.ids.includes(r.key) && this.remaining(r, Date.now()) > 0)
+    const chosen = rows.filter((r) => choice.ids.includes(r.key))
+    if (!chosen.length) throw fault('POOL_EMPTY')
+    const available = chosen.filter((r) => this.remaining(r, Date.now()) > 0)
+    if (!available.length) throw this.noQuota(chosen)
     const results: Candidate<R, B>[] = []
     const failures: unknown[] = []
     let next = 0
@@ -203,10 +211,7 @@ export class AccountPool<R, B extends Bound> {
       const first = failures[0]
       if (first instanceof Fault && failures.every((e) => e instanceof Fault && e.code === first.code))
         throw first
-      if (failures.length) throw new PoolUnavailable('中心没有可用的模型目录，请在中心重新读取。')
-      if (rows.some((r) => choice.ids.includes(r.key)))
-        throw new PoolUnavailable('中心选中的登录没有可用额度，请核对额度和分配设置。')
-      throw new PoolUnavailable(this.unavailable)
+      throw fault('POOL_CATALOG_FAILED')
     }
     return results
   }
@@ -228,9 +233,10 @@ export class AccountPool<R, B extends Bound> {
   }
   async catalog(signal: AbortSignal) {
     const rev = this.revision
-    const list = this.rank(await this.candidates(signal, false))
-    if (rev !== this.revision) throw Error(changed)
-    if (!list.length) throw new PoolUnavailable(this.unavailable)
+    const candidates = await this.candidates(signal, false)
+    if (rev !== this.revision) throw fault('POOL_CHANGED')
+    const list = this.rank(candidates)
+    if (!list.length) throw this.noQuota(candidates.map(({ row }) => row))
     const { model, effort } = list[0].bound.catalog
     // 同名模型只占一个名额，避免多个相似目录耗尽原生窗口的 2000 项上限。
     const models = new Map<string, BridgeModel>()
@@ -254,18 +260,17 @@ export class AccountPool<R, B extends Bound> {
     const rev = this.revision
     const list = await this.candidates(signal, true)
     signal.throwIfAborted()
-    if (rev !== this.revision) throw Error(changed)
+    if (rev !== this.revision) throw fault('POOL_CHANGED')
     // 排序与占位之间没有 await，确保同时发起的会话能看到彼此的占用。
-    const available = this.rank(list).filter(
-      ({ bound, row }) =>
-        (!model || bound.catalog.data.some((r) => r.model === model)) &&
-        (!eligible || eligible(row.value))
+    const ranked = this.rank(list)
+    if (!ranked.length) throw this.noQuota(list.map(({ row }) => row))
+    const matching = ranked.filter(
+      ({ bound }) => !model || bound.catalog.data.some((r) => r.model === model)
     )
+    if (!matching.length) throw fault('MODEL_UNAVAILABLE')
+    const available = eligible ? matching.filter(({ row }) => eligible(row.value)) : matching
     const selected = (prefer && available.find(({ row }) => prefer(row.value))) || available[0]
-    if (!selected)
-      throw new PoolUnavailable(
-        '当前没有可用的 ' + this.source.name + ' 支持该模型，请换模型或检查中心配置。'
-      )
+    if (!selected) throw fault('POLICY_LIMIT')
     const { key } = selected.row
     const quotaKey = this.quotaKey(selected.row)
     if (!this.source.quota) this.last.set(key, ++this.sequence)

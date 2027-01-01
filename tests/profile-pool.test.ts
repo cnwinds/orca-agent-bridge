@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { Profile } from '../src/agents/types.ts'
+import { AgentError, type Profile } from '../src/agents/types.ts'
 import { Controller, type Services } from '../src/core/controller.ts'
 import { hostCatalog, type Runtime } from '../src/core/center.ts'
 import { cleanCatalog } from '../src/core/models.ts'
@@ -95,6 +95,9 @@ test('从旧版迁移保留 Codex 选择，按智能体保存，仅明确选择�
   failRead = true
   const state = await second.c.act({ type: 'loadProfiles', agent: 'pi' })
   assert.ok(state.host.profilePools.pi.error)
+  const page = (await second.c.act({ type: 'diagnostics', query: { agent: 'pi' } })).diagnostics!
+  assert.equal(page.rows[0].code, 'PROFILE_READ_FAILED')
+  assert.equal(page.rows[0].stage, 'settings')
   assert.doesNotMatch(JSON.stringify(state), /私密路径/)
   await assert.rejects(second.cfg.profilePools!.pi!.acquire('model', signal), /无法读取/)
   await second.c.act({ type: 'setProfilePool', agent: 'pi', enabled: false, ids: [] })
@@ -151,6 +154,38 @@ test('目录缓存和执行绑定同一个适配器，已变更的命令、新�
   assert.ok(pool.enabled)
   await assert.rejects(pool.catalog(signal), /没有可用/)
   assert.deepEqual(probes, ['b'])
+})
+
+test('所选命令不可用时目录和会话保留对应错误码，不回显配置内容', async () => {
+  const profiles: Profile[] = [
+    {
+      id: 'demo',
+      label: 'demo',
+      adapter: {
+        id: 'cursor',
+        name: 'Cursor',
+        async models() {
+          throw new AgentError('local-detail', 'CURSOR_COMMAND')
+        },
+        async run() {
+          throw Error()
+        }
+      }
+    }
+  ]
+  const pool = new ProfilePool(
+    'cursor',
+    () => profiles,
+    () => {},
+    signal
+  )
+  await pool.refresh()
+  pool.configure({ enabled: true, ids: [pool.snapshot().accounts![0].id] })
+  for (const action of [() => pool.catalog(signal), () => pool.acquire('shared', signal)]) {
+    await assert.rejects(action(), { code: 'CURSOR_COMMAND', message: /^((?!local-detail).)*$/ })
+  }
+  profiles[0].adapter.id = 'pi'
+  await assert.rejects(pool.catalog(signal), { code: 'PROFILE_CHANGED' })
 })
 
 test('大目录先去重，个别配置失败可恢复，变更名单取消旧探测', async () => {

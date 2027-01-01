@@ -35,12 +35,35 @@ export const messages = {
   PROCESS_EXITED: '智能体进程意外退出，请查看退出码或终止信号。',
   PROCESS_START: '智能体进程未能启动，请核对安装与权限。',
   PROCESS_INPUT: '智能体输入通道已关闭。',
+  PROCESS_OUTPUT: '智能体输出或日志通道异常。',
   HANDSHAKE_TIMEOUT: '智能体握手超时。',
   HOOK_UNAVAILABLE: '原生工具未能启用，已在交付前尝试文本通道。',
   HOOK_REJECTED: '工具通道校验失败，本轮已停止。',
   TIMEOUT: '操作超时，请检查连接和智能体状态。',
   CANCELLED: '本轮已由用户取消。',
   AUTH_FAILED: '登录不可用，请在中心核对登录状态。',
+  ACCOUNT_TIMEOUT: '中心读取 Orca 的 Codex 账号信息超时，请稍后重试。',
+  ACCOUNT_READ_FAILED: '中心无法读取本机 Orca 的 Codex 账号信息，请检查 Orca 运行状态后重试。',
+  ACCOUNT_INVALID: 'Orca 返回的 Codex 账号信息格式异常，请在中心重新读取。',
+  PROFILE_READ_FAILED: '中心无法读取本机智能体配置，请检查配置后刷新。',
+  CURSOR_COMMAND: '中心的 Cursor 命令不可用，请检查自建命令和 CLI 版本。',
+  PROFILE_CHANGED: '中心选定的命令或配置已变化，请重新读取并确认。',
+  API_NOT_CONFIGURED: '中心未配置该模型服务所需的 API 密钥。',
+  POOL_CHANGED: '中心的分配设置已变化，请刷新模型后重试。',
+  POOL_EMPTY: '中心没有可用的已选登录或配置，请检查分配设置。',
+  QUOTA_UNKNOWN: '中心没有可用的最新额度信息，请刷新账号额度后重试。',
+  POOL_EXHAUSTED: '中心选中的账号暂时没有可用额度，请核对额度和分配设置。',
+  POOL_CATALOG_FAILED: '中心没有可用的模型目录，请检查所选登录或配置的模型列表。',
+  CODEX_ACCOUNT_INVALID: '无法核对 Codex 返回的账号信息，请在中心重新读取。',
+  CODEX_ACCOUNT_MISMATCH: '无法确认中心选定的 Codex 账号，请在中心检查登录。',
+  CODEX_CONFIG_INVALID: '无法核对 Codex 配置，请检查中心的 Codex 设置。',
+  CODEX_PROVIDER: '中心配置了其他模型服务，请在中心使用标准的 ChatGPT 登录环境。',
+  CODEX_INITIALIZE: '中心与 Codex 初始化握手失败，请检查中心的 Codex 版本。',
+  CODEX_ACCOUNT_FAILED: '中心向 Codex 查询当前登录失败，请稍后重试。',
+  CODEX_CONFIG_FAILED: '中心向 Codex 读取配置失败，请检查中心的 Codex 设置。',
+  CODEX_DIRECTORY: '中心无法创建 Codex 临时目录，请检查磁盘空间和写入权限。',
+  SESSION_UNCONFIRMED: 'Codex 未确认目标工作区、模型来源或所选权限，已停止会话。',
+  SESSION_CLOSED: '中心的 Codex 会话已关闭，请重新建立会话。',
   PROVIDER_DENIED: '模型服务拒绝了请求，请在中心核对服务权限。',
   ACCESS_DENIED: '当前设备或模型未获授权。',
   ACCESS_REVOKED: '设备授权已变更，会话已结束。',
@@ -59,6 +82,7 @@ export const messages = {
   CATALOG_FAILED: '未能读取中心模型列表，请在中心重新读取该服务的模型。',
   CATALOG_BUSY: '中心正在读取模型，请等待当前请求完成后重试。',
   CATALOG_INVALID: '中心返回的模型目录无效，请核对服务和插件版本。',
+  CATALOG_EMPTY: '中心的智能体返回了空模型列表，请检查该服务的可用模型。',
   CATALOG_TIMEOUT: '等待中心返回模型列表超时，请稍后重试。',
   CENTER_RUNTIME_FAILED: '中心的运行环境准备失败，请在中心查看该服务的运行环境。',
   EXECUTOR_FAILED: '工作机执行器或执行通道异常。',
@@ -79,6 +103,10 @@ export const messages = {
 export type Code = keyof typeof messages
 export function diagnosticMessage(row: Pick<Diagnostic, 'code'> & Partial<Diagnostic>) {
   const fallback = messages[row.code as Code]
+  if (row.code === 'PROCESS_START' || row.code === 'CODEX_DIRECTORY') {
+    const code = systemCode({ code: row.systemCode })
+    return fallback + (code ? '（' + code + '）' : '')
+  }
   if (row.code === 'CONNECT_FAILED' || row.code === 'LISTEN_FAILED') {
     const code = systemCode({ code: row.systemCode })
     const hint = networkHints.get(code)
@@ -119,11 +147,36 @@ export class Fault extends Error {
 }
 export const fault = (code: Code, details?: Details) => new Fault(code, details)
 export const knownCode = (v: unknown): v is Code => typeof v === 'string' && Object.hasOwn(messages, v)
+// 账号分配和 Codex 初始化都在创建会话和读取模型时执行。中转只转发固定提示。
+export const preparationCodes: readonly Code[] = [
+  'CURSOR_COMMAND',
+  'PROFILE_CHANGED',
+  'API_NOT_CONFIGURED',
+  'ACCOUNT_TIMEOUT',
+  'ACCOUNT_READ_FAILED',
+  'ACCOUNT_INVALID',
+  'PROFILE_READ_FAILED',
+  'POOL_CHANGED',
+  'POOL_EMPTY',
+  'QUOTA_UNKNOWN',
+  'POOL_EXHAUSTED',
+  'POOL_CATALOG_FAILED',
+  'CODEX_ACCOUNT_INVALID',
+  'CODEX_ACCOUNT_MISMATCH',
+  'CODEX_CONFIG_INVALID',
+  'CODEX_PROVIDER',
+  'CODEX_INITIALIZE',
+  'CODEX_ACCOUNT_FAILED',
+  'CODEX_CONFIG_FAILED',
+  'CODEX_DIRECTORY'
+]
 // 目录请求只接受和本次请求相关的错误。不得把对端发来的任意文本或其它操作的码当成诊断。
 const catalogCodes = new Set<Code>([
+  ...preparationCodes,
   'CATALOG_FAILED',
   'CATALOG_BUSY',
   'CATALOG_INVALID',
+  'CATALOG_EMPTY',
   'CATALOG_TIMEOUT',
   'CENTER_RUNTIME_FAILED',
   'ACCESS_DENIED',
@@ -136,6 +189,7 @@ const catalogCodes = new Set<Code>([
   'PROCESS_EXITED',
   'PROCESS_START',
   'PROCESS_INPUT',
+  'PROCESS_OUTPUT',
   'STREAM_INVALID_JSON',
   'STREAM_TOO_LARGE',
   'STREAM_INVALID_EVENT',
@@ -220,6 +274,10 @@ export function sanitize(raw: unknown): Diagnostic | undefined {
     const code = systemCode({ code: r.systemCode })
     if (code) out.systemCode = code
   } else {
+    if (r.code === 'PROCESS_START' || r.code === 'CODEX_DIRECTORY') {
+      const code = systemCode({ code: r.systemCode })
+      if (code) out.systemCode = code
+    }
     if (typeof r.exit === 'number' && Number.isInteger(r.exit) && Math.abs(r.exit) <= 4294967295)
       out.exit = r.exit
     if (typeof r.http === 'number' && Number.isInteger(r.http) && r.http >= 100 && r.http <= 599)
@@ -319,6 +377,9 @@ export class Trace {
       const at = Date.now()
       const row = sanitize({
         ...this.data,
+        ...((code === 'ACCOUNT_TIMEOUT' || code === 'CATALOG_TIMEOUT' || code === 'TIMEOUT') && {
+          stoppedBy: 'timeout'
+        }),
         ...details,
         at,
         ref: this.ref,

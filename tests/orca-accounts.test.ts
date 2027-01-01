@@ -16,6 +16,24 @@ const managed = {
 }
 const system = { hasAuth: true, authKind: 'oauth', email: 'system@example.test' }
 
+async function rejectsWith(
+  promise: Promise<unknown>,
+  code: string,
+  details: Record<string, unknown> = {}
+) {
+  await assert.rejects(promise, (error: unknown) => {
+    assert.ok(error instanceof Error)
+    const fault = error as Error & { code?: unknown; details?: unknown }
+    assert.equal(fault.code, code)
+    assert.deepEqual(fault.details, details)
+    assert.doesNotMatch(
+      fault.message,
+      /private|@example\.test|test profile|resources|SIGKILL|ENOENT|malformed|Command failed/i
+    )
+    return true
+  })
+}
+
 function fixture(t: TestContext) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'orca-accounts-')))
   const resources = join(root, 'resources')
@@ -46,7 +64,14 @@ function fixture(t: TestContext) {
     OPENAI_API_KEY: 'private'
   }
   const reply = { stdout: '', error: null as Error | null, failOnce: false }
+  const script: { delay?: number; stdout?: string; error?: Error | null }[] = []
   const calls: { file: string; args: string[]; options: ExecFileOptions }[] = []
+  const timeoutError = () =>
+    Object.assign(Error('Command failed: private'), {
+      code: null,
+      signal: 'SIGKILL',
+      killed: true
+    })
   t.mock.method(
     childProcess,
     'execFile',
@@ -57,6 +82,16 @@ function fixture(t: TestContext) {
       callback: (error: Error | null, text: string) => void
     ) => {
       calls.push({ file, args, options })
+      const item = script.shift()
+      if (item) {
+        const timeout = options.timeout ?? 0
+        if (item.delay && item.delay >= timeout) {
+          setTimeout(() => callback(timeoutError(), ''), timeout)
+        } else if (item.delay) {
+          setTimeout(() => callback(item.error ?? null, item.stdout ?? ''), item.delay)
+        } else callback(item.error ?? null, item.stdout ?? '')
+        return
+      }
       if (reply.failOnce) {
         reply.failOnce = false
         return callback(Error('private timeout'), '')
@@ -76,6 +111,12 @@ function fixture(t: TestContext) {
       weekly: { usedPercent: 50, windowMinutes: 10080, resetsAt: updatedAt + 600_000 }
     }
   }
+  function payload(
+    codex: unknown = { accounts: [managed], activeAccountId: id },
+    rateLimits: unknown = { codex: reading(id) }
+  ) {
+    return JSON.stringify({ ok: true, result: { codex, rateLimits } })
+  }
   function read(rateLimits: unknown, codex: unknown = { accounts: [managed], activeAccountId: id }) {
     reply.stdout = JSON.stringify({
       ok: true,
@@ -83,7 +124,23 @@ function fixture(t: TestContext) {
     })
     return readOrcaAccounts()
   }
-  return { root, resources, bin, profile, base, home, binary, calls, reply, updatedAt, reading, read }
+  return {
+    root,
+    resources,
+    bin,
+    profile,
+    base,
+    home,
+    binary,
+    calls,
+    reply,
+    script,
+    timeoutError,
+    payload,
+    updatedAt,
+    reading,
+    read
+  }
 }
 
 test('固定宿主 CLI、本机实例和参数，仅返回允许的字段与剩余额度', async (t) => {
@@ -123,7 +180,8 @@ test('固定宿主 CLI、本机实例和参数，仅返回允许的字段与剩�
   assert.equal(options.cwd, f.bin)
   assert.deepEqual(options.env, { PATH: f.bin, ORCA_USER_DATA_PATH: f.profile })
   assert.equal(options.shell, false)
-  assert.ok(options.timeout && options.timeout <= 6000)
+  assert.equal(options.timeout, 8000)
+  assert.equal(options.killSignal, 'SIGKILL')
   assert.ok(options.maxBuffer && options.maxBuffer <= 2 * 1024 * 1024)
 })
 
@@ -142,15 +200,14 @@ test('默认登录仅查询本机 Codex，单项失败时再读完整快照，�
   assert.deepEqual(await readOrcaAccounts('login'), expected)
   assert.deepEqual(f.calls[1].args, f.calls[0].args)
   assert.deepEqual(f.calls[2].args, ['account', 'list', '--json'])
-  assert.ok(f.calls[1].options.timeout! + f.calls[2].options.timeout! <= 5500)
+  assert.equal(f.calls[1].options.timeout, 2000)
+  assert.equal(f.calls[2].options.timeout, 8000)
 
   f.reply.stdout = JSON.stringify({ ok: true, result: { ...codex, accounts: [] } })
   assert.deepEqual(await readOrcaAccounts('login'), [])
   assert.equal(f.calls.length, 4)
   f.reply.error = Error('private')
-  await assert.rejects(readOrcaAccounts('login'), {
-    message: '无法读取本机 Orca 的 Codex 账号，请稍后重试。'
-  })
+  await rejectsWith(readOrcaAccounts('login'), 'ACCOUNT_READ_FAILED')
   assert.equal(f.calls.length, 6)
 })
 
@@ -254,19 +311,143 @@ test('不安全实例和目录不启动 CLI，失败时不泄露 stderr、原始
   symlinkSync(f.profile, linked, 'junction')
   for (const path of ['', '.', '//remote/share', linked]) {
     process.env.ORCA_USER_DATA_PATH = path
-    await assert.rejects(readOrcaAccounts(), /无法读取本机/)
+    await rejectsWith(readOrcaAccounts(), 'ACCOUNT_READ_FAILED')
   }
   process.env.ORCA_USER_DATA_PATH = f.profile
   process.env.ORCA_APP_RESOURCES_PATH = '.'
-  await assert.rejects(readOrcaAccounts(), /无法读取本机/)
+  await rejectsWith(readOrcaAccounts(), 'ACCOUNT_READ_FAILED')
   assert.equal(f.calls.length, 0)
   process.env.ORCA_APP_RESOURCES_PATH = f.resources
-  for (const error of [null, Error('private')]) {
-    f.reply.error = error
-    f.reply.stdout = 'private malformed response'
-    await assert.rejects(readOrcaAccounts(), {
-      message: '无法读取本机 Orca 的 Codex 账号，请稍后重试。'
-    })
-  }
+  f.reply.error = null
+  f.reply.stdout = 'private malformed response'
+  await rejectsWith(readOrcaAccounts(), 'ACCOUNT_INVALID')
+  f.reply.error = Error('private')
+  f.reply.stdout = ''
+  await rejectsWith(readOrcaAccounts(), 'ACCOUNT_READ_FAILED')
   assert.equal(f.calls.length, 2)
+})
+
+test('完整查询每次 8000ms，首轮慢于 6135ms 仍成功且不重试', async (t) => {
+  const f = fixture(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  f.script.push({ delay: 6135, stdout: f.payload() })
+  const pending = readOrcaAccounts()
+  t.mock.timers.tick(6135)
+  const rows = await pending
+  assert.equal(rows.length, 1)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0].options.timeout, 8000)
+  assert.equal(f.calls[0].options.killSignal, 'SIGKILL')
+  assert.ok(f.calls[0].options.timeout! > 6135)
+})
+
+test('完整查询仅在确认超时后重试一次，总预算 16 秒', async (t) => {
+  const f = fixture(t)
+  f.script.push({ error: f.timeoutError() }, { stdout: f.payload() })
+  const rows = await readOrcaAccounts()
+  assert.equal(rows.length, 1)
+  assert.equal(f.calls.length, 2)
+  assert.deepEqual(f.calls[0].args, ['account', 'list', '--json'])
+  assert.deepEqual(f.calls[1].args, f.calls[0].args)
+  assert.equal(f.calls[0].options.timeout, 8000)
+  assert.equal(f.calls[1].options.timeout, 8000)
+  assert.ok(f.calls[0].options.timeout! + f.calls[1].options.timeout! <= 16000)
+
+  f.script.push(
+    { error: Object.assign(Error('private'), { code: 'ETIMEDOUT' }) },
+    { stdout: f.payload() }
+  )
+  assert.equal((await readOrcaAccounts()).length, 1)
+  assert.equal(f.calls.length, 4)
+})
+
+test('完整查询连续两次超时报 ACCOUNT_TIMEOUT，不再继续重试', async (t) => {
+  const f = fixture(t)
+  f.script.push({ error: f.timeoutError() }, { error: f.timeoutError() })
+  await rejectsWith(readOrcaAccounts(), 'ACCOUNT_TIMEOUT', { stoppedBy: 'timeout' })
+  assert.equal(f.calls.length, 2)
+
+  f.script.push(
+    { error: Object.assign(Error('private'), { code: 'ETIMEDOUT' }) },
+    { error: Object.assign(Error('private'), { code: 'ETIMEDOUT' }) }
+  )
+  await rejectsWith(readOrcaAccounts(), 'ACCOUNT_TIMEOUT', { stoppedBy: 'timeout' })
+  assert.equal(f.calls.length, 4)
+})
+
+test('永久执行失败、异常退出、外部信号和超长输出不重试，按结构分类', async (t) => {
+  const f = fixture(t)
+  const cases: [Error, string][] = [
+    [
+      Object.assign(Error('spawn private'), { code: 'ENOENT', syscall: 'spawn private' }),
+      'ACCOUNT_READ_FAILED'
+    ],
+    [
+      Object.assign(Error('Command failed: private'), { code: 3, signal: null, killed: false }),
+      'ACCOUNT_READ_FAILED'
+    ],
+    [
+      Object.assign(Error('Command failed: private'), { code: null, signal: 'SIGKILL', killed: false }),
+      'ACCOUNT_READ_FAILED'
+    ],
+    [
+      Object.assign(Error('Command failed: private'), { code: null, signal: 'SIGTERM', killed: false }),
+      'ACCOUNT_READ_FAILED'
+    ],
+    [Error('private timeout'), 'ACCOUNT_READ_FAILED'],
+    [
+      Object.assign(Error('stdout maxBuffer length exceeded'), {
+        code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+      }),
+      'ACCOUNT_INVALID'
+    ]
+  ]
+  for (const [error, code] of cases) {
+    const before = f.calls.length
+    f.script.push({ error })
+    await rejectsWith(readOrcaAccounts(), code)
+    assert.equal(f.calls.length, before + 1)
+  }
+})
+
+test('登录查询先 2000ms 单项，失败后 8000ms 完整一次，不再重试', async (t) => {
+  const f = fixture(t)
+  f.script.push({ error: f.timeoutError() }, { stdout: f.payload() })
+  const rows = await readOrcaAccounts('login')
+  assert.equal(rows.length, 1)
+  assert.equal(f.calls.length, 2)
+  assert.deepEqual(f.calls[0].args, ['account', 'list', '--agent', 'codex', '--json'])
+  assert.deepEqual(f.calls[1].args, ['account', 'list', '--json'])
+  assert.equal(f.calls[0].options.timeout, 2000)
+  assert.equal(f.calls[1].options.timeout, 8000)
+  assert.ok(f.calls[0].options.timeout! + f.calls[1].options.timeout! <= 10000)
+
+  f.script.push({ error: f.timeoutError() }, { error: f.timeoutError() })
+  await rejectsWith(readOrcaAccounts('login'), 'ACCOUNT_TIMEOUT', { stoppedBy: 'timeout' })
+  assert.equal(f.calls.length, 4)
+})
+
+test('损坏、恶意或结构异常的响应报 ACCOUNT_INVALID，不重试也不回显内容', async (t) => {
+  const f = fixture(t)
+  const payloads = [
+    '',
+    'private malformed response',
+    'null',
+    '[]',
+    JSON.stringify({ ok: false, result: { codex: { accounts: [] } } }),
+    JSON.stringify({ ok: 'true', result: { codex: { accounts: [] } } }),
+    JSON.stringify({ ok: true }),
+    JSON.stringify({ ok: true, result: null }),
+    JSON.stringify({ ok: true, result: [] }),
+    JSON.stringify({ ok: true, result: { codex: null } }),
+    JSON.stringify({ ok: true, result: { codex: { accounts: 'private' } } }),
+    JSON.stringify({ ok: true, result: { codex: { accounts: { 0: 'private' } } } })
+  ]
+  for (const stdout of payloads) {
+    const before = f.calls.length
+    f.reply.error = null
+    f.reply.stdout = stdout
+    await rejectsWith(readOrcaAccounts(), 'ACCOUNT_INVALID')
+    assert.equal(f.calls.length, before + 1)
+  }
 })

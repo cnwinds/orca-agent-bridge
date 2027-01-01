@@ -1,7 +1,7 @@
 import type { ModelCatalog } from '../core/models.ts'
 import type { Image } from '../core/input.ts'
 import type { Counts } from '../core/meter.ts'
-import type { Trace, Fault } from '../core/diagnostics.ts'
+import type { Code, Trace, Fault } from '../core/diagnostics.ts'
 
 // 只在中心持有。标识绑定本机配置，适配器同时负责目录查询和会话执行。
 export type Profile = { id: string; label: string; adapter: TextAgent }
@@ -32,9 +32,11 @@ export class HookUnavailable extends Error {}
 
 // 适配器生成的固定提示，可以原样展示。外部异常不得使用此类型，避免带出原始内容。
 export class AgentError extends Error {
-  constructor(message: string) {
+  readonly diagnostic?: Code
+  constructor(message: string, diagnostic?: Code) {
     super(message)
     this.name = 'AgentError'
+    this.diagnostic = diagnostic
   }
 }
 export const isAgentError = (value: unknown): value is AgentError => value instanceof AgentError

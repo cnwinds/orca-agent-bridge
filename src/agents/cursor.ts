@@ -17,6 +17,8 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, isAbsolute, relative } from 'node:path'
 import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
+import { fault } from '../core/diagnostics.ts'
+import { systemCode } from '../core/runtime-io.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
 import { AgentError, ToolRefused, type TextAgent } from './types.ts'
 import { HookedChat } from './hooked/chat.ts'
@@ -113,21 +115,21 @@ function localPath(path: string) {
     /[:%"!&|^<>\r\n]/.test(path.slice(2)) ||
     relative(path, realpathSync.native(path))
   )
-    throw new AgentError(missing)
+    throw new AgentError(missing, 'CURSOR_COMMAND')
   return path
 }
 
 export function cursorRoot(env: NodeJS.ProcessEnv) {
-  if (process.platform !== 'win32' || !env.LOCALAPPDATA) throw new AgentError(missing)
+  if (process.platform !== 'win32' || !env.LOCALAPPDATA) throw new AgentError(missing, 'CURSOR_COMMAND')
   const base = localPath(join(env.LOCALAPPDATA, 'cursor-agent'))
-  if (!lstatSync(base).isDirectory()) throw new AgentError(missing)
+  if (!lstatSync(base).isDirectory()) throw new AgentError(missing, 'CURSOR_COMMAND')
   return base
 }
 
 // 指纹只在中心使用。绑定路径、文件身份和内容；同名替换或原地改写都需重新选择。
 function stamp(info: BigIntStats) {
   if (!info.isFile() || info.nlink !== 1n || info.size < 1n || info.size > 1024n * 1024n)
-    throw new AgentError(changed)
+    throw new AgentError(changed, 'PROFILE_CHANGED')
   return [info.dev, info.ino, info.birthtimeNs, info.mtimeNs, info.size].join(':')
 }
 export function cursorCommand(env: NodeJS.ProcessEnv, name = defaultCommand): Command {
@@ -154,8 +156,10 @@ export function cursorCommand(env: NodeJS.ProcessEnv, name = defaultCommand): Co
     } finally {
       closeSync(fd)
     }
-  } catch {
-    throw new AgentError(missing)
+  } catch (error) {
+    const code = systemCode(error)
+    if (code && code !== 'ENOENT' && code !== 'ENOTDIR') throw fault('PROFILE_READ_FAILED')
+    throw new AgentError(missing, 'CURSOR_COMMAND')
   }
 }
 
@@ -173,7 +177,7 @@ function paths(env: NodeJS.ProcessEnv, selected: Command) {
       sys: join(env.SystemRoot, 'System32')
     }
   } catch {
-    throw new AgentError(changed)
+    throw new AgentError(changed, 'PROFILE_CHANGED')
   }
 }
 type Query = { prompt: string; row: Choice; usage?: (counts: Counts) => void }
@@ -244,10 +248,10 @@ function invoke(
   what: 'version' | 'list' | Query,
   signal?: AbortSignal
 ): Promise<string> {
-  if (signal?.aborted) throw new AgentError(interrupted)
+  if (signal?.aborted) throw new AgentError(interrupted, 'CANCELLED')
   const { launcher, sys, cwd, childEnv } = prepare(env, selected, root)
   const query = typeof what === 'object' ? what : undefined
-  if (query && !safeID(query.row.id)) throw new AgentError(mismatch)
+  if (query && !safeID(query.row.id)) throw new AgentError(mismatch, 'MODEL_MISMATCH')
   const flags = query
     ? '--print --trust --mode ask --single-turn --output-format stream-json --model ' + query.row.id
     : what === 'version'
@@ -266,16 +270,16 @@ function invoke(
       stdio: 'pipe'
     })
     let partial = '',
-      error = '',
+      error: Error | undefined,
       size = 0,
       init = false,
       user = false,
       result = ''
-    const timer = setTimeout(() => stop('中心 Cursor 命令超时。'), query ? 180000 : 14500)
-    const abort = () => stop(interrupted)
-    function stop(why: string) {
+    const timer = setTimeout(() => stop('中心 Cursor 命令超时。', 'TIMEOUT'), query ? 180000 : 14500)
+    const abort = () => stop(interrupted, 'CANCELLED')
+    function stop(why: string, diagnostic?: AgentError['diagnostic']) {
       if (error) return
-      error = why
+      error = why === toolBlocked ? new ToolRefused(why) : new AgentError(why, diagnostic)
       if (child.pid && child.exitCode === null && child.signalCode === null)
         execFile(
           join(sys, 'taskkill.exe'),
@@ -294,12 +298,13 @@ function invoke(
           init = true
           return
         }
-        if (!init || result) return stop(mismatch)
+        if (!init || result) return stop(mismatch, 'MODEL_MISMATCH')
         // 不采集、存储或转发推理过程。
         if (user && p.type === 'thinking') return
         if (user && p.type === 'usage' && p.subtype === 'model_call') {
           const key = p.model_call_id
-          if (typeof key !== 'string' || !key || key.length > 256) return stop(mismatch)
+          if (typeof key !== 'string' || !key || key.length > 256)
+            return stop(mismatch, 'MODEL_MISMATCH')
           const counts = textUsage(p.usage ?? p, 'cursor')
           if (counts) calls.set(key, counts)
           return
@@ -336,7 +341,7 @@ function invoke(
         }
         if (p.type === 'tool_call') return stop(toolBlocked)
         if (p.type === 'retry' || p.type === 'connection') return stop('Cursor 连接中断，已停止重试。')
-        stop(mismatch)
+        stop(mismatch, 'MODEL_MISMATCH')
       } catch {
         stop(failed)
       }
@@ -370,9 +375,8 @@ function invoke(
           return reject(new AgentError(failed))
         }
       }
-      if (error === toolBlocked && !signal?.aborted) return reject(new ToolRefused(error))
-      if (error || code !== 0 || signal?.aborted || (query && !result))
-        return reject(new AgentError(error || failed))
+      if (signal?.aborted) return reject(new AgentError(interrupted, 'CANCELLED'))
+      if (error || code !== 0 || (query && !result)) return reject(error ?? new AgentError(failed))
       resolve(query ? result : partial)
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -396,7 +400,8 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     requiresTools: 2,
     async models(signal) {
       const selected = command ?? cursorCommand(env)
-      if ((await probe(selected, 'version', signal)).trim() !== version) throw new AgentError(missing)
+      if ((await probe(selected, 'version', signal)).trim() !== version)
+        throw new AgentError(missing, 'CURSOR_COMMAND')
       const directory = cursorDirectory(await probe(selected, 'list', signal))
       directory.catalog.toolMode = verified(paths(env, selected).runtime, cursorProfile)
         ? 'native'
@@ -406,7 +411,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     },
     async open(host) {
       const bound = current
-      if (!bound) throw new AgentError(mismatch)
+      if (!bound) throw new AgentError(mismatch, 'MODEL_MISMATCH')
       const { selected, directory } = bound
       let resume = ''
       return new HookedChat(host, {
@@ -415,7 +420,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
         source: cursorHook,
         launch(root, _cwd, script, channel, input) {
           const row = directory.variants.get(key(input.model, input.effort))
-          if (!row || !safeID(row.id)) throw new AgentError(mismatch)
+          if (!row || !safeID(row.id)) throw new AgentError(mismatch, 'MODEL_MISMATCH')
           const { launcher, sys, childEnv } = prepare(env, selected, root, script)
           const flags =
             '--disable-auto-update --disable-indexing --print --trust --output-format stream-json --model ' +
@@ -444,7 +449,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
     async run(input) {
       const row = current?.directory.variants.get(key(input.model, input.effort))
       if (!current || !row || !safeID(input.model) || !input.prompt.trim())
-        throw new AgentError(mismatch)
+        throw new AgentError(mismatch, 'MODEL_MISMATCH')
       return await invoke(
         env,
         current.selected,

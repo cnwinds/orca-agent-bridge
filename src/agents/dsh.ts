@@ -48,7 +48,8 @@ const needEmpty = 'DSH 需要独立的空临时目录。'
 const maxOutput = 32 * 1024 * 1024
 const maxText = 1024 * 1024
 const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
-const failure = (why: string) => (why === toolBlocked ? new ToolRefused(why) : new AgentError(why))
+const failure = (why: string, diagnostic?: AgentError['diagnostic']) =>
+  why === toolBlocked ? new ToolRefused(why) : new AgentError(why, diagnostic)
 const count = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
 
 function localPath(path: string) {
@@ -109,7 +110,7 @@ function launcher(environment: NodeJS.ProcessEnv) {
   } catch {
     /* 不回传中心安装路径或异常原文。 */
   }
-  throw new AgentError(unavailable)
+  throw new AgentError(unavailable, 'CENTER_RUNTIME_FAILED')
 }
 
 function prepare(runtime: string, native = false) {
@@ -222,7 +223,7 @@ function parseModels(text: string): ModelCatalog {
       supportedReasoningEfforts: []
     })
   }
-  if (!data.length) throw new AgentError(noModels)
+  if (!data.length) throw new AgentError(noModels, 'CATALOG_EMPTY')
   return cleanCatalog({ data })
 }
 
@@ -312,7 +313,7 @@ function invoke(
   input?: Input,
   onUsage?: (counts: Counts) => void
 ): Promise<ModelCatalog | string> {
-  if (signal?.aborted) throw new AgentError(cancelled)
+  if (signal?.aborted) throw new AgentError(cancelled, 'CANCELLED')
   const { binary, script } = launcher(environment)
   // Zulu 1.8.1 的 run 读取 -q 参数。通过 stdin 在进程内补入文本，避免在
   // 系统命令行中暴露提示词，并避免 Windows 的命令行长度上限。
@@ -334,7 +335,7 @@ function invoke(
     stdio: 'pipe'
   })
   return new Promise((resolve, reject) => {
-    let error = ''
+    let error: Error | undefined
     let stopping = false
     let force: NodeJS.Timeout | undefined
     let result: ModelCatalog | string | undefined
@@ -344,12 +345,12 @@ function invoke(
     let completed = false
     let modelId = ''
     const assistants = new Map<string, Assistant>()
-    const timer = setTimeout(() => stop(timedOut), timeoutMs)
-    const abort = () => stop(cancelled)
-    function stop(why = '') {
+    const timer = setTimeout(() => stop(timedOut, 'TIMEOUT'), timeoutMs)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
-      error = why
+      if (why) error = failure(why, diagnostic)
       clearTimeout(timer)
       if (why) child.kill('SIGKILL')
       else child.stdin.end()
@@ -386,7 +387,7 @@ function invoke(
       if (type === 'conversation-messages' || type === 'partial-message-data') {
         ingestMessages(value, assistants, (model) => {
           if (!model) return stop(failed)
-          if (modelId && modelId !== model) return stop(mismatch)
+          if (modelId && modelId !== model) return stop(mismatch, 'MODEL_MISMATCH')
           modelId = model
         })
         if (stopping) return
@@ -397,12 +398,12 @@ function invoke(
         try {
           result = parseModels(output)
         } catch {
-          return reject(new AgentError(noModels))
+          return reject(new AgentError(noModels, 'CATALOG_EMPTY'))
         }
         return resolve(result)
       }
       if (!input || !completed) return reject(new AgentError(failed))
-      if (modelId !== input.model) return reject(new AgentError(mismatch))
+      if (modelId !== input.model) return reject(new AgentError(mismatch, 'MODEL_MISMATCH'))
       if (assistants.size !== 1) return reject(new AgentError(failed))
       const assistant = [...assistants.values()][0]
       if (assistant.status !== 'success') return reject(new AgentError(failed))
@@ -462,11 +463,11 @@ function invoke(
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(new AgentError(cancelled))
-      if (error) return reject(failure(error))
+      if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error) return reject(error)
       if (code !== 0) return reject(new AgentError(failed))
       if (mode === 'run' && partial && !stopping) handleLine(partial)
-      if (stopping) return reject(failure(error || failed))
+      if (stopping) return reject(error ?? failure(failed))
       try {
         finish()
       } catch {
@@ -625,7 +626,7 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
     },
     async open(host) {
       const catalog = current
-      if (!catalog) throw new AgentError(mismatch)
+      if (!catalog) throw new AgentError(mismatch, 'MODEL_MISMATCH')
       const { binary, script } = launcher(environment)
       const dir = dirname(dirname(script))
       const profile = verifiedDshProfile(dir)
@@ -638,7 +639,7 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
         dispatch: dshOperation,
         launch(root, cwd, preload, channel, input) {
           if (input.effort || !catalog.data.some((r) => r.model === input.model))
-            throw new AgentError(mismatch)
+            throw new AgentError(mismatch, 'MODEL_MISMATCH')
           prepare(root, true)
           const env = childEnv(environment, root)
           env.COMATE_AGENT_THREAD = 'main'
@@ -690,9 +691,10 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
     },
     async run(input) {
       if (!current || !safeModel(input.model) || !input.model || input.model === 'auto')
-        throw new AgentError(mismatch)
-      if (!current.data.some((row) => row.model === input.model)) throw new AgentError(mismatch)
-      if (input.effort !== undefined) throw new AgentError(mismatch)
+        throw new AgentError(mismatch, 'MODEL_MISMATCH')
+      if (!current.data.some((row) => row.model === input.model))
+        throw new AgentError(mismatch, 'MODEL_MISMATCH')
+      if (input.effort !== undefined) throw new AgentError(mismatch, 'MODEL_MISMATCH')
       if (!input.prompt.trim()) throw new AgentError(failed)
       if (!emptyDir(input.cwd)) throw new AgentError(needEmpty)
       return (await withRuntime((runtime) =>

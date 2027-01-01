@@ -32,6 +32,14 @@ createInterface({ input: process.stdin }).on('line', line => {
   const { method, id, params } = JSON.parse(line)
   if (id === undefined) return
   appendFileSync('calls', method + '\n')
+  if (method === process.env.ERROR_METHOD) {
+    process.stdout.write(JSON.stringify({id,error:{message:process.env.ERROR_TEXT}})+'\n')
+    return
+  }
+  if (method === 'model/list' && process.env.EMPTY) {
+    process.stdout.write(JSON.stringify({id,result:{data:[]}})+'\n')
+    return
+  }
   if (method === 'model/list' && process.env.LIST_ERROR) {
     process.stdout.write(JSON.stringify({id,error:{message:process.env.LIST_ERROR}})+'\n')
     return
@@ -133,6 +141,27 @@ test('模型目录只有明确的认证失败才要求登录，普通请求失�
     })
   }
   await assert.rejects(fixture(t, {}).catalog.models(), /无法核对/)
+})
+
+test('目录和会话能识别 Codex 初始化、登录查询和配置读取的失败步骤', async (t) => {
+  for (const [method, code, hint] of [
+    ['initialize', 'CODEX_INITIALIZE', 'confidential'],
+    ['account/read', 'CODEX_ACCOUNT_FAILED', 'confidential'],
+    ['config/read', 'CODEX_CONFIG_FAILED', 'confidential'],
+    ['config/read', 'PROVIDER_DENIED', 'HTTP 403 confidential'],
+    ['account/read', 'RATE_LIMIT', 'HTTP 429 confidential']
+  ]) {
+    const { catalog, session, env, calls } = fixture(t)
+    env.ERROR_METHOD = method
+    env.ERROR_TEXT = hint
+    for (const request of [() => catalog.models(), () => session.start()]) {
+      await assert.rejects(request(), { code, message: /^(?!.*confidential)/ })
+    }
+    assert.ok(!calls().includes('thread/start'))
+  }
+  const { catalog, env } = fixture(t)
+  env.EMPTY = '1'
+  await assert.rejects(catalog.models(), { code: 'CATALOG_EMPTY' })
 })
 
 test('目录区分模型服务拒绝、限流与无关的数字编号', async (t) => {

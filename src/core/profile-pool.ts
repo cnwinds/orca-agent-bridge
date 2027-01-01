@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
-import type { Profile, TextAgent } from '../agents/types.ts'
+import { AgentError, type Profile, type TextAgent } from '../agents/types.ts'
 import type { ProfileAgent } from '../protocol.ts'
 import { AccountPool, type Lease } from './account-pool.ts'
+import { catalogCode, fault } from './diagnostics.ts'
 import type { ModelCatalog } from './models.ts'
 
 type Route = { adapter: TextAgent; catalog: ModelCatalog }
@@ -14,7 +15,7 @@ export class ProfilePool extends AccountPool<Profile, Route> {
   constructor(agent: ProfileAgent, read: ProfileReader, notify: () => void, lifetime: AbortSignal) {
     super(
       {
-        name: agent === 'cursor' ? 'Cursor 命令' : 'Pi 配置',
+        readFailure: () => fault('PROFILE_READ_FAILED'),
         read,
         key: (row) =>
           createHash('sha256')
@@ -22,9 +23,15 @@ export class ProfilePool extends AccountPool<Profile, Route> {
             .digest('hex'),
         describe: (row) => ({ label: row.label }),
         async probe({ adapter }, signal) {
-          if (adapter.id !== agent) throw Error()
-          const catalog = await adapter.models(signal)
-          return { adapter, catalog }
+          if (adapter.id !== agent) throw fault('PROFILE_CHANGED')
+          try {
+            const catalog = await adapter.models(signal)
+            return { adapter, catalog }
+          } catch (error) {
+            if (error instanceof AgentError && catalogCode(error.diagnostic))
+              throw fault(error.diagnostic)
+            throw error
+          }
         }
       },
       notify,

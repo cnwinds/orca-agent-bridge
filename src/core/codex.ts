@@ -1,4 +1,5 @@
 import { Fault, fault, type Code, type Details } from './diagnostics.ts'
+import { systemCode } from './runtime-io.ts'
 import { pluginVersion } from './version.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -285,11 +286,13 @@ export class CodexSession implements AgentSession {
     }))
     proc.stderr.resume()
     proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。', 'PROCESS_INPUT'))
-    proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。'))
-    proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。'))
-    proc.on('error', () => {
+    proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。', 'PROCESS_OUTPUT'))
+    proc.stderr.on('error', () => this.fatal('中心端 Codex 日志通道关闭。', 'PROCESS_OUTPUT'))
+    proc.on('error', (error) => {
       this.exit()
-      this.fatal('无法启动中心端 Codex，请检查命令路径。', 'PROCESS_START')
+      this.fatal('无法启动中心端 Codex，请检查命令路径。', 'PROCESS_START', {
+        systemCode: systemCode(error)
+      })
     })
     proc.once('exit', (exit, signal) => {
       this.exit()
@@ -352,7 +355,12 @@ export class CodexSession implements AgentSession {
         cursors.add(next)
         cursor = next
       }
-      return cleanCatalog({ data: rows, model: config.model, effort: config.model_reasoning_effort })
+      if (!rows.length) throw fault('CATALOG_EMPTY')
+      try {
+        return cleanCatalog({ data: rows, model: config.model, effort: config.model_reasoning_effort })
+      } catch {
+        throw fault('CATALOG_INVALID')
+      }
     } finally {
       this.close()
     }
@@ -447,7 +455,7 @@ export class CodexSession implements AgentSession {
         environments
       })
       if (!confirmed(reply, resumed) || !object(reply.thread)) {
-        throw new CodexError('Codex 未确认目标工作区、模型来源或所选权限，已停止会话。')
+        throw fault('SESSION_UNCONFIRMED', { mode: 'codex', stage: 'handshake' })
       }
       this.threadId = text(reply.thread.id)
       if (resumed) {
@@ -466,7 +474,7 @@ export class CodexSession implements AgentSession {
     } catch (error) {
       this.close()
       if (error instanceof Fault || (error instanceof Error && !('code' in error))) throw error
-      throw fault('PROCESS_START')
+      throw fault('PROCESS_START', { systemCode: systemCode(error) })
     }
   }
 
@@ -475,10 +483,10 @@ export class CodexSession implements AgentSession {
     if (!testEndpoint || expectedEmail !== undefined) {
       const current = await this.rpc('account/read', { refreshToken: false })
       if (current.account !== null && (!object(current.account) || !text(current.account.type))) {
-        throw new CodexError('无法核对 Codex 返回的账号信息，请重新读取。')
+        throw fault('CODEX_ACCOUNT_INVALID', { mode: 'codex', stage: 'auth' })
       }
       if (!object(current.account) || current.account.type !== 'chatgpt') {
-        this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
+        // 系统未登录时中心还需核对 Orca 账号查询是否成功，不能抢先写入首因。
         throw new CodexLoginRequired('请先在中心端用 ChatGPT 登录 Codex。本插件不使用 API Key。')
       }
       if (expectedEmail !== undefined) {
@@ -487,15 +495,14 @@ export class CodexSession implements AgentSession {
           !/^[^\s@]+@[^\s@]+$/.test(expected) ||
           text(current.account.email).toLowerCase() !== expected
         ) {
-          this.trace()?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
-          throw new CodexError('无法确认中心选定的 Codex 账号，请在中心检查登录。')
+          throw fault('CODEX_ACCOUNT_MISMATCH', { mode: 'codex', stage: 'auth' })
         }
       }
       this.identityValid = this.quota.verify(current)
     }
     // 配置表只在中心进程内取名，禁用逐项合并的 MCP。仅显式隔离测试才校验模拟地址。
     const { config } = await this.rpc('config/read', { includeLayers: false })
-    if (!object(config)) throw new CodexError('无法核对 Codex 配置。')
+    if (!object(config)) throw fault('CODEX_CONFIG_INVALID', { mode: 'codex', stage: 'handshake' })
     const provider = text(config.model_provider) || 'openai'
     if (testEndpoint) {
       const p = object(config.model_providers) && config.model_providers[provider]
@@ -503,7 +510,7 @@ export class CodexSession implements AgentSession {
         throw new Error('模拟服务未绑定到预期的本地地址。')
       }
     } else if (provider !== 'openai') {
-      throw new CodexError('中心当前配置了其他模型服务，请使用标准的 ChatGPT 登录环境。')
+      throw fault('CODEX_PROVIDER', { mode: 'codex', stage: 'handshake' })
     }
     const mcpServers = Object.fromEntries(
       Object.keys(object(config.mcp_servers) ? config.mcp_servers : {}).map((key) => [
@@ -563,7 +570,7 @@ export class CodexSession implements AgentSession {
       } catch {
         this.pending.delete(id)
         clearTimeout(timer)
-        reject(new Error('无法向 Codex 发送请求。'))
+        reject(fault('PROCESS_INPUT', { mode: 'codex', stage: 'rpc' }))
       }
     })
   }
@@ -584,6 +591,24 @@ export class CodexSession implements AgentSession {
       this.pending.delete(msg.id)
       if (msg.error || !object(msg.result)) {
         const code = errorCode(msg.error)
+        if (
+          req.method === 'initialize' ||
+          req.method === 'account/read' ||
+          req.method === 'config/read'
+        ) {
+          const step =
+            req.method === 'initialize'
+              ? 'CODEX_INITIALIZE'
+              : req.method === 'account/read'
+                ? 'CODEX_ACCOUNT_FAILED'
+                : 'CODEX_CONFIG_FAILED'
+          req.reject(
+            code === 'AUTH_FAILED'
+              ? new CodexLoginRequired(errorMessage(req.method, msg.error, code))
+              : fault(code === 'REQUEST_FAILED' ? step : code, { mode: 'codex', stage: 'rpc' })
+          )
+          return
+        }
         if (
           req.method === 'turn/start' ||
           req.method === 'thread/start' ||
@@ -805,7 +830,7 @@ export class CodexSession implements AgentSession {
       if (this.turn) this.childEvent(this.turn, p.threadId, method, p)
       return
     }
-    if (method === 'thread/closed') return this.fatal('中心会话已断开。')
+    if (method === 'thread/closed') return this.fatal('中心会话已断开。', 'SESSION_CLOSED')
     const turn = this.turn
     if (method === 'thread/tokenUsage/updated' && meter) {
       const id = text(p.turnId)
@@ -1064,7 +1089,8 @@ export class CodexSession implements AgentSession {
     if (turn.interruptSent) return
     turn.interruptSent = true
     void this.rpc('turn/interrupt', { threadId: this.threadId, turnId: turn.id }).catch(() => {
-      if (this.turn === turn && !turn.outcome) this.fatal('中断请求失败，已关闭中心会话。')
+      if (this.turn === turn && !turn.outcome)
+        this.fatal('中断请求失败，已关闭中心会话。', 'REQUEST_FAILED')
     })
   }
 
@@ -1092,14 +1118,14 @@ export class CodexSession implements AgentSession {
   private trace() {
     return 'catalogOnly' in this.opts ? undefined : this.opts.trace?.()
   }
-  private fatal(reason: string, code: Code = 'SESSION_FAILED', details: Details = {}): void {
+  private fatal(reason: string, code: Code, details: Details = {}): void {
     if (this.closed) return
     this.trace()?.fail(code, { mode: 'codex', canContinue: false, stoppedBy: 'plugin', ...details })
     const started = !!this.threadId
     this.close(reason, 'catalogOnly' in this.opts ? fault(code, details) : new CodexError(reason))
     if (started) {
       try {
-        this.opts.emit?.({ type: 'closed', text: reason })
+        this.opts.emit?.({ type: 'closed', text: reason }, code)
       } catch {
         /* 通道已关闭。 */
       }

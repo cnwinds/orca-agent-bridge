@@ -76,6 +76,14 @@ test('适配器固定提示原样展示，模型为空等场景不误导成登�
   assert.ok(f.fails.some((row) => row.code === 'REQUEST_FAILED'))
 })
 
+test('适配器按明确错误码记录首因，提示中的超时字样不能改变分类', async () => {
+  const changed = await runOnce(new AgentError('配置已变化，与超时无关。', 'PROFILE_CHANGED'))
+  assert.equal(changed.fails[0].code, 'PROFILE_CHANGED')
+  const timeout = await runOnce(new AgentError('中心命令未及时返回。', 'TIMEOUT'))
+  assert.equal(timeout.fails[0].code, 'TIMEOUT')
+  assert.deepEqual(timeout.fails[0].details, { stoppedBy: 'timeout' })
+})
+
 test('适配器命令失败保留固定提示并记录 REQUEST_FAILED', async () => {
   const message = '中心 Pi 未完成本次请求，请检查登录及模型可用性。'
   const f = await runOnce(new AgentError(message))

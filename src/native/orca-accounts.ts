@@ -2,6 +2,7 @@ import childProcess from 'node:child_process'
 import { lstatSync, realpathSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { cleanEnv } from '../core/platform.ts'
+import { Fault, fault } from '../core/diagnostics.ts'
 
 // 只留在桌面中心进程。email 用于启动后核对身份，额度均为剩余百分比。
 export type AccountRow = {
@@ -17,10 +18,29 @@ export type AccountRow = {
 
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 const maxAge = 15 * 60_000
-const unavailable = () => Error('无法读取本机 Orca 的 Codex 账号，请稍后重试。')
+const fullTimeout = 8000
+const loginTimeout = 2000
+const readFailed = () => fault('ACCOUNT_READ_FAILED')
+const invalidResponse = () => fault('ACCOUNT_INVALID')
+const timedOut = () => fault('ACCOUNT_TIMEOUT', { stoppedBy: 'timeout' })
 type RecordValue = Record<string, unknown>
 function record(value: unknown): value is RecordValue {
   return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+// 只按 execFile 的结构化错误字段区分原因，不读取消息文本，也不把原始异常带出。
+function execError(error: unknown): Fault {
+  if (error instanceof Fault) return error
+  const value: RecordValue = record(error) ? error : {}
+  if (
+    value.code === 'ETIMEDOUT' ||
+    (value.killed === true &&
+      value.signal === 'SIGKILL' &&
+      (value.code === null || value.code === undefined))
+  )
+    return timedOut()
+  if (value.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return invalidResponse()
+  return readFailed()
 }
 
 function localPath(path: string, file = false): boolean {
@@ -52,7 +72,7 @@ async function snapshot(profile: string, loginOnly: boolean, timeout: number) {
   const bin = join(resources, 'bin')
   const binary = join(bin, name)
   if (!localPath(profile) || !localPath(resources) || !localPath(bin) || !localPath(binary, true))
-    throw unavailable()
+    throw readFailed()
 
   // 默认登录不依赖其他服务和额度。分配时仍需完整快照。account list 仅限本机。
   const stdout = await new Promise<string>((resolve, reject) => {
@@ -69,14 +89,38 @@ async function snapshot(profile: string, loginOnly: boolean, timeout: number) {
         maxBuffer: 2 * 1024 * 1024,
         encoding: 'utf8'
       },
-      (error, data) => (error ? reject(unavailable()) : resolve(data))
+      (error, data) => (error ? reject(execError(error)) : resolve(data))
     )
   })
-  const response: unknown = JSON.parse(stdout)
-  if (!record(response) || response.ok !== true || !record(response.result)) throw unavailable()
+  let response: unknown
+  try {
+    response = JSON.parse(stdout)
+  } catch {
+    throw invalidResponse()
+  }
+  if (!record(response) || response.ok !== true || !record(response.result)) throw invalidResponse()
   const codex = loginOnly ? response.result : response.result.codex
-  if (!record(codex) || !Array.isArray(codex.accounts)) throw unavailable()
+  if (!record(codex) || !Array.isArray(codex.accounts)) throw invalidResponse()
   return { codex, accounts: codex.accounts, rateLimits: response.result.rateLimits }
+}
+
+// 完整查询只在确认超时时于 16 秒总预算内重试一次。
+async function fullSnapshot(profile: string) {
+  try {
+    return await snapshot(profile, false, fullTimeout)
+  } catch (error) {
+    if (!(error instanceof Fault) || error.code !== 'ACCOUNT_TIMEOUT') throw error
+    return await snapshot(profile, false, fullTimeout)
+  }
+}
+
+// 登录查询最多两次：先 2000ms 单项，失败后 8000ms 完整，不再重试。
+async function loginSnapshot(profile: string) {
+  try {
+    return await snapshot(profile, true, loginTimeout)
+  } catch {
+    return await snapshot(profile, false, fullTimeout)
+  }
 }
 
 // null 是套餐没有该窗口。任一已上报的窗口失效，都不能用另一个窗口掩盖。
@@ -162,11 +206,9 @@ function applySnapshot(rows: Map<string, AccountRow>, active: unknown, limits: R
 export async function readOrcaAccounts(mode: 'full' | 'login' = 'full'): Promise<AccountRow[]> {
   const profile = process.env.ORCA_USER_DATA_PATH || ''
   try {
-    // 暂时不可用或宿主不支持单项查询时，仍在原有超时预算内用完整命令重试一次。
+    // 暂时不可用或宿主不支持单项查询时，用完整命令再读一次，不再重试。
     const { codex, accounts, rateLimits } =
-      mode === 'login'
-        ? await snapshot(profile, true, 2000).catch(() => snapshot(profile, false, 3500))
-        : await snapshot(profile, false, 5500)
+      mode === 'login' ? await loginSnapshot(profile) : await fullSnapshot(profile)
     const rows = new Map<string, AccountRow>()
     const system = codex.systemDefault
     if (
@@ -206,8 +248,9 @@ export async function readOrcaAccounts(mode: 'full' | 'login' = 'full'): Promise
     }
     if (mode === 'full' && record(rateLimits)) applySnapshot(rows, codex.activeAccountId, rateLimits)
     return [...rows.values()]
-  } catch {
-    // execFile、JSON 解析及文件系统异常可能携带敏感内容。
-    throw unavailable()
+  } catch (error) {
+    // 文件系统等其它异常可能携带敏感内容，只保留受控错误。
+    if (error instanceof Fault) throw error
+    throw readFailed()
   }
 }

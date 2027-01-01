@@ -199,11 +199,12 @@ export class TextSession implements AgentSession {
     const { catalog } = this.opts
     const name = model ?? (this.opts.model || catalog.model)
     const row = catalog.data.find((row) => row.model === name)
-    if (!row || !name || !safeModel(name)) throw new AgentError('中心未提供该模型。')
+    if (!row || !name || !safeModel(name))
+      throw new AgentError('中心未提供该模型。', 'MODEL_UNAVAILABLE')
     const level =
       effort ?? (name === catalog.model ? catalog.effort : undefined) ?? row.defaultReasoningEffort
     if (level !== undefined && !supportsEffort(row, level))
-      throw new AgentError('模型不支持该推理强度。')
+      throw new AgentError('模型不支持该推理强度。', 'MODEL_MISMATCH')
     return { model: name, effort: level }
   }
 
@@ -530,6 +531,8 @@ export class TextSession implements AgentSession {
       const reason = signal.aborted ? signal.reason : e
       const trace = this.opts.trace?.()
       if (reason instanceof Fault) trace?.fail(reason.code, reason.details)
+      else if (reason instanceof AgentError && reason.diagnostic)
+        trace?.fail(reason.diagnostic, reason.diagnostic === 'TIMEOUT' ? { stoppedBy: 'timeout' } : {})
       else if (reason === timeout || reason === idleTimeout)
         trace?.fail('TIMEOUT', { stoppedBy: 'timeout', stage: reason === timeout ? 'tool' : 'model' })
       else if (reason === limited) trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })

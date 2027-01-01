@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { codexCatalog, serveConnection, type Runtime } from '../src/core/center.ts'
 import { CodexPool } from '../src/core/codex-pool.ts'
+import { fault, messages } from '../src/core/diagnostics.ts'
 import { Controller } from '../src/core/controller.ts'
 import { Conversation } from '../src/core/conversation.ts'
 import { cleanCatalog } from '../src/core/models.ts'
@@ -178,7 +179,7 @@ async function setup(t: TestContext) {
 test('系统未登录时，区分账号读取失败、身份不符和确实未登录，恢复后可读取当前托管模型', async (t) => {
   const { runtime, rows, root } = await setup(t)
   const env = { ...runtime.lab!.env, CODEX_HOME: join(root, 'signed-out'), STANDARD: '1' }
-  let unavailable = false
+  let unavailable: Error | undefined
   const center = new Controller(
     { binary: '', lab: { env, endpoint: '' } },
     {
@@ -188,7 +189,7 @@ test('系统未登录时，区分账号读取失败、身份不符和确实未�
         acquire: async (r) => ({ binary: process.execPath, version: r.version, source: 'system' })
       },
       readAccounts: async () => {
-        if (unavailable) throw Error('private')
+        if (unavailable) throw unavailable
         return rows
       },
       secrets: { get: async () => null, set: async () => {}, delete: async () => {} },
@@ -221,19 +222,26 @@ test('系统未登录时，区分账号读取失败、身份不符和确实未�
   const until = Date.now() + 5000
   while (status() !== 'login' && Date.now() < until) await sleep(10)
   assert.equal(status(), 'login')
-  unavailable = true
+  unavailable = Error('private')
   const failed = await center.act(read)
-  assert.match(failed.error, /暂时无法读取 Orca/)
+  assert.match(failed.error, /无法读取本机 Orca/)
   assert.doesNotMatch(failed.error, /登录|private/)
   assert.equal(status(), 'ready')
   assert.equal(failed.host.catalog, undefined)
+  unavailable = fault('ACCOUNT_TIMEOUT', { stoppedBy: 'timeout' })
+  const timed = await center.act(read)
+  assert.equal(timed.error, messages.ACCOUNT_TIMEOUT)
+  const page = (await center.act({ type: 'diagnostics', query: { agent: 'codex' } })).diagnostics!
+  assert.equal(page.rows[0].code, 'ACCOUNT_TIMEOUT')
+  assert.equal(page.rows[0].stoppedBy, 'timeout')
+  assert.equal(status(), 'ready')
 
   env.CODEX_HOME = rows[0].home
   const system = await center.act(read)
   assert.equal(system.error, '')
   assert.equal(system.host.catalog?.models[1].model, 'special-a')
   env.CODEX_HOME = join(root, 'signed-out')
-  unavailable = false
+  unavailable = undefined
   rows[1].active = true
   const email = rows[1].email
   rows[1].email = 'previous@private.test'
@@ -473,7 +481,7 @@ test('额度中断后保留原模型与授权范围，没有候选时不改模�
   work.stop()
   const failed = await work.start('special-a', { chat: 1, thread })
   assert.equal(failed.type, 'closed')
-  assert.match(failed.text, /没有可用/)
+  assert.match(failed.text, /所选模型当前不可用/)
   assert.equal((await work.start('shared', { chat: 1, thread })).type, 'closed')
   assert.deepEqual(busy(), [0, 0])
   assert.deepEqual(calls(1), [''])

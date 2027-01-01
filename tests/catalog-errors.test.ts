@@ -7,6 +7,7 @@ import { CenterClient } from '../src/core/client.ts'
 import { RelaySession } from '../src/core/relay.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { CodexLoginRequired } from '../src/core/codex.ts'
+import { AgentError } from '../src/agents/types.ts'
 import { Diagnostics, Fault, fault, messages, sanitize, type Code } from '../src/core/diagnostics.ts'
 import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
 import { RuntimeError } from '../src/core/runtime-io.ts'
@@ -23,7 +24,13 @@ test('中转区分会话数与授权，只转述匹配的上游关闭分类', ()
   announce(8, false)
   assert.throws(() => client.forward('codex', () => {}), { code: 'ACCESS_DENIED' })
   announce(8, true)
-  for (const matched of [true, false]) {
+  for (const [matched, code] of [
+    [true, 'SESSION_LIMIT'],
+    [false, 'SESSION_LIMIT'],
+    [true, 'ACCOUNT_TIMEOUT'],
+    [true, 'PROFILE_CHANGED'],
+    [false, 'ACCOUNT_READ_FAILED']
+  ] as const) {
     const row = cleanCatalog({ data: [{ model: 'test' }] }).data[0]
     const ref = center.begin('work', 'start').ref
     let start!: Packet, result!: Packet
@@ -47,12 +54,12 @@ test('中转区分会话数与授权，只转述匹配的上游关闭分类', ()
       kind: 'event',
       sid: start.sid,
       event: { type: 'closed', text: '上游原始私密内容' },
-      diagnostic: { ref: matched ? ref : 'stale', code: 'SESSION_LIMIT' }
+      diagnostic: { ref: matched ? ref : 'stale', code }
     })
     assert.doesNotMatch(JSON.stringify(result), /私密/)
     if (matched) {
-      assert.match(JSON.stringify(result), /上限/)
-      assert.deepEqual(result.diagnostic, { ref, code: 'SESSION_LIMIT' })
+      assert.ok(JSON.stringify(result).includes(messages[code]))
+      assert.deepEqual(result.diagnostic, { ref, code })
     } else assert.equal(result.diagnostic, undefined)
   }
 })
@@ -99,6 +106,15 @@ test('中心目录错误只传对应请求的诊断码，工作机与中心记�
     [fault('PROCESS_EXITED', { exit: 23 }), 'PROCESS_EXITED'],
     [fault('PROVIDER_DENIED'), 'PROVIDER_DENIED'],
     [fault('RATE_LIMIT'), 'RATE_LIMIT'],
+    [fault('ACCOUNT_TIMEOUT', { stoppedBy: 'timeout' }), 'ACCOUNT_TIMEOUT'],
+    [fault('ACCOUNT_READ_FAILED'), 'ACCOUNT_READ_FAILED'],
+    [fault('ACCOUNT_INVALID'), 'ACCOUNT_INVALID'],
+    [fault('PROFILE_READ_FAILED'), 'PROFILE_READ_FAILED'],
+    [fault('QUOTA_UNKNOWN'), 'QUOTA_UNKNOWN'],
+    [fault('CODEX_ACCOUNT_MISMATCH'), 'CODEX_ACCOUNT_MISMATCH'],
+    [new AgentError('本机细节不可外传', 'CURSOR_COMMAND'), 'CURSOR_COMMAND'],
+    [new AgentError('本机细节不可外传', 'TIMEOUT'), 'CATALOG_TIMEOUT'],
+    [new AgentError('本机细节不可外传', 'UPDATE_INSTALL'), 'CATALOG_FAILED'],
     [Error('本机细节不可外传'), 'CATALOG_FAILED']
   ] as const) {
     const { center, work, link, client } = fixture()
@@ -122,8 +138,26 @@ test('中心目录错误只传对应请求的诊断码，工作机与中心记�
     assert.equal(a.rows[0].ref, b.rows[0].ref)
     assert.equal(a.rows[0].code, code)
     assert.equal(b.rows[0].code, code)
+    if (code === 'ACCOUNT_TIMEOUT') {
+      assert.equal(a.rows[0].stoppedBy, 'timeout')
+      assert.equal(b.rows[0].stoppedBy, 'timeout')
+    }
     if (code === 'PROCESS_EXITED') assert.equal(a.rows[0].exit, 23)
     assert.doesNotMatch(JSON.stringify([a, b]), /不可外传/)
+    link.close()
+  }
+})
+
+test('Codex 启动文件缺失时中心记录系统错误，目录不传程序路径', async () => {
+  const { center, client, link } = fixture()
+  serveConnection(link, { binary: 'absent-command-' + randomUUID(), diagnostics: center })
+  try {
+    await assert.rejects(client.nativeModels('codex'), { code: 'PROCESS_START' })
+    const page = await center.query({}, [])
+    assert.equal(page.rows[0].systemCode, 'ENOENT')
+    assert.match(page.rows[0].message, /ENOENT/)
+    assert.doesNotMatch(JSON.stringify(page), /absent-command-/)
+  } finally {
     link.close()
   }
 })
@@ -142,7 +176,7 @@ test('过期编号、其他操作的诊断码和无效目录均不可伪造成�
       (e) => e instanceof Fault && e.code === code && !e.message.includes('私密')
     )
   let result = reject('CATALOG_TIMEOUT')
-  t.mock.timers.tick(10501)
+  t.mock.timers.tick(35001)
   await result
   const expired = request.ref
   for (const entry of ['stale', 'other', 'invalid']) {
@@ -163,6 +197,8 @@ test('过期编号、其他操作的诊断码和无效目录均不可伪造成�
     await result
   }
   const ok = client.nativeModels('codex')
+  // 两次完整账号查询和一轮目录探测完成前，不应由工作机提前报超时。
+  t.mock.timers.tick(24000)
   downstream({ kind: 'nativeModels', sid: request.sid, catalog: { data: [{ model: 'test' }] } })
   assert.equal((await ok).model, 'test')
 })

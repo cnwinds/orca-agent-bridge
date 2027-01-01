@@ -79,7 +79,7 @@ export function systemPi() {
   } catch {
     /* 不回传中心安装路径或异常原文。 */
   }
-  throw new AgentError(unavailable)
+  throw new AgentError(unavailable, 'CENTER_RUNTIME_FAILED')
 }
 
 export function identifier(value: unknown) {

@@ -162,7 +162,10 @@ export class Conversation {
         'EXECUTOR_FAILED'
       )
     }
-    this.timer = setTimeout(() => this.fail('等待中心启动超时。', 'TIMEOUT'), 50000)
+    this.timer = setTimeout(
+      () => this.fail('等待中心启动超时。', 'TIMEOUT'),
+      this.options.agent === 'codex' ? 65000 : 50000
+    )
     try {
       this.transmit({
         kind: 'start',
@@ -239,7 +242,7 @@ export class Conversation {
       try {
         this.transmit({ kind: 'agyResult', turn, id, output, error })
       } catch {
-        this.fail('工具响应发送失败。')
+        this.fail('工具响应发送失败。', 'CONNECTION_LOST')
       }
     }
     void work.run(tool, args).then(
@@ -267,7 +270,7 @@ export class Conversation {
     if (e.type === 'closed') return this.fail(String(e.text).slice(0, 500))
     if (e.type === 'ready' && view.status === 'starting') {
       if ((e.fullAccess === true) !== view.fullAccess)
-        return this.fail('中心未确认所选访问权限，请将两端升级到同一版本。')
+        return this.fail('中心未确认所选访问权限，请将两端升级到同一版本。', 'PROTOCOL_INVALID')
       clearTimeout(this.timer)
       view.status = 'ready'
       this.trace = undefined
@@ -288,7 +291,7 @@ export class Conversation {
       return
     }
     if ((this.work || view.fullAccess) && (e.type === 'approval' || e.type === 'edit'))
-      return this.fail('权限协议不一致，已停止完全访问。')
+      return this.fail('权限协议不一致，已停止完全访问。', 'PROTOCOL_INVALID')
     if (e.type === 'edit') return this.edit(e)
     if (e.type === 'approval') return this.command(e)
     if (e.type === 'agents') return this.options.event(roster(e))
@@ -391,7 +394,7 @@ export class Conversation {
       try {
         this.approve(ask.id, false, true)
       } catch {
-        this.fail('审批过期。')
+        this.fail('审批过期。', 'APPROVAL_TIMEOUT')
       }
     }, 90000)
     this.channel.changed()

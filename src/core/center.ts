@@ -33,7 +33,7 @@ import {
   catalogCode,
   fault
 } from './diagnostics.ts'
-import { RuntimeError } from './runtime-io.ts'
+import { RuntimeError, systemCode } from './runtime-io.ts'
 
 export type Runtime = {
   ensureCli?: (agent: Provider) => Promise<void>
@@ -76,7 +76,6 @@ import { createKiro } from '../agents/kiro.ts'
 import { createTextApi } from '../agents/text-api.ts'
 import { pi } from '../agents/pi.ts'
 import { AgentError, type TextAgent } from '../agents/types.ts'
-import { PoolUnavailable } from './account-pool.ts'
 
 function adapter(config: Runtime, id: ExtraAgent): TextAgent {
   const configured = config.adapters?.[id]
@@ -108,11 +107,11 @@ function poolFor(config: Runtime, id: Provider) {
 }
 
 export function catalogFailure(error: unknown): Code {
-  if (error instanceof PoolUnavailable) return 'MODEL_UNAVAILABLE'
   if (error instanceof CodexLoginRequired) return 'AUTH_FAILED'
   if (error instanceof RuntimeError) return 'CENTER_RUNTIME_FAILED'
-  if (error instanceof Fault && catalogCode(error.code))
-    return error.code === 'TIMEOUT' ? 'CATALOG_TIMEOUT' : error.code
+  const code =
+    error instanceof Fault ? error.code : error instanceof AgentError ? error.diagnostic : undefined
+  if (catalogCode(code)) return code === 'TIMEOUT' ? 'CATALOG_TIMEOUT' : code
   if (error instanceof Error && error.message === denied) return 'ACCESS_DENIED'
   return 'CATALOG_FAILED'
 }
@@ -120,8 +119,7 @@ export function catalogFailure(error: unknown): Code {
 // 跨设备只传递桥内生成的提示。系统错误、子进程输出和服务端原文可能含私有数据。
 function sessionFailure(e: unknown, fallback: 'SESSION_FAILED' | 'REQUEST_FAILED'): [string, Code] {
   if (e instanceof Fault) return [e.message, e.code]
-  if (e instanceof AgentError) return [e.message, fallback]
-  if (e instanceof PoolUnavailable) return [e.message, 'MODEL_UNAVAILABLE']
+  if (e instanceof AgentError) return [e.message, e.diagnostic ?? fallback]
   if (e instanceof CodexLoginRequired) return [messages.AUTH_FAILED, 'AUTH_FAILED']
   if (e instanceof CodexError) return [e.message, fallback]
   if (e instanceof RuntimeError) return [messages.CENTER_RUNTIME_FAILED, 'CENTER_RUNTIME_FAILED']
@@ -143,15 +141,21 @@ export async function hostCatalog(
   if (id === 'antigravity') return agyCatalog(signal)
   const selected = await config.codexPool?.defaultLogin(signal)
   return codexCatalog(config, signal, selected?.account).catch((error) => {
-    throw loginFailure(error, selected?.unavailable)
+    throw loginFailure(error, selected?.failure)
   })
 }
 
 // Orca 查询失败仍允许系统登录。系统也未登录时，不能据此判断 Orca 中没有账号。
-function loginFailure(error: unknown, unavailable = false) {
-  return unavailable && error instanceof CodexLoginRequired
-    ? new CodexError('暂时无法读取 Orca 的 Codex 账号，请稍后重试。')
-    : error
+function loginFailure(error: unknown, failure?: Fault) {
+  return failure && error instanceof CodexLoginRequired ? failure : error
+}
+
+function codexDirectory(prefix: string) {
+  try {
+    return mkdtempSync(join(tmpdir(), prefix))
+  } catch (error) {
+    throw fault('CODEX_DIRECTORY', { systemCode: systemCode(error) })
+  }
 }
 
 function login(config: Runtime, row?: Pick<AccountRow, 'home' | 'email'>) {
@@ -186,7 +190,7 @@ export async function forgetThreads(config: Runtime, device: string) {
 }
 export async function codexCatalog(config: Runtime, signal: AbortSignal, row?: AccountRow) {
   signal.throwIfAborted()
-  const dir = mkdtempSync(join(tmpdir(), 'device-models-'))
+  const dir = codexDirectory('device-models-')
   const probe = new CodexSession({
     catalogOnly: true,
     binary: config.binary,
@@ -334,7 +338,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
         if (extraAgent(id)) config.adapters![id] ??= adapter(config, id)
         const value = await hostCatalog(config, id, controller.signal)
         if (controller.signal.aborted || !allowed(id) || closed) throw Error(denied)
-        if (revision !== pool?.revision) throw Error(denied)
+        if (revision !== pool?.revision) throw fault('POOL_CHANGED')
         cache.set(id, (entry = { value, at: Date.now(), revision }))
       }
       reply({ catalog: combined(restrict(entry.value, link.access?.[id])) })
@@ -492,7 +496,9 @@ export function serveConnection(link: Link, runtime: Runtime) {
             catalog
           })
           .catch((e) => {
-            if (e instanceof Fault) trace?.fail(e.code, e.details)
+            if (e instanceof Fault) trace?.fail(e.code, { canContinue: false, ...e.details })
+            if (e instanceof CodexLoginRequired)
+              trace?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
             central.fail(...sessionFailure(e, 'SESSION_FAILED'))
           })
         return
@@ -638,7 +644,7 @@ class Central {
         })
         if (checking.signal.aborted || this.ended || !allowed()) {
           result.releaseUnsent?.()
-          if (!checking.signal.aborted && !this.ended) this.fail(denied)
+          if (!checking.signal.aborted && !this.ended) this.fail(denied, 'ACCESS_DENIED')
           return
         }
         if (result.error) {
@@ -647,7 +653,7 @@ class Central {
         }
         this.ticket = result.id
       }
-      if (!allowed()) return this.fail(denied)
+      if (!allowed()) return this.fail(denied, 'ACCESS_DENIED')
       this.checking = undefined
       if (this.work) await this.work.send(text, effort, model, extra, turn)
       else await agent.send(text, effort, model, extra)
@@ -679,7 +685,7 @@ class Central {
     this.sid = sid
     this.discard = discard
   }
-  private emit(event: CodexEvent) {
+  private emit(event: CodexEvent, failure?: Code) {
     if (this.ended) return
     if (event.type === 'closed' && !this.trace) {
       this.shared = false
@@ -692,16 +698,13 @@ class Central {
     }
     let diagnostic
     if (event.type === 'failure' || event.type === 'closed') {
-      const code: Code =
-        event.type === 'failure' && event.reason === 'usageLimitExceeded'
-          ? 'USAGE_LIMIT'
-          : event.text === denied
-            ? 'ACCESS_DENIED'
-            : event.text.includes('超时')
-              ? 'TIMEOUT'
-              : event.type === 'closed'
-                ? 'SESSION_FAILED'
-                : 'REQUEST_FAILED'
+      const code =
+        failure ??
+        (event.type === 'closed'
+          ? 'SESSION_FAILED'
+          : event.reason === 'usageLimitExceeded'
+            ? 'USAGE_LIMIT'
+            : 'REQUEST_FAILED')
       diagnostic = this.trace?.fail(code, { canContinue: event.type === 'failure' })
     }
     if (event.type === 'ready') {
@@ -709,7 +712,7 @@ class Central {
         !allows(this.link.access?.[this.provider], event.model) ||
         (this.account && !this.account.catalog.data.some((r) => r.model === event.model))
       )
-        return this.fail(denied)
+        return this.fail(denied, 'ACCESS_DENIED')
       this.selected = event.model
       this.defaultEffort = event.effort ?? ''
     }
@@ -741,8 +744,7 @@ class Central {
       })
   }
   fail(reason: string, code?: Code) {
-    if (code) this.trace?.fail(code, { canContinue: false })
-    this.emit({ type: 'closed', text: reason })
+    this.emit({ type: 'closed', text: reason }, code)
   }
   async start(config: Runtime, options: CentralOptions) {
     if (config.ensureCli) {
@@ -765,6 +767,7 @@ class Central {
         const lease = await pool.acquire(model, this.abort.signal)
         if (this.ended || pool.revision !== revision || !allows(this.link.access?.[id], model)) {
           lease.release()
+          if (pool.revision !== revision) throw fault('POOL_CHANGED')
           throw Error(denied)
         }
         this.account = lease
@@ -797,7 +800,11 @@ class Central {
       await this.agent.start()
       return
     }
-    this.timer = setTimeout(() => this.fail('中心准备 Codex 会话超时。', 'TIMEOUT'), 45000)
+    // 先查询账号（最多 16 秒）和模型，再进行 Codex 初始化 RPC（单次最多 30 秒）。
+    this.timer = setTimeout(() => {
+      this.trace?.fail('TIMEOUT', { stoppedBy: 'timeout', canContinue: false })
+      this.fail('中心准备 Codex 会话超时。', 'TIMEOUT')
+    }, 60000)
     const { threads } = config
     const owner = { device: this.link.id, workspace, full: fullAccess }
     let saved = chat && thread ? threads?.find(thread, owner) : undefined
@@ -807,7 +814,7 @@ class Central {
     const pool = config.codexPool
     const revision = pool?.revision
     let accountKey: string | undefined
-    let unavailable = false
+    let lookupFailure: Fault | undefined
     if (pool?.enabled) {
       const eligible = (row: AccountRow) => this.usage?.eligible(row.email) ?? true
       // 只有登录、模型、设备限额均允许的候选项才参与选择。正常续聊优先原目录。
@@ -817,6 +824,7 @@ class Central {
       )
       if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model)) {
         account.release()
+        if (pool.revision !== revision) throw fault('POOL_CHANGED')
         throw Error(denied)
       }
       this.account = account
@@ -827,9 +835,9 @@ class Central {
     } else if (pool) {
       const selected = await pool.defaultLogin(this.abort.signal)
       this.codexLogin = selected.account
-      unavailable = selected.unavailable
-      if (this.ended || pool.revision !== revision || !allows(this.link.access?.codex, model))
-        throw Error(denied)
+      lookupFailure = selected.failure
+      if (pool.revision !== revision) throw fault('POOL_CHANGED')
+      if (this.ended || !allows(this.link.access?.codex, model)) throw Error(denied)
     }
     const home = this.codexLogin?.home ?? ''
     if (limitedAccount || saved?.home !== home) saved = undefined
@@ -870,10 +878,11 @@ class Central {
       server.once('close', resolve)
     })
     if (this.ended) return
-    if (pool?.revision !== revision || !allows(this.link.access?.codex, model)) throw Error(denied)
+    if (pool?.revision !== revision) throw fault('POOL_CHANGED')
+    if (!allows(this.link.access?.codex, model)) throw Error(denied)
     const address = server.address()
-    if (!address || typeof address === 'string') throw Error()
-    this.dir = mkdtempSync(join(tmpdir(), 'device-session-'))
+    if (!address || typeof address === 'string') throw fault('EXECUTOR_FAILED')
+    this.dir = codexDirectory('device-session-')
     let activeThread: SavedThread | undefined
     const codex = (this.agent = new CodexSession({
       binary: config.binary,
@@ -895,7 +904,7 @@ class Central {
         if (this.quotaSnapshot) this.gotQuota({ ...this.quotaSnapshot, at: Date.now(), denied: true })
         this.quotaSnapshot = undefined
       },
-      emit: (e) => {
+      emit: (e, failure) => {
         // 先登记归属再告知工作机，工作机记下的会话一定能在这里找到。
         if (e.type === 'ready' && e.thread) {
           activeThread = { ...owner, id: e.thread, home, at: Date.now() }
@@ -909,12 +918,12 @@ class Central {
           threads?.put({ ...activeThread, limitedAccount: accountKey, at: Date.now() })
           return this.emit({ ...e, text: e.text + '发送“继续”或补充要求，中心会尝试换用其他可用账号。' })
         }
-        this.emit(e)
+        this.emit(e, failure)
       }
     }))
     if (saved) threads?.hold(saved.id, codex.exited)
     await codex.start().catch((error) => {
-      throw loginFailure(error, unavailable)
+      throw loginFailure(error, lookupFailure)
     })
   }
   receive(packet: Record<string, unknown>) {
@@ -982,10 +991,10 @@ class Central {
         throw Error('模型名无效。')
       if (packet.effort !== undefined && !safeEffort(packet.effort)) throw Error('推理强度无效。')
       const selected = packet.model ?? this.selected
-      if (isRelay(selected)) return this.fail(denied)
+      if (isRelay(selected)) return this.fail(denied, 'ACCESS_DENIED')
       if (this.relayed) {
         if (!this.link.canRelay || selected !== this.selected || !safeId(packet.round))
-          return this.fail(denied)
+          return this.fail(denied, 'ACCESS_DENIED')
         this.round = packet.round
         this.relaySteps =
           typeof packet.relaySteps === 'number' &&
@@ -995,9 +1004,9 @@ class Central {
             : undefined
       }
       const rule = this.link.access?.[this.provider]
-      if (!allows(rule, selected)) return this.fail(denied)
+      if (!allows(rule, selected)) return this.fail(denied, 'ACCESS_DENIED')
       if (this.account && !this.account.catalog.data.some((r) => r.model === selected))
-        return this.fail('本次会话的账号不支持该模型，请新建会话。')
+        return this.fail('本次会话的账号不支持该模型，请新建会话。', 'MODEL_UNAVAILABLE')
       const row = this.catalog?.data.find((r) => r.model === selected)
       if (images.length && row && !row.images)
         return this.emit({ type: 'failure', text: '所选模型不支持图片，请换一个模型。' })
@@ -1034,7 +1043,7 @@ class Central {
         this.emit({ type: 'complete', text: '' })
         return
       }
-      this.timer = setTimeout(() => this.fail('取消超时，已关闭会话。'), 12000)
+      this.timer = setTimeout(() => this.fail('取消超时，已关闭会话。', 'TIMEOUT'), 12000)
       a.cancel()
     } else if (packet.kind === 'cancel') this.images = []
     else if (packet.kind !== 'approve') throw Error()

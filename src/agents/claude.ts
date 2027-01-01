@@ -69,7 +69,7 @@ function localPath(path: string) {
     /[\x00-\x1f]/.test(path) ||
     (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path))
   )
-    throw new AgentError(unavailable)
+    throw new AgentError(unavailable, 'CENTER_RUNTIME_FAILED')
   return path
 }
 
@@ -77,7 +77,7 @@ function realFile(path: string): { path: string; info: Stats } {
   const actual = realpathSync.native(localPath(path))
   const info = lstatSync(actual)
   if (!info.isFile() || (process.platform !== 'win32' && !(info.mode & 0o111)))
-    throw new AgentError(unavailable)
+    throw new AgentError(unavailable, 'CENTER_RUNTIME_FAILED')
   return { path: actual, info }
 }
 
@@ -125,7 +125,7 @@ export function resolveLauncher(env: NodeJS.ProcessEnv): ClaudeLauncher {
       /* PATH 中可能有不完整或过期的安装。 */
     }
   }
-  throw new AgentError(unavailable)
+  throw new AgentError(unavailable, 'CENTER_RUNTIME_FAILED')
 }
 
 function normalizeLauncher(launcher: ClaudeLauncher): ClaudeLauncher {
@@ -326,7 +326,7 @@ function probeVersion(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal
 ): Promise<void> {
-  if (signal?.aborted) return Promise.reject(new AgentError(cancelled))
+  if (signal?.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   return new Promise((resolve, reject) => {
     const child = spawn(launcher.binary, [...(launcher.prefixArgs ?? []), '--version'], {
       cwd,
@@ -336,36 +336,36 @@ function probeVersion(
       stdio: ['ignore', 'pipe', 'ignore']
     })
     let out = ''
-    let error = ''
+    let error: Error | undefined
     let finished = false
-    const timer = setTimeout(() => stop(unavailable), 5000)
-    const abort = () => stop(cancelled)
-    function stop(why: string) {
+    const timer = setTimeout(() => stop('中心 Claude 版本检查超时。', 'TIMEOUT'), 5000)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why: string, diagnostic?: AgentError['diagnostic']) {
       if (finished) return
       finished = true
-      error = why
+      if (why) error = new AgentError(why, diagnostic)
       clearTimeout(timer)
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     }
-    child.on('error', () => stop(unavailable))
+    child.on('error', () => stop(unavailable, 'CENTER_RUNTIME_FAILED'))
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       if (finished) return
       out += chunk
-      if (Buffer.byteLength(out) > 4096) stop(unavailable)
+      if (Buffer.byteLength(out) > 4096) stop(unavailable, 'CENTER_RUNTIME_FAILED')
     })
     child.once('close', (code) => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(new AgentError(cancelled))
-      if (error) return reject(new AgentError(error))
+      if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error) return reject(error)
       const text = out.trim()
       const expected = selectedCli('claude')?.version ?? version
       if (
         code !== 0 ||
         !(text === expected || text.startsWith(expected + ' ') || text.startsWith(expected + '('))
       )
-        return reject(new AgentError(unavailable))
+        return reject(new AgentError(unavailable, 'CENTER_RUNTIME_FAILED'))
       resolve()
     })
     signal?.addEventListener('abort', abort, { once: true })
@@ -378,7 +378,7 @@ function listModels(
   env: NodeJS.ProcessEnv,
   signal?: AbortSignal
 ): Promise<Directory> {
-  if (signal?.aborted) return Promise.reject(new AgentError(cancelled))
+  if (signal?.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   return new Promise((resolve, reject) => {
     const child = spawn(
       launcher.binary,
@@ -402,16 +402,16 @@ function listModels(
     )
     let partial = ''
     let bytes = 0
-    let error = ''
+    let error: Error | undefined
     let stopping = false
     let directory: Directory | undefined
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(listTimeout), 15000)
-    const abort = () => stop(cancelled)
-    function stop(why = '') {
+    const timer = setTimeout(() => stop(listTimeout, 'TIMEOUT'), 15000)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
-      error = why
+      if (why) error = new AgentError(why, diagnostic)
       clearTimeout(timer)
       if (why) {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
@@ -437,13 +437,13 @@ function listModels(
       const response = record(value.response) ? value.response : undefined
       if (!response) return stop(failed)
       if (response.request_id !== undefined && response.request_id !== listRequest) return
-      if (response.subtype !== 'success') return stop(login)
+      if (response.subtype !== 'success') return stop(login, 'CATALOG_INVALID')
       const inner = record(response.response) ? response.response : undefined
-      if (!inner || !Array.isArray(inner.models)) return stop(login)
+      if (!inner || !Array.isArray(inner.models)) return stop(login, 'CATALOG_INVALID')
       try {
         directory = parseDirectory(inner.models)
       } catch {
-        return stop(login)
+        return stop(login, 'CATALOG_INVALID')
       }
       stop()
     }
@@ -466,8 +466,8 @@ function listModels(
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(new AgentError(cancelled))
-      if (error) return reject(new AgentError(error))
+      if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error) return reject(error)
       if (!directory) return reject(new AgentError(code === 0 ? login : failed))
       resolve(directory)
     })
@@ -499,7 +499,7 @@ function runClaude(
   input: Input,
   expected: string
 ): Promise<string> {
-  if (input.signal.aborted) return Promise.reject(new AgentError(cancelled))
+  if (input.signal.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   ensureEmptyCwd(input.cwd)
   return new Promise((resolve, reject) => {
     const child = spawn(
@@ -526,15 +526,15 @@ function runClaude(
     )
     let out = ''
     let bytes = 0
-    let error = ''
+    let error: Error | undefined
     let finished = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(timeout), 180000)
-    const abort = () => stop(cancelled)
-    function stop(why = '') {
+    const timer = setTimeout(() => stop(timeout, 'TIMEOUT'), 180000)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (finished) return
       finished = true
-      error = why
+      if (why) error = new AgentError(why, diagnostic)
       clearTimeout(timer)
       if (why) {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
@@ -561,8 +561,8 @@ function runClaude(
       clearTimeout(force)
       clearTimeout(timer)
       input.signal.removeEventListener('abort', abort)
-      if (input.signal.aborted) return reject(new AgentError(cancelled))
-      if (error) return reject(new AgentError(error))
+      if (input.signal.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error) return reject(error)
       if (code !== 0) return reject(new AgentError(failed))
       let value: unknown
       try {
@@ -571,7 +571,8 @@ function runClaude(
         return reject(new AgentError(failed))
       }
       if (!record(value) || value.type !== 'result') return reject(new AgentError(failed))
-      if (!matchesModel(value, expected, input.model)) return reject(new AgentError(mismatch))
+      if (!matchesModel(value, expected, input.model))
+        return reject(new AgentError(mismatch, 'MODEL_MISMATCH'))
       if (
         value.subtype !== 'success' ||
         value.is_error !== false ||
@@ -613,14 +614,14 @@ export function createClaude(
   function resolve(model: string, effort?: string) {
     const row = safeModel(model) && current?.catalog.data.find((item) => item.model === model)
     if (!current || !row || (effort !== undefined && !supportsEffort(row, effort)))
-      throw new AgentError(mismatch)
+      throw new AgentError(mismatch, 'MODEL_MISMATCH')
     return current.resolved.get(model) ?? model
   }
   return {
     id: 'claude',
     name: 'Claude',
     async models(signal) {
-      if (signal?.aborted) throw new AgentError(cancelled)
+      if (signal?.aborted) throw new AgentError(cancelled, 'CANCELLED')
       // 目录可以在会话进行中刷新。拿到新目录之前沿用旧目录，不影响正在使用的会话。
       const resolved = select()
       const cwd = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), 'bridge-claude-')))
@@ -634,8 +635,8 @@ export function createClaude(
       }
     },
     async run(input) {
-      if (input.signal.aborted) throw new AgentError(cancelled)
-      if (!input.prompt.trim()) throw new AgentError(mismatch)
+      if (input.signal.aborted) throw new AgentError(cancelled, 'CANCELLED')
+      if (!input.prompt.trim()) throw new AgentError(mismatch, 'MODEL_MISMATCH')
       const expected = resolve(input.model, input.effort)
       return await runClaude(select(), environment, input, expected)
     },

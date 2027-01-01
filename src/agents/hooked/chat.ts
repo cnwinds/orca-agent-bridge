@@ -73,7 +73,7 @@ export class HookedChat implements WorkChat {
         if (e instanceof Fault) this.host.trace?.()?.warn(e.code, e.details)
         throw new HookUnavailable()
       }
-      this.host.lost(e instanceof Fault ? e : fault('SESSION_FAILED'))
+      this.host.lost(e instanceof Fault ? e : fault('HOOK_REJECTED'))
       throw new AgentError('原生会话已中断。')
     } finally {
       this.running = undefined
@@ -83,7 +83,7 @@ export class HookedChat implements WorkChat {
   private async run(input: Input) {
     const { dir, profile, launch } = this.config
     this.host.trace?.()?.note({ cli: profile.version, stage: 'handshake', mode: 'native' })
-    if (!verified(dir, profile)) throw Error()
+    if (!verified(dir, profile)) throw fault('HOOK_REJECTED', { stage: 'handshake' })
     const channel = new HookChannel(
       this.host,
       this.files,
@@ -92,9 +92,11 @@ export class HookedChat implements WorkChat {
       this.config.dispatch
     )
     try {
-      const address = await channel.listen()
+      const address = await channel.listen().catch(() => {
+        throw fault('EXECUTOR_FAILED', { stage: 'connect' })
+      })
       input.signal.throwIfAborted()
-      if (this.closed) throw Error()
+      if (this.closed) throw fault('INTERRUPTED')
       const spec = launch(this.root, this.cwd, this.script, channel, input)
       const child = spawn(spec.binary, spec.args, {
         cwd: this.cwd,

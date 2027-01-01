@@ -87,7 +87,7 @@ export function systemOpenCode() {
       /* 继续检查其他全局安装目录，不回传路径或异常原文。 */
     }
   }
-  throw new AgentError(unavailable)
+  throw new AgentError(unavailable, 'CENTER_RUNTIME_FAILED')
 }
 
 type Work = { url: string; windows: boolean }
@@ -298,7 +298,7 @@ function usageCounts(tokens: Packet): Counts | undefined {
 }
 
 function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): Promise<string> {
-  if (signal?.aborted) return Promise.reject(new AgentError(cancelled))
+  if (signal?.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   let binary: string
   try {
     binary = launcher().binary
@@ -315,15 +315,15 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
     })
     let output = ''
     let bytes = 0
-    let error = ''
+    let error: Error | undefined
     let stopping = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(timeout), 15000)
-    const abort = () => stop(cancelled)
-    function stop(why: string) {
+    const timer = setTimeout(() => stop(timeout, 'TIMEOUT'), 15000)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why: string, diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
-      error = why
+      if (why) error = new AgentError(why, diagnostic)
       clearTimeout(timer)
       child.kill('SIGKILL')
       force = setTimeout(() => child.kill('SIGKILL'), 1200)
@@ -342,8 +342,8 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
       clearTimeout(force)
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) return reject(new AgentError(cancelled))
-      if (error) return reject(new AgentError(error))
+      if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error) return reject(error)
       if (code !== 0) return reject(new AgentError(failed))
       resolve(output)
     })
@@ -363,7 +363,7 @@ async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promis
     try {
       return catalog(parseModels(output))
     } catch {
-      throw new AgentError(login)
+      throw new AgentError(login, 'CATALOG_INVALID')
     }
   } finally {
     await rm(cwd, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
@@ -371,7 +371,7 @@ async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promis
 }
 
 function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
-  if (signal.aborted) return Promise.reject(new AgentError(cancelled))
+  if (signal.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   let binary: string
   try {
     binary = launcher().binary
@@ -389,7 +389,7 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
       stdio: 'pipe'
     })
     let result: string | undefined
-    let error = ''
+    let error: Error | undefined
     let text = ''
     let steps = 0
     let finished = false
@@ -398,12 +398,12 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
     let bytes = 0
     let stopping = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(timeout), 180000)
-    const abort = () => stop(cancelled)
-    function stop(why = '') {
+    const timer = setTimeout(() => stop(timeout, 'TIMEOUT'), 180000)
+    const abort = () => stop(cancelled, 'CANCELLED')
+    function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
-      error = why
+      if (why) error = new AgentError(why, diagnostic)
       clearTimeout(timer)
       if (why) child.kill('SIGKILL')
       force = setTimeout(() => child.kill('SIGKILL'), 1200)
@@ -475,8 +475,8 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
       clearTimeout(force)
       clearTimeout(timer)
       signal.removeEventListener('abort', abort)
-      if (signal.aborted) return reject(new AgentError(cancelled))
-      if (error) return reject(new AgentError(error))
+      if (signal.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
+      if (error) return reject(error)
       if (code !== 0 || result === undefined) return reject(new AgentError(failed))
       resolve(result)
     })
@@ -495,9 +495,10 @@ async function check(env: NodeJS.ProcessEnv, model: string, effort?: string, sig
     !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(model.slice(0, slash)) ||
     (effort !== undefined && !safeEffort(effort))
   )
-    throw new AgentError(mismatch)
+    throw new AgentError(mismatch, 'MODEL_MISMATCH')
   const row = (await loadCatalog(env, signal)).data.find((m) => m.model === model)
-  if (!row || (effort !== undefined && !supportsEffort(row, effort))) throw new AgentError(mismatch)
+  if (!row || (effort !== undefined && !supportsEffort(row, effort)))
+    throw new AgentError(mismatch, 'MODEL_MISMATCH')
 }
 
 export type OpenCodeOptions = { providers?: Record<string, unknown> }
@@ -510,7 +511,7 @@ export function createOpenCode(
     id: 'opencode',
     name: 'OpenCode',
     async models(signal) {
-      if (signal?.aborted) throw new AgentError(cancelled)
+      if (signal?.aborted) throw new AgentError(cancelled, 'CANCELLED')
       const ctx = context(environment, options.providers)
       try {
         return await loadCatalog(ctx.env, signal)
@@ -519,7 +520,7 @@ export function createOpenCode(
       }
     },
     async run(input) {
-      if (input.signal.aborted) throw new AgentError(cancelled)
+      if (input.signal.aborted) throw new AgentError(cancelled, 'CANCELLED')
       if (!emptyDirectory(input.cwd)) throw new AgentError('OpenCode 需要独立的空临时目录。')
       const ctx = context(environment, options.providers)
       try {

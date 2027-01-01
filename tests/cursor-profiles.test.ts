@@ -12,6 +12,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
+import { assertReadFailed, faults } from './profile-faults.ts'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -215,4 +216,76 @@ test('Cursor 已选命令变成硬链接或命令目录换成联接后拒绝发�
   assert.deepEqual(f.discover(), [])
   await assert.rejects(first.adapter.models(), /重新确认/)
   assert.deepEqual(f.calls(), [])
+})
+
+test('Cursor 未安装、平台不适用或目录缺失时返回空列表', windows, (t) => {
+  const f = fixture(t)
+  const absent = join(f.app, 'absent')
+  assert.deepEqual(discoverCursorProfiles({ ...f.env, LOCALAPPDATA: absent }), [])
+  mkdirSync(absent)
+  assert.deepEqual(discoverCursorProfiles({ ...f.env, LOCALAPPDATA: absent }), [])
+  const fileRoot = join(f.app, 'file-root')
+  mkdirSync(fileRoot)
+  writeFileSync(join(fileRoot, 'cursor-agent'), '')
+  assert.deepEqual(discoverCursorProfiles({ ...f.env, LOCALAPPDATA: fileRoot }), [])
+  assert.deepEqual(discoverCursorProfiles({ ...f.env, LOCALAPPDATA: 'relative' }), [])
+  assert.deepEqual(discoverCursorProfiles({}), [])
+})
+
+test('Cursor 目录枚举或根目录元数据访问失败且无可用结果时报告故障', windows, (t) => {
+  const f = fixture(t)
+  for (const [method, code] of [
+    ['readdirSync', 'EACCES'],
+    ['readdirSync', 'EIO'],
+    ['lstatSync', 'EPERM'],
+    ['realpathSync', 'EACCES']
+  ] as const) {
+    const restore = faults(t, [{ method, match: (path) => path === f.app, code }])
+    assertReadFailed(f.discover, f.app)
+    restore()
+  }
+})
+
+test('Cursor 命令元数据访问失败时保留其他可用命令，全部不可用才报告故障', windows, (t) => {
+  const f = fixture(t)
+  let restore = faults(t, [
+    { method: 'lstatSync', match: (path) => path === f.path(other), code: 'EACCES' }
+  ])
+  assert.deepEqual(
+    f.discover().map((p) => p.label),
+    [original]
+  )
+  restore()
+  restore = faults(t, [{ method: 'realpathSync', match: (path) => path === f.path(other), code: 'EIO' }])
+  assert.deepEqual(
+    f.discover().map((p) => p.label),
+    [original]
+  )
+  restore()
+  unlinkSync(f.path(other))
+  restore = faults(t, [{ method: 'lstatSync', match: (path) => path === f.path(original), code: 'EIO' }])
+  assertReadFailed(f.discover, f.app)
+  restore()
+  restore = faults(t, [
+    { method: 'realpathSync', match: (path) => path === f.path(original), code: 'EPERM' }
+  ])
+  assertReadFailed(f.discover, f.app)
+  restore()
+  restore = faults(t, [
+    { method: 'openSync', match: (path) => path === f.path(original), code: 'EACCES' }
+  ])
+  assertReadFailed(f.discover, f.app)
+  restore()
+})
+
+test('Cursor 命令全部被安全过滤时返回空列表而不是读取故障', windows, (t) => {
+  const f = fixture(t)
+  unlinkSync(f.path(original))
+  linkSync(f.path(other), f.path('agent-orca-alias.cmd'))
+  assert.deepEqual(f.discover(), [])
+  const single = fixture(t)
+  for (const name of [original, other]) unlinkSync(single.path(name))
+  writeFileSync(single.path('agent-orca-unverified.cmd'), '')
+  writeFileSync(single.path('agent-orca-first.last.cmd'), '')
+  assert.deepEqual(single.discover(), [])
 })
