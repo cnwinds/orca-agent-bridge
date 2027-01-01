@@ -97,7 +97,11 @@ const other: Session = {
 const busy: State = { ...ready, sessions: [session] }
 const several: State = {
   ...ready,
-  sessions: [session, { ...other, waitSeconds: 6 }, { ...other, id: 'three', status: 'ready' }]
+  sessions: [
+    { ...session, compaction: { elapsedSeconds: 12, timeoutSeconds: 1800 } },
+    { ...other, waitSeconds: 6 },
+    { ...other, id: 'three', status: 'ready' }
+  ]
 }
 const approval: State = {
   ...ready,

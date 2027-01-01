@@ -312,8 +312,14 @@ function permission(s: State) {
   )
 }
 
+function compactionText({ elapsedSeconds, timeoutSeconds }: NonNullable<Session['compaction']>) {
+  const limit = timeoutSeconds % 60 === 0 ? timeoutSeconds / 60 + ' 分钟' : timeoutSeconds + ' 秒'
+  if (elapsedSeconds >= timeoutSeconds) return '已等待 ' + limit + '，等待中心确认结果'
+  return '已等待 ' + elapsedSeconds + ' 秒 · 最长 ' + limit
+}
+
 function activity({ id, agent, model, label, effort, project, center, ...session }: Session) {
-  const { status, approval, waitSeconds, fullAccess } = session
+  const { status, approval, waitSeconds, fullAccess, compaction } = session
   const running = status === 'busy'
   const place = [center, project + (fullAccess ? ' · 完全访问' : '')].filter(Boolean).join(' · ')
   return (
@@ -331,7 +337,13 @@ function activity({ id, agent, model, label, effort, project, center, ...session
           ) : (
             <Spinner
               label={
-                !running ? '正在接入' : waitSeconds ? '排队中 · ' + waitSeconds + ' 秒' : '正在处理'
+                !running
+                  ? '正在接入'
+                  : compaction
+                    ? '正在压缩上下文'
+                    : waitSeconds
+                      ? '排队中 · ' + waitSeconds + ' 秒'
+                      : '正在处理'
               }
             />
           )}
@@ -343,11 +355,12 @@ function activity({ id, agent, model, label, effort, project, center, ...session
               disabled={locked()}
               onPress={() => act({ type: 'cancel', id })}
             >
-              {waitSeconds && !approval ? '取消排队' : '停止'}
+              {waitSeconds && !approval && !compaction ? '取消排队' : '停止'}
             </Button>
           )}
         </Row>
       )}
+      {running && compaction && !approval && note(compactionText(compaction))}
     </Stack>
   )
 }

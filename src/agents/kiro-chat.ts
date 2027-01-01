@@ -145,7 +145,7 @@ class KiroChat implements WorkChat {
   constructor(host: Host, options: KiroChatOptions) {
     this.host = host
     this.options = options
-    this.server = new WorkMcp(host.tool)
+    this.server = new WorkMcp(host.tool, host.trace)
   }
 
   async start() {

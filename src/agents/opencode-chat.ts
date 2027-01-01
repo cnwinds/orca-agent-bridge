@@ -38,7 +38,7 @@ class OpenCodeChat implements WorkChat {
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-chat-')))
     this.cwd = join(this.root, 'work')
     mkdirSync(this.cwd, { mode: 0o700 })
-    this.server = new WorkMcp(host.tool)
+    this.server = new WorkMcp(host.tool, host.trace)
   }
 
   async start({ model, effort }: Host) {

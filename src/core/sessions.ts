@@ -19,6 +19,7 @@ type Host = {
   // 等正在进行的目录读取结束。
   settled: () => Promise<void>
   installing: () => boolean
+  draining?: () => boolean
   started: () => void
   // 会话数量减少。
   released: () => void
@@ -54,6 +55,7 @@ export class Sessions {
         return client.chat
       },
       open: async (model, agent, thread) => {
+        this.checkAdmission()
         // 同一窗口换用另一个服务时先结束原来的会话。
         this.end(slot)
         slot = undefined
@@ -62,6 +64,21 @@ export class Sessions {
         return this.start(next, cwd, model, agent, thread)
       },
       send: (text, effort, model, extra) => this.send(slot, text, effort, model, extra),
+      steer: async (turn, id, text, images) => {
+        const current = slot
+        if (!current?.project || !current.conversation) return false
+        const { project, conversation } = current
+        await this.verify(current, project)
+        const { agent, model, fullAccess } = conversation.view
+        if (
+          current !== slot ||
+          current.cancelled ||
+          !this.host.offers(agent, model) ||
+          (!isRelay(model) && this.host.fullAccess(project)) !== fullAccess
+        )
+          return false
+        return conversation.steer(turn, id, text, images)
+      },
       cancel: () => {
         if (slot?.sending) slot.cancelled = true
         slot?.conversation?.cancel()
@@ -129,6 +146,7 @@ export class Sessions {
     model?: string,
     extra?: Extra
   ) {
+    this.checkAdmission()
     const { conversation, project } = slot ?? {}
     if (!slot || !conversation || !project || !this.slots.has(slot))
       throw Error('会话已结束，请重新发送。')
@@ -179,6 +197,10 @@ export class Sessions {
     for (const slot of [...this.slots]) this.lost(slot, reason)
   }
 
+  // 只拒绝新会话和新轮次。已提交的任务仍需在审批时复查项目。
+  private checkAdmission() {
+    if (this.host.draining?.()) throw Error('本机正准备升级，暂不接收新请求。请在升级完成后重新发送。')
+  }
   private check(slot: Slot) {
     if (!this.slots.has(slot)) throw Error('Pi Chat 已断开。')
     if (this.host.installing()) throw Error('更新安装中，请等待插件重载。')

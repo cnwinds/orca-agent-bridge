@@ -1,4 +1,5 @@
 import { fault, type Fault } from '../core/diagnostics.ts'
+import { systemCode } from '../core/runtime-io.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
@@ -44,7 +45,7 @@ export abstract class ProcessChat implements WorkChat {
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), `bridge-${name}-chat-`)))
     this.cwd = join(this.root, 'work')
     mkdirSync(this.cwd, { mode: 0o700 })
-    this.server = new WorkMcp(host.tool)
+    this.server = new WorkMcp(host.tool, host.trace)
   }
 
   protected abstract handle(message: Packet): void
@@ -64,7 +65,9 @@ export abstract class ProcessChat implements WorkChat {
       stdio: 'pipe'
     }))
     child.once('close', (code, signal) => this.exited(code, signal))
-    child.on('error', () => this.kill(fault('PROCESS_START')))
+    child.on('error', (e) => this.kill(fault('PROCESS_START', { systemCode: systemCode(e) })))
+    child.stdout.on('error', () => this.kill(fault('PROCESS_OUTPUT')))
+    child.stderr.on('error', () => this.kill(fault('PROCESS_OUTPUT')))
     child.stdin.on('error', () => this.kill(fault('PROCESS_INPUT')))
     child.stderr.resume()
     const read = lineReader(maxLine, (line) => {
@@ -104,7 +107,7 @@ export abstract class ProcessChat implements WorkChat {
         clearTimeout(timer)
         this.pending.delete(id)
         if (reply) resolve(reply)
-        else reject(new AgentError(this.failed))
+        else reject(this.cause ?? new AgentError(this.failed))
       }
       this.pending.set(id, finish)
       try {
@@ -156,7 +159,10 @@ export abstract class ProcessChat implements WorkChat {
     trace?.note({ mode: 'mcp', stage: 'rpc' })
     const accepted = this.submit(input)
     accepted.then(
-      () => trace?.note({ delivered: true, stage: 'stream' }),
+      () => {
+        trace?.note({ delivered: true, stage: 'stream' })
+        if (this.run === run && !input.signal.aborted) input.steerReady?.()
+      },
       () => {}
     )
     const abort = () =>
@@ -180,6 +186,18 @@ export abstract class ProcessChat implements WorkChat {
 
   private exited(exit?: number | null, signal?: string | null) {
     const lost = this.opened && !this.closed
+    // 启动握手尚未完成时没有已打开的会话可通知，先保存首因再解除 RPC 等待。
+    if (!this.opened && !this.closed && this.child) {
+      this.cause = fault(this.cause?.code ?? 'PROCESS_EXITED', {
+        stage: 'handshake',
+        exit: exit ?? undefined,
+        signal: signal ?? undefined,
+        stoppedBy: this.cause ? 'plugin' : 'process',
+        delivered: false,
+        ...this.cause?.details
+      })
+      this.host.trace?.()?.fail(this.cause.code, this.cause.details)
+    }
     this.closed = true
     this.server.close()
     for (const finish of [...this.pending.values()]) finish()

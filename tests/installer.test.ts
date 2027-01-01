@@ -19,6 +19,7 @@ import {
 } from 'node:fs'
 import { fixture } from './release-fixture.ts'
 import { files } from '../src/update/release.ts'
+import { upgradeCenter } from '../src/control/upgrade.ts'
 
 // 只在内存编译测试用的安装函数，使用临时公钥与模拟 CLI，真正的安装入口和个人配置均不调用。
 type Package = Map<string, Buffer>
@@ -39,16 +40,27 @@ type Inspect = (
   profile: string,
   list: Record<string, unknown>
 ) => Promise<{ newer: boolean; source: string }>
-async function compile(): Promise<{ install: TestInstall; inspectSource: Inspect }> {
+type Prepare = (
+  directory: string,
+  profile: string,
+  cli: Parameters<TestInstall>[4],
+  proof: (version: string, hash: string) => Promise<Buffer>
+) => Promise<Parameters<typeof upgradeCenter>[0]>
+async function compile(): Promise<{
+  install: TestInstall
+  inspectSource: Inspect
+  prepareUpgrade: Prepare
+}> {
   const bundle = await build({
     stdin: {
       contents:
         readFileSync(new URL('../src/update/installer.ts', import.meta.url), 'utf8') +
-        '\nexport {install,inspectSource}',
+        '\nexport {install,inspectSource,prepareUpgrade}',
       loader: 'ts',
       resolveDir: join(import.meta.dirname, '../src/update')
     },
     platform: 'node',
+    define: { __BRIDGE_VERSION__: '"0.7.0"' },
     format: 'esm',
     bundle: true,
     write: false,
@@ -370,6 +382,54 @@ async function gitSetup(t: TestContext) {
       input
     )
   return { ...f, run, profile, current, source, entry, receipt, opts, calls, url, spec }
+}
+
+for (const git of [true, false]) {
+  test('中心升级在宿主安装前最后核对保护状态并保留来源 ' + (git ? 'Git' : '目录'), async (t) => {
+    const f = git ? await gitSetup(t) : await setup(t)
+    const directory = join(f.base, 'new')
+    writeRelease(directory, f.next)
+    const profile = join(f.base, 'profile')
+    const events: string[] = []
+    const prepare = (await bundle).prepareUpgrade
+    const plan = await prepare(
+      directory,
+      profile,
+      async (cmd, target) => {
+        if (cmd === 'list') return { plugins: [f.entry] }
+        events.push(cmd)
+        assert.equal(cmd, git ? 'git' : 'install')
+        assert.equal(target, git ? f.entry.source.reference + '#' + 'a'.repeat(40) : f.source)
+        return {
+          pluginKey: f.entry.pluginKey,
+          version: '0.7.0',
+          contentHash: installedHash(f.next),
+          approval: 'kept',
+          resolvedCommit: git ? 'a'.repeat(40) : null
+        }
+      },
+      async () => release.proof(f.next)
+    )
+    const run = (allow: boolean) =>
+      upgradeCenter(
+        plan,
+        async (args) => {
+          events.push(args[1])
+          if (args[1] === 'seal' && !allow) throw Error('lost')
+          return { version: '0.6.0', draining: true, busy: 0, localBusy: false }
+        },
+        async () => {}
+      )
+    await assert.rejects(run(false))
+    assert.deepEqual(events.slice(-2), ['seal', 'cancel'])
+    assert.ok(!events.includes('git') && !events.includes('install'))
+    if (typeof f.source === 'string') check(f.source, f.old)
+    events.length = 0
+    await run(true)
+    assert.deepEqual(events, ['begin', 'begin', 'begin', 'begin', 'seal', git ? 'git' : 'install'])
+    if (typeof f.source === 'string') check(f.source, f.next)
+    check(f.current, f.old)
+  })
 }
 
 async function migrationSetup(t: TestContext) {

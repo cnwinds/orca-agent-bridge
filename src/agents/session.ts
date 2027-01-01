@@ -13,14 +13,16 @@ import { paragraphGap } from '../core/paragraph.ts'
 import { idleMessage, toolTimeoutMessage, TurnWatch } from '../core/turn-watch.ts'
 import { Fault, type Trace } from '../core/diagnostics.ts'
 import { isWorkOp } from '../core/work-ops.ts'
+import { beginTool, toolOutcome, safeTool } from '../core/tool-diagnostic.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { LeakGuard, leaked } from './leak.ts'
 import { AgentError, HookUnavailable, ToolRefused, type TextAgent, type WorkChat } from './types.ts'
 
 type Obj = Record<string, unknown>
 type Request = { tool: string; args: Obj }
-type Reply = { output: string; error: boolean }
+type Reply = { output: string; error: boolean; toolReason?: unknown }
 type Options = {
+  onSteerReady?: () => void
   trace?: () => Trace | undefined
   tools?: 2
   workspace?: string
@@ -189,6 +191,7 @@ export class TextSession implements AgentSession {
   private textOnly = false
   private attempted = false
   private active?: Active
+  private submitSteer?: WorkChat['steer']
   private serial: Promise<unknown> = Promise.resolve()
 
   constructor(opts: Options) {
@@ -243,14 +246,14 @@ export class TextSession implements AgentSession {
     watch.tool(call.tool)
     try {
       const trace = this.opts.trace?.()
-      trace?.note({ stage: 'tool', last: 'tool', tool: call.tool, confirmed: false, delivered: true })
+      trace?.note({ delivered: true })
+      const finish = beginTool(trace, call.tool, 'sent')
       const response = new Promise<Reply>((resolve) => {
         this.pending = { id, turn, resolve }
         this.opts.tool({ id, turn, ...call })
       })
       const answer = await waitFor(response, controller.signal)
-      if (answer.error) trace?.warn('TOOL_FAILED', { stoppedBy: 'peer' })
-      trace?.note({ stage: 'stream', confirmed: true })
+      finish?.(toolOutcome(call.tool, answer.output, answer.error, answer.toolReason))
       return answer
     } finally {
       watch.result()
@@ -271,7 +274,17 @@ export class TextSession implements AgentSession {
         : isWorkTool(tool)
           ? validate(tool, args)
           : 'Unknown workstation tool.'
-      if (issue) throw Error(issue)
+      if (issue) {
+        this.opts.trace?.()?.warn('TOOL_DENIED', {
+          stage: 'tool',
+          tool: safeTool(tool),
+          toolPhase: 'invalid',
+          toolReason: isWorkTool(tool) ? 'invalid_request' : 'unknown_tool',
+          confirmed: false,
+          stoppedBy: 'policy'
+        })
+        throw Error(issue)
+      }
       active.boundary()
       try {
         this.beforeStep()
@@ -316,6 +329,11 @@ export class TextSession implements AgentSession {
     }))
   }
 
+  steer(text: string, images: Image[], accepted: () => void) {
+    if (this.closed || !this.current || this.current.signal.aborted) return false
+    return this.submitSteer?.(text, images, accepted) ?? false
+  }
+
   private async converse(input: Turn, controller: AbortController) {
     const { signal } = controller
     const { text, images, turn, usage, ...selection } = input
@@ -338,6 +356,19 @@ export class TextSession implements AgentSession {
       gap = true
     }
     const active: Active = (this.active = { turn, controller, toolStarted: false, shown: '', boundary })
+    let beforeSteer = 0
+    const steerReady = () => {
+      if (!chat.steer || this.active !== active || signal.aborted) return
+      this.submitSteer = (text, images, accepted) =>
+        chat.steer!(text, images, () => {
+          if (this.active !== active || signal.aborted) return
+          boundary()
+          beforeSteer = active.shown.length
+          gap = false
+          accepted()
+        })
+      this.opts.onSteerReady?.()
+    }
     let message = text
     let attached = images
     for (let retried = false; ; retried = true) {
@@ -349,6 +380,7 @@ export class TextSession implements AgentSession {
           images: attached,
           signal,
           usage,
+          steerReady,
           progress: () => watch.progress(),
           delta: (part) => show(guard.push(part))
         }),
@@ -360,7 +392,7 @@ export class TextSession implements AgentSession {
       signal.throwIfAborted()
       if (!leaked) {
         if (!active.shown.trim()) throw invalid
-        this.opts.emit({ type: 'complete', text: active.shown })
+        this.opts.emit({ type: 'complete', text: active.shown.slice(beforeSteer) })
         return
       }
       if (retried) throw markup
@@ -372,14 +404,42 @@ export class TextSession implements AgentSession {
   }
 
   private async exchange(input: Turn, controller: AbortController) {
-    const { text, images: _, turn, ...selection } = input
-    const { signal } = controller
+    const { text: initial, images: _, turn, ...selection } = input
+    let text = initial
+    let next: { text: string; accepted: () => void } | undefined
     const steps: string[] = []
+    this.submitSteer = (message, images, accepted) => {
+      if (images.length || next || text.length + message.length > textLimit) return false
+      // 给本轮尚未返回的工具和格式修正留出空间。超出预算交给普通队列。
+      try {
+        const candidate = prompt(
+          '0'.repeat(32),
+          this.opts.windows,
+          this.earlier,
+          this.history,
+          text + '\n\n' + message,
+          [],
+          0
+        )
+        if (Buffer.byteLength(candidate) + 98000 > 256 * 1024) return false
+      } catch {
+        return false
+      }
+      next = { text: message, accepted }
+      return true
+    }
+    this.opts.onSteerReady?.()
+    const { signal } = controller
     let repaired = false
     let note = ''
     let strays = 0
     for (let count = 0; ;) {
       const nonce = randomBytes(16).toString('hex')
+      if (next) {
+        text += '\n\n' + next.text
+        next.accepted()
+        next = undefined
+      }
       let reply: string
       try {
         reply = await this.run({
@@ -390,9 +450,14 @@ export class TextSession implements AgentSession {
         })
       } catch (e) {
         if (signal.aborted || !(e instanceof ToolRefused)) throw e
-        this.opts
-          .trace?.()
-          ?.warn('TOOL_DENIED', { stage: 'tool', stoppedBy: 'policy', confirmed: false })
+        this.opts.trace?.()?.warn('TOOL_DENIED', {
+          stage: 'tool',
+          stoppedBy: 'policy',
+          confirmed: false,
+          tool: 'other',
+          toolPhase: 'denied',
+          toolReason: 'unsupported'
+        })
         // 自带工具在执行前已被拦下，没有副作用，可以让模型改用约定格式重答这一步。
         if (++strays >= strayLimit) throw markup
         note =
@@ -417,6 +482,7 @@ export class TextSession implements AgentSession {
       }
       note = ''
       if (!call) {
+        if (next) continue
         append(this.history, { user: clip(text, 5000), assistant: clip(reply, 8000) }, 48000)
         this.opts.emit({ type: 'delta', text: reply })
         if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
@@ -450,15 +516,48 @@ export class TextSession implements AgentSession {
       this.closed ||
       this.current?.signal.aborted ||
       packet.id !== pending.id ||
-      packet.turn !== pending.turn ||
+      packet.turn !== pending.turn
+    ) {
+      if (pending && !this.closed && !this.current?.signal.aborted)
+        this.opts.trace?.()?.warn('TOOL_SEQUENCE', {
+          stage: 'tool',
+          toolPhase: 'invalid',
+          toolReason: packet.turn !== pending.turn ? 'turn_mismatch' : 'id_mismatch',
+          confirmed: false
+        })
+      return
+    }
+    if (
       typeof packet.output !== 'string' ||
       (packet.error !== undefined && typeof packet.error !== 'boolean')
-    )
-      return
-    if (packet.output.length >= (this.opts.adapter.requiresTools === 2 ? 7 * 1024 * 1024 : 2000000))
+    ) {
+      this.opts
+        .trace?.()
+        ?.fail('PROTOCOL_INVALID', {
+          stage: 'tool',
+          toolPhase: 'invalid',
+          toolReason: 'invalid_response',
+          confirmed: false
+        })
+      return this.current?.abort(new Fault('PROTOCOL_INVALID', { stage: 'tool' }))
+    }
+    if (packet.output.length >= (this.opts.adapter.requiresTools === 2 ? 7 * 1024 * 1024 : 2000000)) {
+      this.opts
+        .trace?.()
+        ?.fail('STREAM_TOO_LARGE', {
+          stage: 'tool',
+          toolPhase: 'invalid',
+          toolReason: 'limit_exceeded',
+          confirmed: false
+        })
       return this.current?.abort(tooLarge)
+    }
     this.pending = undefined
-    pending.resolve({ output: packet.output, error: packet.error === true })
+    pending.resolve({
+      output: packet.output,
+      error: packet.error === true,
+      toolReason: packet.toolReason
+    })
   }
 
   async send(
@@ -531,6 +630,22 @@ export class TextSession implements AgentSession {
       const reason = signal.aborted ? signal.reason : e
       const trace = this.opts.trace?.()
       if (reason instanceof Fault) trace?.fail(reason.code, reason.details)
+      else if (reason === invalid || reason === tooLarge || reason === markup)
+        trace?.fail(
+          reason === invalid
+            ? 'RESULT_MISSING'
+            : reason === tooLarge
+              ? 'STREAM_TOO_LARGE'
+              : 'STREAM_INVALID_EVENT',
+          {
+            stoppedBy: 'plugin',
+            ...(reason === markup && {
+              stage: 'tool',
+              toolPhase: 'invalid',
+              toolReason: 'malformed_call'
+            })
+          }
+        )
       else if (reason instanceof AgentError && reason.diagnostic)
         trace?.fail(reason.diagnostic, reason.diagnostic === 'TIMEOUT' ? { stoppedBy: 'timeout' } : {})
       else if (reason === timeout || reason === idleTimeout)
@@ -541,6 +656,9 @@ export class TextSession implements AgentSession {
       if (reason === timeout || reason === idleTimeout) {
         this.close()
         this.opts.fatal(reason === idleTimeout ? idleMessage : toolTimeoutMessage)
+      } else if (signal.aborted && reason instanceof Fault) {
+        this.close()
+        this.opts.fatal(reason.message)
       } else if (signal.aborted && !reasons.has(reason)) {
         this.opts.emit({ type: 'complete', text: this.active?.shown ?? '' })
       } else {
@@ -559,6 +677,7 @@ export class TextSession implements AgentSession {
       // 上游可能先于工作机回执报错退出。解除串行队列中的等待，避免卡住下一轮。
       if (this.pending?.turn === turn) controller.abort()
       this.watch = undefined
+      this.submitSteer = undefined
       this.active = undefined
       this.current = undefined
     }

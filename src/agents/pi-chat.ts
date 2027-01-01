@@ -2,6 +2,7 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { nativePrompt, toolSchemas } from '../antigravity/mcp.ts'
+import type { Image } from '../core/input.ts'
 import { textUsage } from '../core/meter.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
@@ -16,8 +17,40 @@ import {
   profileChanged,
   type PiDirectory
 } from './pi-cli.ts'
-import { opened, ProcessChat, record, type Host, type Input, type Packet } from './process-chat.ts'
+import {
+  opened,
+  ProcessChat,
+  record,
+  type Host,
+  type Input,
+  type Packet,
+  type Run
+} from './process-chat.ts'
 import { AgentError } from './types.ts'
+
+type Steering = {
+  run: Run
+  text: string
+  accepted: () => void
+  state: 'sending' | 'queued' | 'delivered' | 'rejected' | 'closed'
+  echoSeen: boolean
+}
+
+const echoText = (message: Packet): string | undefined => {
+  const content = message.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return undefined
+  let text = ''
+  for (const part of content) {
+    if (!record(part)) return undefined
+    if (part.type === 'text' && typeof part.text === 'string') text += part.text
+  }
+  return text
+}
+
+// Pi 在处理图片时会于正文后补提示，回显仍以前面提交的原文开头。
+const sameEcho = (actual: string | undefined, expected: string) =>
+  actual === expected || (actual !== undefined && actual.startsWith(expected + '\n'))
 
 const variable = 'ORCA_BRIDGE_WORK_URL'
 
@@ -89,6 +122,10 @@ class PiChat extends ProcessChat {
   private models?: ModelCatalog
   private model = ''
   private effort?: string
+  private steering?: Steering
+  private initialEcho = false
+  private blockedEcho = false
+  private cancelling = false
 
   constructor(host: Host, environment: NodeJS.ProcessEnv, directory?: PiDirectory) {
     super(host, 'pi', { failed, cancelled })
@@ -176,6 +213,13 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     if (msg.type === 'extension_ui_request' || msg.type === 'extension_error') return this.kill()
     const run = this.run
     if (!run) return
+    if (msg.type === 'agent_start' || msg.type === 'turn_start') {
+      this.blockedEcho = false
+      return
+    }
+    if (msg.type === 'message_end' && record(msg.message) && msg.message.role === 'user') {
+      return this.echo(run, msg.message)
+    }
     if (msg.type === 'message_update') {
       const e = msg.assistantMessageEvent
       if (!record(e) || typeof e.delta !== 'string') return
@@ -185,6 +229,7 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     } else if (msg.type === 'message_end' && record(msg.message) && msg.message.role === 'assistant') {
       const answer = msg.message
       run.stop = String(answer.stopReason)
+      if (run.stop === 'error' || run.stop === 'aborted') this.blockedEcho = true
       const usage = textUsage(answer.usage, 'pi')
       if (usage) run.input.usage?.(usage)
       if (answer.provider + '/' + answer.model !== run.input.model) {
@@ -195,9 +240,130 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
       const usage = textUsage(msg.result.usage, 'pi')
       if (usage) run.input.usage?.(usage)
     } else if (msg.type === 'agent_settled') {
+      const pending = this.steeringPending(run)
+      if (pending) {
+        // 整批已结算却没有交付，不能静默当作成功，也不能把残留队列带入下一轮。
+        pending.state = 'closed'
+        this.steering = undefined
+        this.cancelling = true
+        this.discardQueue()
+        run.finish(run.mismatched ? mismatch : failed)
+        return
+      }
       if (run.mismatched) run.finish(mismatch)
       else run.finish(msg.aborted === false && ['stop', 'length'].includes(run.stop) ? '' : failed)
     }
+  }
+
+  private steeringPending(run: Run | undefined) {
+    const pending = this.steering
+    return pending &&
+      run &&
+      pending.run === run &&
+      pending.state !== 'delivered' &&
+      pending.state !== 'closed'
+      ? pending
+      : undefined
+  }
+
+  private echo(run: Run, message: Packet) {
+    if (run !== this.run) return
+    const text = echoText(message)
+    if (!this.initialEcho && sameEcho(text, run.input.text)) {
+      this.initialEcho = true
+      return
+    }
+    const pending = this.steeringPending(run)
+    if (!pending || this.blockedEcho || !sameEcho(text, pending.text)) return
+    if (pending.state !== 'sending' && pending.state !== 'queued') return
+    pending.echoSeen = true
+    if (pending.state === 'queued') this.deliver(pending)
+  }
+
+  private deliver(pending: Steering) {
+    if (this.steering !== pending || pending.run !== this.run) return
+    if (pending.state === 'delivered' || pending.state === 'closed' || pending.state === 'rejected')
+      return
+    pending.state = 'delivered'
+    this.steering = undefined
+    pending.accepted()
+  }
+
+  private steerReply(pending: Steering, data: Packet) {
+    if (pending.state === 'delivered') return
+    const live =
+      this.steering === pending &&
+      pending.run === this.run &&
+      pending.state !== 'closed' &&
+      pending.state !== 'rejected'
+    if (!live) {
+      if (data.disposition === 'queued') this.discardLate()
+      else if (data.disposition === 'started') this.kill()
+      return
+    }
+    if (data.disposition === 'queued') {
+      pending.state = 'queued'
+      if (pending.echoSeen) this.deliver(pending)
+      return
+    }
+    if (data.disposition === 'started' && this.cancelling) return this.kill()
+    this.steerFail(pending)
+  }
+
+  private steerFail(pending: Steering) {
+    if (pending.state === 'delivered' || pending.state === 'closed') return
+    pending.state = 'rejected'
+    const run = pending.run
+    if (this.run !== run || this.closed) {
+      if (this.steering === pending) this.steering = undefined
+      if (!this.closed) this.discardLate()
+      return
+    }
+    if (this.cancelling) return
+    this.abort(run)
+  }
+
+  private async clearQueue() {
+    try {
+      const data = await this.rpc('clear_queue', {}, 9000)
+      return Array.isArray(data.steering) && Array.isArray(data.followUp)
+    } catch {
+      return false
+    }
+  }
+
+  private discardQueue() {
+    void this.clearQueue().then((ok) => {
+      if (!ok) this.kill()
+    })
+  }
+
+  private discardLate() {
+    if (this.closed) return
+    if (this.steering) return void this.kill()
+    this.discardQueue()
+  }
+
+  steer(text: string, images: readonly Image[], accepted: () => void) {
+    const run = this.run
+    if (!run || this.closed || this.cancelling || this.blockedEcho) return false
+    if (!text.trim() && !images.length) return false
+    if (this.directory && !this.directory.current()) return false
+    if (this.steering || run.input.signal.aborted) return false
+    const pending: Steering = { run, text, accepted, state: 'sending', echoSeen: false }
+    this.steering = pending
+    const reply = this.rpc('prompt', {
+      message: text,
+      ...(images.length && {
+        images: images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
+      }),
+      streamingBehavior: 'steer'
+    })
+    reply.then(
+      (data) => this.steerReply(pending, data),
+      () => this.steerFail(pending)
+    )
+    return true
   }
 
   protected async prepare({ model, effort }: Input) {
@@ -216,6 +382,14 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
   }
 
   protected submit({ text, images = [] }: Input) {
+    if (this.steering) {
+      this.steering.state = 'closed'
+      this.steering = undefined
+      this.discardQueue()
+    }
+    this.initialEcho = false
+    this.blockedEcho = false
+    this.cancelling = false
     return this.rpc('prompt', {
       message: text,
       ...(images.length && {
@@ -224,8 +398,22 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     })
   }
 
-  protected interrupt() {
-    return this.rpc('abort', {}, 9000)
+  protected async interrupt() {
+    const run = this.run
+    this.cancelling = true
+    let failedAbort = false
+    try {
+      await this.rpc('abort', {}, 9000)
+    } catch {
+      failedAbort = true
+    }
+    const pending = this.steeringPending(run)
+    if (pending) {
+      pending.state = 'closed'
+      this.steering = undefined
+      if (!(await this.clearQueue())) failedAbort = true
+    }
+    if (failedAbort) this.kill()
   }
 }
 

@@ -11,6 +11,14 @@ export const agentNames = {
   kiro: 'Kiro'
 } as const
 export type Provider = keyof typeof agentNames
+export type DiagnosticStep = {
+  ms: number
+  phase: string
+  tool?: string
+  seq?: number
+  reason?: string
+  exit?: number
+}
 export type Diagnostic = {
   at: number
   ref: string
@@ -31,6 +39,14 @@ export type Diagnostic = {
   canContinue?: boolean
   last?: string
   tool?: string
+  fullAccess?: boolean
+  toolPhase?: string
+  toolReason?: string
+  toolSeq?: number
+  toolMs?: number
+  toolExit?: number
+  connection?: string
+  steps?: DiagnosticStep[]
   stoppedBy?: string
   exit?: number
   signal?: string
@@ -244,6 +260,7 @@ export type Session = {
   status: 'starting' | 'ready' | 'busy'
   fullAccess: boolean
   waitSeconds?: number
+  compaction?: { elapsedSeconds: number; timeoutSeconds: number }
   approval: Approval | null
 }
 export type ClientState = {

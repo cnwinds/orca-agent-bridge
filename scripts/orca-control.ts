@@ -8,7 +8,8 @@ import { groupSelector, HOST_HELP } from '../src/control/host.ts'
 import { WORK_HELP } from '../src/control/work.ts'
 import { readRelease, verifyRelease } from '../src/update/release.ts'
 import { pluginVersion } from '../src/core/version.ts'
-import { checkUpdateSource } from '../src/update/installer.ts'
+import { checkUpdateSource, prepareCenterUpgrade } from '../src/update/installer.ts'
+import { upgradeCenter } from '../src/control/upgrade.ts'
 import { Fault } from '../src/core/diagnostics.ts'
 
 const help = [
@@ -17,6 +18,7 @@ const help = [
   '先设置 ORCA_USER_DATA_PATH 为专用绝对目录。先 init，再在同一配置下启动 orca serve 并安装插件。',
   'verify  核验同目录插件的正式签名及版本',
   'check-update  只读核对本机已装插件与同目录正式包，无需 init，不安装或重载',
+  'upgrade-center  核验正式包，暂停接收新请求，等现有任务结束后按原来源升级中心',
   'init  开启管理入口（插件下次启动时生效）    disable confirm  禁用命令行入口',
   'status  查看中心、工作机和版本    refresh  刷新状态',
   '邀请与核对码仅从标准输入读取。host invite --raw 只输出一次性邀请，勿写入日志。',
@@ -95,9 +97,16 @@ export async function orcaControl(argv: string[]) {
     const profile = process.env.ORCA_USER_DATA_PATH || ''
     let result: unknown
     if (group === 'verify' && args.length === 1) result = verify()
-    else if (group === 'check-update' && args.length === 1) {
+    else if (group === 'upgrade-guard') throw new CommandError('请运行 upgrade-center。')
+    else if ((group === 'check-update' || group === 'upgrade-center') && args.length === 1) {
       try {
-        result = await checkUpdateSource(join(dirname(fileURLToPath(import.meta.url)), 'device-bridge'))
+        const directory = join(dirname(fileURLToPath(import.meta.url)), 'device-bridge')
+        if (group === 'check-update') result = await checkUpdateSource(directory)
+        else {
+          if (!profile) throw new CommandError('请先指定中心的 ORCA_USER_DATA_PATH。')
+          const plan = await prepareCenterUpgrade(directory, profile)
+          result = await upgradeCenter(plan, (args) => requestControl(profile, { args }))
+        }
       } catch (e) {
         if (!(e instanceof Fault)) throw e
         process.exitCode = 1

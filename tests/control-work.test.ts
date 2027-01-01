@@ -334,6 +334,25 @@ test('sessions 不输出路径和审批内容', async () => {
   })
 })
 
+test('sessions 仅在有压缩状态时输出已等和超时秒数', async () => {
+  const extra = { elapsedSeconds: 12, timeoutSeconds: 1800, percent: 50, token: 'secret' }
+  const s = state({
+    sessions: [
+      session({
+        id: 'session-1',
+        status: 'busy',
+        compaction: extra as Session['compaction']
+      }),
+      session({ id: 'session-2', status: 'busy' })
+    ]
+  })
+  const { result } = await call(s, ['sessions'])
+  const [compacting, plain] = (result as { sessions: Record<string, unknown>[] }).sessions
+  assert.deepEqual(compacting.compaction, { elapsedSeconds: 12, timeoutSeconds: 1800 })
+  assert.ok(!('compaction' in plain))
+  assert.ok(!JSON.stringify(result).includes('secret'))
+})
+
 test('approval 是唯一输出待批内容的命令，目录只显示项目名', async () => {
   const ask = {
     kind: 'edit' as const,

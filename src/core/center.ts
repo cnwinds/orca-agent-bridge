@@ -2,6 +2,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { randomBytes } from 'node:crypto'
+import { executorPacket } from './tool-diagnostic.ts'
 import { join, win32, posix } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fresh, type Usage } from './usage.ts'
@@ -21,7 +22,7 @@ import type { AccountRow } from '../native/orca-accounts.ts'
 import type { ProfilePool, ProfileLease } from './profile-pool.ts'
 import { codexQuotaKey, type AccountLease, type CodexPool } from './codex-pool.ts'
 import { isRelay, safeModel, safeEffort, type ModelCatalog } from './models.ts'
-import { contextLimit, fits, isImage, textLimit, type Extra, type Image } from './input.ts'
+import { contextLimit, fits, fitsSteer, isImage, textLimit, type Extra, type Image } from './input.ts'
 import { Threads, type SavedThread } from './threads.ts'
 import {
   type Diagnostics,
@@ -34,8 +35,10 @@ import {
   fault
 } from './diagnostics.ts'
 import { RuntimeError, systemCode } from './runtime-io.ts'
+import type { Maintenance } from './maintenance.ts'
 
 export type Runtime = {
+  maintenance?: Maintenance
   ensureCli?: (agent: Provider) => Promise<void>
   cliSessions?: Set<string>
   relay?: RelayDirectory
@@ -244,6 +247,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
     return entry?.revision !== poolFor(config, id)?.revision ? undefined : entry
   }
   const sessions = new Map<string, Central | RelaySession>()
+  const unregister = config.maintenance?.register(sessions)
   let closed = false
   const publisher = publishRelease(link, config.pluginDir)
   // 0.19.1 收完包才知道来源，Git 工作机会提示改装文件夹。先问版本，再开放自动更新。
@@ -360,6 +364,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
   }
   link.onClose(() => {
     closed = true
+    unregister?.()
     for (const session of sessions.values()) session.disconnected()
     lookup?.controller.abort()
     stopAll()
@@ -403,7 +408,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
         const trace = config.diagnostics?.begin(
           'center',
           'start',
-          { agent: id, model: packet.model },
+          { agent: id, model: packet.model, fullAccess: packet.fullAccess === true },
           link.id,
           packet.ref
         )
@@ -426,6 +431,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
             packet.thread !== undefined)
         )
           return refuse()
+        if (config.maintenance?.draining) return refuse(messages.CENTER_UPDATING, 'CENTER_UPDATING')
         if (sessions.size >= sessionLimit)
           return refuse(
             '这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。',
@@ -439,8 +445,16 @@ export function serveConnection(link: Link, runtime: Runtime) {
           )
             return refuse()
           try {
-            const route = config.relay.start(link, id, packet.model, sid, packet, config.usage, () =>
-              sessions.delete(sid)
+            const route = config.relay.start(
+              link,
+              id,
+              packet.model,
+              sid,
+              packet,
+              config.usage,
+              () => sessions.delete(sid),
+              config.diagnostics,
+              trace
             )
             sessions.set(sid, route)
           } catch (e) {
@@ -490,6 +504,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
             model,
             fullAccess: packet.fullAccess === true,
             nativeControls: packet.nativeControls === true,
+            steering: packet.steer === 1,
             tools: packet.tools === 2 ? 2 : undefined,
             chat: !packet.relayed && packet.chat === 1,
             thread: typeof packet.thread === 'string' ? packet.thread : undefined,
@@ -506,6 +521,24 @@ export function serveConnection(link: Link, runtime: Runtime) {
       const session = sessions.get(sid)
       if (!session) return
       if (packet.kind === 'stop') return stop(sid)
+      if (
+        config.maintenance?.draining &&
+        !session.busy &&
+        (packet.kind === 'prompt' || packet.kind === 'image')
+      ) {
+        // 已就绪会话的上一个诊断编号已经结算。新请求单独记账，不能沿用旧编号。
+        const code = 'CENTER_UPDATING'
+        config.diagnostics
+          ?.begin('center', 'model', { delivered: false }, link.id, packet.ref)
+          .fail(code)
+        stop(sid)
+        return link.send({
+          kind: 'event',
+          sid,
+          event: { type: 'closed', text: messages[code] },
+          ...(validRef(packet.ref) && { diagnostic: { code, ref: packet.ref } })
+        })
+      }
       try {
         session.receive(packet)
       } catch {
@@ -521,6 +554,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
 }
 
 type CentralOptions = {
+  steering: boolean
   tools?: 2
   workspace: string
   model: string
@@ -534,6 +568,7 @@ type CentralOptions = {
 }
 class Central {
   private diagnostics?: Diagnostics
+  private fullAccess = false
   private trace?: Trace
   private shared = false
   readonly sid: string
@@ -551,6 +586,13 @@ class Central {
   private codexLogin?: Pick<AccountRow, 'email' | 'home'>
   private abort = new AbortController()
   private state: 'starting' | 'ready' | 'busy' = 'starting'
+  private clientTurn?: string
+  private steerReady = false
+  private steering = ''
+  private steers = new Set<string>()
+  get busy() {
+    return !this.ended && this.state !== 'ready'
+  }
   private usage?: Usage
   private checking?: AbortController
   private quotaSnapshot?: QuotaSnapshot
@@ -665,6 +707,7 @@ class Central {
     }
   }
   private approval = ''
+  private approvalTool = ''
   private timer?: NodeJS.Timeout
   constructor(
     link: Link,
@@ -685,14 +728,70 @@ class Central {
     this.sid = sid
     this.discard = discard
   }
+  // 只给已协商的本轮发信号。模型接收前工作机不能回显这条用户消息。
+  private signal(state: 'ready' | 'accepted' | 'deferred', id?: string) {
+    if (!this.clientTurn || this.ended || this.state !== 'busy') return
+    if (state === 'ready') this.steerReady = true
+    try {
+      this.link.send({
+        kind: 'event',
+        sid: this.sid,
+        turn: this.clientTurn,
+        event: { type: 'steering', state, id }
+      })
+    } catch {
+      this.link.close()
+    }
+  }
+  private steer(packet: Record<string, unknown>) {
+    const { turn, id, text, images } = packet
+    if (this.state !== 'busy' || !this.clientTurn || turn !== this.clientTurn) return
+    if (!this.steerReady || !safeId(id) || this.steers.has(id) || this.steering) return
+    if (!allows(this.link.access?.[this.provider], this.selected))
+      return this.fail(denied, 'ACCESS_DENIED')
+    if (
+      typeof text !== 'string' ||
+      !text.trim() ||
+      !Array.isArray(images) ||
+      !images.every(isImage) ||
+      !fits(images) ||
+      !fitsSteer(text, images)
+    )
+      throw Error()
+    const row = this.catalog?.data.find((r) => r.model === this.selected)
+    if ((images.length && row && !row.images) || this.steers.size >= 128)
+      return this.signal('deferred', id)
+    this.steers.add(id)
+    this.steering = id
+    const accepted = () => {
+      if (this.clientTurn !== turn || this.steering !== id) return
+      this.steering = ''
+      this.signal('accepted', id)
+    }
+    const deferred = () => {
+      if (this.clientTurn !== turn || this.steering !== id) return
+      this.steering = ''
+      this.signal('deferred', id)
+    }
+    if (!this.agent?.steer?.(text, images, accepted, deferred)) deferred()
+  }
   private emit(event: CodexEvent, failure?: Code) {
     if (this.ended) return
+    // 旧工作机的 Codex 请求不带轮次编号，只能接收原来的临时提示。
+    if (event.type === 'compaction' && !this.clientTurn) {
+      if (event.phase !== 'started') return
+      event = {
+        type: 'tool',
+        notice: true,
+        text: 'Codex 正在压缩上下文，最长等待 ' + event.timeoutSeconds / 60 + ' 分钟。'
+      }
+    }
     if (event.type === 'closed' && !this.trace) {
       this.shared = false
       this.trace = this.diagnostics?.begin(
         'center',
         'close',
-        { agent: this.provider, model: this.selected },
+        { agent: this.provider, model: this.selected, fullAccess: this.fullAccess },
         this.link.id
       )
     }
@@ -720,9 +819,17 @@ class Central {
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure') {
       clearTimeout(this.timer)
       this.state = 'ready'
+      this.steerReady = false
+      this.steering = ''
+      this.steers.clear()
+      this.clientTurn = undefined
       this.approval = ''
     }
-    if (event.type === 'approval' || event.type === 'edit') this.approval = event.id
+    if (event.type === 'approval' || event.type === 'edit') {
+      this.approval = event.id
+      this.approvalTool = event.type === 'edit' ? 'edit' : 'shell'
+      this.trace?.step('approval', { tool: this.approvalTool })
+    }
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure')
       this.trace = undefined
     try {
@@ -730,6 +837,7 @@ class Central {
         kind: 'event',
         sid: this.sid,
         event,
+        ...(event.type === 'compaction' && { turn: this.clientTurn }),
         ...(this.shared && diagnostic && { diagnostic })
       })
     } catch {
@@ -752,6 +860,8 @@ class Central {
       if (this.ended) return
     }
     const { workspace, fullAccess, nativeControls, chat, thread, tools } = options
+    this.fullAccess = fullAccess
+    const onSteerReady = options.steering ? () => this.signal('ready') : undefined
     let { model, catalog } = options
     this.usage = config.usage
     this.selected = model
@@ -791,6 +901,7 @@ class Central {
           ? new AntigravitySession(options)
           : new TextSession({
               ...options,
+              onSteerReady,
               workspace,
               tools,
               meter: this.meter(),
@@ -808,8 +919,8 @@ class Central {
     const { threads } = config
     const owner = { device: this.link.id, workspace, full: fullAccess }
     let saved = chat && thread ? threads?.find(thread, owner) : undefined
-    const limitedAccount = saved?.limitedAccount
     if (saved && !(await threads!.claim(saved.id))) saved = undefined
+    const limitedAccount = saved?.limitedAccount
     if (this.ended) return
     const pool = config.codexPool
     const revision = pool?.revision
@@ -840,7 +951,7 @@ class Central {
       if (this.ended || !allows(this.link.access?.codex, model)) throw Error(denied)
     }
     const home = this.codexLogin?.home ?? ''
-    if (limitedAccount || saved?.home !== home) saved = undefined
+    if (saved?.home !== home) saved = undefined
     // 此临时端口只绑定回环，鉴权材料仅供中心的原生 Codex 进程使用。
     const token = randomBytes(32).toString('base64url')
     const server = new WebSocketServer({
@@ -865,7 +976,10 @@ class Central {
           if (binary) throw Error()
           const request = JSON.parse(data.toString())
           if (!record(request) || typeof request.method !== 'string') throw Error()
-          if (!this.ended) this.link.send({ kind: 'exec', sid: this.sid, request })
+          if (!this.ended) {
+            executorPacket(this.trace, request, true)
+            this.link.send({ kind: 'exec', sid: this.sid, request })
+          }
         } catch {
           this.fail('执行器协议不兼容，已停止会话。', 'PROTOCOL_INVALID')
         }
@@ -883,6 +997,7 @@ class Central {
     const address = server.address()
     if (!address || typeof address === 'string') throw fault('EXECUTOR_FAILED')
     this.dir = codexDirectory('device-session-')
+    if (saved && !threads?.canResume(saved)) saved = undefined
     let activeThread: SavedThread | undefined
     const codex = (this.agent = new CodexSession({
       binary: config.binary,
@@ -894,11 +1009,18 @@ class Central {
       nativeControls,
       fullAccess,
       persist: chat,
+      onSteerReady,
       trace: () => this.trace,
       resume: saved?.id,
       model,
       ...login(config, this.codexLogin),
       meter: this.meter(),
+      onResumeBlocked: (blocked) => {
+        if (!activeThread || !threads) return
+        if (blocked) activeThread.resumeBlocked = true
+        else delete activeThread.resumeBlocked
+        threads.put(activeThread)
+      },
       onLimited: () => {
         this.account?.limited()
         if (this.quotaSnapshot) this.gotQuota({ ...this.quotaSnapshot, at: Date.now(), denied: true })
@@ -928,6 +1050,7 @@ class Central {
   }
   receive(packet: Record<string, unknown>) {
     if (this.ended) return
+    if (packet.kind === 'steer') return this.steer(packet)
     if (packet.kind === 'agyResult' && this.work) {
       this.work.result(packet)
       return
@@ -950,6 +1073,7 @@ class Central {
           ))
       )
         throw Error()
+      executorPacket(this.trace, msg, false)
       this.peer.send(JSON.stringify(msg))
       return
     }
@@ -972,6 +1096,7 @@ class Central {
         'model',
         {
           agent: this.provider,
+          fullAccess: this.fullAccess,
           model: typeof packet.model === 'string' ? packet.model : this.selected,
           effort: typeof packet.effort === 'string' ? packet.effort : this.defaultEffort,
           delivered: false
@@ -1012,6 +1137,7 @@ class Central {
         return this.emit({ type: 'failure', text: '所选模型不支持图片，请换一个模型。' })
       this.selected = selected
       this.state = 'busy'
+      this.clientTurn = safeId(packet.turn) ? packet.turn : undefined
       const model = this.work || rule !== '*' ? selected : packet.model
       if (this.work && !safeId(packet.turn)) throw Error()
       void this.dispatch(
@@ -1030,8 +1156,19 @@ class Central {
       typeof packet.accept === 'boolean'
     ) {
       this.approval = ''
+      const expired = !packet.accept && packet.expired === true
+      this.trace?.step(expired ? 'timeout' : packet.accept ? 'approved' : 'denied', {
+        tool: this.approvalTool
+      })
       if (!packet.accept)
-        this.trace?.warn('TOOL_DENIED', { stage: 'approval', stoppedBy: 'peer', confirmed: false })
+        this.trace?.warn(expired ? 'APPROVAL_TIMEOUT' : 'TOOL_DENIED', {
+          stage: 'approval',
+          stoppedBy: expired ? 'timeout' : 'peer',
+          confirmed: false,
+          tool: this.approvalTool,
+          toolPhase: expired ? 'timeout' : 'denied',
+          toolReason: expired ? 'approval_timeout' : 'rejected'
+        })
       a.approve(packet.id, packet.accept)
     } else if (packet.kind === 'cancel' && this.state === 'busy') {
       this.trace?.fail('CANCELLED', { stoppedBy: 'user', canContinue: true })

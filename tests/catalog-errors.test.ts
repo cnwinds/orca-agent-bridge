@@ -15,7 +15,7 @@ import type { Link } from '../src/core/transport.ts'
 
 const diagnostics = () => new Diagnostics(new DiagnosticStore(undefined, sanitize))
 
-test('中转区分会话数与授权，只转述匹配的上游关闭分类', () => {
+test('中转区分会话数与授权，只转述匹配的上游关闭分类', async () => {
   const { client, link, clientLink, downstream, center } = fixture()
   const announce = (sessions: number, canRelay: boolean) =>
     downstream({ kind: 'nativeFeatures', version: 1, agents: ['codex'], sessions, canRelay })
@@ -29,6 +29,7 @@ test('中转区分会话数与授权，只转述匹配的上游关闭分类', ()
     [false, 'SESSION_LIMIT'],
     [true, 'ACCOUNT_TIMEOUT'],
     [true, 'PROFILE_CHANGED'],
+    [true, 'TOOL_RECEIPT_MISSING'],
     [false, 'ACCOUNT_READ_FAILED']
   ] as const) {
     const row = cleanCatalog({ data: [{ model: 'test' }] }).data[0]
@@ -46,7 +47,9 @@ test('中转区分会话数与授权，只转述匹配的上游关闭分类', ()
       randomUUID(),
       undefined,
       () => true,
-      () => {}
+      () => {},
+      center,
+      center.begin('center', 'start', { agent: 'codex', fullAccess: false }, link.id, ref)
     )
     relay.start({ ref, workspace: '/sample' })
     assert.equal(start.ref, ref)
@@ -61,6 +64,10 @@ test('中转区分会话数与授权，只转述匹配的上游关闭分类', ()
       assert.ok(JSON.stringify(result).includes(messages[code]))
       assert.deepEqual(result.diagnostic, { ref, code })
     } else assert.equal(result.diagnostic, undefined)
+    const logged = (await center.query({ ref }, [])).rows[0]
+    assert.equal(logged.code, matched ? code : 'SESSION_FAILED')
+    assert.equal(logged.fullAccess, false)
+    assert.doesNotMatch(JSON.stringify(logged), /私密/)
   }
 })
 type Packet = Record<string, unknown>

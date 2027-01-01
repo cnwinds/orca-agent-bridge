@@ -7,7 +7,17 @@ import type { Link } from './transport.ts'
 import type { Usage } from './usage.ts'
 import type { Counts } from './meter.ts'
 import { denied } from './access.ts'
-import { knownCode, messages, preparationCodes, validRef, type Code } from './diagnostics.ts'
+import {
+  Fault,
+  knownCode,
+  messages,
+  preparationCodes,
+  validRef,
+  type Code,
+  type Trace,
+  type Diagnostics
+} from './diagnostics.ts'
+import { safeTool } from './tool-diagnostic.ts'
 
 type Packet = Record<string, unknown>
 type Entry = { id: string; name: string; agent: Provider; row: BridgeModel; upstream: CenterClient }
@@ -75,7 +85,9 @@ export class RelayDirectory {
     sid: string,
     start: Packet,
     usage: Usage | undefined,
-    discard: () => void
+    discard: () => void,
+    diagnostics?: Diagnostics,
+    trace?: Trace
   ) {
     const id = local(model)
     const entry = this.routes.get(id)
@@ -91,10 +103,19 @@ export class RelayDirectory {
     const allowed = () =>
       !link.revoked && !!link.relays?.includes(id) && this.routes.get(id)?.upstream === entry.upstream
     if (!allowed()) throw Error(denied)
-    const session = new RelaySession(entry, link, sid, usage, allowed, () => {
-      this.sessions.delete(session)
-      discard()
-    })
+    const session = new RelaySession(
+      entry,
+      link,
+      sid,
+      usage,
+      allowed,
+      () => {
+        this.sessions.delete(session)
+        discard()
+      },
+      diagnostics,
+      trace
+    )
     this.sessions.add(session)
     try {
       session.start(start)
@@ -108,9 +129,14 @@ export class RelayDirectory {
 
 // 只转发已绑定的会话消息。目录、历史删除、更新与用量查询始终在各自的连接上结束。
 export class RelaySession {
+  private diagnostics?: Diagnostics
+  private trace?: Trace
   private ref?: string
   private upstream?: ReturnType<CenterClient['forward']>
   private phase: 'opening' | 'ready' | 'checking' | 'busy' | 'closed' = 'opening'
+  get busy() {
+    return this.phase !== 'ready' && this.phase !== 'closed'
+  }
   private checking?: AbortController
   private ticket?: number
   private turns = new Map<string, number>()
@@ -126,8 +152,12 @@ export class RelaySession {
     sid: string,
     usage: Usage | undefined,
     allowed: () => boolean,
-    discard: () => void
+    discard: () => void,
+    diagnostics?: Diagnostics,
+    trace?: Trace
   ) {
+    this.diagnostics = diagnostics
+    this.trace = trace
     this.entry = entry
     this.link = link
     this.sid = sid
@@ -144,6 +174,7 @@ export class RelaySession {
       kind: 'start',
       ...(this.ref && { ref: this.ref }),
       relayed: true,
+      ...(packet.steer === 1 && { steer: 1 }),
       model: row.model,
       workspace: packet.workspace,
       nativeControls: true,
@@ -156,6 +187,7 @@ export class RelaySession {
     if (!this.allowed()) this.fail(denied, 'ACCESS_REVOKED')
   }
   disconnected() {
+    this.trace?.fail(this.link.revoked ? 'ACCESS_REVOKED' : 'CONNECTION_LOST', { stoppedBy: 'peer' })
     this.stop()
   }
   stop() {
@@ -170,11 +202,13 @@ export class RelaySession {
     try {
       this.link.send({ ...packet, sid: this.sid })
     } catch {
+      this.trace?.fail('CONNECTION_LOST', { stage: 'transmit', stoppedBy: 'peer' })
       this.stop()
     }
   }
   fail(text: string, code?: Code) {
     if (this.phase === 'closed') return
+    this.trace?.fail(code ?? 'SESSION_FAILED', { canContinue: false })
     this.send({
       kind: 'event',
       event: { type: 'closed', text },
@@ -202,10 +236,12 @@ export class RelaySession {
         if (this.phase !== 'opening' || e.model !== this.entry.row.model || e.fullAccess === true)
           return this.fail(denied, 'ACCESS_DENIED')
         this.phase = 'ready'
-        return this.send({
+        this.send({
           kind: 'event',
           event: { type: 'ready', model: wire(this.entry.id), fullAccess: false, effort: e.effort }
         })
+        this.trace = undefined
+        return
       }
       if (e.type === 'closed') {
         // 只使用同一请求的受信错误码重建提示，不把上游关闭原因原文转发给下游。
@@ -215,27 +251,58 @@ export class RelaySession {
         return this.fail('上游中心已结束会话。')
       }
       if (e.type === 'complete' || e.type === 'failure') {
+        if (e.type === 'failure') {
+          const d = packet.diagnostic as Packet | undefined
+          const code =
+            this.ref && d?.ref === this.ref && knownCode(d.code) && relayErrors.has(d.code)
+              ? d.code
+              : 'REQUEST_FAILED'
+          this.trace?.fail(code, { canContinue: true, stoppedBy: 'peer' })
+        }
         this.finish(e.type)
         this.phase = 'ready'
+        this.send(packet)
+        this.trace = undefined
+        return
       }
     } else if (packet.kind !== 'agyTool' && packet.kind !== 'exec') return
+    if (packet.kind === 'agyTool') this.trace?.step('sent', { tool: safeTool(packet.tool) })
     this.send(packet)
   }
   receive(packet: Packet) {
     if (!this.allowed()) return this.fail(denied, 'ACCESS_REVOKED')
+    if (packet.kind === 'steer') {
+      if (this.phase === 'busy') this.upstream!.send(packet)
+      return
+    }
     if (packet.kind === 'prompt') {
       this.ref = validRef(packet.ref) ? packet.ref : undefined
+      this.trace = this.diagnostics?.begin(
+        'center',
+        'transmit',
+        { agent: this.entry.agent, fullAccess: false, delivered: false },
+        this.link.id,
+        this.ref
+      )
       if (
         this.phase !== 'ready' ||
         (packet.model !== undefined && packet.model !== wire(this.entry.id)) ||
         (packet.effort !== undefined && !safeEffort(packet.effort))
       )
         return this.fail(denied, 'ACCESS_DENIED')
-      void this.prompt(packet).catch(() => this.fail('中转请求失败。'))
+      const trace = this.trace
+      void this.prompt(packet).catch((e) => {
+        if (trace === this.trace)
+          this.fail(
+            '中转请求失败。',
+            e instanceof Fault && relayErrors.has(e.code) ? e.code : 'REQUEST_FAILED'
+          )
+      })
       return
     }
     if (!['result', 'agyResult', 'approve', 'cancel', 'image'].includes(String(packet.kind)))
       return this.fail(denied, 'ACCESS_DENIED')
+    if (packet.kind === 'cancel') this.trace?.fail('CANCELLED', { stoppedBy: 'user' })
     if (packet.kind === 'cancel' && this.phase === 'checking') {
       this.checking?.abort()
       this.upstream!.send({ kind: 'cancel' })
@@ -267,9 +334,14 @@ export class RelaySession {
         return
       }
       if (result.error) {
+        this.trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy', canContinue: true })
         this.phase = 'ready'
         this.upstream!.send({ kind: 'cancel' })
-        return this.send({ kind: 'event', event: { type: 'failure', text: result.error } })
+        return this.send({
+          kind: 'event',
+          event: { type: 'failure', text: result.error },
+          ...(this.ref && { diagnostic: { ref: this.ref, code: 'POLICY_LIMIT' } })
+        })
       }
       this.ticket = result.id
       if (result.id) {
@@ -279,10 +351,26 @@ export class RelaySession {
     }
     this.phase = 'busy'
     this.upstream!.send({ ...packet, model: row.model, round, relaySteps: this.usage?.relaySteps })
+    this.trace?.note({ delivered: true })
   }
 }
 const relayErrors = new Set<Code>([
   ...preparationCodes,
+  'TOOL_SEQUENCE',
+  'TOOL_RECEIPT_MISSING',
+  'TOOL_DENIED',
+  'TOOL_FAILED',
+  'CURSOR_RETRY_BLOCKED',
+  'CURSOR_TOOL_UNSUPPORTED',
+  'CURSOR_INTERACTION_INVALID',
+  'STREAM_INVALID_EVENT',
+  'STREAM_INVALID_JSON',
+  'STREAM_TOO_LARGE',
+  'RESULT_MISSING',
+  'PROTOCOL_INVALID',
+  'HOOK_REJECTED',
+  'MCP_FAILED',
+  'AGENT_RPC_FAILED',
   'SESSION_UNCONFIRMED',
   'SESSION_CLOSED',
   'CATALOG_TIMEOUT',
@@ -296,6 +384,8 @@ const relayErrors = new Set<Code>([
   'AUTH_FAILED',
   'PROVIDER_DENIED',
   'TIMEOUT',
+  'CODEX_COMPACTION_TIMEOUT',
+  'CENTER_UPDATING',
   'CONNECTION_LOST',
   'CENTER_RUNTIME_FAILED',
   'PROCESS_START',

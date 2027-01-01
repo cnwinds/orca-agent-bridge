@@ -77,6 +77,11 @@ const scenarios: [Code | undefined, unknown[], string?][] = [
   ['PROCESS_EXITED', [sample, echo, reconnect], 'connection'],
   ['TOOL_RECEIPT_MISSING', [sample, echo, tool('readToolCall'), tool('readToolCall', 'completed')]],
   [
+    'TOOL_SEQUENCE',
+    [sample, echo, tool('shellToolCall'), reconnect, tool('shellToolCall')],
+    'connection'
+  ],
+  [
     undefined,
     [
       sample,
@@ -139,7 +144,8 @@ for (const [code, packets, last] of scenarios) {
             const channel = Object.assign(Object.create(HookChannel.prototype), {
               host,
               receipts: [],
-              cursorCalls: new Set(),
+              calls: new Set(),
+              waiting: new Set(),
               close() {},
               onReady(fn: () => void) {
                 fn()
@@ -177,7 +183,7 @@ for (const [code, packets, last] of scenarios) {
         agent: 'cursor',
         project: { name: marker, path: '/sample' },
         model: marker,
-        fullAccess: false,
+        fullAccess: code === 'TOOL_SEQUENCE',
         chat: true,
         event() {},
         ended: (s) => {
@@ -216,6 +222,17 @@ for (const [code, packets, last] of scenarios) {
         assert.equal(a.rows[0].code, code)
         if (last) assert.equal(a.rows[0].last, last)
         assert.equal(a.rows[0].ref, ref)
+        assert.equal(a.rows[0].fullAccess, code === 'TOOL_SEQUENCE')
+        assert.equal(b.rows[0].fullAccess, code === 'TOOL_SEQUENCE')
+        if (code === 'TOOL_SEQUENCE') {
+          assert.equal(a.rows[0].tool, 'shell')
+          assert.equal(a.rows[0].toolReason, 'duplicate_start')
+          assert.equal(a.rows[0].connection, 'reconnecting')
+        }
+        if (code === 'TOOL_RECEIPT_MISSING') {
+          assert.equal(a.rows[0].tool, 'read')
+          assert.equal(a.rows[0].toolReason, 'missing_receipt')
+        }
         assert.equal(a.rows[0].delivered, true)
         assert.equal(a.rows[0].exit, terminated ? 1 : code === 'PROCESS_EXITED' ? 7 : 0)
         assert.equal(a.rows[0].stoppedBy, terminated ? 'plugin' : 'process')

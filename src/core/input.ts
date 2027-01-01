@@ -31,6 +31,13 @@ export function isImage(value: unknown): value is Image {
 export const imageSize = (images: readonly Image[]) =>
   images.reduce((sum, { data }) => sum + data.length, 0)
 
+// 插话连同轮次一次提交，不能和其他请求的分帧图片混用。超出单帧预算的消息留给普通发送。
+export function fitsSteer(text: string, images: readonly Image[]) {
+  return (
+    text.length <= textLimit && Buffer.byteLength(JSON.stringify({ text, images })) <= 7 * 1024 * 1024
+  )
+}
+
 export function fits(images: readonly Image[]) {
   return (
     images.length <= imageLimit.count &&

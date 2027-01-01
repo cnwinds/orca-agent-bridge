@@ -22,6 +22,7 @@ function statusText(s: State) {
   const { sessions, native } = s
   if (waiting(s)) return '等待审批'
   const suffix = unrestricted(s) ? ' · 完全访问' : ''
+  if (sessions.some((s) => s.compaction)) return '正在压缩上下文' + suffix
   if (sessions.length)
     return (
       '中心 · ' +

@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { Trace } from '../core/diagnostics.ts'
 
 type Args = Record<string, unknown>
 type Invoke = (name: string, args: Args) => Promise<string>
@@ -117,6 +118,7 @@ export function validate(name: string, args: Args) {
 
 export class WorkMcp {
   private readonly invoke: Invoke
+  private readonly trace?: () => Trace | undefined
   private readonly route = '/' + randomBytes(32).toString('hex')
   private host = ''
   private closed = false
@@ -127,8 +129,9 @@ export class WorkMcp {
     }
   )
 
-  constructor(invoke: Invoke) {
+  constructor(invoke: Invoke, trace?: () => Trace | undefined) {
     this.invoke = invoke
+    this.trace = trace
   }
 
   async listen(): Promise<string> {
@@ -220,10 +223,30 @@ export class WorkMcp {
       case 'prompts/list':
         return result({ prompts: [] })
       case 'tools/call': {
-        if (!record(params) || !isWorkTool(params.name) || !record(params.arguments))
+        if (!record(params) || !isWorkTool(params.name) || !record(params.arguments)) {
+          const tool = record(params) && isWorkTool(params.name) ? params.name : 'other'
+          this.trace?.()?.warn('TOOL_DENIED', {
+            stage: 'tool',
+            tool,
+            toolPhase: 'invalid',
+            toolReason: tool === 'other' ? 'unknown_tool' : 'invalid_request',
+            stoppedBy: 'policy',
+            confirmed: false
+          })
           return error(-32602, 'Expected an available workstation tool name and arguments object.')
+        }
         const issue = validate(params.name, params.arguments)
-        if (issue) return error(-32602, issue)
+        if (issue) {
+          this.trace?.()?.warn('TOOL_DENIED', {
+            stage: 'tool',
+            tool: params.name,
+            toolPhase: 'invalid',
+            toolReason: 'invalid_request',
+            stoppedBy: 'policy',
+            confirmed: false
+          })
+          return error(-32602, issue)
+        }
         try {
           const text = await this.invoke(params.name, params.arguments)
           return result({ content: [{ type: 'text', text }] })

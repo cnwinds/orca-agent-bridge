@@ -38,4 +38,6 @@ orca orchestration worker-start --environment local --worktree "path:$ProjectPat
 
 ## 5. 收尾
 
+发布签名包与重载中心分别验收。中心支持升级保护时，使用正式包的 [`upgrade-center` 命令](../无头Orca.md#等待任务结束后升级中心)。没有远端忙碌统计的旧版本请单独核实各工作机是否有在途任务，并在空闲窗口升级。不能据中心本机 `work.sessions` 为零认定远端空闲。升级保护未取得许可或仍在等待时，勿换用直接安装或重启绕过等待。
+
 先更新看板。把仍有效的结论并入[架构](../架构.md)，未验证项并入[联调与验收](../联调与验收.md#尚未验证)，再删除已完成的任务书，历史由 Git 保留。文档只写当前方案。按路径暂存，检查 `git diff --cached --check` 和 `git status --short`。发布使用专门的版本标签，发布与重载按用户授权执行。

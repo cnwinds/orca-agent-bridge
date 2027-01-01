@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   contextLimit,
+  fits,
   imageLimit,
   imageSize,
   isImage,
@@ -115,6 +116,9 @@ type Turn = {
   cancelling: boolean
   // 已交给中心，或正在逐张发送图片。
   sending: boolean
+  compacting?: boolean
+  steerTurn?: string
+  steering?: { id: string; images: Image[]; submitted: boolean }
   text: string
   // 补齐段落后的显示文本。历史记录按工具分条写入，仍用原文计算偏移。
   display: string
@@ -220,6 +224,84 @@ export function createPiServer(
     return pending.splice(0)
   }
 
+  // Orca 用先入先出的用户回显确认输入。一次只允许队首的一条插话在途，
+  // 不能越过 followUp，也不能在中心确认前写历史。
+  async function steer(t: Turn) {
+    const item = pending[0]
+    if (
+      closed ||
+      t !== turn ||
+      !t.steerTurn ||
+      !target.steer ||
+      !row ||
+      !owner ||
+      t.compacting ||
+      t.cancelling ||
+      t.steering ||
+      item?.behavior !== 'steer'
+    )
+      return
+    const request = { id: randomUUID(), images: item.images, submitted: false }
+    t.steering = request
+    try {
+      const images = item.images.length ? await fit(item.images) : []
+      if (t !== turn || t.steering !== request || t.cancelling) return
+      request.images = images
+      const { message, files } = prepare(
+        item.prompt,
+        compact.includes(owner),
+        supportsChat(row.model),
+        !!row.images
+      )
+      const attached = files.length ? await fit([...images, ...files]) : images
+      if (t !== turn || t.steering !== request || t.cancelling) return
+      if (t.compacting) {
+        t.steering = undefined
+        return
+      }
+      request.submitted = true
+      if (fits(attached) && (await target.steer(t.steerTurn, request.id, message, attached))) return
+    } catch {
+      // 检查项目或准备附件失败时保留队列，普通发送时将重新校验并明确报告。
+    }
+    if (turn === t && t.steering === request) {
+      t.steering = undefined
+      t.steerTurn = undefined
+    }
+  }
+
+  function steering(t: Turn, e: Extract<NativeEvent, { type: 'steering' }>) {
+    if (t.cancelling || !row || !log) return
+    if (e.state === 'ready') {
+      t.steerTurn = e.turn
+      void steer(t)
+      return
+    }
+    const current = t.steering
+    if (!current || e.turn !== t.steerTurn || e.id !== current.id || !pending.length) return
+    t.steering = undefined
+    if (e.state === 'deferred') {
+      t.steerTurn = undefined
+      return
+    }
+    const item = pending.shift()!
+    held -= item.bytes
+    // 只分开两段回答，保持同一个 agent 和回合，工具编号仍在原窗口。
+    if (t.text) {
+      if (t.text.length > t.logged) log.finish(t.text.slice(t.logged), 'stop')
+      write({
+        type: 'message_end',
+        message: { role: 'assistant', content: t.display, timestamp: t.stamp, stopReason: 'stop' }
+      })
+    }
+    t.text = t.display = ''
+    t.logged = 0
+    t.stamp = Date.now()
+    log.ask(item.prompt, current.images, row.model, levelOf(row, effort), scope(row.model))
+    write({ type: 'message_end', message: { role: 'user', content: item.prompt, timestamp: t.stamp } })
+    void steer(t)
+  }
+
   // Orca 按提交顺序将用户回显与等待中的输入配对。入队只应答，真正轮到时才回显和写记录。
   function begin(prompt: string, images: Image[], packet?: Packet) {
     if (!row || closed) return
@@ -267,7 +349,15 @@ export function createPiServer(
     })
   }
 
+  // 只报告活动状态。中心没有提供摘要或压缩前后用量，不能构造压缩记录或触发 Pi 重试。
+  function endCompaction(t: Turn, aborted = true) {
+    if (!t.compacting) return
+    t.compacting = false
+    write({ type: 'compaction_end', aborted, willRetry: false })
+  }
+
   function finish(t: Turn, result: string, error = '', usageLimited = false) {
+    endCompaction(t)
     turn = undefined
     if (subagents.size)
       roster({
@@ -323,6 +413,7 @@ export function createPiServer(
   function close() {
     if (closed) return
     closed = true
+    if (turn) endCompaction(turn)
     turn = undefined
     drain()
     if (owned) target.stop()
@@ -342,6 +433,18 @@ export function createPiServer(
       return
     }
     if (!t || !t.sending) return
+    if (e.type === 'steering') return steering(t, e)
+    if (e.type === 'compaction') {
+      if (e.phase !== 'started') {
+        endCompaction(t, e.phase === 'aborted')
+        if (e.phase === 'completed') void steer(t)
+        return
+      }
+      if (owner !== 'codex' || t.cancelling || t.compacting) return
+      t.compacting = true
+      write({ type: 'compaction_start' })
+      return
+    }
     if (e.type === 'agents') return roster(e)
     if (e.type === 'complete') return finish(t, e.text)
     if (e.type === 'failure') {
@@ -458,6 +561,18 @@ export function createPiServer(
     return { context: context && context + intro, images }
   }
 
+  function prepare(prompt: string, small: boolean, extended: boolean, viewable: boolean) {
+    const text = prompt.trim() ? prompt : '[image]'
+    const files = attachedPaths(prompt).length
+      ? readAttachments(
+          prompt,
+          Math.min(small ? 40000 : 300000, (extended ? textLimit : legacyTextLimit) - text.length),
+          extended && viewable
+        )
+      : { text: '', images: [] }
+    return { message: text + files.text, files: files.images }
+  }
+
   async function run(t: Turn, { model, images: viewable = false }: BridgeModel, level?: string) {
     let opening = false
     try {
@@ -471,17 +586,10 @@ export function createPiServer(
       if (t.cancelling) return finish(t, '')
       const { agent } = actual
       const small = compact.includes(agent)
-      const text = t.prompt.trim() ? t.prompt : '[image]'
-      const files = attachedPaths(t.prompt).length
-        ? readAttachments(
-            t.prompt,
-            Math.min(small ? 40000 : 300000, (extended ? textLimit : legacyTextLimit) - text.length),
-            extended && viewable
-          )
-        : { text: '', images: [] }
-      const attached = files.images.length ? await fit([...images, ...files.images]) : images
+      const { message, files } = prepare(t.prompt, small, extended, viewable)
+      const attached = files.length ? await fit([...images, ...files]) : images
       if (t !== turn) return
-      const message = text + files.text
+      if (t.cancelling) return finish(t, '')
       let extra: Extra = { images: attached }
       let whole = message
       if (!owned || owner !== agent || origin !== source) {
@@ -539,7 +647,7 @@ export function createPiServer(
           model: models[rows.indexOf(row)],
           thinkingLevel: levelOf(row, effort),
           isStreaming: !!turn,
-          isCompacting: false,
+          isCompacting: !!turn?.compacting,
           autoCompactionEnabled: false,
           pendingMessageCount: pending.length
         })
@@ -562,7 +670,10 @@ export function createPiServer(
     }
     if (opts.catalog) return reply(p, {}, '模型探测不能启动 Pi 会话。')
     if (p.type === 'clear_queue') {
-      const items = drain()
+      const submitted = turn?.steering?.submitted
+      if (turn && !submitted) turn.steering = undefined
+      const items = submitted ? pending.splice(1) : drain()
+      if (submitted) held = pending[0].bytes
       return reply(p, {
         steering: items.filter((item) => item.behavior === 'steer').map((item) => item.prompt),
         followUp: items.filter((item) => item.behavior === 'followUp').map((item) => item.prompt)
@@ -571,6 +682,7 @@ export function createPiServer(
     if (p.type === 'abort') {
       if (turn && !turn.cancelling) {
         turn.cancelling = true
+        endCompaction(turn)
         if (turn.sending) target.cancel()
       }
       return reply(p)
@@ -631,6 +743,7 @@ export function createPiServer(
         return reply(p, {}, '当前聊天的消息队列已满，请稍后重试。')
       pending.push({ prompt: message, images: snapshot, behavior, bytes })
       held += bytes
+      void steer(turn)
       return reply(p, { disposition: 'queued' })
     }
     begin(message, snapshot, p)
@@ -640,6 +753,10 @@ export function createPiServer(
     event,
     close,
     forget: () => {
+      if (turn) {
+        turn.steering = undefined
+        turn.steerTurn = undefined
+      }
       drain()
       log?.forget()
     }

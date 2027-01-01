@@ -499,11 +499,32 @@ function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: str
   function checkTool(tool: Packet) {
     const name = String(tool.toolName)
     if (local.has(name)) return
-    if (!dshNames.includes(name)) throw fault('TOOL_DENIED', { stage: 'tool', tool: 'other' })
+    if (!dshNames.includes(name))
+      throw fault('TOOL_DENIED', {
+        stage: 'tool',
+        tool: 'other',
+        toolPhase: 'denied',
+        toolReason: 'unknown_tool',
+        confirmed: false
+      })
     const id = String(tool.toolId ?? tool.id ?? '')
-    if (!id) throw new AgentError(toolBlocked)
+    if (!id.trim())
+      throw fault('TOOL_SEQUENCE', {
+        stage: 'tool',
+        tool: name,
+        toolReason: 'invalid_id',
+        toolPhase: 'invalid',
+        confirmed: false
+      })
     if (seen.has(id)) {
-      if (seen.get(id) !== name) throw fault('TOOL_SEQUENCE', { stage: 'tool' })
+      if (seen.get(id) !== name)
+        throw fault('TOOL_SEQUENCE', {
+          stage: 'tool',
+          tool: name,
+          toolPhase: 'invalid',
+          toolReason: 'mismatched_type',
+          confirmed: false
+        })
       return
     }
     channel.consume([name], id)

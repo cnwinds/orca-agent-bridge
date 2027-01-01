@@ -29,7 +29,7 @@ type Body = { model: string; reasoning?: { effort?: string }; input: Record<stri
 type Out =
   | { text: string; phase?: 'commentary' | 'final_answer' }
   | { exec: string }
-  | { call: string; args: object }
+  | { call: string; args: object; namespace?: 'functions' }
 
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1')
@@ -95,7 +95,8 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
   const marker = 'M-' + randomUUID()
   writeFileSync(join(wd, 'marker.txt'), marker)
 
-  let plan: (body: Body, child: boolean) => Out[] = () => [{ text: '好' }]
+  let plan: (body: Body, child: boolean) => Out[] | Promise<Out[]> = () => [{ text: '好' }]
+  let inputTokens = 1
   let failed: unknown
   let count = 0
   const api = createServer(async (req, res) => {
@@ -109,7 +110,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       )
       const n = ++count
       const child = JSON.stringify(body.input).includes('"recipient":"/root/scout"')
-      const items = plan(body, child).map((out, i) => {
+      const items = (await plan(body, child)).map((out, i) => {
         const id = n + '_' + i
         if ('text' in out)
           return {
@@ -135,7 +136,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
           type: 'function_call',
           id: 'fc_' + id,
           name: out.call,
-          namespace: 'collaboration',
+          namespace: out.namespace ?? 'collaboration',
           arguments: JSON.stringify(out.args)
         }
       })
@@ -173,7 +174,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
           })
         send('response.output_item.done', { output_index, item })
       }
-      const usage = { input_tokens: 1, output_tokens: 1, total_tokens: 2 }
+      const usage = { input_tokens: inputTokens, output_tokens: 1, total_tokens: inputTokens + 1 }
       send('response.completed', {
         response: { ...response, status: 'completed', output: items, usage }
       })
@@ -191,6 +192,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
     join(home, 'config.toml'),
     [
       'model = "gpt-6.3-astra"',
+      'model_auto_compact_token_limit = 90000',
       'model_provider = "test-here"',
       '[model_providers.test-here]',
       'name = "Local test only"',
@@ -535,9 +537,29 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         assert.equal((await forwarded.prompt('直连测试')).text, '仅直连可见')
         await forwarded.select(indirect.provider + '/' + indirect.id)
         let first = true
+        const addition = '同时报告标记是否存在'
+        let nextSawSteer = false
+        let waited = 0
         plan = (body) => {
           assert.ok(!text(body).includes('仅直连可见') && !text(body).includes('直连测试'))
-          if (!first) return [{ text: text(body).includes(marker) ? '已从末端读取' : '没有读到' }]
+          if (!first) {
+            if (!waited) nextSawSteer = text(body).includes(addition)
+            // Codex 在插话到达时会先交还控制权，尚未完成的 exec 留在原 cell。
+            const output = body.input
+              .slice()
+              .reverse()
+              .find((item) => /_call_output$/.test(item.type))?.output
+            const cell = /Script running with cell ID (\d+)/.exec(String(output))
+            if (cell && ++waited <= 3)
+              return [
+                {
+                  call: 'wait',
+                  namespace: 'functions',
+                  args: { cell_id: cell[1], yield_time_ms: 10000 }
+                }
+              ]
+            return [{ text: text(body).includes(marker) ? '已从末端读取' : '没有读到' }]
+          }
           first = false
           const cmd =
             process.platform === 'win32' ? 'Get-Content -LiteralPath marker.txt' : 'cat ./marker.txt'
@@ -565,11 +587,62 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
           assert.equal(request.approval!.cwd, wd)
           assert.match(request.approval!.command, /marker\.txt/)
           assert.ok(++approvals <= 2)
+          if (approvals === 1) {
+            const ack = await forwarded.rpc('prompt', { message: addition, streamingBehavior: 'steer' })
+            assert.equal(ack.success, true)
+            for (let i = 0; i < 100 && (await forwarded.rpc('get_state')).data.pendingMessageCount; i++)
+              await delay(20)
+            assert.equal(
+              (await forwarded.rpc('get_state')).data.pendingMessageCount,
+              0,
+              '审批期间未交付插话'
+            )
+          }
           await act(work, { type: 'approve', id: request.approval!.id, accept: true })
         }
         assert.ok(approvals > 0)
         assert.equal((await reply).text, '已从末端读取')
+        assert.equal(nextSawSteer, true, '工具返回后的模型请求缺少插话')
+        assert.equal((await reply).events.filter((e) => e.type === 'turn_end').length, 1)
+        assert.equal(
+          (await reply).events.filter((e) => e.type === 'message_end' && e.message.content === addition)
+            .length,
+          1
+        )
+        t.diagnostic('真实 Codex 在审批期间收到中转插话，工具返回后的同轮请求含补充要求')
         t.diagnostic('真实 Codex 同窗直连和中转切换通过，未夹带原对话，命令由末端审批并执行')
+
+        // 只提高回环响应中的用量，交给真实 Codex 决定何时发起压缩。
+        inputTokens = 130000
+        plan = () => [{ text: '已准备' }]
+        assert.equal((await forwarded.prompt('准备长对话')).text, '已准备')
+        inputTokens = 1
+        let summarized = false
+        plan = async (body) => {
+          if (summarized) {
+            assert.ok(text(body).includes('压缩后继续'))
+            return [{ text: '继续完成' }]
+          }
+          assert.ok(!text(body).includes('压缩后继续'))
+          const current = await until('压缩状态', (s) => s.sessions.some((row) => !!row.compaction))
+          const session = current.sessions.find((row) => !!row.compaction)!
+          assert.equal(session.center, '中转站')
+          assert.equal(session.compaction?.timeoutSeconds, 1800)
+          assert.equal((await forwarded.rpc('get_state')).data.isCompacting, true)
+          summarized = true
+          return [{ text: '模拟摘要' }]
+        }
+        const resumed = await forwarded.prompt('压缩后继续')
+        if (failed) throw failed
+        assert.ok(summarized)
+        assert.equal(resumed.text, '继续完成')
+        assert.deepEqual(
+          resumed.events.filter((e) => e.type.startsWith('compaction_')).map((e) => e.type),
+          ['compaction_start', 'compaction_end']
+        )
+        assert.equal((await forwarded.rpc('get_state')).data.isCompacting, false)
+        assert.ok(!work.snapshot().sessions.some((row) => row.compaction))
+        t.diagnostic('真实 Codex 自动压缩通过中转同步到工作机和 Pi，压缩结束继续原轮次')
       } finally {
         await forwarded.close()
       }

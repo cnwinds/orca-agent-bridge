@@ -1,4 +1,4 @@
-import type { Extra } from './input.ts'
+import type { Extra, Image } from './input.ts'
 import type { Meter } from './meter.ts'
 import type { Code, Trace } from './diagnostics.ts'
 
@@ -19,9 +19,17 @@ export type AgentsEvent = {
   running: { id: string; name: string; startedAt: number }[]
   ended: Record<string, 'completed' | 'failed' | 'aborted'>
 }
+// 序号仅在本轮有效，不发送 Codex 的线程、条目编号或压缩内容。
+export type CompactionEvent = {
+  type: 'compaction'
+  phase: 'started' | 'completed'
+  sequence: number
+  timeoutSeconds: number
+}
 export type CodexEvent =
   | CommandEvent
   | AgentsEvent
+  | CompactionEvent
   | { type: 'edit'; id: string; path: string; before: string; after: string }
   | {
       type: 'ready'
@@ -34,17 +42,20 @@ export type CodexEvent =
       accountChanged?: true
     }
   | { type: 'delta'; text: string }
-  | { type: 'tool'; text: string }
+  | { type: 'tool'; text: string; notice?: true }
   | { type: 'approval'; id: string; command: string; cwd: string; reason: string }
   | { type: 'complete'; text: string }
   | { type: 'failure'; text: string; reason?: 'usageLimitExceeded' }
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
+  onSteerReady?: () => void
   trace?: () => Trace | undefined
   meter?: Meter
   expectedEmail?: string
   onLimited?: () => void
+  // 压缩未完成时不能继续复用同一条中心线程。
+  onResumeBlocked?: (blocked: boolean) => void
   nativeControls?: boolean
   fullAccess?: boolean
   // 工作机支持恢复会话和子任务状态。旧版工作机仍使用不保存的临时会话。
@@ -63,6 +74,8 @@ export type StartOptions = {
 }
 
 export interface AgentSession {
+  // 只有明确未写入时才允许工作机改为排队。回调对应本次输入，不得复用到下一轮。
+  steer?(text: string, images: Image[], accepted: () => void, deferred: () => void): boolean
   start(): Promise<void>
   send(text: string, effort?: string, model?: string, extra?: Extra): Promise<void>
   approve(id: string, accept: boolean): void

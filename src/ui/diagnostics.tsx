@@ -30,8 +30,17 @@ import {
   type Provider,
   type State
 } from '../protocol'
-import { exitLabel, summarizePage, summarizeRow } from '../diagnostic-summary'
+import {
+  accessLabel,
+  connectionLabel,
+  exitLabel,
+  phaseLabel,
+  stepLines,
+  summarizePage,
+  summarizeRow
+} from '../diagnostic-summary'
 import { note, withHelp } from './parts'
+import { reasonLabel } from '../diagnostic-reasons'
 import { openedHelp, receive } from './store'
 
 export type DiagRow = Diagnostic & { message: string }
@@ -297,10 +306,31 @@ function detailItems(row: DiagRow): KeyValueItem[] {
   add('模式', row.mode)
   add('耗时', row.elapsed === undefined ? undefined : row.elapsed + ' ms')
   add('已交付', row.delivered === undefined ? undefined : row.delivered ? '是' : '否')
-  add('已确认', row.confirmed === undefined ? undefined : row.confirmed ? '是' : '否')
+  add(
+    row.toolPhase ? '收到回执' : '已确认',
+    row.confirmed === undefined ? undefined : row.confirmed ? '是' : '否'
+  )
   add('可继续', row.canContinue === undefined ? undefined : row.canContinue ? '是' : '否')
   add('最后事件', row.last)
   add('工具', row.tool)
+  add('执行权限', accessLabel(row.fullAccess))
+  add('工具阶段', phaseLabel(row.toolPhase))
+  add('工具原因', reasonLabel(row.toolReason))
+  add(
+    '当轮工具序号',
+    typeof row.toolSeq === 'number' && Number.isFinite(row.toolSeq) ? row.toolSeq : undefined
+  )
+  add(
+    '工具耗时',
+    typeof row.toolMs === 'number' && Number.isFinite(row.toolMs) ? row.toolMs + ' ms' : undefined
+  )
+  add(
+    '工具退出码',
+    typeof row.toolExit === 'number' && Number.isFinite(row.toolExit)
+      ? exitLabel(row.toolExit)
+      : undefined
+  )
+  add('连接', connectionLabel(row.connection))
   add('停止方', row.stoppedBy)
   add('退出码', exitLabel(row.exit))
   add('信号', row.signal)
@@ -317,10 +347,23 @@ function detailItems(row: DiagRow): KeyValueItem[] {
 }
 
 function detail(row: DiagRow) {
+  const steps = stepLines(row.steps)
   return (
     <Card title="诊断详情">
       <Stack gap="sm">
         <KeyValue items={detailItems(row)} />
+        {steps.length > 0 && (
+          <Stack gap="none">
+            <Text size="xs" muted>
+              过程
+            </Text>
+            {steps.map((line, index) => (
+              <Text key={index} size="sm">
+                {line}
+              </Text>
+            ))}
+          </Stack>
+        )}
         <Stack gap="none">
           <Text size="xs" muted>
             消息

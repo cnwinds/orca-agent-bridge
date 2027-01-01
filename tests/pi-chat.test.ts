@@ -3,13 +3,14 @@ import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { cp, rm } from 'node:fs/promises'
 import { createServer, type ServerResponse } from 'node:http'
+import { createServer as createTcpServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test, type TestContext } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createPi } from '../src/agents/pi.ts'
 import { TextSession } from '../src/agents/session.ts'
-import { useCli } from '../src/cli/active.ts'
+import { selectedCli, useCli } from '../src/cli/active.ts'
 import { builtin, entryOf } from '../src/cli/packages.ts'
 import { managedCli } from '../src/cli/probe.ts'
 import { runtimeDirectory, verifyTree } from '../src/core/runtime.ts'
@@ -414,3 +415,468 @@ test(
     await assert.rejects(session.send('后续', undefined, model, undefined, 'third'))
   }
 )
+
+// 只通过回环控制通道驱动假的 Pi 进程，不安装 Pi、不启动模型、不读取任何登录。
+const fakePi = `import net from 'node:net'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+const index = process.argv.indexOf('--agent-dir')
+const dir = index >= 0 ? process.argv[index + 1] : ''
+const { port } = JSON.parse(readFileSync(join(dir, 'control.json'), 'utf8'))
+const socket = net.createConnection({ host: '127.0.0.1', port })
+let buffered = ''
+const output = (packet) => process.stdout.write(JSON.stringify(packet) + '\\n')
+socket.on('data', (chunk) => {
+  buffered += chunk.toString('utf8')
+  let end
+  while ((end = buffered.indexOf('\\n')) >= 0) {
+    const line = buffered.slice(0, end)
+    buffered = buffered.slice(end + 1)
+    if (!line) continue
+    const message = JSON.parse(line)
+    if (message.kind === 'write') output(message.packet)
+    else if (message.kind === 'exit') process.exit(message.code ?? 0)
+  }
+})
+socket.on('error', () => process.exit(1))
+let input = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  input += chunk
+  let end
+  while ((end = input.indexOf('\\n')) >= 0) {
+    const line = input.slice(0, end)
+    input = input.slice(end + 1)
+    if (!line.trim()) continue
+    socket.write(JSON.stringify({ kind: 'rpc', packet: JSON.parse(line) }) + '\\n')
+  }
+})
+process.stdin.on('end', () => process.exit(0))
+`
+
+type Wire = Record<string, any>
+
+async function simulated(t: TestContext) {
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-sim-')))
+  const directory = join(home, 'agent')
+  mkdirSync(directory)
+  const script = join(home, 'fake-pi.mjs')
+  writeFileSync(script, fakePi)
+  const received: Wire[] = []
+  const lost: unknown[] = []
+  let socket: Socket | undefined
+  let chat: Awaited<ReturnType<NonNullable<ReturnType<typeof createPi>['open']>>> | undefined
+  const server = createTcpServer((sock) => {
+    socket = sock
+    sock.setEncoding('utf8')
+    let buffer = ''
+    sock.on('data', (chunk: string) => {
+      buffer += chunk
+      let end
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, end)
+        buffer = buffer.slice(end + 1)
+        if (!line.trim()) continue
+        const message = JSON.parse(line)
+        if (message.kind !== 'rpc') continue
+        received.push(message.packet)
+        auto(message.packet)
+      }
+    })
+    sock.on('error', () => {})
+  })
+  const send = (packet: Wire) => {
+    socket?.write(JSON.stringify({ kind: 'write', packet }) + '\n')
+  }
+  const respond = (request: Wire, data: Wire = {}, ok = true, error = '模拟失败') => {
+    send({
+      type: 'response',
+      command: request.type,
+      id: request.id,
+      ...(ok ? { success: true, data } : { success: false, error })
+    })
+  }
+  const auto = (packet: Wire) => {
+    const id = packet.id
+    if (packet.type === 'get_state')
+      send({
+        type: 'response',
+        command: 'get_state',
+        id,
+        success: true,
+        data: { model: { provider: 'fixture', id: 'one', input: ['text', 'image'] } }
+      })
+    else if (packet.type === 'get_available_models')
+      send({
+        type: 'response',
+        command: 'get_available_models',
+        id,
+        success: true,
+        data: {
+          models: [
+            { provider: 'fixture', id: 'one', name: 'one', input: ['text', 'image'], reasoning: false }
+          ]
+        }
+      })
+    else if (packet.type === 'set_model' || packet.type === 'set_thinking_level')
+      send({ type: 'response', command: packet.type, id, success: true, data: {} })
+  }
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  assert.ok(address && typeof address === 'object')
+  writeFileSync(join(directory, 'control.json'), JSON.stringify({ port: address.port }))
+  let original: ReturnType<typeof selectedCli>
+  try {
+    original = selectedCli('pi')
+  } catch {
+    original = undefined
+  }
+  useCli('pi', { binary: process.execPath, entry: script, version: '0.0.0', source: 'system' })
+  t.after(async () => {
+    chat?.close()
+    socket?.destroy()
+    server.close()
+    await wait(250)
+    if (original) useCli('pi', original)
+    else useCli('pi')
+    await rm(home, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 })
+  })
+  const temporary = join(home, 'tmp')
+  mkdirSync(temporary)
+  const adapter = createPi(
+    {
+      HOME: home,
+      USERPROFILE: home,
+      APPDATA: home,
+      LOCALAPPDATA: home,
+      TMPDIR: temporary,
+      TMP: temporary,
+      TEMP: temporary,
+      SystemRoot: process.env.SystemRoot,
+      windir: process.env.windir,
+      PATH: ''
+    },
+    { path: directory, current: () => true }
+  )
+  chat = await adapter.open!({
+    model,
+    windows: false,
+    tool: async () => '',
+    lost: (reason) => lost.push(reason)
+  })
+  const until = async <T>(check: () => T | undefined | false): Promise<T> => {
+    for (let i = 0; i < 500; i++) {
+      const value = check()
+      if (value) return value
+      await wait(10)
+    }
+    throw Error('等待模拟 Pi 超时')
+  }
+  const waitRpc = (match: (packet: Wire) => boolean, index = 0) =>
+    until(() => received.filter(match)[index])
+  const count = (match: (packet: Wire) => boolean) => received.filter(match).length
+  const userEcho = (content: unknown) =>
+    send({ type: 'message_end', message: { role: 'user', content } })
+  const answer = (stopReason = 'stop') =>
+    send({
+      type: 'message_end',
+      message: { role: 'assistant', content: '答复', provider: 'fixture', model: 'one', stopReason }
+    })
+  const settled = (aborted = false) => send({ type: 'agent_settled', aborted })
+  const sendText = (text: string) => {
+    const controller = new AbortController()
+    const deltas: string[] = []
+    const promise = chat!.send({
+      model,
+      text,
+      signal: controller.signal,
+      delta: (delta) => deltas.push(delta)
+    })
+    promise.catch(() => {})
+    return { promise, controller, deltas }
+  }
+  const exit = (code = 1) => socket?.write(JSON.stringify({ kind: 'exit', code }) + '\n')
+  return {
+    chat,
+    received,
+    lost,
+    send,
+    respond,
+    until,
+    waitRpc,
+    count,
+    userEcho,
+    answer,
+    settled,
+    sendText,
+    exit,
+    steer: chat.steer!.bind(chat)
+  }
+}
+
+const picture = { mimeType: 'image/png', data: 'aGVsbG8=' }
+
+test('真实 Pi 在工具处理期间接收插话，下一步只处理一次且保持同一回合', { timeout: 45000 }, async (t) => {
+  let accepted = 0
+  let submitted = false
+  const f = await setup(
+    t,
+    (_req, i) =>
+      i === 0 ? { text: ['开始检查'], calls: [['list_files', { path: '.' }]] } : { text: ['完成调整'] },
+    (data, session) => {
+      submitted = session.steer('补充甲', [], () => accepted++)
+      setTimeout(() => session.result({ ...data, output: '结果甲' }), 150)
+    }
+  )
+  if (!f) return
+  await f.session.send('初始任务', 'high', model, undefined, 'first')
+  assert.equal(submitted, true)
+  assert.equal(accepted, 1)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.requests.length, 2)
+  const users = f.requests[1].messages.filter((m) => m.role === 'user')
+  assert.match(JSON.stringify(users), /初始任务.*补充甲/)
+  assert.equal(JSON.stringify(users).match(/补充甲/g)?.length, 1)
+  assert.equal(f.events.filter((e) => e.type === 'complete').length, 1)
+  assert.deepEqual(f.events.at(-1), { type: 'complete', text: '完成调整' })
+  assert.deepEqual(f.fatal, [])
+})
+
+const starts = (packet: Wire) => packet.type === 'prompt' && packet.streamingBehavior === undefined
+const steers = (packet: Wire) => packet.type === 'prompt' && packet.streamingBehavior === 'steer'
+
+test(
+  '模拟 Pi 用原生 steer 提交文字和图片，首条回显不误判，交付回显只通知一次',
+  { timeout: 20000 },
+  async (t) => {
+    const f = await simulated(t)
+    const accepted: number[] = []
+    assert.equal(
+      f.steer('没有轮次', [], () => accepted.push(-1)),
+      false
+    )
+    const turn = f.sendText('初始问题')
+    const first = await f.waitRpc(starts)
+    f.respond(first, { disposition: 'started' })
+    assert.equal(
+      f.steer('插话一', [picture], () => accepted.push(1)),
+      true
+    )
+    const queued = await f.waitRpc(steers)
+    assert.equal(queued.message, '插话一')
+    assert.deepEqual(queued.images, [{ type: 'image', ...picture }])
+    assert.equal(
+      f.steer('在途第二条', [], () => accepted.push(2)),
+      false
+    )
+    assert.equal(f.count(steers), 1)
+    f.userEcho([{ type: 'text', text: '初始问题' }])
+    await wait(30)
+    assert.deepEqual(accepted, [])
+    f.respond(queued, { disposition: 'queued' })
+    f.userEcho('插话一')
+    await f.until(() => accepted.length === 1)
+    f.userEcho('插话一')
+    await wait(30)
+    assert.deepEqual(accepted, [1])
+    f.answer()
+    f.settled()
+    await turn.promise
+  }
+)
+
+test('模拟 Pi 首次回显与插话同文时仍以第二次回显确认交付', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const accepted: number[] = []
+  const turn = f.sendText('同样内容')
+  const first = await f.waitRpc(starts)
+  f.respond(first, { disposition: 'started' })
+  assert.equal(
+    f.steer('同样内容', [], () => accepted.push(1)),
+    true
+  )
+  const queued = await f.waitRpc(steers)
+  f.respond(queued, { disposition: 'queued' })
+  f.userEcho('同样内容')
+  await wait(30)
+  assert.deepEqual(accepted, [])
+  f.userEcho('同样内容')
+  await f.until(() => accepted.length === 1)
+  assert.deepEqual(accepted, [1])
+  f.answer()
+  f.settled()
+  await turn.promise
+})
+
+test('模拟 Pi 回执失败时中止当前请求，不重发补充', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const accepted: number[] = []
+  const turn = f.sendText('进行中')
+  const first = await f.waitRpc(starts)
+  f.respond(first, { disposition: 'started' })
+  assert.equal(
+    f.steer('未能排队', [], () => accepted.push(1)),
+    true
+  )
+  const steer = await f.waitRpc(steers)
+  f.respond(steer, {}, false, '队列已满')
+  const abort = await f.waitRpc((packet) => packet.type === 'abort')
+  f.respond(abort)
+  const clear = await f.waitRpc((packet) => packet.type === 'clear_queue')
+  f.respond(clear, { steering: ['未能排队'], followUp: [] })
+  await assert.rejects(turn.promise)
+  assert.deepEqual(accepted, [])
+  assert.equal(f.count(steers), 1)
+  assert.deepEqual(f.lost, [])
+})
+
+test('模拟 Pi 另起新轮时中止当前请求，不重发补充', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const accepted: number[] = []
+  const turn = f.sendText('进行中')
+  const first = await f.waitRpc(starts)
+  f.respond(first, { disposition: 'started' })
+  assert.equal(
+    f.steer('误起新轮', [], () => accepted.push(1)),
+    true
+  )
+  const steer = await f.waitRpc(steers)
+  f.respond(steer, { disposition: 'started' })
+  const abort = await f.waitRpc((packet) => packet.type === 'abort')
+  f.respond(abort)
+  const clear = await f.waitRpc((packet) => packet.type === 'clear_queue')
+  f.respond(clear, { steering: [], followUp: [] })
+  await assert.rejects(turn.promise)
+  assert.deepEqual(accepted, [])
+  assert.equal(f.count(steers), 1)
+  assert.deepEqual(f.lost, [])
+})
+
+test(
+  '模拟 Pi 取消后未交付的补充不回调，清理队列且迟到的旧回显不污染下一轮',
+  { timeout: 20000 },
+  async (t) => {
+    const f = await simulated(t)
+    const accepted: number[] = []
+    const turn = f.sendText('第一轮')
+    const first = await f.waitRpc(starts)
+    f.respond(first, { disposition: 'started' })
+    f.userEcho('第一轮')
+    assert.equal(
+      f.steer('取消中的补充', [], () => accepted.push(1)),
+      true
+    )
+    const steer = await f.waitRpc(steers)
+    f.respond(steer, { disposition: 'queued' })
+    turn.controller.abort()
+    const abort = await f.waitRpc((packet) => packet.type === 'abort')
+    f.respond(abort)
+    f.answer('aborted')
+    f.userEcho('取消中的补充')
+    const clear = await f.waitRpc((packet) => packet.type === 'clear_queue')
+    f.respond(clear, { steering: ['取消中的补充'], followUp: [] })
+    await assert.rejects(turn.promise)
+    assert.equal(accepted.length, 0)
+
+    const next = f.sendText('下一轮')
+    const second = await f.waitRpc(starts, 1)
+    f.respond(second, { disposition: 'started' })
+    assert.equal(
+      f.steer('新的补充', [], () => accepted.push(2)),
+      true
+    )
+    const secondSteer = await f.waitRpc(steers, 1)
+    f.respond(secondSteer, { disposition: 'queued' })
+    f.userEcho('取消中的补充')
+    await wait(30)
+    assert.equal(accepted.length, 0)
+    f.userEcho('下一轮')
+    f.userEcho('新的补充')
+    await f.until(() => accepted.length === 1)
+    assert.deepEqual(accepted, [2])
+    f.answer()
+    f.settled()
+    await next.promise
+  }
+)
+
+test(
+  '模拟 Pi 结算时补充仍未交付则本次失败并清空残留，迟到回执不会跨轮交付',
+  { timeout: 20000 },
+  async (t) => {
+    const f = await simulated(t)
+    const accepted: number[] = []
+    const turn = f.sendText('会结束')
+    const first = await f.waitRpc(starts)
+    f.respond(first, { disposition: 'started' })
+    f.userEcho('会结束')
+    assert.equal(
+      f.steer('未交付', [], () => accepted.push(1)),
+      true
+    )
+    const steer = await f.waitRpc(steers)
+    f.answer()
+    f.settled()
+    const clear = await f.waitRpc((packet) => packet.type === 'clear_queue')
+    f.respond(clear, { steering: [], followUp: [] })
+    await assert.rejects(turn.promise)
+    assert.deepEqual(accepted, [])
+
+    const next = f.sendText('下一轮')
+    const second = await f.waitRpc(starts, 1)
+    f.respond(second, { disposition: 'started' })
+    f.respond(steer, { disposition: 'queued' })
+    const lateClear = await f.waitRpc((packet) => packet.type === 'clear_queue', 1)
+    f.respond(lateClear, { steering: ['未交付'], followUp: [] })
+    f.userEcho('未交付')
+    await wait(30)
+    assert.deepEqual(accepted, [])
+    assert.equal(f.count(steers), 1)
+    f.answer()
+    f.settled()
+    await next.promise
+    assert.deepEqual(f.lost, [])
+  }
+)
+
+test('模拟 Pi 进程退出时未交付的补充不回调也不重发', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const accepted: number[] = []
+  const turn = f.sendText('进行中')
+  const first = await f.waitRpc(starts)
+  f.respond(first, { disposition: 'started' })
+  assert.equal(
+    f.steer('随进程退出', [], () => accepted.push(1)),
+    true
+  )
+  const steer = await f.waitRpc(steers)
+  f.respond(steer, { disposition: 'queued' })
+  f.exit()
+  await assert.rejects(turn.promise)
+  await f.until(() => f.lost.length === 1)
+  assert.deepEqual(accepted, [])
+  assert.equal(f.count(steers), 1)
+})
+
+test('模拟 Pi 取消后无法确认队列已清空时中止进程', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const accepted: number[] = []
+  const turn = f.sendText('进行中')
+  const first = await f.waitRpc(starts)
+  f.respond(first, { disposition: 'started' })
+  assert.equal(
+    f.steer('无法清理', [], () => accepted.push(1)),
+    true
+  )
+  const steer = await f.waitRpc(steers)
+  f.respond(steer, { disposition: 'queued' })
+  turn.controller.abort()
+  const abort = await f.waitRpc((packet) => packet.type === 'abort')
+  f.respond(abort)
+  const clear = await f.waitRpc((packet) => packet.type === 'clear_queue')
+  f.respond(clear, {}, false, '队列不可用')
+  await assert.rejects(turn.promise)
+  await f.until(() => f.lost.length === 1)
+  assert.deepEqual(accepted, [])
+  assert.equal(f.count(steers), 1)
+})

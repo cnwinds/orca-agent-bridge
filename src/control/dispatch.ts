@@ -8,7 +8,8 @@ import { groupSelector, hostCommand } from './host.ts'
 import { workCommand } from './work.ts'
 
 type ControlHost = {
-  controller: Pick<Controller, 'act' | 'snapshot' | 'focus' | 'workModels'>
+  controller: Pick<Controller, 'act' | 'snapshot' | 'focus' | 'workModels'> &
+    Partial<Pick<Controller, 'upgradeStatus' | 'upgradeGuard'>>
   projects: () => Promise<Workspace[]>
   selectProject: (id: string) => void
 }
@@ -16,7 +17,7 @@ type ControlHost = {
 // Orca 部分工作区的原始编号包含绝对路径。管理命令只展示可以回传的本地编号。
 const projectId = (id: string) => 'project-' + createHash('sha256').update(id).digest('hex').slice(0, 24)
 
-function status(s: State) {
+function status(s: State, activity?: ReturnType<Controller['upgradeStatus']>) {
   const {
     running,
     address,
@@ -41,6 +42,7 @@ function status(s: State) {
       port,
       autoStart,
       autoUpdate,
+      ...(activity && { sessions: activity.sessions, busy: activity.busy, draining: activity.draining }),
       devices: devices.length,
       pending: pending.length
     },
@@ -152,8 +154,14 @@ export function createDispatch(host: ControlHost): Dispatch {
         return result
       }
     }
-    if (group === 'status' && !args.length) return status(ctx.state)
-    if (group === 'refresh' && !args.length) return status(await ctx.act({ type: 'refresh' }))
+    if (group === 'status' && !args.length) return status(ctx.state, c.upgradeStatus?.())
+    if (group === 'refresh' && !args.length)
+      return status(await ctx.act({ type: 'refresh' }), c.upgradeStatus?.())
+    if (group === 'upgrade-guard' && args.length === 2) {
+      const state = c.upgradeGuard?.(args[0], args[1])
+      if (!state) throw new CommandError('中心无法取得升级保护，请核对运行版本和其他更新任务。')
+      return state
+    }
     if (group === 'runtime') return runtime(ctx, args)
     if (group === 'diagnostics') return diagnostics(ctx, args)
     if (group === 'pool') return pool(ctx, args)

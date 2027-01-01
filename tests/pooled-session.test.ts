@@ -64,6 +64,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     const turnId = String(++n)
     appendFileSync(join(home, 'calls'), 'turn ' + turnId + ' ' + params.input[0].text + '\n')
     reply({ turn: { id: turnId } })
+    if (params.input[0].text.startsWith('compact-')) {
+      const item = { type: 'contextCompaction', id: 'compact-private' }
+      send({method:'item/started',params:{threadId,turnId,item}})
+      if (params.input[0].text === 'compact-stuck') continue
+      send({method:'item/completed',params:{threadId,turnId,item}})
+    }
     for(let i=0;i<2;i++)send({method:'thread/tokenUsage/updated',params:{
       threadId,turnId,tokenUsage:{total:{totalTokens:n*120,inputTokens:n*80,outputTokens:n*40}}
     }})
@@ -71,6 +77,9 @@ for await (const line of createInterface({ input: process.stdin })) {
     const error = limited ? { codexErrorInfo: 'usageLimitExceeded', message: id + '@private.test' } : null
     const turn = { id: turnId, status: limited ? 'failed' : 'completed', error }
     send({ method: 'turn/completed', params: { threadId, turn } })
+  } else if (method === 'turn/interrupt') {
+    reply({})
+    send({method:'turn/completed',params:{threadId,turn:{id:params.turnId,status:'interrupted'}}})
   } else reply({})
 }
 process.exit(0)
@@ -169,6 +178,7 @@ async function setup(t: TestContext) {
         (await ask('nativeModels')).catalog.data.map((r: { model: string }) => r.model),
       start: (model: string, options = {}) => ask('start', { model, workspace: '/project', ...options }),
       prompt: (text: string, model?: string) => ask('prompt', { text, model }),
+      cancel: () => ask('cancel'),
       stop: () => receive({ kind: 'stop', sid }),
       close: link.close
     }
@@ -290,6 +300,53 @@ test('系统未登录时读取当前托管账号的模型，续聊只恢复同�
   work.stop()
 })
 
+test('压缩正常完成后仍能恢复同一条中心线程', async (t) => {
+  const { runtime, rows, device, calls } = await setup(t)
+  runtime.codexPool!.configure()
+  rows[0].active = true
+  const work = device()
+  const { thread } = await work.start('special-a', { chat: 1 })
+  assert.ok(thread)
+  const turn = randomUUID()
+  work.receive({ kind: 'prompt', sid: work.out.at(-1).sid, turn, text: 'compact-ok' })
+  const until = Date.now() + 5000
+  while (work.out.at(-1)?.event?.type !== 'complete' && Date.now() < until) await sleep(8)
+  assert.equal(work.out.at(-1)?.event?.type, 'complete')
+  assert.deepEqual(
+    work.out.filter((p) => p.event?.type === 'compaction').map((p) => [p.turn, p.event.phase]),
+    [
+      [turn, 'started'],
+      [turn, 'completed']
+    ]
+  )
+  work.stop()
+  assert.equal((await work.start('special-a', { chat: 1, thread })).resumed, true)
+  assert.deepEqual(calls(0), ['start special-a', 'turn 1 compact-ok', 'resume'])
+  work.stop()
+})
+
+test('压缩中取消，原工作机下一次发送新建线程，不重放旧消息', async (t) => {
+  const { runtime, rows, device, calls } = await setup(t)
+  runtime.codexPool!.configure()
+  rows[0].active = true
+  const work = device()
+  const { thread } = await work.start('special-a', { chat: 1 })
+  assert.ok(thread)
+  const notice = await work.prompt('compact-stuck')
+  assert.equal(notice.notice, true)
+  assert.match(notice.text, /压缩上下文/)
+  const closed = await work.cancel()
+  assert.equal(closed.type, 'closed')
+  assert.match(closed.text, /取消本轮/)
+  assert.deepEqual(calls(0), ['start special-a', 'turn 1 compact-stuck'])
+  const next = await work.start('special-a', { chat: 1, thread })
+  assert.equal(next.resumed, false)
+  assert.deepEqual(calls(0), ['start special-a', 'turn 1 compact-stuck', 'start special-a'])
+  assert.equal((await work.prompt('continue')).type, 'complete')
+  assert.equal(calls(0).at(-1), 'turn 1 continue')
+  work.stop()
+})
+
 test('默认托管登录支持直接启动，仍核对授权和实际身份，显式分配不借用当前登录', async (t) => {
   const { runtime, rows, device, calls } = await setup(t)
   const pool = runtime.codexPool!
@@ -371,7 +428,7 @@ test('额度耗尽不重放本轮，其他工作机刷新目录和新建会话�
   assert.deepEqual(busy(), [0, 0])
 })
 
-test('同一 Pi 窗口遇限后只在下一次主动发送时重新分配，跨账号仅补历史，不恢复旧线程', async (t) => {
+async function windowFixture(t: TestContext) {
   let pi: NativeServer
   t.after(() => pi?.close())
   const { device, busy, calls, root } = await setup(t)
@@ -435,6 +492,40 @@ test('同一 Pi 窗口遇限后只在下一次主动发送时重新分配，跨�
     while (!frames.some((f) => f.type === 'agent_end') && Date.now() < until) await sleep(8)
     return frames.find((f) => f.type === 'message_end' && f.message.role === 'assistant')?.message
   }
+  return { pi, work, prompt, frames, busy, calls, view: () => conversation?.view }
+}
+
+test('中心压缩状态经工作机会话同步到 Pi，完成继续本轮，中止只收尾一次', async (t) => {
+  const { pi, work, frames, view, prompt } = await windowFixture(t)
+  assert.equal((await prompt('compact-ok'))?.stopReason, 'stop')
+  const phases = () => frames.filter((f) => f.type.startsWith('compaction_'))
+  assert.deepEqual(phases(), [
+    { type: 'compaction_start' },
+    { type: 'compaction_end', aborted: false, willRetry: false }
+  ])
+  assert.equal(view()?.compaction, undefined)
+  assert.equal(
+    frames.some((f) => f.type === 'tool_execution_end'),
+    false
+  )
+  assert.doesNotMatch(JSON.stringify(work.out), /compact-private/)
+  const task = prompt('compact-stuck')
+  const until = Date.now() + 5000
+  while (!phases().length && Date.now() < until) await sleep(8)
+  assert.equal(view()?.compaction?.timeoutSeconds, 1800)
+  pi.receive({ type: 'get_state', id: 'during' })
+  assert.equal(frames.find((f) => f.id === 'during')?.data.isCompacting, true)
+  pi.receive({ type: 'abort' })
+  assert.equal((await task)?.stopReason, 'aborted')
+  assert.equal(view()?.compaction, undefined)
+  assert.deepEqual(phases(), [
+    { type: 'compaction_start' },
+    { type: 'compaction_end', aborted: true, willRetry: false }
+  ])
+})
+
+test('同一 Pi 窗口遇限后只在下一次主动发送时重新分配，跨账号仅补历史，不恢复旧线程', async (t) => {
+  const { work, prompt, frames, busy, calls } = await windowFixture(t)
   const failure = await prompt('exhausted')
   assert.equal(failure?.stopReason, 'error')
   assert.match(failure.errorMessage, /尝试换用其他可用账号/)

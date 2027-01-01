@@ -265,6 +265,31 @@ test('线程归属按设备、项目和权限核对，损坏的文件视为没�
   assert.equal(new Threads(file).ofDevice('two').length, 0)
 })
 
+test('并发恢复时最后一刻复核占用、替换和跨重载保留的压缩标记', async (t) => {
+  const file = join(folder(t), 'threads.json')
+  const threads = new Threads(file)
+  const row = { id: 'a', device: 'one', workspace: '/p', home: '', full: false, at: 1 }
+  threads.put(row)
+  assert.deepEqual(await Promise.all([threads.claim('a'), threads.claim('a')]), [true, true])
+  assert.ok(threads.canResume(row))
+  let release!: () => void
+  threads.hold(
+    'a',
+    new Promise<void>((resolve) => {
+      release = resolve
+    })
+  )
+  assert.equal(threads.canResume(row), false)
+  release()
+  await threads.claim('a')
+  assert.ok(threads.canResume(row))
+  threads.put({ ...row, resumeBlocked: true })
+  assert.equal(threads.canResume(row), false)
+  const next = new Threads(file)
+  assert.equal(next.canResume(next.find(row.id, row)!), false)
+  assert.equal(next.ofDevice(row.device).length, 1)
+})
+
 test('分块到达的长行完整拼接，超出上限时停止', () => {
   const lines: string[] = []
   const read = lineReader(20, (line) => lines.push(line))

@@ -3,12 +3,13 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { posix, win32 } from 'node:path'
 import { isWorkOp } from '../../core/work-ops.ts'
+import { safeTool } from '../../core/tool-diagnostic.ts'
 import { fault, type Fault } from '../../core/diagnostics.ts'
 import { record, type Packet, type Host } from '../process-chat.ts'
 
 export type Identity = { version: string; hashes: Record<string, string> }
 export type Dispatch = (files: WorkFiles, name: string, args: Packet) => Promise<Packet>
-type Receipt = { name: string; id: string }
+type Receipt = { name: string; id: string; localDenial: boolean }
 const cursorOps = new Map([
   ['read', 'fs.read'],
   ['write', 'fs.write'],
@@ -100,7 +101,8 @@ export class HookChannel {
   private serial: Promise<void> = Promise.resolve()
   private pending = 0
   private readonly receipts: Receipt[] = []
-  private readonly cursorCalls = new Set<string>()
+  private readonly calls = new Set<string>()
+  private readonly waiting = new Set<string>()
   private activate?: () => void
 
   constructor(
@@ -131,7 +133,18 @@ export class HookChannel {
     this.activate = send
   }
   get hasCursorCalls() {
-    return this.cursorCalls.size > 0
+    return this.calls.size > 0
+  }
+  replayed(tool: string) {
+    const trace = this.host.trace?.()
+    trace?.step?.('completed', { tool, reason: 'duplicate_completion' })
+    trace?.warn('CURSOR_REPLAY_IGNORED', {
+      stage: 'tool',
+      tool,
+      toolPhase: 'completed',
+      toolReason: 'duplicate_completion',
+      canContinue: true
+    })
   }
   private reject(reason?: Fault) {
     if (this.state === 'closed') return
@@ -145,11 +158,35 @@ export class HookChannel {
     this.server.closeAllConnections()
   }
   // 每个完成事件必须有独立的转发记录，不能复用前一次工具的成功结果。
-  consume(names: readonly string[], id?: string) {
+  consume(names: readonly string[], id?: string, rejected = false) {
     const i = this.receipts.findIndex((r) => names.includes(r.name) && (!id || r.id === id))
-    if (i < 0) throw fault('TOOL_RECEIPT_MISSING', { stage: 'tool', confirmed: false })
+    const tool = safeTool(names[0])
+    if (i < 0) {
+      const toolReason =
+        id && this.waiting.has(id)
+          ? 'pending_receipt'
+          : this.receipts.some((r) => r.id === id)
+            ? 'receipt_mismatch'
+            : 'missing_receipt'
+      throw fault('TOOL_RECEIPT_MISSING', {
+        stage: 'tool',
+        tool,
+        toolPhase: 'missing',
+        toolReason,
+        confirmed: false
+      })
+    }
+    // 本地拒绝只能与明确的拒绝配对，绝不能作为工作机成功执行的证明。
+    if (this.receipts[i].localDenial && !rejected)
+      throw fault('TOOL_SEQUENCE', {
+        stage: 'tool',
+        tool,
+        toolPhase: 'invalid',
+        toolReason: 'receipt_mismatch',
+        confirmed: false
+      })
     this.receipts.splice(i, 1)
-    this.host.trace?.()?.note({ confirmed: true, tool: names[0] })
+    this.host.trace?.()?.step?.('completed', { tool })
   }
   private async handle(req: IncomingMessage, res: ServerResponse) {
     if (
@@ -205,6 +242,12 @@ export class HookChannel {
       return reply({ ok: true })
     }
     const { type, name, id, op, args } = packet
+    const background =
+      !this.dispatch &&
+      name === 'shell' &&
+      op === 'deny-background' &&
+      record(args) &&
+      !Object.keys(args).length
     if (
       type !== 'call' ||
       typeof name !== 'string' ||
@@ -212,18 +255,28 @@ export class HookChannel {
       typeof id !== 'string' ||
       id.length > 512 ||
       typeof op !== 'string' ||
-      (this.dispatch ? op !== 'dsh' : cursorOps.get(name) !== op) ||
+      (!background && (this.dispatch ? op !== 'dsh' : cursorOps.get(name) !== op)) ||
       !record(args) ||
       Object.keys(packet).length !== 5 ||
       ++this.pending > 80
     )
       throw Error()
     // 回环请求可能早于 stdout 的工具事件。入队前占用编号，消费回执后也不能重用。
-    if (!this.dispatch) {
-      if (!id.trim()) return this.reject(fault('TOOL_SEQUENCE', { stage: 'tool' }))
-      if (this.cursorCalls.has(id)) return this.reject(fault('CURSOR_RETRY_BLOCKED', { stage: 'tool' }))
-      this.cursorCalls.add(id)
+    const tool = safeTool(name)
+    if (!id.trim() || this.calls.has(id)) {
+      const details = {
+        stage: 'tool',
+        tool,
+        toolReason: !id.trim() ? 'invalid_id' : 'duplicate_call',
+        toolPhase: 'invalid',
+        confirmed: false
+      }
+      if (!this.dispatch)
+        return this.reject(fault(!id.trim() ? 'TOOL_SEQUENCE' : 'CURSOR_RETRY_BLOCKED', details))
+      this.host.trace?.()?.warn('TOOL_SEQUENCE', details)
     }
+    this.calls.add(id)
+    this.waiting.add(id)
     res.once('close', () => {
       if (!res.writableFinished) this.reject()
     })
@@ -231,12 +284,27 @@ export class HookChannel {
       if (this.state !== 'active' || res.destroyed) return
       let result: Packet
       try {
-        result = await (this.dispatch ? this.dispatch(this.files, name, args) : this.files.run(op, args))
+        result = background
+          ? { error: 'rejected' }
+          : await (this.dispatch ? this.dispatch(this.files, name, args) : this.files.run(op, args))
       } catch {
         result = error('Workstation operation failed or cancelled.')
       }
       if (this.state !== 'active') return
-      this.receipts.push({ name, id })
+      this.waiting.delete(id)
+      if (background || (this.dispatch && result.error === 'rejected')) {
+        const trace = this.host.trace?.()
+        const toolReason = background ? 'blocked_background' : 'rejected'
+        trace?.step?.('denied', { tool, reason: toolReason })
+        trace?.warn('TOOL_DENIED', {
+          stage: 'tool',
+          tool,
+          toolPhase: 'denied',
+          toolReason,
+          ...(background && { stoppedBy: 'policy', confirmed: false })
+        })
+      }
+      this.receipts.push({ name, id, localDenial: background })
       this.pending--
       reply(result)
     })

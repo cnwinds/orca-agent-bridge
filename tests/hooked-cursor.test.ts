@@ -282,6 +282,37 @@ function startedTurn() {
   s.packet(echo('检查'))
   return s
 }
+test('Cursor 只忽略重连后已经核对过且完全相同的单次完成通知', () => {
+  const s = startedTurn()
+  const done = toolCall('completed')
+  s.packet(toolCall('started'))
+  s.packet(done)
+  throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
+  s.packet(reconnecting)
+  s.packet(reconnected)
+  throwsCode(
+    () => s.packet({ ...done, tool_call: { readToolCall: { result: { other: true } } } }),
+    'TOOL_SEQUENCE'
+  )
+  s.packet(done)
+  throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
+  throwsCode(() => s.packet(toolCall('started')), 'TOOL_SEQUENCE')
+  s.packet(result({}))
+  s.finish()
+})
+test('Cursor 区分完成缺少开始、工具类型错配和仍未完成，不能冒用其他回执', () => {
+  const s = startedTurn()
+  const failure = (reason: string) => (e: unknown) =>
+    e instanceof Fault &&
+    e.code === 'TOOL_SEQUENCE' &&
+    e.details.toolReason === reason &&
+    e.details.confirmed === false
+  assert.throws(() => s.packet(toolCall('completed')), failure('missing_start'))
+  s.packet(toolCall('started'))
+  assert.throws(() => s.packet(toolCall('completed', 'c1', 'shellToolCall')), failure('mismatched_type'))
+  assert.throws(() => s.packet(result({})), failure('pending_calls'))
+  s.packet(toolCall('completed'))
+})
 
 test('Cursor 重连和检查点恢复保留正文、工具回执、网页拒绝状态与去重用量', () => {
   const s = startedTurn()
@@ -1028,7 +1059,7 @@ test('执行器请求只包含工作机操作，request-context 不含回环外�
   const ops = new Set(calls.map((call) => call.op))
   for (const op of ops)
     assert.ok(
-      ['fs.read', 'fs.write', 'fs.delete', 'fs.list', 'search', 'shell'].includes(op),
+      ['fs.read', 'fs.write', 'fs.delete', 'fs.list', 'search', 'shell', 'deny-background'].includes(op),
       '未知操作 ' + op
     )
   for (const call of calls) {
@@ -1037,4 +1068,9 @@ test('执行器请求只包含工作机操作，request-context 不含回环外�
   }
   const shell = calls.find((call) => call.op === 'shell' && call.args.command === 'echo done')
   assert.ok(shell && shell.args.timeoutMs === 120000)
+  assert.deepEqual(
+    calls.filter((c) => c.op === 'deny-background').map((c) => c.args),
+    [{}, {}]
+  )
+  assert.ok(!calls.some((c) => c.args.command === 'bg'))
 })

@@ -3,6 +3,7 @@ import {
   agentNames,
   providerIds,
   type Diagnostic,
+  type DiagnosticStep,
   type DiagnosticQuery,
   type DiagnosticPage,
   type Device
@@ -12,12 +13,15 @@ import { safeUpdateDetails, updateMessage } from '../update/detail.ts'
 import { runtimeDetails, runtimeMessage } from './runtime-diagnostic.ts'
 import { systemCode } from './runtime-io.ts'
 import type { DiagnosticStore } from './diagnostic-store.ts'
+import { maxSteps, safeTool, toolFields } from './tool-diagnostic.ts'
+import { reasonLabel } from '../diagnostic-reasons.ts'
 
 // 不从异常文字合成摘要。代码和模板是面板、复制及两端协议共用的白名单。
 export const messages = {
   CURSOR_TOOL_UNSUPPORTED: 'Cursor 请求了当前版本不支持的工具，已停止本轮。',
   CURSOR_INTERACTION_INVALID: 'Cursor 的交互请求或回执不匹配，已停止本轮。',
   CURSOR_RETRY_BLOCKED: 'Cursor 重试可能重复执行操作，已停止本轮。请先核对工作机上的结果。',
+  CURSOR_REPLAY_IGNORED: 'Cursor 重连后重复上报了已核对的完成事件，已忽略重复通知。',
   MODEL_MISMATCH: '中心未确认所选模型或推理档位，请重新读取模型。',
   SESSION_MISMATCH: '智能体返回的会话与本次请求不符。',
   ECHO_MISMATCH: '智能体未确认本轮输入，已停止。',
@@ -26,6 +30,7 @@ export const messages = {
   TOOL_DENIED: '工具操作已被拒绝。',
   WEB_DENIED: 'Cursor 已拒绝网页工具，模型可以继续回答。',
   TOOL_FAILED: '工作机工具未能完成操作。',
+  WARNINGS_TRUNCATED: '本轮已记录 16 类警告，其余警告已省略，终止原因仍会记录。',
   APPROVAL_DENIED: '工作机用户拒绝了操作。',
   APPROVAL_TIMEOUT: '工作机审批超时，操作已拒绝。',
   STREAM_INVALID_EVENT: '智能体返回了无法识别的事件。',
@@ -40,6 +45,8 @@ export const messages = {
   HOOK_UNAVAILABLE: '原生工具未能启用，已在交付前尝试文本通道。',
   HOOK_REJECTED: '工具通道校验失败，本轮已停止。',
   TIMEOUT: '操作超时，请检查连接和智能体状态。',
+  CODEX_COMPACTION_TIMEOUT: 'Codex 压缩上下文超时。再次发送时会新建线程，使用本机保留的最近记录。',
+  CENTER_UPDATING: '中心正准备升级，暂不接收新请求。请在升级完成后重新发送。',
   CANCELLED: '本轮已由用户取消。',
   AUTH_FAILED: '登录不可用，请在中心核对登录状态。',
   ACCOUNT_TIMEOUT: '中心读取 Orca 的 Codex 账号信息超时，请稍后重试。',
@@ -74,6 +81,7 @@ export const messages = {
   RATE_LIMIT: '服务暂时限流，请稍后再试。',
   API_FAILED: '模型服务请求失败。',
   MCP_FAILED: '智能体工具服务连接失败。',
+  AGENT_RPC_FAILED: '中心智能体未返回有效的会话接口响应。',
   REQUEST_FAILED: '中心模型请求失败。',
   SESSION_FAILED: '会话未能启动或继续。',
   CONNECTION_LOST: '与另一端的连接已断开。',
@@ -103,6 +111,11 @@ export const messages = {
 export type Code = keyof typeof messages
 export function diagnosticMessage(row: Pick<Diagnostic, 'code'> & Partial<Diagnostic>) {
   const fallback = messages[row.code as Code]
+  const detail = reasonLabel(row.toolReason)
+  if (row.code === 'TOOL_SEQUENCE' && row.level === 'warning')
+    return '检测到工具调用或回执异常。' + (detail ? '（' + detail + '）' : '')
+  if (detail && (row.code.startsWith('TOOL_') || row.code === 'CURSOR_RETRY_BLOCKED'))
+    return fallback + '（' + detail + '）'
   if (row.code === 'PROCESS_START' || row.code === 'CODEX_DIRECTORY') {
     const code = systemCode({ code: row.systemCode })
     return fallback + (code ? '（' + code + '）' : '')
@@ -220,7 +233,6 @@ const enums = {
     'start catalog connect auth handshake stream model tool approval exec transmit update download verify install rollback reconnect settings runtime close rpc',
   mode: 'native text mcp api codex',
   last: 'init user thinking assistant usage tool_call interaction_query connection retry result command ready handshake complete turn approval rpc delta error tool child other',
-  tool: 'read write delete ls grep search shell fs.read fs.write fs.delete fs.list webSearch webFetch other mcp edit',
   stoppedBy: 'plugin user peer process provider policy timeout unknown',
   signal: 'SIGTERM SIGKILL SIGINT SIGABRT SIGSEGV SIGHUP SIGPIPE',
   effort: 'default none minimal low medium high xhigh max ultra persistent'
@@ -260,9 +272,9 @@ export function sanitize(raw: unknown): Diagnostic | undefined {
   if (typeof r.device === 'string' && /^dev-[a-f0-9]{16}$/.test(r.device)) out.device = r.device
   if (r.agent && providerIds.includes(r.agent)) out.agent = r.agent
   if (r.model) out.model = models.has(r.model) ? r.model : 'other'
-  if (r.tool) out.tool = 'other'
+  Object.assign(out, toolFields(r))
   if (r.last) out.last = 'other'
-  for (const key of ['mode', 'last', 'effort', 'stoppedBy', 'signal', 'tool'] as const)
+  for (const key of ['mode', 'last', 'effort', 'stoppedBy', 'signal'] as const)
     if (isEnum(key, r[key])) out[key] = r[key]
   if (version(r.target)) out.target = r.target
   if (r.code.startsWith('UPDATE_')) {
@@ -354,7 +366,9 @@ export class Trace {
   private readonly side: Diagnostic['side']
   private readonly device?: string
   private readonly start = Date.now()
-  private warned = new Set<Code>()
+  private warned = new Set<string>()
+  private sequence = 0
+  private writtenAt = 0
   private first?: Code
   constructor(
     store: DiagnosticStore,
@@ -372,11 +386,36 @@ export class Trace {
   note(fields: Details) {
     Object.assign(this.data, fields)
   }
+  nextTool() {
+    return ++this.sequence
+  }
+  step(phase: string, fields: Omit<DiagnosticStep, 'ms' | 'phase'> = {}) {
+    if (this.first) return
+    const steps = (this.data.steps ??= [])
+    if (steps.length >= maxSteps) steps.shift()
+    const { tool, seq, exit, reason } = fields
+    steps.push({
+      ms: Math.max(0, Date.now() - this.start),
+      phase,
+      tool: tool && safeTool(tool),
+      seq,
+      exit,
+      reason
+    })
+  }
   private write(code: Code, level: Diagnostic['level'], details: Details) {
     try {
-      const at = Date.now()
+      // 复制索引由编号、时间、错误码组成。同毫秒内的不同工具也要可单独定位。
+      const now = Date.now()
+      const at = (this.writtenAt = Math.max(now, this.writtenAt + 1))
       const row = sanitize({
         ...this.data,
+        ...(details.tool &&
+          this.data.tool !== details.tool && {
+            toolSeq: undefined,
+            toolPhase: undefined,
+            confirmed: undefined
+          }),
         ...((code === 'ACCOUNT_TIMEOUT' || code === 'CATALOG_TIMEOUT' || code === 'TIMEOUT') && {
           stoppedBy: 'timeout'
         }),
@@ -385,7 +424,7 @@ export class Trace {
         ref: this.ref,
         side: this.side,
         version: pluginVersion,
-        elapsed: Math.max(0, at - this.start),
+        elapsed: Math.max(0, now - this.start),
         device: this.device,
         code,
         level
@@ -396,12 +435,24 @@ export class Trace {
     }
   }
   warn(code: Code, fields: Details = {}) {
-    if (this.first || this.warned.has(code)) return
-    this.warned.add(code)
+    // 不同工具与原因不能相互吞掉，同轮重复失败合并，最终错误仍单独记录。
+    const key = [code, fields.tool && safeTool(fields.tool), fields.toolReason, fields.toolExit].join(
+      '/'
+    )
+    if (this.first || this.warned.has(key) || this.warned.size > 16) return
+    this.warned.add(key)
+    if (this.warned.size > 16) return this.write('WARNINGS_TRUNCATED', 'warning', {})
     this.write(code, 'warning', fields)
   }
   fail(code: Code, fields: Details = {}) {
     if (!this.first) {
+      if (this.data.tool && (code === 'TIMEOUT' || code === 'CANCELLED' || code === 'CONNECTION_LOST')) {
+        const toolPhase = code === 'TIMEOUT' ? 'timeout' : code === 'CANCELLED' ? 'cancelled' : 'missing'
+        const toolReason =
+          code === 'TIMEOUT' ? 'receipt_timeout' : code === 'CANCELLED' ? 'cancelled' : 'connection_lost'
+        this.step(toolPhase, { tool: this.data.tool, seq: this.data.toolSeq, reason: toolReason })
+        fields = { toolPhase, toolReason, ...fields }
+      }
       this.first = code
       this.write(code, code === 'CANCELLED' || code === 'APPROVAL_DENIED' ? 'warning' : 'error', fields)
     }

@@ -21,6 +21,8 @@ import { ordinaryPart } from './edit.ts'
 import { outputPath } from './command-output.ts'
 import { allowedFile, type Ask } from './executor.ts'
 import { toolEnv, within } from './platform.ts'
+import { isWorkOp } from './work-op-names.ts'
+export { isWorkOp }
 
 export type WorkOpErrorCode =
   | 'file_not_found'
@@ -47,15 +49,12 @@ export type WorkOpRuntime = {
 
 export class WorkOpError extends Error {
   readonly code: WorkOpErrorCode
-  constructor(code: WorkOpErrorCode, message: string) {
+  readonly detail?: 'approval_timeout' | 'command_timeout' | 'executor_error'
+  constructor(code: WorkOpErrorCode, message: string, detail?: WorkOpError['detail']) {
     super(message)
     this.code = code
+    this.detail = detail
   }
-}
-
-const workOpNames = new Set(['fs.read', 'fs.list', 'search', 'fs.write', 'fs.delete', 'shell'])
-export function isWorkOp(name: unknown): boolean {
-  return typeof name === 'string' && workOpNames.has(name)
 }
 
 const LIMIT = 1024 * 1024
@@ -338,7 +337,8 @@ function askApproval(
         reject(
           new WorkOpError(
             'rejected',
-            expired === true ? '工作机审批超时未确认，操作未执行。' : '工作机拒绝操作。'
+            expired === true ? '工作机审批超时未确认，操作未执行。' : '工作机拒绝操作。',
+            expired ? 'approval_timeout' : undefined
           )
         )
     })
@@ -1434,7 +1434,11 @@ export async function runWorkOp(name: string, args: unknown, rt: WorkOpRuntime):
     return JSON.stringify(result)
   } catch (error) {
     const mapped = error instanceof WorkOpError ? error : mapFsError(error)
-    return JSON.stringify({ error: mapped.code, message: mapped.message })
+    return JSON.stringify({
+      error: mapped.code,
+      message: mapped.message,
+      ...(mapped.detail && { detail: mapped.detail })
+    })
   }
 }
 

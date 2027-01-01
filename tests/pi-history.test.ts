@@ -39,6 +39,7 @@ function root(t: TestContext) {
 }
 type Sent = { text: string; effort?: string; model?: string; images: Image[]; context: string }
 type Setup = {
+  steer?: NativeTarget['steer']
   centers?: CenterCatalog[]
   launch?: string[]
   place?: Partial<Place>
@@ -56,6 +57,7 @@ function setup(agentDir: string | undefined, options: Setup = {}) {
   const frames: Packet[] = []
   let cancels = 0
   const target: NativeTarget = {
+    steer: options.steer,
     extended,
     catalog,
     find,
@@ -105,6 +107,58 @@ function setup(agentDir: string | undefined, options: Setup = {}) {
   const path = () => String(rpc('get_state').data.sessionFile)
   return { server, rpc, select, say, turn, last, path, opened, sent, frames, cancels: () => cancels }
 }
+
+test('同轮插话在确认后按顺序保存文字与图片，压缩期间等待，下一轮不重发', async (t) => {
+  const inputs: { id: string; text: string; images: Image[] }[] = []
+  const f = setup(root(t), {
+    steer: async (_, id, text, images) => {
+      inputs.push({ id, text, images })
+      return true
+    }
+  })
+  t.after(() => f.server.close())
+  f.select('· GPT-6.3-Astra')
+  await f.say('原任务')
+  const turn = 'one'
+  const entries = () =>
+    f
+      .rpc('get_entries')
+      .data.entries.filter((e: Packet) => e.type === 'message')
+      .map((e: Packet) => e.message)
+  f.server.event({ type: 'steering', state: 'ready', turn })
+  f.server.event({ type: 'delta', text: '先检查' })
+  f.server.event({ type: 'compaction', phase: 'started' })
+  const picture = { ...attachment }
+  f.rpc('prompt', { message: '看图', images: [picture], streamingBehavior: 'steer' })
+  picture.data = 'bad'
+  await sleep(5)
+  assert.equal(inputs.length, 0)
+  f.server.event({ type: 'compaction', phase: 'completed' })
+  await sleep(5)
+  assert.equal(inputs.length, 1)
+  assert.deepEqual(inputs[0].images, [image])
+  assert.equal(entries().length, 1)
+  f.server.event({ type: 'steering', state: 'accepted', turn, id: inputs[0].id })
+  f.server.event({ type: 'delta', text: '已调整' })
+  f.server.event({ type: 'complete', text: '已调整' })
+  assert.deepEqual(
+    entries().map((m: Packet) => [m.role, m.content[0].text]),
+    [
+      ['user', '原任务'],
+      ['assistant', '先检查'],
+      ['user', '看图'],
+      ['assistant', '已调整']
+    ]
+  )
+  assert.deepEqual(entries()[2].content[1], attachment)
+  assert.equal(f.sent.length, 1)
+  assert.equal(f.frames.filter((p) => p.type === 'turn_end').length, 1)
+  await f.turn('继续', '完成')
+  assert.deepEqual(
+    f.sent.map((m) => m.text),
+    ['原任务', '继续']
+  )
+})
 
 test('排队的图片和文字按提交时快照交付，历史记录只在实际发送时追加', async (t) => {
   const dir = root(t)
@@ -340,6 +394,55 @@ test('普通错误文字、设备限额和取消都不会触发自动换号', as
   f.server.event({ type: 'failure', reason: 'usageLimitExceeded', text: '取消' })
   await f.turn('继续', '收到')
   assert.equal(f.opened.length, 1)
+})
+
+test('压缩只更新原生活动，不追加聊天条目、伪造用量或提前发送排队消息', async (t) => {
+  const f = setup(root(t))
+  t.after(() => f.server.close())
+  f.select('· GPT-6.3-Astra')
+  await f.say('第一轮')
+  const state = () => f.rpc('get_state').data
+  const phase = (phase: 'started' | 'completed') => f.server.event({ type: 'compaction', phase })
+  const before = f.rpc('get_entries').data
+  phase('started')
+  phase('started')
+  assert.ok(state().isCompacting && state().isStreaming)
+  assert.equal(f.rpc('follow_up', { message: '第二轮' }).success, true)
+  phase('completed')
+  phase('completed')
+  assert.equal(state().isCompacting, false)
+  assert.equal(state().isStreaming, true)
+  assert.equal(state().pendingMessageCount, 1)
+  assert.equal(f.sent.length, 1)
+  assert.deepEqual(f.rpc('get_entries').data, before)
+  assert.deepEqual(
+    f.frames.filter((x) => x.type.startsWith('compaction_')),
+    [{ type: 'compaction_start' }, { type: 'compaction_end', aborted: false, willRetry: false }]
+  )
+  f.server.event({ type: 'complete', text: '已完成' })
+  for (let i = 0; i < 100 && f.sent.length < 2; i++) await sleep(5)
+  assert.equal(f.sent[1].text, '第二轮')
+  assert.equal(state().isCompacting, false)
+  f.server.event({ type: 'complete', text: '第二轮完成' })
+  assert.doesNotMatch(readFileSync(f.path(), 'utf8'), /compaction|压缩/)
+})
+
+test('压缩超时掉线时先停止活动再结算，保留原错误，继续时无残余状态', async (t) => {
+  const f = setup(root(t))
+  t.after(() => f.server.close())
+  f.select('· GPT-6.3-Astra')
+  await f.say('开始')
+  f.server.event({ type: 'compaction', phase: 'started' })
+  f.server.event({ type: 'lost', text: 'Codex 压缩上下文超时。' })
+  f.server.event({ type: 'compaction', phase: 'completed' })
+  assert.equal(f.rpc('get_state').data.isCompacting, false)
+  const ends = f.frames.filter((x) => x.type === 'compaction_end')
+  assert.deepEqual(ends, [{ type: 'compaction_end', aborted: true, willRetry: false }])
+  assert.ok(f.frames.indexOf(ends[0]) < f.frames.findIndex((x) => x.type === 'turn_end'))
+  assert.match(f.last().errorMessage, /压缩上下文超时/)
+  await f.turn('继续', '继续执行')
+  assert.equal(f.opened.length, 2)
+  assert.equal(f.last().stopReason, 'stop')
 })
 
 test('Orca 按上次的位置读取新条目，工具结果与回答的顺序一致', async (t) => {

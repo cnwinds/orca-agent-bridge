@@ -2,17 +2,18 @@ import { randomUUID } from 'node:crypto'
 import { knownCode, type Code, type Diagnostics, type Trace } from './diagnostics.ts'
 import { isAbsolute } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
-import { WorkTools } from '../antigravity/work.ts'
+import { ToolError, WorkTools } from '../antigravity/work.ts'
 import { isWorkTool } from '../antigravity/mcp.ts'
 import { isWorkOp } from './work-ops.ts'
+import { beginTool, toolOutcome, safeTool, recordCommand, executorPacket } from './tool-diagnostic.ts'
 import type { NativeEvent, Opened } from '../native/types.ts'
 import type { Provider, Session } from '../protocol.ts'
-import type { AgentsEvent, CodexEvent } from './api.ts'
+import type { AgentsEvent, CodexEvent, CompactionEvent } from './api.ts'
 import { record, safeId } from './center.ts'
 import { commandEvent } from './commands.ts'
 import { prepareEdit } from './edit.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
-import { legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
+import { fitsSteer, legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
 import { within } from './platform.ts'
 
 export type ConversationOptions = {
@@ -82,6 +83,10 @@ export class Conversation {
   private executor?: LocalExecutor
   private work?: WorkTools
   private turn = ''
+  private steering = false
+  private steerId = ''
+  private compactionSequence = 0
+  private compactionTimer?: NodeJS.Timeout
   private timer?: NodeJS.Timeout
   // 依次交给用户确认，只有第一项显示在侧栏。
   private asks: { ask: Ask; answer: (ok: boolean, expired?: boolean) => void }[] = []
@@ -116,7 +121,7 @@ export class Conversation {
 
   start() {
     const { project, model, agent, fullAccess, chat, thread } = this.options
-    this.trace = this.options.diagnostics?.begin('work', 'start', { agent, model })
+    this.trace = this.options.diagnostics?.begin('work', 'start', { agent, model, fullAccess })
     const workspace = project.path
     const active = () => !this.ended && !this.cancelling && this.view.status === 'busy'
     const channel = this.channel
@@ -151,7 +156,10 @@ export class Conversation {
               this.options.event({ type: 'tool', text })
           },
           publish: (data) => {
-            if (!this.ended) this.transmit({ kind: 'result', data })
+            if (!this.ended) {
+              executorPacket(this.trace, data, false)
+              this.transmit({ kind: 'result', data })
+            }
           },
           request: (a, answer) => (this.ended ? answer(false) : this.ask(a, answer)),
           failed: (why) => this.fail(why, 'EXECUTOR_FAILED')
@@ -174,6 +182,7 @@ export class Conversation {
         model,
         fullAccess,
         nativeControls: true,
+        steer: 1,
         ...((agent === 'cursor' || agent === 'dsh') && { tools: 2 }),
         ...(chat && { chat: 1, ...(thread && { thread }) }),
         ...serviceFlag(agent)
@@ -199,10 +208,32 @@ export class Conversation {
       if (packet.kind === 'agyTool') return this.tool(packet)
       if (packet.kind === 'exec') {
         if (this.work) throw Error()
+        executorPacket(this.trace, packet.request, true)
         this.executor?.receive(packet.request)
         return
       }
       if (packet.kind !== 'event' || !record(packet.event)) throw Error()
+      if (packet.event.type === 'steering') {
+        const { state, id } = packet.event
+        const turn = this.turn
+        if (!turn || packet.turn !== turn || this.cancelling || this.view.status !== 'busy') return
+        if (state === 'ready' && !this.steering) {
+          this.steering = true
+          this.options.event({ type: 'steering', turn, state })
+        } else if (
+          this.steerId &&
+          id === this.steerId &&
+          (state === 'accepted' || state === 'deferred')
+        ) {
+          this.steerId = ''
+          this.options.event({ type: 'steering', turn, state, id })
+        }
+        return
+      }
+      if (packet.event.type === 'compaction') {
+        if (this.turn && packet.turn === this.turn) this.compaction(packet.event as CompactionEvent)
+        return
+      }
       if ((packet.event.type === 'closed' || packet.event.type === 'failure') && this.trace) {
         const d = packet.diagnostic
         if (record(d) && d.ref === this.trace.ref && knownCode(d.code)) {
@@ -233,15 +264,32 @@ export class Conversation {
       typeof tool !== 'string' ||
       (!isWorkTool(tool) &&
         !((this.options.agent === 'cursor' || this.options.agent === 'dsh') && isWorkOp(tool)))
-    )
+    ) {
+      if (this.turn && !this.cancelling && this.view.status === 'busy')
+        this.trace?.warn('TOOL_SEQUENCE', {
+          stage: 'tool',
+          tool: safeTool(tool),
+          toolPhase: 'invalid',
+          toolReason: turn !== this.turn ? 'turn_mismatch' : !safeId(id) ? 'invalid_id' : 'unknown_tool',
+          confirmed: false
+        })
       return
-    const reply = (output: string, error: boolean) => {
+    }
+    const finish = beginTool(this.trace, tool, 'requested')
+    const reply = (output: string, error: boolean, reason?: string) => {
       if (this.ended || turn !== this.turn || this.cancelling) return
-      this.trace?.note({ stage: 'tool', last: 'tool', tool, confirmed: !error })
-      if (error) this.trace?.warn('TOOL_FAILED', { stage: 'tool', tool })
+      finish?.(reason ? { reason } : toolOutcome(tool, output, error))
       try {
-        this.transmit({ kind: 'agyResult', turn, id, output, error })
+        this.transmit({
+          kind: 'agyResult',
+          turn,
+          id,
+          output,
+          error,
+          ...(reason && { toolReason: reason })
+        })
       } catch {
+        this.trace?.note({ stage: 'transmit', tool, toolPhase: 'failed', toolReason: 'connection_lost' })
         this.fail('工具响应发送失败。', 'CONNECTION_LOST')
       }
     }
@@ -252,9 +300,60 @@ export class Conversation {
           e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
             ? e.message.slice(0, 500)
             : '工作机工具执行失败。',
-          true
+          true,
+          e instanceof ToolError ? e.reason : undefined
         )
     )
+  }
+
+  // 中心负责超时和终止。工作机用单调时钟刷新本地状态，不跨机比较时间或发送心跳。
+  private compaction({ phase, sequence, timeoutSeconds }: CompactionEvent) {
+    const { view } = this
+    if (
+      view.agent !== 'codex' ||
+      view.status !== 'busy' ||
+      this.cancelling ||
+      !Number.isSafeInteger(sequence) ||
+      sequence < 1
+    )
+      return
+    if (phase === 'completed') {
+      if (sequence === this.compactionSequence) this.endCompaction('completed')
+      return
+    }
+    if (
+      phase !== 'started' ||
+      view.compaction ||
+      sequence <= this.compactionSequence ||
+      !Number.isInteger(timeoutSeconds) ||
+      timeoutSeconds < 1 ||
+      timeoutSeconds > 1800
+    )
+      return
+    this.compactionSequence = sequence
+    view.compaction = { elapsedSeconds: 0, timeoutSeconds }
+    const started = performance.now()
+    const timer = setInterval(() => {
+      if (this.compactionTimer !== timer || !view.compaction) return
+      const elapsedSeconds = Math.min(timeoutSeconds, Math.floor((performance.now() - started) / 1000))
+      if (elapsedSeconds === timeoutSeconds) clearInterval(timer)
+      if (view.compaction.elapsedSeconds === elapsedSeconds) return
+      view.compaction = { elapsedSeconds, timeoutSeconds }
+      this.channel.changed()
+    }, 1000)
+    this.compactionTimer = timer
+    timer.unref()
+    this.channel.changed()
+    this.options.event({ type: 'compaction', phase })
+  }
+
+  private endCompaction(phase: 'completed' | 'aborted' = 'aborted') {
+    if (!this.view.compaction) return
+    clearInterval(this.compactionTimer)
+    this.compactionTimer = undefined
+    delete this.view.compaction
+    this.channel.changed()
+    this.options.event({ type: 'compaction', phase })
   }
 
   private handle(e: CodexEvent | { type: 'usageWait'; seconds: number; text: string }) {
@@ -299,6 +398,7 @@ export class Conversation {
     if (e.type === 'command') {
       const event = commandEvent(e)
       if (!event || !isAbsolute(event.cwd) || !within(view.path, event.cwd)) throw Error()
+      recordCommand(this.trace, event)
       this.options.event(event)
       return
     }
@@ -315,7 +415,8 @@ export class Conversation {
 
   private edit(e: Extract<CodexEvent, { type: 'edit' }>) {
     const { path } = this.view
-    const reply = (accept: boolean) => this.transmit({ kind: 'approve', id: e.id, accept })
+    const reply = (accept: boolean, expired?: boolean) =>
+      this.transmit({ kind: 'approve', id: e.id, accept, ...(expired && { expired: true }) })
     try {
       const edit = prepareEdit(path, e)
       this.ask(
@@ -326,20 +427,34 @@ export class Conversation {
           command: edit.preview,
           reason: '仅此处改动。确认时重新检查路径和原文。'
         },
-        (ok) => {
+        (ok, expired) => {
           if (ok) {
             try {
               edit.apply()
+              this.trace?.step('completed', { tool: 'edit' })
               this.options.event({ type: 'tool', text: '已写入 ' + e.path })
             } catch {
+              this.trace?.warn('TOOL_FAILED', {
+                stage: 'tool',
+                tool: 'edit',
+                toolPhase: 'failed',
+                toolReason: 'conflict'
+              })
               this.options.event({ type: 'tool', text: '目标已更改或无法写入，修改未应用。' })
               ok = false
             }
           }
-          reply(ok)
+          reply(ok, expired)
         }
       )
     } catch (err) {
+      this.trace?.warn('TOOL_DENIED', {
+        stage: 'tool',
+        tool: 'edit',
+        toolPhase: 'denied',
+        toolReason: 'invalid_request',
+        stoppedBy: 'policy'
+      })
       this.options.event({
         type: 'tool',
         text:
@@ -366,9 +481,9 @@ export class Conversation {
       return this.transmit({ kind: 'approve', id, accept: false })
     this.ask(
       { id: randomUUID(), cwd, command, reason: String(reason || '').slice(0, 512) },
-      (accept) => {
+      (accept, expired) => {
         if (accept) this.executor?.allowOnce({ id, command, cwd, reason })
-        this.transmit({ kind: 'approve', id, accept })
+        this.transmit({ kind: 'approve', id, accept, ...(expired && { expired: true }) })
       }
     )
   }
@@ -384,6 +499,10 @@ export class Conversation {
     const next = this.asks[0]
     if (!next) return
     const { ask } = next
+    this.trace?.step('approval', {
+      tool: this.trace.data.tool ?? (ask.kind === 'edit' ? 'edit' : 'shell'),
+      seq: this.trace.data.toolSeq
+    })
     this.view.approval = ask
     this.options.event({
       type: 'tool',
@@ -403,9 +522,17 @@ export class Conversation {
   approve(id: string, accept: boolean, expired = false) {
     const [current] = this.asks
     if (!current || this.view.approval?.id !== id) throw Error('该审批已经失效。')
+    const tool = this.trace?.data.tool ?? (current.ask.kind === 'edit' ? 'edit' : 'shell')
+    this.trace?.step(expired ? 'timeout' : accept ? 'approved' : 'denied', {
+      tool,
+      seq: this.trace.data.toolSeq
+    })
     if (!accept)
       this.trace?.warn(expired ? 'APPROVAL_TIMEOUT' : 'APPROVAL_DENIED', {
         stage: 'approval',
+        tool,
+        toolPhase: expired ? 'timeout' : 'denied',
+        toolReason: expired ? 'approval_timeout' : 'rejected',
         stoppedBy: expired ? 'timeout' : 'user',
         confirmed: false
       })
@@ -419,6 +546,10 @@ export class Conversation {
 
   private finishTurn() {
     this.turn = ''
+    this.steering = false
+    this.steerId = ''
+    this.endCompaction()
+    this.compactionSequence = 0
     this.work?.cancel()
     this.cancelling = false
     this.executor?.turn(false)
@@ -452,6 +583,8 @@ export class Conversation {
     if (!text.trim() || text.length > limit) throw Error('消息长度需为 1 到 ' + limit + ' 字符。')
     this.trace = this.options.diagnostics?.begin('work', 'transmit', {
       agent: view.agent,
+      fullAccess: view.fullAccess,
+      ...(view.agent === 'codex' && { mode: 'codex' }),
       model: model ?? view.model,
       effort
     })
@@ -461,7 +594,7 @@ export class Conversation {
       text,
       ...(images.length && { images: images.length }),
       ...(context && { context }),
-      ...(this.work ? { turn: (this.turn = randomUUID()) } : {}),
+      turn: (this.turn = randomUUID()),
       ...(effort ? { effort } : {}),
       ...(model ? { model } : {})
     })
@@ -476,6 +609,27 @@ export class Conversation {
     this.channel.changed()
   }
 
+  steer(turn: string, id: string, text: string, images: Image[]) {
+    if (
+      this.ended ||
+      this.cancelling ||
+      this.view.status !== 'busy' ||
+      this.turn !== turn ||
+      !this.steering ||
+      this.steerId ||
+      !fitsSteer(text, images)
+    )
+      return false
+    this.steerId = id
+    try {
+      this.transmit({ kind: 'steer', turn, id, text, images })
+      return true
+    } catch {
+      this.fail('插话发送失败，已停止会话以避免重复执行。', 'CONNECTION_LOST')
+      return false
+    }
+  }
+
   cancel() {
     if (this.attaching) {
       // 图片还没有发完，中心尚未开始处理，丢弃已经收到的部分即可。
@@ -485,6 +639,7 @@ export class Conversation {
     if (this.view.status !== 'busy' || this.cancelling) return
     this.trace?.fail('CANCELLED', { stoppedBy: 'user' })
     this.cancelling = true
+    this.endCompaction()
     this.work?.cancel()
     this.executor?.turn(false)
     clearTimeout(this.approvalTimer)
@@ -495,6 +650,7 @@ export class Conversation {
 
   // 会话自行结束，需要告知窗口。
   disconnected() {
+    this.endCompaction()
     this.trace?.fail('CONNECTION_LOST', { stoppedBy: 'peer' })
   }
   private describe(text: string, code: Code) {
@@ -517,6 +673,7 @@ export class Conversation {
     }
     this.trace?.fail('INTERRUPTED', { stoppedBy: 'unknown' })
     this.ended = true
+    this.endCompaction()
     clearTimeout(this.timer)
     clearTimeout(this.approvalTimer)
     this.asks = []

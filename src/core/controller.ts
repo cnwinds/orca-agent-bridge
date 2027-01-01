@@ -15,6 +15,7 @@ import { listenAddresses, privateInterfaces, usableRoot } from './platform.ts'
 import { connect, Hub, invitationPin, type SecretStore } from './transport.ts'
 import { provider, grant } from './access.ts'
 import { serveConnection, hostCatalog, codexCatalog, catalogFailure, type Runtime } from './center.ts'
+import { Maintenance } from './maintenance.ts'
 import { Usage } from './usage.ts'
 import { copySummary, diagnosticSummary } from './diagnostic-copy.ts'
 import { Diagnostics, Fault, sanitize } from './diagnostics.ts'
@@ -134,6 +135,7 @@ export class Controller {
   private restore: Partial<Prefs> = {}
   private saveQueue = Promise.resolve()
   private readonly updateQueue = new UpdateQueue()
+  private readonly maintenance: Maintenance
   private readonly noUpdate = this.s.updates
   private configuring = false
   private commands: CommandBackups
@@ -143,6 +145,7 @@ export class Controller {
     this.svc = svc
     this.commands = new CommandBackups(svc.secrets)
     this.cfg = cfg
+    this.maintenance = cfg.maintenance ??= new Maintenance()
     if (svc.cli) {
       cfg.cliSessions = new Set()
       this.cli = new CliManager({
@@ -496,9 +499,35 @@ export class Controller {
   snapshot(): State {
     return structuredClone(this.s)
   }
+  upgradeStatus() {
+    const host = this.maintenance.status()
+    const localBusy =
+      this.closed ||
+      this.configuring ||
+      this.s.client.configuring ||
+      !!this.cli?.busy ||
+      !!this.changing.size ||
+      this.s.updates.status === 'installing' ||
+      !!this.s.host.pending.length ||
+      !!this.s.host.invitation ||
+      this.peers.some((p) => p.sessions?.working || p.view.configuring || p.attempt)
+    return { ...host, localBusy: !!localBusy, version: this.s.updates.current }
+  }
+  upgradeGuard(op: string, owner: string) {
+    if (!/^[a-f0-9]{32}$/.test(owner)) return
+    const m = this.maintenance
+    if (op === 'cancel') {
+      if (!m.cancel(owner)) return
+    } else if (op === 'begin') {
+      if (this.closed || this.s.updates.status === 'installing' || !m.begin(owner)) return
+    } else if (op !== 'seal' || this.upgradeStatus().localBusy || !m.seal(owner)) return
+    this.updateQueue.idleChanged()
+    return this.upgradeStatus()
+  }
   private idleForUpdate() {
     return (
       !this.closed &&
+      !this.maintenance.draining &&
       !this.s.client.configuring &&
       !this.configuring &&
       !this.cli?.busy &&
@@ -707,6 +736,7 @@ export class Controller {
         if (!active) throw Error('请重新选择模型。')
         return active.send(...args)
       },
+      steer: (...args) => active?.steer?.(...args) ?? Promise.resolve(false),
       cancel: () => active?.cancel(),
       stop: () => active?.stop()
     }
@@ -858,6 +888,7 @@ export class Controller {
           fullAccess: (project) => this.fullAccess(p, project),
           settled: () => p.syncing,
           installing: () => this.s.updates.status === 'installing',
+          draining: () => this.maintenance.draining,
           started: () => {
             this.s.error = ''
           },
@@ -1172,7 +1203,7 @@ export class Controller {
   private async perform(a: Action) {
     const h = this.s.host
     if (
-      this.s.updates.status === 'installing' &&
+      (this.s.updates.status === 'installing' || this.maintenance.draining) &&
       [
         'startHost',
         'listenHost',

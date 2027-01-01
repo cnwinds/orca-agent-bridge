@@ -161,6 +161,18 @@ export class HookedChat implements WorkChat {
         const packet: unknown = JSON.parse(line)
         if (!delivered || !record(packet)) throw Error()
         spec.packet(packet)
+        if (packet.type === 'connection' || packet.type === 'retry') {
+          const connection =
+            packet.type === 'connection'
+              ? packet.subtype === 'reconnected'
+                ? 'reconnected'
+                : 'reconnecting'
+              : packet.subtype === 'resuming'
+                ? 'resuming'
+                : 'retrying'
+          trace?.note({ connection })
+          trace?.step?.(connection)
+        }
         trace?.note({
           last:
             packet.type === 'system' ? 'init' : typeof packet.type === 'string' ? packet.type : 'other'
@@ -174,6 +186,8 @@ export class HookedChat implements WorkChat {
           if (tool)
             trace?.warn('WEB_DENIED', {
               tool,
+              toolPhase: 'denied',
+              toolReason: 'policy',
               stage: 'tool',
               stoppedBy: 'policy',
               canContinue: true,

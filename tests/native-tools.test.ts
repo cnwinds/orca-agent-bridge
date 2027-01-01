@@ -402,8 +402,22 @@ for (const id of ['gemini', 'kimi'] as const) {
     const f = converse(t, adapter, catalog, 'example')
     const { session, events, calls, counts } = f
     await session.start()
+    let accepted = 0
+    f.reply((data) => {
+      assert.equal(
+        session.steer('补充要求', [], () => accepted++),
+        true
+      )
+      return { output: '结果 ' + data.tool }
+    })
     await session.send('看文件', undefined, undefined, undefined, 'first')
-    assert.deepEqual(events.at(-1), { type: 'complete', text: '先看。\n\n完成' })
+    assert.equal(accepted, 1)
+    assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+    assert.deepEqual(
+      events.filter((e) => e.type === 'delta').map((e) => e.text),
+      ['先看。', '完成']
+    )
+    f.reply((data) => ({ output: '结果 ' + data.tool }))
     assert.deepEqual(
       counts,
       Array(2).fill({ total: 7, input: 5, cached: 3, output: 2, ...(gemini && { reasoning: 1 }) })
@@ -411,6 +425,7 @@ for (const id of ['gemini', 'kimi'] as const) {
     const wire = JSON.stringify(bodies[1])
     assert.match(wire, gemini ? /"thoughtSignature":"sig1"/ : /"reasoning_content":"内部思考1"/)
     assert.match(wire, /结果 read_file/)
+    assert.match(wire, /补充要求/)
     assert.doesNotMatch(JSON.stringify(events), /内部思考/)
     assert.doesNotMatch(JSON.stringify(bodies), /maxLength|fixture-key/)
     // 越界路径不会到达工作机，错误交给模型处理。

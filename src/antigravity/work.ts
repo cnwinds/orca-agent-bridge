@@ -33,7 +33,13 @@ type Options = {
   rg?: string | null
   outputLauncher?: Pick<NativeInstall, 'source' | 'digest'>
 }
-class ToolError extends Error {}
+export class ToolError extends Error {
+  readonly reason: string
+  constructor(message: string, reason = 'invalid_request') {
+    super(message)
+    this.reason = reason
+  }
+}
 const argumentsFor = new Map([
   ['run_command', ['command']],
   ['write_file', ['path', 'content']],
@@ -54,7 +60,8 @@ function target(root: string, path: string, directory = false) {
   )
     throw new ToolError('请使用项目内的普通相对路径。')
   const file = join(root, ...parts)
-  if (!allowedFile(root, uri(file))) throw new ToolError('目标超出项目范围或包含链接。')
+  if (!allowedFile(root, uri(file)))
+    throw new ToolError('目标超出项目范围或包含链接。', 'permission_denied')
   return file
 }
 
@@ -85,7 +92,7 @@ function snapshot(file: string) {
   const before = lstatSync(file, { throwIfNoEntry: false })
   if (!before) return
   if (!before.isFile() || before.nlink !== 1 || before.size > limit)
-    throw new ToolError('仅支持无链接、1 MiB 以内的普通文本文件。')
+    throw new ToolError('仅支持无链接、1 MiB 以内的普通文本文件。', 'invalid_file')
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
     const s = fstatSync(fd)
@@ -106,7 +113,7 @@ function snapshot(file: string) {
     }
     const text = data.toString('utf8')
     if (text.includes('\0') || !Buffer.from(text).equals(data) || fstatSync(fd).size !== data.length)
-      throw new ToolError('文件不是有效的 UTF-8 文本或读取时已改变。')
+      throw new ToolError('文件不是有效的 UTF-8 文本或读取时已改变。', 'invalid_file')
     return { text, ino: s.ino, dev: s.dev, mode: s.mode }
   } finally {
     closeSync(fd)
@@ -163,11 +170,13 @@ export class WorkTools {
 
   async run(tool: string, args: unknown): Promise<string> {
     if (isWorkOp(tool)) return this.runOp(tool, args)
-    if (this.closed || this.current) throw new ToolError('工具已关闭或有其他操作正在进行。')
+    if (this.closed || this.current)
+      throw new ToolError('工具已关闭或有其他操作正在进行。', this.closed ? 'cancelled' : 'conflict')
     const task = (this.current = new AbortController())
     const { workspace: root, active } = this.opts
     const check = () => {
-      if (task.signal.aborted || !active() || usableRoot(root) !== root) throw new ToolError(cancelled)
+      if (task.signal.aborted || !active() || usableRoot(root) !== root)
+        throw new ToolError(cancelled, 'cancelled')
     }
     try {
       check()
@@ -192,14 +201,15 @@ export class WorkTools {
       const ref = tool === 'read_file' && outputPath(path)
       if (ref) {
         const content = this.outputs.read(ref)
-        if (content === undefined) throw new ToolError('当前会话中没有该命令输出，或输出已过期。')
+        if (content === undefined)
+          throw new ToolError('当前会话中没有该命令输出，或输出已过期。', 'file_not_found')
         return content
       }
       const file = target(root, path, tool === 'list_files')
       if (tool === 'list_files') return listing(root, file)
       const old = snapshot(file)
       if (tool === 'read_file') {
-        if (!old) throw new ToolError('文件不存在。')
+        if (!old) throw new ToolError('文件不存在。', 'file_not_found')
         return old.text
       }
       if (
@@ -210,7 +220,7 @@ export class WorkTools {
         Buffer.from(content).toString() !== content
       )
         throw new ToolError('仅支持写入 1 MiB 以内的 UTF-8 文本。')
-      if (old && !(old.mode & 0o200)) throw new ToolError('文件不可写。')
+      if (old && !(old.mode & 0o200)) throw new ToolError('文件不可写。', 'permission_denied')
       if (old?.text === content) return '内容没有变化。'
       if (!this.opts.fullAccess) {
         if (
@@ -229,7 +239,9 @@ export class WorkTools {
             ? '修改 ' + path + '\n\n原文\n' + old.text + '\n\n改为\n' + content
             : '新建空文件 ' + path)
         await new Promise<void>((resolve, reject) => {
-          task.signal.addEventListener('abort', () => reject(new ToolError(cancelled)), { once: true })
+          task.signal.addEventListener('abort', () => reject(new ToolError(cancelled, 'cancelled')), {
+            once: true
+          })
           this.opts.request(
             {
               kind: 'edit',
@@ -242,7 +254,10 @@ export class WorkTools {
               ok === true && !expired
                 ? resolve()
                 : reject(
-                    new ToolError(expired ? '工作机审批超时未确认，文件未写入。' : '工作机拒绝写入。')
+                    new ToolError(
+                      expired ? '工作机审批超时未确认，文件未写入。' : '工作机拒绝写入。',
+                      expired ? 'approval_timeout' : 'rejected'
+                    )
                   )
           )
         })
@@ -260,7 +275,7 @@ export class WorkTools {
         old?.text !== now?.text ||
         old?.mode !== now?.mode
       )
-        throw new ToolError('文件已变化，请重新读取后再修改。')
+        throw new ToolError('文件已变化，请重新读取后再修改。', 'conflict')
       if (!old) writeFileSync(file, content, { flag: 'wx', mode: 0o600 })
       else {
         const temp = join(dirname(file), '.device-edit-' + randomUUID())
@@ -277,7 +292,15 @@ export class WorkTools {
       return '已写入文件。'
     } catch (error) {
       if (error instanceof ToolError) throw error
-      throw new ToolError('工作机操作未完成，请检查路径、文件状态或执行器。')
+      const code = (error as NodeJS.ErrnoException)?.code
+      throw new ToolError(
+        '工作机操作未完成，请检查路径、文件状态或执行器。',
+        code === 'ENOENT'
+          ? 'file_not_found'
+          : code === 'EACCES' || code === 'EPERM'
+            ? 'permission_denied'
+            : 'failed'
+      )
     } finally {
       this.current = undefined
     }
@@ -288,7 +311,7 @@ export class WorkTools {
       const result = await this.executeCommand(command, this.opts.workspace, 120000, signal)
       return '退出码 ' + result.exitCode + '\n' + result.output
     } catch (error) {
-      if (error instanceof WorkOpError) throw new ToolError(error.message)
+      if (error instanceof WorkOpError) throw new ToolError(error.message, error.detail ?? error.code)
       throw error
     }
   }
@@ -363,7 +386,11 @@ export class WorkTools {
           /* 原生窗口关闭后仍要完成清理。 */
         }
       }
-      const finish = (error?: string, code: 'failed' | 'rejected' | 'cancelled' = 'failed') => {
+      const finish = (
+        error?: string,
+        code: 'failed' | 'rejected' | 'cancelled' = 'failed',
+        detail?: WorkOpError['detail']
+      ) => {
         if (done) return
         done = true
         clearTimeout(timeout)
@@ -382,7 +409,7 @@ export class WorkTools {
         const output = error || capture.finish()
         const durationMs = Date.now() - start
         const status = declined ? 'declined' : error || exitCode !== 0 ? 'failed' : 'completed'
-        if (error) reject(new WorkOpError(code, error))
+        if (error) reject(new WorkOpError(code, error, detail))
         else resolve({ exitCode: exitCode as number, output, durationMs })
         notify({
           ...card,
@@ -402,19 +429,21 @@ export class WorkTools {
           // 工作机独立控制审批有效期，等待用户决定不消耗命令的执行时间。
           clearTimeout(timeout)
           const remaining = deadline - performance.now()
-          if (remaining <= 0) return finish('命令等待超时。')
+          if (remaining <= 0) return expire()
           request(ask, (ok, expired) => {
             if (done || answered) return
             answered = true
-            declined = ok !== true && expired !== true
-            if (ok === true && expired !== true && collector && !verifiedLauncher(collector))
+            if (expired)
+              return finish('工作机审批超时未确认，命令未执行。', 'failed', 'approval_timeout')
+            declined = ok !== true
+            if (ok === true && collector && !verifiedLauncher(collector))
               return finish('命令输出启动器校验失败，请重新安装插件。')
             deadline = performance.now() + remaining
             timeout = setTimeout(expire, remaining)
-            answer(ok === true && expired !== true && live(), expired === true)
+            answer(ok === true && live(), false)
           })
         },
-        failed: (why) => finish(why),
+        failed: (why) => finish(why, 'failed', 'executor_error'),
         publish(raw, rejection) {
           if (done) return
           if (!live()) return finish(cancelled, 'cancelled')
@@ -461,7 +490,7 @@ export class WorkTools {
       const watch = setInterval(() => {
         if (!live()) finish(cancelled, 'cancelled')
       }, 250)
-      const expire = () => finish('命令等待超时。')
+      const expire = () => finish('命令等待超时。', 'failed', 'command_timeout')
       let deadline = performance.now() + timeoutMs
       let timeout = setTimeout(expire, timeoutMs)
       signal.addEventListener('abort', () => finish(cancelled, 'cancelled'), { once: true })

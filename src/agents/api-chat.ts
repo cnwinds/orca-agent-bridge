@@ -135,7 +135,16 @@ class ApiChat implements WorkChat {
     let output: string
     let failed = false
     try {
-      if (!args) throw Error('Tool arguments must be a JSON object.')
+      if (!args) {
+        this.host.trace?.()?.warn('TOOL_DENIED', {
+          stage: 'tool',
+          tool: name,
+          toolPhase: 'invalid',
+          toolReason: 'malformed_call',
+          confirmed: false
+        })
+        throw Error('Tool arguments must be a JSON object.')
+      }
       output = await this.host.tool(name, args)
     } catch (e) {
       failed = true
@@ -154,13 +163,46 @@ class ApiChat implements WorkChat {
     await done
   }
 
-  private async turn({ model, text, images = [], delta, usage, signal: parent }: Input) {
+  private next?: { text: string; images: readonly Image[]; accepted: () => void }
+  private active?: AbortSignal
+  private imageBytes = 0
+  steer(text: string, images: readonly Image[], accepted: () => void) {
+    if (
+      this.next ||
+      !this.active ||
+      this.active.aborted ||
+      this.imageBytes + images.reduce((sum, { data }) => sum + data.length, 0) > imageLimit.total
+    )
+      return false
+    this.next = { text, images, accepted }
+    return true
+  }
+
+  private async turn({ model, text, images = [], delta, usage, steerReady, signal: parent }: Input) {
     const signal = AbortSignal.any([parent, this.abort.signal])
     const turn = [this.say('user', text, images)]
-    const size = images.reduce((sum, { data }) => sum + data.length, 0)
+    this.imageBytes = images.reduce((sum, { data }) => sum + data.length, 0)
+    this.active = signal
     try {
+      steerReady?.()
       while (true) {
         signal.throwIfAborted()
+        if (this.next) {
+          const next = this.next
+          this.next = undefined
+          const user = this.say('user', next.text, next.images)
+          const previous = turn.at(-1)
+          if (
+            this.options.gemini &&
+            previous?.role === 'user' &&
+            Array.isArray(previous.parts) &&
+            Array.isArray(user.parts)
+          )
+            previous.parts.push(...user.parts)
+          else turn.push(user)
+          this.imageBytes += next.images.reduce((sum, { data }) => sum + data.length, 0)
+          next.accepted()
+        }
         this.host.trace?.()?.note({ mode: 'api', stage: 'model' })
         const response = await this.options.ask(
           model,
@@ -173,7 +215,10 @@ class ApiChat implements WorkChat {
         if (!text.trim() && !calls.length) throw this.options.failure()
         turn.push(message)
         if (text) delta(text)
-        if (!calls.length) break
+        if (!calls.length) {
+          if (this.next) continue
+          break
+        }
         const results: Packet[] = []
         for (const call of calls) results.push(await this.execute(call))
         turn.push(...(this.options.gemini ? [{ role: 'user', parts: results }] : results))
@@ -182,11 +227,14 @@ class ApiChat implements WorkChat {
       // 已经执行过的操作要留在上下文里，否则下一轮模型会当作没有发生。
       if (turn.length > 1) {
         turn.push(this.say('assistant', '(This turn was interrupted.)'))
-        this.keep(turn, size)
+        this.keep(turn, this.imageBytes)
       }
       throw e
+    } finally {
+      this.next = undefined
+      this.active = undefined
     }
-    this.keep(turn, size)
+    this.keep(turn, this.imageBytes)
   }
 
   close() {

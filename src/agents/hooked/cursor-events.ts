@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { fault } from '../../core/diagnostics.ts'
 import { textUsage, type Counts } from '../../core/meter.ts'
 import { record, type Packet, type Input } from '../process-chat.ts'
@@ -72,7 +73,10 @@ export function cursorEvents(
     complete = false,
     shown = ''
   const calls = new Map<string, Counts>()
-  const started = new Set<string>()
+  const started = new Map<string, string>()
+  // 只在本轮内比较已验回执的完成通知。摘要不进入诊断，重连不重发工作机请求。
+  const finished = new Map<string, { digest: string; generation: number }>()
+  let generation = 0
   const web = new Map<string, WebCall>()
   const queries = new Map<number, string>()
   const seenCalls = new Set<string>()
@@ -89,8 +93,32 @@ export function cursorEvents(
     }
     return 'other'
   }
-  function fail(code: Parameters<typeof fault>[0], tool: WebTool | 'other' = 'other'): never {
-    throw fault(code, { tool })
+  function fail(code: Parameters<typeof fault>[0], tool: string = 'other', reason?: string): never {
+    const toolReason =
+      reason ??
+      (code === 'CURSOR_INTERACTION_INVALID'
+        ? 'invalid_query'
+        : code === 'CURSOR_TOOL_UNSUPPORTED'
+          ? 'unsupported'
+          : undefined)
+    throw fault(code, {
+      tool,
+      ...(toolReason && {
+        stage: 'tool',
+        toolPhase: 'invalid',
+        toolReason,
+        confirmed: false,
+        toolSeq: undefined
+      })
+    })
+  }
+  function unfinished(): never {
+    const key = web.values().next().value?.key
+    fail(
+      'TOOL_SEQUENCE',
+      started.values().next().value ?? (key ? webTools[key].tool : 'other'),
+      'pending_calls'
+    )
   }
   return {
     packet(p: Packet) {
@@ -130,7 +158,10 @@ export function cursorEvents(
       if (p.type === 'connection' || p.type === 'retry') {
         if (p.session_id !== session) fail('SESSION_MISMATCH')
         if (p.type === 'connection') {
-          if (p.subtype === 'reconnected' && noticeFields(p)) return
+          if (p.subtype === 'reconnected' && noticeFields(p)) {
+            generation++
+            return
+          }
           if (
             p.subtype === 'reconnecting' &&
             count(p.attempt) &&
@@ -158,6 +189,7 @@ export function cursorEvents(
             noticeFields(p, 'attempt', 'checkpoint_turn_count')
           ) {
             resumeAttempt = undefined
+            generation++
             return
           }
         }
@@ -200,7 +232,11 @@ export function cursorEvents(
           const target = callId(body.args.toolCallId)
           const current = web.get(target)
           if (!target || !current || current.key !== kind || current.phase !== 'started')
-            fail('TOOL_SEQUENCE', spec.tool)
+            fail(
+              'TOOL_SEQUENCE',
+              spec.tool,
+              !target ? 'invalid_id' : !current ? 'missing_start' : 'invalid_phase'
+            )
           if (body.args[spec.arg] !== current.argument) fail('CURSOR_INTERACTION_INVALID', spec.tool)
           current.phase = 'queried'
           queries.set(id, target)
@@ -224,7 +260,7 @@ export function cursorEvents(
             current.key !== kind ||
             current.phase !== 'queried'
           )
-            fail('TOOL_SEQUENCE', spec.tool)
+            fail('TOOL_SEQUENCE', spec.tool, !target ? 'id_mismatch' : 'invalid_phase')
           if (!onlyRejected(p.response[spec.response])) fail('CURSOR_INTERACTION_INVALID', spec.tool)
           current.phase = 'responded'
           queries.delete(id)
@@ -236,7 +272,12 @@ export function cursorEvents(
         const keys = toolKeys(p.tool_call)
         const key = keys.length === 1 ? keys[0] : ''
         const id = callId(p.call_id)
-        if (!id) fail('TOOL_SEQUENCE', key && webKey(key) ? webTools[key].tool : 'other')
+        if (!id)
+          fail(
+            'TOOL_SEQUENCE',
+            key && webKey(key) ? webTools[key].tool : operations.get(key)?.[0],
+            'invalid_id'
+          )
         if (webKey(key)) {
           const spec = webTools[key]
           if (p.session_id !== session) fail('SESSION_MISMATCH', spec.tool)
@@ -244,10 +285,10 @@ export function cursorEvents(
           if (!record(body) || !record(body.args) || typeof body.args[spec.arg] !== 'string')
             fail('STREAM_INVALID_EVENT', spec.tool)
           if (!sameCall(id, p.tool_call.toolCallId, body.args.toolCallId))
-            fail('TOOL_SEQUENCE', spec.tool)
+            fail('TOOL_SEQUENCE', spec.tool, 'id_mismatch')
           if (p.subtype === 'started') {
             if (body.result !== undefined || seenCalls.has(id) || started.has(id) || web.has(id))
-              fail('TOOL_SEQUENCE', spec.tool)
+              fail('TOOL_SEQUENCE', spec.tool, seenCalls.has(id) ? 'duplicate_start' : 'invalid_phase')
             seenCalls.add(id)
             web.set(id, { key, phase: 'started', argument: body.args[spec.arg] as string })
             return
@@ -260,20 +301,44 @@ export function cursorEvents(
             current.argument !== body.args[spec.arg] ||
             current.phase !== 'responded'
           )
-            fail('TOOL_SEQUENCE', spec.tool)
+            fail(
+              'TOOL_SEQUENCE',
+              spec.tool,
+              !current ? (seenCalls.has(id) ? 'duplicate_completion' : 'missing_start') : 'invalid_phase'
+            )
           if (!onlyRejected(body.result)) fail('CURSOR_TOOL_UNSUPPORTED', spec.tool)
           web.delete(id)
           return
         }
         const names = key && operations.get(key)
         if (!names) fail('CURSOR_TOOL_UNSUPPORTED', 'other')
-        if (p.subtype === 'started' && !started.has(id) && !web.has(id) && !seenCalls.has(id)) {
+        const tool = names[0]
+        if (p.subtype === 'started') {
+          if (seenCalls.has(id)) fail('TOOL_SEQUENCE', tool, 'duplicate_start')
           seenCalls.add(id)
-          started.add(id)
+          started.set(id, tool)
           return
         }
-        if (p.subtype !== 'completed' || !started.has(id)) fail('TOOL_SEQUENCE', 'other')
-        channel.consume(names, id)
+        if (p.subtype !== 'completed') fail('TOOL_SEQUENCE', tool, 'invalid_phase')
+        const digest = createHash('sha256').update(JSON.stringify(p)).digest('hex')
+        const previous = finished.get(id)
+        if (previous) {
+          if (
+            p.session_id === session &&
+            previous.generation < generation &&
+            previous.digest === digest
+          ) {
+            previous.generation = generation
+            channel.replayed?.(tool)
+            return
+          }
+          fail('TOOL_SEQUENCE', tool, 'duplicate_completion')
+        }
+        if (!started.has(id)) fail('TOOL_SEQUENCE', tool, 'missing_start')
+        if (started.get(id) !== tool) fail('TOOL_SEQUENCE', tool, 'mismatched_type')
+        const body = p.tool_call[key]
+        channel.consume(names, id, record(body) && onlyRejected(body.result))
+        finished.set(id, { digest, generation })
         started.delete(id)
         return
       }
@@ -287,7 +352,7 @@ export function cursorEvents(
         return
       }
       if (p.type === 'result') {
-        if (pending()) fail('TOOL_SEQUENCE')
+        if (pending()) unfinished()
         if (
           p.subtype !== 'success' ||
           p.is_error !== false ||
@@ -304,7 +369,8 @@ export function cursorEvents(
     },
     finish() {
       if (resumeAttempt !== undefined) throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
-      if (!complete) fail(pending() ? 'TOOL_SEQUENCE' : 'RESULT_MISSING')
+      if (pending()) unfinished()
+      if (!complete) fail('RESULT_MISSING')
       if (total) input.usage?.({ ...total, aggregate: true })
       else for (const usage of calls.values()) input.usage?.(usage)
       save(session)

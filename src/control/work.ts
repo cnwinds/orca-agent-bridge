@@ -187,7 +187,15 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
           project: s.project,
           fullAccess: s.fullAccess,
           waitingApproval: !!s.approval,
-          waitSeconds: s.waitSeconds ?? null
+          waitSeconds: s.waitSeconds ?? null,
+          ...(s.compaction
+            ? {
+                compaction: {
+                  elapsedSeconds: s.compaction.elapsedSeconds,
+                  timeoutSeconds: s.compaction.timeoutSeconds
+                }
+              }
+            : {})
         }))
       }
     }

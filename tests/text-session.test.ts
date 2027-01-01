@@ -67,6 +67,35 @@ function fixture(
   return { session, inputs, events, fatal, calls }
 }
 
+test('文本协议在工作机工具回执后把插话交给同轮下一步，不重新执行工具', async () => {
+  let delivered = 0
+  const { session, inputs, events, calls } = fixture(
+    (input, i) => (i === 0 ? action(input) : '已调整'),
+    (tool) => {
+      assert.equal(
+        session.steer('增加说明', [], () => delivered++),
+        true
+      )
+      assert.equal(delivered, 0)
+      session.result({ ...tool, output: '结果' })
+    }
+  )
+  await session.start()
+  await session.send('先列文件', undefined, undefined, undefined, 'active')
+  assert.equal(delivered, 1)
+  assert.equal(calls.length, 1)
+  assert.equal(inputs.length, 2)
+  assert.doesNotMatch(inputs[0].prompt, /增加说明/)
+  assert.match(inputs[1].prompt, /先列文件.*增加说明/)
+  assert.match(inputs[1].prompt, /结果/)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '已调整' })
+  assert.equal(
+    session.steer('已结束', [], () => {}),
+    false
+  )
+  session.close()
+})
+
 test('首次和工具后的请求都检查限额，超额不重发、不关闭会话、不带出内部异常', async () => {
   const stats: Counts[] = []
   let checks = 0

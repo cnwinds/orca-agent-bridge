@@ -188,7 +188,11 @@ async function grep(a) {
   })
 }
 async function command(a) {
-  if (a.isBackground) return { error: 'rejected', message: 'Background commands are disabled.' }
+  if (a.isBackground) {
+    // 仅登记本地拒绝，不传命令，也不申请工作机执行。
+    await call('shell', a.toolCallId, 'deny-background', {})
+    return { error: 'rejected', message: 'Background commands are disabled.' }
+  }
   return call('shell', a.toolCallId, 'shell', {
     command: a.command,
     cwd: a.workingDirectory || '.',

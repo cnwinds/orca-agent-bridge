@@ -10,6 +10,8 @@ export type WorkCall = (name: string, args: Record<string, unknown>) => Promise<
 
 // 使用模型自带工具调用的多轮会话。上下文由智能体自己保存，工具一律转到工作机执行。
 export type WorkChat = {
+  // false 仅表示尚未交付，可以排队。交给上游后只凭实际接收信号确认，禁止自动重发。
+  steer?: (text: string, images: readonly Image[], accepted: () => void) => boolean
   send: (input: {
     model: string
     effort?: string
@@ -19,6 +21,7 @@ export type WorkChat = {
     delta: (text: string) => void
     // 模型正在生成非正文增量，仅通知进展，不传递内容。
     progress?: () => void
+    steerReady?: () => void
     usage?: (counts: Counts) => void
   }) => Promise<void>
   close: () => void

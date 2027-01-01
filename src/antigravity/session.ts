@@ -1,4 +1,6 @@
 import { pluginVersion } from '../core/version.ts'
+import { Fault, fault, messages } from '../core/diagnostics.ts'
+import { systemCode } from '../core/runtime-io.ts'
 import { randomUUID } from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -18,6 +20,7 @@ import {
   removeScratch
 } from './catalog.ts'
 import { WorkMcp, isWorkTool, workPrompt } from './mcp.ts'
+import { beginTool, toolOutcome, safeTool } from '../core/tool-diagnostic.ts'
 
 type Obj = Record<string, unknown>
 const obj = (o: unknown): o is Obj => !!o && typeof o === 'object' && !Array.isArray(o)
@@ -53,13 +56,16 @@ export class AntigravitySession implements AgentSession {
   private cancelled = false
   private n = 0
   private rpcs = new Map<number, { finish: (v?: unknown) => void }>()
-  private call?: { id: string; finish: (v?: string, error?: boolean) => void }
+  private call?: { id: string; finish: (v?: string, error?: boolean, detail?: unknown) => void }
   private serial = Promise.resolve()
   private pending = 0
   private catalog?: ModelCatalog
   private selected = ''
   private text = ''
-  private server = new WorkMcp((tool, args) => this.invoke(tool, args))
+  private server = new WorkMcp(
+    (tool, args) => this.invoke(tool, args),
+    () => this.opts.trace?.()
+  )
   constructor(opts: Options) {
     this.opts = opts
   }
@@ -71,10 +77,12 @@ export class AntigravitySession implements AgentSession {
     if (!this.closed)
       this.opts.fatal(
         code === 'TIMEOUT'
-          ? details.stage === 'tool'
-            ? toolTimeoutMessage
-            : idleMessage
-          : 'Antigravity 已断开。请在中心核对 agy 版本、登录和网络。'
+          ? details.stage === 'rpc'
+            ? 'Antigravity 会话接口响应超时，请核对中心进程。'
+            : details.stage === 'tool'
+              ? toolTimeoutMessage
+              : idleMessage
+          : 'Antigravity 已断开。' + messages[code]
       )
     this.close()
   }
@@ -93,18 +101,19 @@ export class AntigravitySession implements AgentSession {
           ? undefined
           : setTimeout(() => {
               finish()
-              this.fatal()
+              this.fatal('TIMEOUT', { stage: 'rpc', stoppedBy: 'timeout' })
             }, timeout)
       const finish = (value?: unknown) => {
         clearTimeout(timer)
         this.rpcs.delete(id)
         if (obj(value)) resolve(value)
-        else reject(Error('Antigravity 无法处理本次请求，请核对中心登录、可用模型和配额。'))
+        else reject(fault('AGENT_RPC_FAILED', { stage: 'rpc', mode: 'mcp' }))
       }
       this.rpcs.set(id, { finish })
       try {
         this.write({ id, method, params })
       } catch {
+        this.opts.trace?.()?.fail('PROCESS_INPUT', { stage: 'rpc', mode: 'mcp' })
         finish()
       }
     })
@@ -116,6 +125,22 @@ export class AntigravitySession implements AgentSession {
     if (typeof id === 'number' || typeof id === 'string') {
       if (method === 'session/request_permission') {
         const optionId = this.turn && !this.cancelled ? permission(params, this.session) : undefined
+        if (
+          this.turn &&
+          !this.cancelled &&
+          (!optionId ||
+            !obj(params) ||
+            !Array.isArray(params.options) ||
+            !params.options.some((o) => obj(o) && o.kind === 'allow_once' && o.optionId === optionId))
+        )
+          this.opts.trace?.()?.warn('TOOL_DENIED', {
+            stage: 'approval',
+            tool: 'mcp',
+            toolPhase: 'denied',
+            toolReason: 'invalid_approval',
+            stoppedBy: 'policy',
+            confirmed: false
+          })
         this.write({
           id,
           result: { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } }
@@ -195,7 +220,10 @@ export class AntigravitySession implements AgentSession {
       { cwd, env: privateEnv(home), stdio: 'pipe', windowsHide: true }
     ))
     p.stderr.resume()
-    for (const part of [p, p.stdin, p.stdout, p.stderr]) part.on('error', () => this.fatal())
+    p.on('error', (e) => this.fatal('PROCESS_START', { stage: 'start', systemCode: systemCode(e) }))
+    p.stdin.on('error', () => this.fatal('PROCESS_INPUT', { stage: 'rpc' }))
+    for (const part of [p.stdout, p.stderr])
+      part.on('error', () => this.fatal('PROCESS_OUTPUT', { stage: 'rpc' }))
     p.once('close', (exit, signal) => {
       this.fatal('PROCESS_EXITED', {
         exit: exit ?? undefined,
@@ -264,8 +292,17 @@ export class AntigravitySession implements AgentSession {
   }
   private invoke(tool: string, args: Obj): Promise<string> {
     const turn = this.turn
-    if (!turn || this.closed || this.cancelled || this.pending >= 8 || !isWorkTool(tool))
+    if (!turn || this.closed || this.cancelled || this.pending >= 8 || !isWorkTool(tool)) {
+      if (turn && !this.closed && !this.cancelled)
+        this.opts.trace?.()?.warn('TOOL_DENIED', {
+          stage: 'tool',
+          tool: safeTool(tool),
+          toolPhase: 'denied',
+          toolReason: this.pending >= 8 ? 'limit_exceeded' : 'unknown_tool',
+          confirmed: false
+        })
       return Promise.reject(Error('本轮工具请求无效。'))
+    }
     this.pending++
     const run = this.serial.then(
       () =>
@@ -273,10 +310,13 @@ export class AntigravitySession implements AgentSession {
           if (this.closed || this.turn !== turn || this.cancelled)
             return reject(Error('工具授权已结束。'))
           const id = randomUUID()
-          const finish = (v?: string, error?: boolean) => {
+          const end = beginTool(this.opts.trace?.(), tool, 'sent')
+          const finish = (v?: string, error?: boolean, detail?: unknown) => {
             if (this.call?.id !== id) return
             this.watch?.result()
             this.call = undefined
+            if (typeof v === 'string') end?.(toolOutcome(tool, v, !!error, detail))
+            else if (!this.cancelled && !this.closed) end?.({ reason: 'connection_lost' }, false)
             if (typeof v === 'string' && !error) resolve(v)
             else reject(Error(v || '工作机未完成请求。'))
           }
@@ -300,14 +340,32 @@ export class AntigravitySession implements AgentSession {
     return run
   }
   result(data: Obj) {
+    if (!this.call || this.cancelled || this.closed) return
+    if (data.turn !== this.turn || data.id !== this.call.id) {
+      this.opts.trace?.()?.warn('TOOL_SEQUENCE', {
+        stage: 'tool',
+        toolPhase: 'invalid',
+        toolReason: data.turn !== this.turn ? 'turn_mismatch' : 'id_mismatch',
+        confirmed: false
+      })
+      return
+    }
     if (
-      this.call &&
-      data.id === this.call.id &&
-      data.turn === this.turn &&
-      typeof data.output === 'string' &&
-      data.output.length < 2000000
-    )
-      this.call.finish(data.output, data.error === true)
+      typeof data.output !== 'string' ||
+      data.output.length >= 2000000 ||
+      (data.error !== undefined && typeof data.error !== 'boolean')
+    ) {
+      const oversized = typeof data.output === 'string' && data.output.length >= 2000000
+      this.fatal(oversized ? 'STREAM_TOO_LARGE' : 'PROTOCOL_INVALID', {
+        stage: 'tool',
+        toolPhase: 'invalid',
+        toolReason: oversized ? 'limit_exceeded' : 'invalid_response',
+        confirmed: false,
+        stoppedBy: 'plugin'
+      })
+      return
+    }
+    this.call.finish(data.output, data.error === true, data.toolReason)
   }
   async send(
     text: string,
@@ -336,17 +394,21 @@ export class AntigravitySession implements AgentSession {
           ]
         })
         if (!this.cancelled && !['end_turn', 'cancelled', 'max_tokens'].includes(String(r.stopReason)))
-          throw Error()
+          throw fault('STREAM_INVALID_EVENT', { stage: 'rpc', last: 'result' })
       }
       if (!this.closed) this.opts.emit({ type: 'complete', text: this.text })
-    } catch {
+    } catch (e) {
       if (!this.closed) {
         if (this.cancelled) this.opts.emit({ type: 'complete', text: this.text })
-        else
+        else {
+          if (e instanceof Fault) this.opts.trace?.()?.fail(e.code, { ...e.details, canContinue: true })
+          else this.opts.trace?.()?.fail('REQUEST_FAILED', { stage: 'rpc', canContinue: true })
           this.opts.emit({
             type: 'failure',
-            text: 'Antigravity 请求失败，请检查中心登录、模型配额或网络。'
+            text:
+              e instanceof Fault ? e.message : 'Antigravity 请求失败，请检查中心登录、模型配额或网络。'
           })
+        }
       }
     } finally {
       this.watch?.close()
@@ -365,7 +427,7 @@ export class AntigravitySession implements AgentSession {
     try {
       this.write({ method: 'session/cancel', params: { sessionId: this.session } })
     } catch {
-      this.fatal()
+      this.fatal('PROCESS_INPUT', { stage: 'rpc' })
     }
   }
   close() {

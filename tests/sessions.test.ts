@@ -211,6 +211,52 @@ test('切换执行权限只重启这个项目的会话', { timeout: 20000 }, asy
   )
 })
 
+test(
+  'Cursor 工具错误后原窗口重发与新窗口一样使用最新授权，旧审批不补执行',
+  { timeout: 20000 },
+  async (t) => {
+    const f = await fixture(t)
+    const launch = ['--mode', 'rpc', '--model', 'cursor/next']
+    const same = await f.pi({ launch })
+    const before = await f.busy(same, '旧权限')
+    f.tool(before.packet, 'denied.txt')
+    const state = await f.until((s) => !!s.sessions[0]?.approval)
+    await f.act({ type: 'approve', id: state.sessions[0].approval!.id, accept: false })
+    await f.until(() => f.of('agyResult').length === 1)
+    f.event(before.packet, { type: 'closed', text: 'TOOL_RECEIPT_MISSING' })
+    await before.result
+    await f.act({ type: 'setFullAccess', fullAccess: true, grantId: f.work.snapshot().native.grantId! })
+    for (const [window, path] of [
+      [same, 'same.txt'],
+      [await f.pi({ launch }), 'new.txt']
+    ] as const) {
+      const next = await f.busy(window, path)
+      assert.notEqual(next.packet.sid, before.packet.sid)
+      const id = randomUUID()
+      f.link().send({
+        kind: 'agyTool',
+        id,
+        sid: next.packet.sid,
+        turn: next.packet.turn,
+        tool: 'fs.write',
+        args: { path, content: 'ok', sha256: null }
+      })
+      const done = await f.until(
+        (s) => s.sessions.some((x) => x.approval) || f.of('agyResult').some((x) => x.id === id)
+      )
+      assert.ok(done.sessions.every((x) => !x.approval))
+      assert.equal(readFileSync(join(f.first.path, path), 'utf8'), 'ok')
+      next.complete('完成')
+      await next.result
+    }
+    assert.deepEqual(
+      f.of('start').map((x) => x.fullAccess),
+      [false, true, true]
+    )
+    assert.equal(existsSync(join(f.first.path, 'denied.txt')), false)
+  }
+)
+
 test('窗口按启动目录绑定项目，不在列表中或已移除的项目不能执行', { timeout: 20000 }, async (t) => {
   const f = await fixture(t)
   await f.switchTo(null)

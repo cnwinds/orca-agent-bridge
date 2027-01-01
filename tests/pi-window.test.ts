@@ -281,7 +281,84 @@ test('Codex 子任务的命令不切断同一条主线程消息，最终回复�
   assert.equal((frames.at(-4)?.message as { content: string }).content, '检查完成。')
 })
 
-test('Pi 忙碌时接受 Orca 的 steer 和 followUp，按到达次序逐条交付，同一批只结算一次', async (t) => {
+test('忙碌时插话等模型确认后在同一轮回显，followUp 留在下一轮', async (t) => {
+  const sent: string[][] = []
+  const { server, rpc, frames, calls } = setup([], {
+    async steer(turn, id, text) {
+      sent.push([turn, id, text])
+      return true
+    }
+  })
+  t.after(() => server.close())
+  rpc('prompt', { message: '原任务' })
+  rpc('prompt', { message: '补充一', streamingBehavior: 'steer' })
+  await setImmediate()
+  assert.equal(sent.length, 0)
+  server.event({ type: 'steering', state: 'ready', turn: '一' })
+  server.event({ type: 'delta', text: '检查中' })
+  rpc('steer', { message: '补充二' })
+  rpc('follow_up', { message: '新任务' })
+  await setImmediate()
+  const messages = () =>
+    frames.filter((f) => f.type === 'message_end').map((f) => (f.message as { content: string }).content)
+  assert.deepEqual(messages(), ['原任务'])
+  assert.deepEqual(
+    sent.map((p) => p[2]),
+    ['补充一']
+  )
+  const accepted = (id: string, turn = '一') =>
+    server.event({ type: 'steering', state: 'accepted', turn, id })
+  accepted(sent[0][1], '过期')
+  accepted('错误编号')
+  assert.deepEqual(messages(), ['原任务'])
+  accepted(sent[0][1])
+  accepted(sent[0][1])
+  await setImmediate()
+  assert.deepEqual(messages(), ['原任务', '检查中', '补充一'])
+  assert.deepEqual(
+    sent.map((p) => p[2]),
+    ['补充一', '补充二']
+  )
+  accepted(sent[1][1])
+  assert.equal(rpc('get_state').pendingMessageCount, 1)
+  assert.ok(!frames.some((f) => f.type === 'turn_end'))
+  server.event({ type: 'complete', text: '已调整' })
+  await setImmediate()
+  assert.deepEqual(messages(), ['原任务', '检查中', '补充一', '补充二', '已调整', '新任务'])
+  assert.deepEqual(
+    calls.filter((c) => c[0] === 'send').map((c) => c[1]),
+    ['原任务', '新任务']
+  )
+  server.event({ type: 'complete', text: '结束' })
+  assert.equal(frames.filter((f) => f.type === 'agent_settled').length, 1)
+})
+
+test('在途插话不可撤回，清空仅移除尚未提交的消息，停止后迟到的确认不触发续发', async (t) => {
+  let pending = ''
+  const { server, rpc, calls, frames } = setup([], {
+    async steer(_, id) {
+      pending = id
+      return true
+    }
+  })
+  t.after(() => server.close())
+  rpc('prompt', { message: '一' })
+  await setImmediate()
+  server.event({ type: 'steering', state: 'ready', turn: '一' })
+  rpc('steer', { message: '二' })
+  rpc('steer', { message: '三' })
+  rpc('follow_up', { message: '四' })
+  await setImmediate()
+  assert.ok(pending)
+  assert.deepEqual(rpc('clear_queue'), { steering: ['三'], followUp: ['四'] })
+  rpc('abort')
+  server.event({ type: 'steering', state: 'accepted', turn: '一', id: pending })
+  server.event({ type: 'failure', text: '停止' })
+  assert.equal(frames.filter((f) => f.type === 'agent_settled').length, 1)
+  assert.equal(calls.filter((c) => c[0] === 'send').length, 1)
+})
+
+test('未协商插话能力时沿用旧版队列，按到达次序交付，同一批只结算一次', async (t) => {
   const { server, rpc, calls, frames } = setup()
   const other = setup()
   t.after(() => {

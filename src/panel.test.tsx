@@ -255,6 +255,53 @@ test('使用中显示服务和模型，可停止，排队时显示倒计时并�
   await clean(view)
 })
 
+test('忙碌且压缩时显示已等和超时秒数，不虚构百分比，完成后恢复原文案', async () => {
+  const s = active()
+  const [session] = s.sessions
+  session.status = 'busy'
+  const { view, post } = await render(s)
+  assert.ok(view.find({ label: '正在处理' }))
+  assert.ok(!view.find({ label: /正在压缩上下文/ }))
+  session.compaction = { elapsedSeconds: 4, timeoutSeconds: 1800 }
+  await post()
+  assert.ok(view.find({ label: '正在压缩上下文' }))
+  assert.ok(view.find({ text: '已等待 4 秒 · 最长 30 分钟' }))
+  assert.ok(!view.find({ type: 'Progress' }))
+  assert.ok(view.find({ text: '停止' }))
+  session.compaction = { elapsedSeconds: 17, timeoutSeconds: 1800 }
+  await post()
+  assert.ok(view.find({ text: '已等待 17 秒 · 最长 30 分钟' }))
+  session.compaction = { elapsedSeconds: 1800, timeoutSeconds: 1800 }
+  await post()
+  assert.ok(view.find({ text: '已等待 30 分钟，等待中心确认结果' }))
+  delete session.compaction
+  await post()
+  assert.ok(view.find({ label: '正在处理' }))
+  assert.ok(!view.find({ label: /正在压缩上下文/ }))
+  assert.ok(!view.find({ text: /已等待/ }))
+  await clean(view)
+})
+
+test('压缩只在忙碌时显示，且不挤掉审批和停止按钮', async () => {
+  const s = active()
+  const [session] = s.sessions
+  session.status = 'starting'
+  session.compaction = { elapsedSeconds: 6, timeoutSeconds: 1800 }
+  const { view, post } = await render(s)
+  assert.ok(view.find({ label: '正在接入' }))
+  assert.ok(!view.find({ label: /正在压缩上下文/ }))
+  session.status = 'busy'
+  await post()
+  assert.ok(view.find({ label: '正在压缩上下文' }))
+  assert.ok(view.find({ text: '已等待 6 秒 · 最长 30 分钟' }))
+  session.approval = { id: 'approval-1', command: 'ls', cwd: 'D:\\demo', reason: '' }
+  await post()
+  assert.ok(view.find({ text: '等你确认' }))
+  assert.ok(!view.find({ label: '正在压缩上下文' }))
+  assert.ok(view.find({ text: '停止' }))
+  await clean(view)
+})
+
 test('多个会话分别显示所属项目和进度，切换项目后仍能单独停止', async () => {
   const s = active(
     false,

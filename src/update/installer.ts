@@ -3,6 +3,7 @@ import { systemCode } from '../core/runtime-io.ts'
 import { pluginVersion } from '../core/version.ts'
 import { safeUpdateDetails, type UpdateStep } from './detail.ts'
 import { orcaHash, officialRepo, verifyGitInstall } from './git.ts'
+import { gitProof } from './proof.ts'
 import type { Install } from './channel.ts'
 import { execFile } from 'node:child_process'
 import {
@@ -390,14 +391,50 @@ export async function checkUpdateSource(directory: string) {
     process.env.ORCA_USER_DATA_PATH ||
     (win && process.env.APPDATA ? join(process.env.APPDATA, 'orca') : '')
   if (!profile) throw problem('profile')
+  const cli = managementCli(profile)
+  return inspectSource(target, profile, await invoke(cli, 'list'))
+}
+
+function managementCli(profile: string) {
+  const win = process.platform === 'win32'
   const binary =
     process.env.ORCA_CLI_COMMAND ||
     (win && process.env.LOCALAPPDATA
       ? join(process.env.LOCALAPPDATA, 'Programs', 'Orca', 'resources', 'bin', 'orca.exe')
       : undefined)
   checked('profile', () => folder(profile))
-  const cli = checked('orca_cli', () => localCli(profile, binary))
-  return inspectSource(target, profile, await invoke(cli, 'list'))
+  return checked('orca_cli', () => localCli(profile, binary))
+}
+
+// 从独立管理进程运行。先验签和核对来源，排空完成后才允许宿主重载。
+export async function prepareCenterUpgrade(directory: string, profile: string) {
+  return prepareUpgrade(directory, profile, managementCli(profile), gitProof)
+}
+
+async function prepareUpgrade(directory: string, profile: string, cli: Cli, proofFor: typeof gitProof) {
+  const data = checked('signature', () => readRelease(directory))
+  const version = checked('signature', () => verifyRelease(data))
+  if (version !== pluginVersion) throw problem('version')
+  const list = await invoke(cli, 'list')
+  const source = await inspectSource(version, profile, list)
+  if (!source.newer) throw problem('version')
+  const entry = installedEntry(list)
+  const current = join(profile, 'plugins', entry.pluginKey, entry.source.contentHash)
+  const hash = orcaHash(data)
+  const git =
+    source.source === 'git' ? { version, hash, proof: await proofFor(version, hash) } : undefined
+  return {
+    installed: source.installed,
+    version,
+    async apply(seal: () => Promise<void>, valid: () => boolean) {
+      // Git 和目录安装共用原来的签名、来源、回执与回滚检查。提交前再次询问运行中的中心。
+      const guarded: Cli = async (command, target, approval) => {
+        if (command !== 'list') await seal()
+        return cli(command, target, approval)
+      }
+      await install(git ? new Map() : data, current, valid, profile, guarded, renameSync, git)
+    }
+  }
 }
 
 // 独立的同盘暂存目录只含新包和换下的原副本。升级会关闭旧 Worker，不能依赖它收到成功应答。

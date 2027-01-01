@@ -11,8 +11,13 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { cursorEvents } from '../src/agents/hooked/cursor-events.ts'
 import { HookChannel, WorkFiles, type Dispatch } from '../src/agents/hooked/channel.ts'
 import type { Host } from '../src/agents/process-chat.ts'
+import { Fault, Diagnostics, sanitize, type Trace } from '../src/core/diagnostics.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
 
-async function setup(t: TestContext, options: { hold?: boolean; dispatch?: Dispatch } = {}) {
+async function setup(
+  t: TestContext,
+  options: { hold?: boolean; dispatch?: Dispatch; trace?: Trace } = {}
+) {
   const state = { sent: 0, failed: 0, running: 0, most: 0 }
   const calls: unknown[] = []
   let started!: () => void
@@ -24,6 +29,7 @@ async function setup(t: TestContext, options: { hold?: boolean; dispatch?: Dispa
     workspace: 'D:\\project',
     windows: true,
     model: 'demo',
+    trace: () => options.trace,
     lost() {},
     async tool(name, args) {
       state.most = Math.max(state.most, ++state.running)
@@ -56,6 +62,51 @@ async function setup(t: TestContext, options: { hold?: boolean; dispatch?: Dispa
   const hello = { type: 'hello', ...identity, challenge }
   return { state, calls, channel, post, hello, firstCall }
 }
+test('后台命令只登记拒绝，不能充当成功回执，也不能执行两次', async (t) => {
+  const d = new Diagnostics(new DiagnosticStore(undefined, sanitize))
+  t.after(() => d.close())
+  const trace = d.begin('center', 'stream', { agent: 'cursor', fullAccess: true })
+  const { channel, calls, post, hello } = await setup(t, { trace })
+  const { ready } = await (await post(hello)).json()
+  await post({ type: 'ready', ready })
+  const deny = { type: 'call', name: 'shell', id: 'local-only', op: 'deny-background', args: {} }
+  assert.deepEqual(await (await post(deny)).json(), { error: 'rejected' })
+  assert.throws(
+    () => channel.consume(['shell'], deny.id),
+    (e) => e instanceof Fault && e.details.toolReason === 'receipt_mismatch'
+  )
+  channel.consume(['shell'], deny.id, true)
+  assert.throws(
+    () => channel.consume(['shell'], deny.id, true),
+    (e) => e instanceof Fault && e.code === 'TOOL_RECEIPT_MISSING'
+  )
+  await assert.rejects(post({ ...deny, op: 'shell' }))
+  assert.deepEqual(calls, [])
+  const row = (await d.query({}, [])).rows[0]
+  assert.equal(row.toolReason, 'blocked_background')
+  assert.equal(row.confirmed, false)
+  assert.ok(!JSON.stringify(row).includes(deny.id))
+})
+
+test('工作机尚未完成时缺回执，诊断取本次工具和等待状态', async (t) => {
+  const { channel, post, hello, firstCall } = await setup(t, { hold: true })
+  const { ready } = await (await post(hello)).json()
+  await post({ type: 'ready', ready })
+  const blocked = post({ type: 'call', name: 'shell', op: 'shell', id: 'pending', args: {} }).catch(
+    () => {}
+  )
+  await firstCall
+  assert.throws(
+    () => channel.consume(['shell'], 'pending'),
+    (e) =>
+      e instanceof Fault &&
+      e.details.tool === 'shell' &&
+      e.details.toolReason === 'pending_receipt' &&
+      !e.details.confirmed
+  )
+  channel.close()
+  await blocked
+})
 test('握手标识、指纹、版本、重复和未就绪调用都不能交付用户输入', async (t) => {
   for (const bad of [{ challenge: 'x' }, { hashes: {} }, { version: 'bad' }, { type: 'call' }, {}]) {
     const { post, state, hello } = await setup(t)
