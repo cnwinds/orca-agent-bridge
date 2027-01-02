@@ -562,6 +562,35 @@ test('Pi 在其他窗口忙时仍可回读空闲状态，重试必须重新认�
   assert.deepEqual(calls.at(-1), ['stop'])
 })
 
+test('升权重开被升级保护拒绝时释放原执行器，不重放消息', async () => {
+  const { server, rpc, calls } = setup([], {
+    access: () => ({
+      id: 'old',
+      agent: 'pi',
+      revision: 1,
+      center: '中心',
+      project: '项目',
+      scope: 'session',
+      fullAccess: false
+    }),
+    async reopen() {
+      throw Error('本机正准备升级，暂不接收新请求。')
+    }
+  })
+  rpc('prompt', { message: 'first' })
+  await setImmediate()
+  server.event({ type: 'complete', text: '完成' })
+  rpc('prompt', { message: 'second' })
+  await setImmediate()
+  assert.equal(rpc('get_state').isStreaming, false)
+  server.close()
+  assert.deepEqual(calls, [
+    ['open', model, 'pi'],
+    ['send', 'first', 'low', model],
+    ['stop']
+  ])
+})
+
 test('换到另一个服务时重新接入并带上最近问答，同一服务换模型沿用会话', async () => {
   const efforts = (...ids: string[]) => ids.map((reasoningEffort) => ({ reasoningEffort }))
   const f = setup(

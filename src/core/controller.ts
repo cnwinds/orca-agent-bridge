@@ -35,7 +35,7 @@ import { ChatFiles } from '../native/chat-files.ts'
 import { NativeLease } from '../native/lease.ts'
 import { installNative, type NativeInstall, type Installed } from '../native/install.ts'
 import { CenterClient } from './client.ts'
-import { accessChanged, Sessions, type Workspace } from './sessions.ts'
+import { Sessions, type Workspace } from './sessions.ts'
 import type { CommandSettings } from '../native/orca-commands.ts'
 import { CommandBackups, keepCommand, syncCommands } from '../native/command-setup.ts'
 import type { PrepareRuntime, PreparedRuntime } from './runtime.ts'
@@ -122,7 +122,7 @@ export class Controller {
   private relay = new RelayDirectory()
   private lease?: NativeLease
   private syncing: Promise<void> = Promise.resolve()
-  private changing = new Set<string>()
+  private changing = new Map<string, string>()
   private accessTicket = 0
   private installed?: Installed
   private chats?: ChatFiles
@@ -478,7 +478,12 @@ export class Controller {
       return p.view
     })
     this.s.sessions = this.peers.flatMap((p) =>
-      p.state.sessions.map((view) => ({ ...view, center: this.title(p), centerId: p.id }))
+      p.state.sessions.map((view) => ({
+        ...view,
+        center: this.title(p),
+        centerId: p.id,
+        access: p.sessions?.access(view.id)?.scope
+      }))
     )
     this.s.rev++
     if (!this.timer)
@@ -737,6 +742,11 @@ export class Controller {
         return active.send(...args)
       },
       steer: (...args) => active?.steer?.(...args) ?? Promise.resolve(false),
+      access: () => active?.access?.(),
+      reopen: (...args) => active?.reopen?.(...args) ?? Promise.reject(Error('会话已结束。')),
+      decide: (...args) => active?.decide?.(...args) ?? Promise.reject(Error('审批已失效。')),
+      sessionAccess: (...args) =>
+        active?.sessionAccess?.(...args) ?? Promise.reject(Error('会话已结束。')),
       cancel: () => active?.cancel(),
       stop: () => active?.stop()
     }
@@ -886,6 +896,8 @@ export class Controller {
           offers: (agent, model) => p.offers(agent, model),
           label: (agent, model) => p.label(agent, model),
           fullAccess: (project) => this.fullAccess(p, project),
+          title: () => this.title(p),
+          changed: () => this.update(),
           settled: () => p.syncing,
           installing: () => this.s.updates.status === 'installing',
           draining: () => this.maintenance.draining,
@@ -989,7 +1001,7 @@ export class Controller {
     for (const p of this.peers) this.sync(p)
   }
   private fullAccess(p: Peer, w: Workspace) {
-    return !this.changing.has(p.id) && trusted(p.trust, w, p.view.agents ?? [])
+    return this.changing.get(p.id) !== w.id && trusted(p.trust, w, p.view.agents ?? [])
   }
   // 重新计算当前项目的接入状态。项目或权限变化后，面板上旧的权限确认不再有效。
   private regrant(renew = false) {
@@ -1012,9 +1024,8 @@ export class Controller {
       ...(w && direct && { grantId: keep || randomUUID() })
     }
   }
-  // 执行器和沙箱权限在会话启动时固定，切换后结束这个项目的会话，窗口保留。
-  private applyAccess(w: Workspace) {
-    this.chosen?.sessions?.endProject(w, accessChanged)
+  private applyAccess(w: Workspace, enabled: boolean) {
+    this.chosen?.sessions?.projectAccess(w, enabled)
     this.regrant(true)
     this.update()
   }
@@ -1035,7 +1046,7 @@ export class Controller {
       throw Error('授权已变化，请核对后重试。')
     }
     p.trust = withTrust(p.trust, w)
-    this.applyAccess(w)
+    this.applyAccess(w, false)
     try {
       await this.save()
     } catch {
@@ -1064,7 +1075,7 @@ export class Controller {
     }
     if (!lease || !w || !current() || this.changing.size || this.s.updates.status === 'installing')
       throw Error('授权已变化，请核对后重试。')
-    this.changing.add(p.id)
+    this.changing.set(p.id, w.id)
     this.updateQueue.idleChanged()
     try {
       await this.focus(true)
@@ -1083,11 +1094,16 @@ export class Controller {
         throw error
       }
       this.changing.delete(p.id)
-      this.applyAccess(w)
+      this.applyAccess(w, true)
     } finally {
       this.changing.delete(p.id)
       this.updateQueue.idleChanged()
     }
+  }
+  private async sessionAccess(id: string, enabled: boolean) {
+    const peer = this.peers.find((p) => p.sessions?.access(id))
+    if (!peer?.sessions) throw Error('会话已结束。')
+    await peer.sessions.setAccess(id, enabled)
   }
   async act(action: Action) {
     if (this.closed) return { ...this.snapshot(), error: '插件正在停止。' }
@@ -1121,16 +1137,33 @@ export class Controller {
       }
     }
     // 降权优先于正在等待宿主查询的动作。
-    if (action.type === 'setFullAccess' && action.fullAccess === false) {
+    if (
+      (action.type === 'setFullAccess' || action.type === 'setSessionAccess') &&
+      action.fullAccess === false
+    ) {
+      // 并发的旧升权可能在这里等待期间被拒绝，不能把它的错误返回给撤权请求。
+      let error = ''
       this.s.error = ''
       try {
-        await this.revokeAccess(action.grantId)
+        if (action.type === 'setFullAccess') await this.revokeAccess(action.grantId)
+        else await this.sessionAccess(action.id, false)
       } catch (e) {
-        this.s.error = friendly(e)
+        this.s.error = error = friendly(e)
       }
       this.update()
-      return this.snapshot()
+      return { ...this.snapshot(), error }
     }
+    // 升权动作可能排在其它慢查询之后。入队期间发生的撤权必须使旧确认失效。
+    const granting =
+      action.type === 'setSessionAccess' || (action.type === 'approve' && action.scope === 'session')
+    const access = () => {
+      if (action.type !== 'setSessionAccess' && action.type !== 'approve') return
+      const view = this.s.sessions.find((s) =>
+        action.type === 'approve' ? s.approval?.id === action.id : s.id === action.id
+      )
+      return view && this.peers.find((p) => p.id === view.centerId)?.sessions?.access(view.id)
+    }
+    const before = granting ? access() : undefined
     const doOne = this.queue.then(async () => {
       if (this.closed) throw Error('插件正在停止。')
       this.s.error = ''
@@ -1145,11 +1178,24 @@ export class Controller {
       const query =
         agent && this.diagnostics.begin('center', catalog ? 'catalog' : 'settings', { agent })
       try {
+        if (granting) {
+          const now = access()
+          if (
+            !before ||
+            before.scope !== 'ask' ||
+            !now ||
+            now.id !== before.id ||
+            now.revision !== before.revision ||
+            now.scope !== before.scope
+          )
+            throw Error('授权已变化，请核对后重试。')
+        }
         await this.perform(action)
       } catch (e) {
         if (catalog) this.cli?.catalogResult(action.agent, e)
         const side = [
           'setFullAccess',
+          'setSessionAccess',
           'keepCommand',
           'clearHistory',
           'pair',
@@ -1456,11 +1502,20 @@ export class Controller {
         if (a.fullAccess !== true) throw Error('请选择项目的执行权限。')
         await this.grantAccess(a.grantId)
         break
+      case 'setSessionAccess':
+        if (a.fullAccess !== true) throw Error('请选择会话的执行权限。')
+        await this.sessionAccess(a.id, true)
+        break
       case 'approve':
         {
           const match = this.peers.find((p) => p.state.sessions.some((s) => s.approval?.id === a.id))
           if (!match?.sessions) throw Error('该审批已经失效。')
-          await match.sessions.approve(a.id, a.accept === true)
+          await match.sessions.approve(
+            a.id,
+            a.accept === true,
+            a.scope,
+            a.via === 'control' ? 'control' : 'panel'
+          )
         }
         break
       case 'cancel':

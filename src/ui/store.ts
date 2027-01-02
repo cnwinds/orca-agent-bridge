@@ -29,6 +29,9 @@ export const openedHelp = atom('')
 export const runtimeDetail = atom<CliId | null>(null)
 // 正在二次确认的操作。同一时刻只有一项。
 export const confirm = atom('')
+// 确认键按会话或审批编号区分，避免多张卡片共用同一项确认。
+export const sessionAccessKey = (id: string) => 'session/' + id
+export const approvalAccessKey = (id: string) => 'approval-session/' + id
 
 // 邀请和草稿只存在当前面板内，均不写入插件或工作区偏好。
 export const invitation = atom('')
@@ -290,6 +293,26 @@ export function receive(s: State, force = false) {
   )
     set(confirm, '')
   const retrying = active === 'forget' && bounce(old?.client, s.client)
+  if (old && active.startsWith('session/')) {
+    const id = active.slice('session/'.length)
+    const before = old.sessions.find((x) => x.id === id)
+    const after = s.sessions.find((x) => x.id === id)
+    if (!after || after.access !== before?.access || after.fullAccess !== before?.fullAccess)
+      set(confirm, '')
+  }
+  if (old && active.startsWith('approval-session/')) {
+    const id = active.slice('approval-session/'.length)
+    const before = old.sessions.find((x) => x.approval?.id === id)
+    const after = s.sessions.find((x) => x.approval?.id === id)
+    if (
+      !after ||
+      after.approval?.id !== id ||
+      after.access !== before?.access ||
+      after.access !== 'ask' ||
+      !same(before?.approval, after.approval)
+    )
+      set(confirm, '')
+  }
   if (
     old &&
     ((!retrying && !rowId && s.client.status !== old.client.status) ||
@@ -321,7 +344,8 @@ export async function discover(ctx?: PanelContext) {
 
 // 返回操作是否成功，供页面决定是否返回上一层。
 export async function act(action: Action): Promise<boolean> {
-  const revoke = action.type === 'setFullAccess' && !action.fullAccess
+  const revoke =
+    (action.type === 'setFullAccess' || action.type === 'setSessionAccess') && !action.fullAccess
   if (read(revoking) || (!revoke && read(waiting))) return false
   if (revoke) set(revoking, true)
   else set(waiting, action.type === 'hostModels' ? action.agent : true)

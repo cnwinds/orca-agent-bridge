@@ -187,18 +187,20 @@ test('切换项目和刷新目录都不打断任务，目录暂时读不到也�
   assert.equal(f.of('stop').length, 0)
 })
 
-test('切换执行权限只重启这个项目的会话', { timeout: 20000 }, async (t) => {
+test('升权不干扰忙碌窗口，只有目标项目下一轮重建执行环境', { timeout: 20000 }, async (t) => {
   const f = await fixture(t)
   const [one, two] = await Promise.all([f.pi(), f.pi({ cwd: f.second.path })])
   const a = await f.busy(one, '甲')
   const b = await f.busy(two, '乙')
   const { grantId } = f.work.snapshot().native
   const full = await f.act({ type: 'setFullAccess', fullAccess: true, grantId: grantId! })
-  assert.match((await a.result).errorMessage, /执行权限已切换/)
-  assert.deepEqual(
-    full.sessions.map((s) => [s.project, s.status, s.fullAccess]),
-    [['second', 'busy', false]]
-  )
+  assert.equal(full.sessions.length, 2)
+  assert.ok(full.sessions.every((s) => s.status === 'busy' && !s.fullAccess))
+  assert.equal(full.sessions.find((s) => s.project === 'first')?.access, 'project')
+  assert.equal(full.sessions.find((s) => s.project === 'second')?.access, 'ask')
+  assert.equal(f.of('stop').length, 0)
+  a.complete('原任务完成')
+  assert.equal((await a.result).content, '原任务完成')
   b.complete('完成')
   await b.result
   await f.once(one, '重发')

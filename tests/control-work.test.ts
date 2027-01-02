@@ -99,6 +99,8 @@ test('WORK_HELP 列出全部子命令', () => {
     'sessions',
     'approval',
     'approve',
+    'approve-session',
+    'session-access',
     'reject',
     'cancel',
     'clear-history confirm',
@@ -428,7 +430,7 @@ test('approve 和 reject 必须使用当前有效的审批编号', async () => {
   const ask = { id: 'approval-1', command: 'ls', cwd: '/tmp', reason: '' }
   const s = state({ sessions: [session({ approval: ask })] })
   const yes = await call(s, ['approve', 'approval-1'])
-  assert.deepEqual(yes.calls, [{ type: 'approve', id: 'approval-1', accept: true }])
+  assert.deepEqual(yes.calls, [{ type: 'approve', id: 'approval-1', accept: true, via: 'control' }])
   assert.deepEqual(yes.result, {
     id: 'approval-1',
     accepted: true,
@@ -436,10 +438,42 @@ test('approve 和 reject 必须使用当前有效的审批编号', async () => {
     project: '演示项目'
   })
   const no = await call(s, ['reject', 'approval-1'])
-  assert.deepEqual(no.calls, [{ type: 'approve', id: 'approval-1', accept: false }])
+  assert.deepEqual(no.calls, [{ type: 'approve', id: 'approval-1', accept: false, via: 'control' }])
   await expectError(['approve', 'expired'], undefined, s)
   const idle = state({ sessions: [session()] })
   await expectError(['approve', 'approval-1'], undefined, idle)
+})
+
+test('无头会话授权需要显式确认，区分下轮策略与当轮执行权限，中转拒绝升权', async () => {
+  const ask = { id: 'pending', command: 'echo PRIVATE', cwd: '/tmp', reason: '' }
+  const s = state({ sessions: [session({ access: 'ask', approval: ask })] })
+  const on = state({ sessions: [session({ access: 'session' })] })
+  const list = await call(s, ['sessions'])
+  assert.doesNotMatch(JSON.stringify(list.result), /PRIVATE/)
+  assert.match(JSON.stringify(list.result), /"access":"ask"/)
+  const granted = await call(s, ['session-access', 'on', 'session-1', 'confirm'], undefined, on)
+  assert.deepEqual(granted.calls, [{ type: 'setSessionAccess', id: 'session-1', fullAccess: true }])
+  assert.deepEqual(granted.result, {
+    id: 'session-1',
+    access: 'session',
+    fullAccess: false,
+    ended: false
+  })
+  const decision = await call(s, ['approve-session', 'pending', 'confirm'], undefined, on)
+  assert.deepEqual(decision.calls, [
+    { type: 'approve', id: 'pending', accept: true, scope: 'session', via: 'control' }
+  ])
+  const revoke = await call(on, ['session-access', 'off', 'session-1'], undefined, state())
+  assert.deepEqual(revoke.calls, [{ type: 'setSessionAccess', id: 'session-1', fullAccess: false }])
+  for (const args of [
+    ['approve-session', 'pending'],
+    ['session-access', 'on', 'session-1'],
+    ['approve-session', 'pending', 'yes']
+  ])
+    await expectError(args, undefined, s)
+  const relay = state({ sessions: [session({ access: 'relay', approval: ask })] })
+  await expectError(['session-access', 'on', 'session-1', 'confirm'], undefined, relay)
+  await expectError(['approve-session', 'pending', 'confirm'], undefined, relay)
 })
 
 test('cancel 停止指定会话', async () => {

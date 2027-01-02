@@ -41,45 +41,46 @@ async function fixture(t: TestContext) {
   })
 }
 
-test(
-  '切换权限只结束会话，窗口和授权保留，待审批时切换不会默认允许操作',
-  { timeout: 20000 },
-  async (t) => {
-    const f = await fixture(t)
-    const { token } = f.route()
-    const full = await f.act(policy(f.ready, true))
-    assert.equal(full.native.fullAccess, true)
-    assert.equal(f.route().token, token)
-    const one = await f.busy('测试')
-    assert.equal(f.of('start').at(-1)!.fullAccess, true)
-    const active = f.work.snapshot()
-    assert.equal(active.sessions[0].status, 'busy')
-    const down = f.work.act(policy(active, false))
-    assert.equal(f.work.snapshot().sessions.length, 0, '降权不等待保存')
-    const waiting = await down
-    assert.equal(waiting.error, '')
-    assert.equal(waiting.native.status, 'armed')
-    assert.equal(waiting.native.fullAccess, false)
-    assert.match((await one.result).errorMessage, /执行权限已切换/)
-    assert.equal(one.chat.socket.destroyed, false)
-    assert.ok((await f.work.act(policy(full, true))).error, '旧确认已失效')
-    // 同一个窗口直接重发，新会话按新权限启动。
-    const two = await f.busy('重发', one.chat)
-    assert.equal(f.of('start').at(-1)!.fullAccess, false)
-    assert.notEqual(one.packet.sid, two.packet.sid)
-    f.write(one.packet)
-    f.write(two.packet)
-    const pending = await f.until((s) => !!s.sessions[0]?.approval)
-    assert.equal(existsSync(f.file), false)
-    const changed = await f.act(policy(pending, true))
-    assert.equal(changed.native.fullAccess, true)
-    assert.deepEqual(changed.sessions, [])
-    const { id } = pending.sessions[0].approval!
-    const late = await f.work.act({ type: 'approve', id, accept: true })
-    assert.ok(late.error)
-    assert.equal(existsSync(f.file), false)
-  }
-)
+test('降权立即结束完全访问，升权保留原任务及其待审批操作', { timeout: 20000 }, async (t) => {
+  const f = await fixture(t)
+  const { token } = f.route()
+  const full = await f.act(policy(f.ready, true))
+  assert.equal(full.native.fullAccess, true)
+  assert.equal(f.route().token, token)
+  const one = await f.busy('测试')
+  assert.equal(f.of('start').at(-1)!.fullAccess, true)
+  const active = f.work.snapshot()
+  assert.equal(active.sessions[0].status, 'busy')
+  const down = f.work.act(policy(active, false))
+  assert.equal(f.work.snapshot().sessions.length, 0, '降权不等待保存')
+  const waiting = await down
+  assert.equal(waiting.error, '')
+  assert.equal(waiting.native.status, 'armed')
+  assert.equal(waiting.native.fullAccess, false)
+  assert.match((await one.result).errorMessage, /执行权限已切换/)
+  assert.equal(one.chat.socket.destroyed, false)
+  assert.ok((await f.work.act(policy(full, true))).error, '旧确认已失效')
+  // 同一个窗口直接重发，新会话按新权限启动。
+  const two = await f.busy('重发', one.chat)
+  assert.equal(f.of('start').at(-1)!.fullAccess, false)
+  assert.notEqual(one.packet.sid, two.packet.sid)
+  f.write(one.packet)
+  f.write(two.packet)
+  const pending = await f.until((s) => !!s.sessions[0]?.approval)
+  assert.equal(existsSync(f.file), false)
+  const changed = await f.act(policy(pending, true))
+  assert.equal(changed.native.fullAccess, true)
+  assert.equal(changed.sessions[0].access, 'project')
+  assert.equal(changed.sessions[0].fullAccess, false)
+  const { id } = pending.sessions[0].approval!
+  assert.equal(changed.sessions[0].approval?.id, id)
+  await f.act({ type: 'approve', id, accept: false })
+  const late = await f.work.act({ type: 'approve', id, accept: true })
+  assert.ok(late.error)
+  assert.equal(existsSync(f.file), false)
+  f.link().send({ kind: 'event', sid: two.packet.sid, event: { type: 'complete', text: '正常结束' } })
+  assert.equal((await two.result).content, '正常结束')
+})
 
 test('完全访问限于当前项目，等待保存时撤回不会被迟到的升权恢复', { timeout: 15000 }, async (t) => {
   const f = await fixture(t)

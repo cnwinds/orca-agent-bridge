@@ -244,7 +244,10 @@ export type PoolState = {
   }[]
   error?: string
 }
+// 由工作机队列计时，重复展示审批卡不重新起算。
+export const approvalTimeoutSeconds = 90
 export type Approval = { kind?: 'edit'; id: string; command: string; cwd: string; reason: string }
+export type AccessScope = 'ask' | 'session' | 'project' | 'relay'
 export type ResponseWait = {
   phase: 'waiting' | 'retrying'
   elapsedSeconds: number
@@ -263,6 +266,8 @@ export type Session = {
   label?: string
   effort?: string
   status: 'starting' | 'ready' | 'busy'
+  // 当前执行器的真实权限与下轮生效的授权分开，避免把待切换显示为已生效。
+  access?: AccessScope
   fullAccess: boolean
   waitSeconds?: number
   compaction?: { elapsedSeconds: number; timeoutSeconds: number }
@@ -366,6 +371,7 @@ export type Action =
   | { type: 'setCodexPool'; enabled: boolean; ids: string[] }
   | { type: 'updateDevice'; id: string; current: string; target: string }
   | { type: 'setFullAccess'; fullAccess: boolean; grantId: string }
+  | { type: 'setSessionAccess'; id: string; fullAccess: boolean }
   | { type: 'keepCommand'; target: NativeCommand }
   | { type: 'startHost'; address: string; port: number; name: string; autoStart: boolean }
   | { type: 'listenHost'; address: string }
@@ -377,7 +383,7 @@ export type Action =
   | { type: 'decide'; id: string; accept: boolean; code?: string; groupId?: string }
   | { type: 'revoke'; id: string }
   | { type: 'pair'; invitation: string; name: string }
-  | { type: 'approve'; id: string; accept: boolean }
+  | { type: 'approve'; id: string; accept: boolean; scope?: 'session'; via?: 'control' }
 export function initialState(): State {
   return {
     updates: {

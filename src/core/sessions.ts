@@ -1,4 +1,4 @@
-import type { NativeEvent, NativeWindow, Opened } from '../native/types.ts'
+import type { NativeEvent, NativeWindow, Opened, WindowAccess } from '../native/types.ts'
 import type { Provider, State } from '../protocol.ts'
 import type { CenterClient } from './client.ts'
 import type { Conversation } from './conversation.ts'
@@ -16,6 +16,8 @@ type Host = {
   offers: (agent: Provider, model: string) => boolean
   label: (agent: Provider, model: string) => string | undefined
   fullAccess: (project: Workspace) => boolean
+  title?: () => string
+  changed?: () => void
   // 等正在进行的目录读取结束。
   settled: () => Promise<void>
   installing: () => boolean
@@ -29,6 +31,8 @@ type Slot = {
   project?: Workspace
   conversation?: Conversation
   sending: boolean
+  granted?: boolean
+  revision: number
   // 发送前的核对或传图期间，用户已经点了停止。
   cancelled?: boolean
   used: number
@@ -63,6 +67,27 @@ export class Sessions {
         const next = (slot = this.reserve(emit))
         return this.start(next, cwd, model, agent, thread)
       },
+      access: () => this.info(slot),
+      reopen: async (model, thread) => {
+        this.checkAdmission()
+        const s = slot
+        const view = s?.conversation?.view
+        if (
+          !s?.conversation ||
+          !view ||
+          !this.slots.has(s) ||
+          view.status !== 'ready' ||
+          s.sending ||
+          isRelay(model) ||
+          isRelay(view.model)
+        )
+          throw Error(accessChanged)
+        // 复用同一个窗口的授权。重新启动前后都核对项目，旧窗口不能把授权带去另一个目录。
+        s.sending = true
+        return this.start(s, cwd, model, view.agent, thread)
+      },
+      decide: (id, accept, grant) => this.answer(slot, id, accept, grant),
+      sessionAccess: (expected, enabled, current) => this.change(slot, expected, enabled, current),
       send: (text, effort, model, extra) => this.send(slot, text, effort, model, extra),
       steer: async (turn, id, text, images) => {
         const current = slot
@@ -74,7 +99,7 @@ export class Sessions {
           current !== slot ||
           current.cancelled ||
           !this.host.offers(agent, model) ||
-          (!isRelay(model) && this.host.fullAccess(project)) !== fullAccess
+          (fullAccess && !this.canRun(current))
         )
           return false
         return conversation.steer(turn, id, text, images)
@@ -102,7 +127,7 @@ export class Sessions {
         )
       this.lost(idle, '')
     }
-    const slot: Slot = { emit, sending: false, used: ++this.clock }
+    const slot: Slot = { emit, sending: false, used: ++this.clock, revision: 0 }
     this.slots.add(slot)
     return slot
   }
@@ -119,15 +144,19 @@ export class Sessions {
       if (!client.concurrent) await settled()
       const project = await this.locate(cwd)
       this.check(slot)
+      if (slot.project && (slot.project.id !== project.id || slot.project.path !== project.path))
+        throw Error(accessChanged)
       if (!offers(agent, model)) throw Error('中心已不再提供该模型，请重新选择。')
       slot.project = project
+      // 一直保留原会话供撤权，直到核对完成且能同步替换执行器。
+      slot.conversation?.stop()
       started()
       slot.conversation = client.open({
         project,
         model,
         label: label(agent, model),
         agent,
-        fullAccess: !isRelay(model) && fullAccess(project),
+        fullAccess: !isRelay(model) && (slot.granted === true || fullAccess(project)),
         thread,
         event: slot.emit,
         ended: (reason) => this.lost(slot, reason)
@@ -136,6 +165,8 @@ export class Sessions {
     } catch (e) {
       this.end(slot)
       throw e
+    } finally {
+      slot.sending = false
     }
   }
 
@@ -158,10 +189,10 @@ export class Sessions {
       const { agent } = conversation.view
       await this.verify(slot, project)
       if (model && !this.host.offers(agent, model)) throw Error('中心已不再提供该模型，请重新选择。')
-      // 沙箱权限在会话启动时固定，变化后必须重新启动会话。
+      // 用户在传输中升权时，本轮仍使用原有受限执行器。降权禁止沿用旧执行器。
       if (
-        (!isRelay(conversation.view.model) && this.host.fullAccess(project)) !==
-        conversation.view.fullAccess
+        (model && isRelay(model) !== isRelay(conversation.view.model)) ||
+        (conversation.view.fullAccess && !this.canRun(slot))
       ) {
         this.lost(slot, accessChanged)
         throw Error(accessChanged)
@@ -174,17 +205,113 @@ export class Sessions {
     }
   }
 
-  async approve(id: string, accept: boolean) {
-    const slot = [...this.slots].find((s) => s.conversation?.view.approval?.id === id)
-    if (!slot?.conversation || !slot.project) throw Error('该审批已经失效。')
+  private canRun(slot: Slot) {
+    return (
+      !!slot.project &&
+      !isRelay(slot.conversation!.view.model) &&
+      (slot.granted === true || this.host.fullAccess(slot.project))
+    )
+  }
+  private info(slot?: Slot): WindowAccess | undefined {
+    if (!slot?.conversation || !slot.project || !this.slots.has(slot)) return
+    const { id, model, project, fullAccess } = slot.conversation.view
+    const scope = isRelay(model)
+      ? 'relay'
+      : this.host.fullAccess(slot.project)
+        ? 'project'
+        : slot.granted
+          ? 'session'
+          : 'ask'
+    return {
+      id,
+      agent: slot.conversation.view.agent,
+      project,
+      scope,
+      fullAccess,
+      revision: slot.revision,
+      center: this.host.title?.() ?? '中心'
+    }
+  }
+  private find(id: string) {
+    return [...this.slots].find((s) => s.conversation?.view.id === id)
+  }
+  access(id: string) {
+    return this.info(this.find(id))
+  }
+  private checkAccess(slot: Slot, expected: WindowAccess) {
+    const current = this.info(slot)
+    if (
+      !current ||
+      current.id !== expected.id ||
+      current.scope !== expected.scope ||
+      current.revision !== expected.revision ||
+      current.scope === 'relay' ||
+      current.scope === 'project'
+    )
+      throw Error('授权已变化，请核对后重试。')
+  }
+  private async change(
+    slot: Slot | undefined,
+    expected: WindowAccess,
+    enabled: boolean,
+    current = () => true
+  ) {
+    if (!slot?.project || !slot.conversation) throw Error('会话已结束。')
+    this.checkAccess(slot, expected)
+    if (enabled) {
+      await this.verify(slot, slot.project)
+      this.checkAccess(slot, expected)
+      const { agent, model } = slot.conversation.view
+      if (!current() || !this.host.offers(agent, model) || slot.cancelled) throw Error(accessChanged)
+    }
+    slot.revision++
+    slot.granted = enabled
+    if (!enabled && slot.conversation.view.fullAccess) this.lost(slot, accessChanged)
+    else this.host.changed?.()
+  }
+  async setAccess(id: string, enabled: boolean) {
+    const expected = this.access(id)
+    if (!expected) throw Error('会话已结束。')
+    await this.change(this.find(id), expected, enabled)
+  }
+  private async answer(
+    slot: Slot | undefined,
+    id: string,
+    accept: boolean,
+    grant?: WindowAccess,
+    via: 'chat' | 'control' | 'panel' = 'chat'
+  ) {
+    const conversation = slot?.conversation
+    if (!slot?.project || !conversation || conversation.view.approval?.id !== id)
+      throw Error('该审批已经失效。')
     if (accept) await this.verify(slot, slot.project)
-    slot.conversation.approve(id, accept)
+    if (conversation !== slot.conversation || conversation.view.approval?.id !== id)
+      throw Error('该审批已经失效。')
+    if (grant) {
+      this.checkAccess(slot, grant)
+      const { agent, model } = conversation.view
+      if (!accept || grant.scope !== 'ask' || !this.host.offers(agent, model)) throw Error(accessChanged)
+      slot.granted = true
+      slot.revision++
+    }
+    conversation.approve(id, accept, false, via, !!grant)
+  }
+  async approve(id: string, accept: boolean, scope?: 'session', via: 'control' | 'panel' = 'panel') {
+    const slot = [...this.slots].find((s) => s.conversation?.view.approval?.id === id)
+    if (scope !== undefined && scope !== 'session') throw Error('授权范围无效。')
+    await this.answer(slot, id, accept, scope ? this.info(slot) : undefined, via)
   }
   cancel(id: string) {
     for (const { conversation } of this.slots) if (conversation?.view.id === id) conversation.cancel()
   }
-  endProject(project: Workspace, reason: string) {
-    for (const slot of [...this.slots]) if (slot.project?.id === project.id) this.lost(slot, reason)
+  projectAccess(project: Workspace, enabled: boolean) {
+    for (const slot of [...this.slots]) {
+      if (slot.project?.id !== project.id || slot.project.path !== project.path) continue
+      if (slot.conversation && isRelay(slot.conversation.view.model)) continue
+      slot.revision++
+      slot.granted = false
+      if (!enabled && slot.conversation?.view.fullAccess) this.lost(slot, accessChanged)
+    }
   }
   close() {
     for (const slot of [...this.slots]) this.end(slot)
@@ -233,7 +360,11 @@ export class Sessions {
   private lost(slot: Slot, reason: string) {
     if (!this.slots.has(slot)) return
     this.end(slot)
-    slot.emit({ type: 'lost', text: reason })
+    slot.emit({
+      type: 'lost',
+      text: reason,
+      ...(reason === accessChanged && { revoked: true as const })
+    })
   }
   private end(slot?: Slot) {
     // 先移除，使停止过程中触发的回调失效。

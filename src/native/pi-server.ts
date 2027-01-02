@@ -18,7 +18,8 @@ import { agentNames, type Provider } from '../protocol.ts'
 import { attachedPaths, readAttachments } from './attachments.ts'
 import { ChatLog, transcript, type Exchange } from './chat-log.ts'
 import { adjustable, effortFor, ignoresLevel, levelOf, levels } from './hosted.ts'
-import type { NativeEvent, NativeServer, NativeTarget } from './types.ts'
+import type { NativeEvent, NativeServer, NativeTarget, Opened } from './types.ts'
+import { permissionDialogs } from './permissions.ts'
 
 type Packet = Record<string, unknown>
 // 窗口在本机的位置，以及聊天记录和图片的处理方式。
@@ -111,6 +112,7 @@ const queueLimit = 128
 const queueBytes = 96 * 1024 * 1024
 
 type Turn = {
+  managing?: boolean
   prompt: string
   images: Image[]
   cancelling: boolean
@@ -194,6 +196,10 @@ export function createPiServer(
   let origin: string | undefined
   let owned = false
   let closed = false
+  const permissions = permissionDialogs(target, write, note)
+  const manageCommand = '/bridge-permissions'
+  // 从权限菜单首次进入窗口时，留到第一条真实消息再补历史，不必重复启动执行器。
+  let openedForMenu: Opened | undefined
 
   function reply(p: Packet, data: unknown = {}, error = '') {
     if (!closed)
@@ -215,7 +221,7 @@ export function createPiServer(
   }
 
   function ask(t: Turn, images: Image[]) {
-    if (t.asked || !row || !log) return
+    if (t.managing || t.asked || !row || !log) return
     t.asked = true
     log.ask(t.prompt, images, row.model, levelOf(row, effort), scope(row.model))
   }
@@ -307,6 +313,7 @@ export function createPiServer(
   function begin(prompt: string, images: Image[], packet?: Packet) {
     if (!row || closed) return
     const t: Turn = {
+      managing: prompt.trim() === manageCommand,
       prompt,
       images,
       stamp: Date.now(),
@@ -366,6 +373,7 @@ export function createPiServer(
   }
 
   function finish(t: Turn, result: string, error = '', usageLimited = false) {
+    permissions.clear()
     endRetry(t)
     endCompaction(t)
     turn = undefined
@@ -378,12 +386,13 @@ export function createPiServer(
     const stopReason = t.cancelling ? 'aborted' : error ? 'error' : 'stop'
     // Orca 收到结算后会立即核对记录，必须先写完。
     ask(t, [])
-    log?.finish(
-      t.text ? t.text.slice(t.logged) : result,
-      stopReason,
-      stopReason === 'error' ? error.slice(0, 1000) : undefined,
-      usageLimited
-    )
+    if (!t.managing)
+      log?.finish(
+        t.text ? t.text.slice(t.logged) : result,
+        stopReason,
+        stopReason === 'error' ? error.slice(0, 1000) : undefined,
+        usageLimited
+      )
     if (log?.failed && !warned) {
       warned = true
       note('聊天记录无法写入磁盘。对话可以继续，但关闭窗口后不能恢复。')
@@ -422,6 +431,7 @@ export function createPiServer(
 
   function close() {
     if (closed) return
+    permissions.clear()
     closed = true
     if (turn) {
       endRetry(turn)
@@ -442,10 +452,17 @@ export function createPiServer(
     if (e.type === 'lost') {
       owned = false
       owner = undefined
-      if (t) finish(t, '', e.text || '中心会话已结束，请重新发送。')
+      openedForMenu = undefined
+      if (t?.managing && e.revoked) finish(t, '已撤销完全访问。')
+      else if (t) finish(t, '', e.text || '中心会话已结束，请重新发送。')
       return
     }
     if (!t || !t.sending) return
+    if (e.type === 'approvalEnd') return permissions.settled(e.id, e.result)
+    if (e.type === 'approval') {
+      if (!t.cancelling) permissions.approval(e.ask, e.root)
+      return
+    }
     if (e.type === 'steering') return steering(t, e)
     if (e.type === 'responseWait') {
       if (e.phase !== 'retrying') return endRetry(t)
@@ -624,21 +641,41 @@ export function createPiServer(
       if (t.cancelling) return finish(t, '')
       let extra: Extra = { images: attached }
       let whole = message
-      if (!owned || owner !== agent || origin !== source) {
+      const same = owned && owner === agent && origin === source
+      const access = same ? target.access?.() : undefined
+      const change =
+        access && !access.fullAccess && (access.scope === 'session' || access.scope === 'project')
+      const reopen = change && !t.managing && target.reopen
+      const menu = () =>
+        permissions.manage((text) => {
+          if (t === turn) finish(t, text)
+        })
+      if (same && t.managing) return menu()
+      if (!same || reopen || openedForMenu) {
         opening = owned = true
+        // 切换来源期间取消权限菜单时，不能把旧中心标记留给新连接。
+        owner = undefined
+        origin = undefined
         // 每份记录对应中心的一个 Codex 会话。换用其他服务后再换回来，仍接着用它。
         const thread =
           agent === 'codex' && extended && log.thread?.source === source ? log.thread : undefined
-        const ready = await target.open(actual.model, agent, thread?.id, actual.source)
+        const ready = reopen
+          ? await reopen(actual.model, thread?.id)
+          : same && openedForMenu?.model === actual.model
+            ? openedForMenu
+            : await target.open(actual.model, agent, thread?.id, actual.source)
         if (t !== turn) return
         opening = false
         owner = agent
         origin = source
+        openedForMenu = t.managing ? ready : undefined
         if (ready.model !== actual.model) {
           finish(t, '', unavailable)
           return close()
         }
         if (t.cancelling) return finish(t, '')
+        if (t.managing) return menu()
+        if (change && target.access?.()?.fullAccess) note('工作机和中心已确认完全访问，本轮开始生效。')
         const from = ready.resumed && thread ? thread.seen : 0
         if (ready.thread) log.link(ready.thread, source)
         const missing = log.exchanges.slice(from, -1).filter((entry) => entry.source === source)
@@ -659,8 +696,11 @@ export function createPiServer(
       if (t !== turn) return
       // 会话数已达上限等原因会使 open 失败。保留 RPC，供 Orca 结算后在此窗口重试。
       if (opening) {
+        // 升级保护可能在重开前就拒绝接入，此时旧执行器仍归当前窗口所有。
+        if (target.access?.()) target.stop()
         owned = false
         owner = undefined
+        openedForMenu = undefined
       }
       const known = e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
       finish(t, '', known ? e.message : '设备桥未能发送，请检查中心连接和项目授权。')
@@ -670,6 +710,10 @@ export function createPiServer(
     if (closed || !input || typeof input !== 'object' || Array.isArray(input)) return
     const p = input as Packet
     if (typeof p.type !== 'string' || (p.id !== undefined && typeof p.id !== 'string')) return
+    if (p.type === 'extension_ui_response') {
+      if (turn && !turn.cancelling) permissions.receive(p)
+      return
+    }
     if (invalid || !row || !opts || !log) return reply(p, {}, invalid || unavailable)
     switch (p.type) {
       case 'get_state':
@@ -686,7 +730,17 @@ export function createPiServer(
       case 'get_available_models':
         return reply(p, { models })
       case 'get_commands':
-        return reply(p, { commands: [] })
+        return reply(p, {
+          commands: target.access
+            ? [
+                {
+                  name: manageCommand.slice(1),
+                  description: '查看和管理工作机执行权限',
+                  source: 'extension'
+                }
+              ]
+            : []
+        })
       case 'get_entries': {
         const since = typeof p.since === 'string' ? p.since : undefined
         let found
@@ -714,9 +768,17 @@ export function createPiServer(
     if (p.type === 'abort') {
       if (turn && !turn.cancelling) {
         turn.cancelling = true
+        permissions.clear()
         endRetry(turn)
         endCompaction(turn)
-        if (turn.sending) target.cancel()
+        if (turn.managing) {
+          if (!owner && owned) {
+            target.stop()
+            owned = false
+            openedForMenu = undefined
+          }
+          finish(turn, '')
+        } else if (turn.sending) target.cancel()
       }
       return reply(p)
     }
@@ -760,6 +822,12 @@ export function createPiServer(
     const limit = extended ? textLimit : legacyTextLimit
     if (typeof message !== 'string' || !Array.isArray(images) || !(message.trim() || images.length))
       return reply(p, {}, '消息无效，请重新输入。')
+    if (
+      message.trim().startsWith(manageCommand) &&
+      (message.trim() !== manageCommand || images.length || turn || p.type !== 'prompt')
+    )
+      return reply(p, {}, '请在空闲时单独发送 /bridge-permissions，不带参数或附件。')
+    if (turn?.managing) return reply(p, {}, '请先完成或关闭工作机权限管理。')
     if (message.length > limit) return reply(p, {}, '消息过长，最多 ' + limit + ' 个字符。')
     if (images.length) {
       if (!extended) return reply(p, {}, oldCenter)

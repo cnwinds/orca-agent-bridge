@@ -18,7 +18,18 @@ import {
   type OrcaNode
 } from 'orca'
 import type { Action, Session, State } from '../protocol'
-import { act, busy, confirm, deviceName, go, locked, openedHelp, refresh, type View } from './store'
+import {
+  act,
+  approvalAccessKey,
+  busy,
+  confirm,
+  deviceName,
+  go,
+  locked,
+  openedHelp,
+  refresh,
+  type View
+} from './store'
 
 export function note(text: OrcaNode, tone?: 'warning' | 'danger') {
   return (
@@ -225,7 +236,7 @@ function parts(text: string): string[] {
 // 审批始终显示在最上方，不受当前所在页面影响。
 export const approvals = (s: State) => s.sessions.map((session) => approval(s, session))
 
-function approval(s: State, { approval: a, project, center, centerId }: Session) {
+function approval(s: State, { approval: a, project, center, centerId, access }: Session) {
   if (!a) return null
   const edit = a.kind === 'edit'
   const safe =
@@ -238,6 +249,8 @@ function approval(s: State, { approval: a, project, center, centerId }: Session)
     ? s.centers.some((c) => c.id === centerId && c.status === 'online')
     : s.client.status === 'online'
   const answer = (accept: boolean) => act({ type: 'approve', id: a.id, accept })
+  const escalateKey = approvalAccessKey(a.id)
+  const escalate = () => act({ type: 'approve', id: a.id, accept: true, scope: 'session' })
   return (
     <Callout
       key={a.id}
@@ -257,20 +270,38 @@ function approval(s: State, { approval: a, project, center, centerId }: Session)
         {!safe
           ? note('内容或路径为空，或包含不可见字符，只能拒绝。', 'danger')
           : note(edit ? '超时自动拒绝。' : '输出会发往中心。超时自动拒绝。')}
-        <Row gap="xs">
-          <Button
-            variant="solid"
-            tone="accent"
-            size="sm"
-            disabled={!safe || !online || busy()}
-            onPress={() => answer(true)}
-          >
-            仅允许这一次
-          </Button>
-          <Button variant="outline" size="sm" disabled={busy()} onPress={() => answer(false)}>
-            拒绝
-          </Button>
-        </Row>
+        {access === 'relay' && note('中转模型始终逐次审批，不能开启本会话完全访问。')}
+        {confirming(
+          escalateKey,
+          '开启本会话完全访问',
+          '仅本次按旧权限执行，后续轮次生效。本会话中该中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。仅对本次会话有效，中转模型仍逐次审批。',
+          escalate
+        ) ?? (
+          <Row gap="xs">
+            <Button
+              variant="solid"
+              tone="accent"
+              size="sm"
+              disabled={!safe || !online || busy()}
+              onPress={() => answer(true)}
+            >
+              仅允许这一次
+            </Button>
+            {access === 'ask' && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!safe || !online || busy()}
+                onPress={() => set(confirm, escalateKey)}
+              >
+                本会话完全访问
+              </Button>
+            )}
+            <Button variant="outline" size="sm" disabled={busy()} onPress={() => answer(false)}>
+              拒绝
+            </Button>
+          </Row>
+        )}
       </Stack>
     </Callout>
   )

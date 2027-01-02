@@ -65,6 +65,37 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
   }
   return {
     rpc,
+    async sessionAccess(enable: boolean) {
+      const from = frames.length
+      const pending = prompt('/bridge-permissions')
+      const card = await wait((p) => p.type === 'extension_ui_request' && p.method === 'select', from)
+      const value = enable ? '本会话完全访问' : '撤销本会话完全访问'
+      assert.ok(card.options.includes(value))
+      child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: card.id, value }) + '\n')
+      const confirm = await wait(
+        (p) => p.type === 'extension_ui_request' && p.method === 'confirm',
+        from
+      )
+      assert.notEqual(confirm.id, card.id)
+      child.stdin.write(
+        JSON.stringify({ type: 'extension_ui_response', id: confirm.id, confirmed: true }) + '\n'
+      )
+      assert.match((await pending).text, enable ? /下一轮/ : /撤销/)
+    },
+    async answerApproval(relay = false) {
+      const card = await wait(
+        (p) => p.type === 'extension_ui_request' && p.method === 'select' && !p.answered
+      )
+      card.answered = true
+      assert.match(card.message, /marker\.txt/)
+      assert.deepEqual(
+        card.options,
+        relay ? ['允许本次', '拒绝'] : ['允许本次', '本会话完全访问', '本项目完全访问', '拒绝']
+      )
+      child.stdin.write(
+        JSON.stringify({ type: 'extension_ui_response', id: card.id, value: '允许本次' }) + '\n'
+      )
+    },
     prompt,
     async models(): Promise<{ provider: string; id: string; name: string }[]> {
       return (await rpc('get_available_models')).data.models

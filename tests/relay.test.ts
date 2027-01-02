@@ -181,6 +181,15 @@ test(
     assert.equal(b.c.snapshot().sessions.length, 0)
     assert.equal(a.c.snapshot().sessions.length, 0)
     assert.equal(approval.sessions[0].fullAccess, false)
+    assert.equal(approval.sessions[0].access, 'relay')
+    const session = approval.sessions[0]
+    assert.ok((await c.c.act({ type: 'setSessionAccess', id: session.id, fullAccess: true })).error)
+    assert.ok(
+      (await c.c.act({ type: 'approve', id: session.approval!.id, accept: true, scope: 'session' }))
+        .error
+    )
+    assert.equal(c.c.snapshot().sessions[0].approval?.id, session.approval!.id)
+    assert.equal(existsSync(join(c.path, 'check.txt')), false)
     await act(c.c, { type: 'approve', id: approval.sessions[0].approval!.id, accept: true })
     assert.equal((await first).content, '完成')
     assert.equal(readFileSync(join(c.path, 'check.txt'), 'utf8'), 'ok1')

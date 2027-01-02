@@ -18,6 +18,9 @@ export const WORK_HELP = [
   'work sessions   列出进行中的会话',
   'work approval <会话编号>   查看待确认审批的内容',
   'work approve <审批编号>   批准待确认审批',
+  'work approve-session <审批编号> confirm   仅本次按原权限批准，从下一轮开启本会话完全访问',
+  'work session-access on <会话编号> confirm   本会话下一轮可联网及改动项目外文件',
+  'work session-access off <会话编号>   立即收回本会话完全访问',
   'work reject <审批编号>   拒绝待确认审批',
   'work cancel <会话编号>   停止会话',
   'work clear-history confirm   清除本机保存的聊天记录',
@@ -186,6 +189,7 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
           centerId: s.centerId ?? null,
           project: s.project,
           fullAccess: s.fullAccess,
+          ...(s.access && { access: s.access }),
           waitingApproval: !!s.approval,
           waitSeconds: s.waitSeconds ?? null,
           ...(s.compaction
@@ -201,9 +205,7 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
                 responseWait: {
                   phase: s.responseWait.phase,
                   elapsedSeconds: s.responseWait.elapsedSeconds,
-                  ...(s.responseWait.attempt !== undefined
-                    ? { attempt: s.responseWait.attempt }
-                    : {}),
+                  ...(s.responseWait.attempt !== undefined ? { attempt: s.responseWait.attempt } : {}),
                   ...(s.responseWait.maxAttempts !== undefined
                     ? { maxAttempts: s.responseWait.maxAttempts }
                     : {})
@@ -233,18 +235,41 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
       }
     }
     case 'approve':
+    case 'approve-session':
     case 'reject': {
-      arity(verb, rest, 1)
+      const grant = verb === 'approve-session'
+      arity(verb, rest, grant ? 2 : 1)
       const session = ctx.state.sessions.find((s) => s.approval?.id === rest[0])
       if (!session?.approval) fail('该审批已失效或不存在，请用 work approval 核对编号。')
-      const accept = verb === 'approve'
-      await run(ctx, { type: 'approve', id: session.approval.id, accept })
+      if (grant && (rest[1] !== 'confirm' || session.access !== 'ask'))
+        fail('请核对会话权限并显式确认开启。')
+      const accept = verb !== 'reject'
+      await run(ctx, {
+        type: 'approve',
+        id: session.approval.id,
+        accept,
+        via: 'control',
+        ...(grant && { scope: 'session' as const })
+      })
       return {
         id: session.approval.id,
         accepted: accept,
+        ...(grant && { access: 'session' }),
         session: session.id,
         project: session.project
       }
+    }
+    case 'session-access': {
+      const [mode, id, confirmation] = rest
+      arity(verb, rest, mode === 'on' ? 3 : 2)
+      if (mode !== 'off' && (mode !== 'on' || confirmation !== 'confirm'))
+        fail('完全访问允许联网和改动项目外文件，请显式确认开启。')
+      const session = ctx.state.sessions.find((s) => s.id === id)
+      if (!session || session.access !== (mode === 'on' ? 'ask' : 'session'))
+        fail('请用 work sessions 核对会话和权限范围。')
+      const next = await run(ctx, { type: 'setSessionAccess', id, fullAccess: mode === 'on' })
+      const view = next.sessions.find((s) => s.id === id)
+      return { id, access: view?.access ?? 'ask', fullAccess: view?.fullAccess ?? false, ended: !view }
     }
     case 'cancel': {
       arity('cancel', rest, 1)

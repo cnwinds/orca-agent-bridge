@@ -341,7 +341,8 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         assert.equal(approval.cwd, wd)
         assert.match(approval.command, /marker\.txt/)
         approvals++
-        await act(work, { type: 'approve', id: approval.id, accept: true })
+        await chat.answerApproval()
+        await until('审批已送达', (s) => !s.sessions.some((x) => x.approval?.id === approval.id))
       }
       const result = await reply
       assert.equal(result.error, '')
@@ -417,6 +418,28 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       const next = (await again.rpc('get_entries', { since: leafId })).data.entries
       assert.equal(next.at(-1).message.content[0].text, '接着做')
       t.diagnostic('重新打开后，中心恢复了原来的 Codex 会话')
+      await again.sessionAccess(true)
+      assert.equal(work.snapshot().sessions[0].fullAccess, false)
+      assert.equal(work.snapshot().sessions[0].access, 'session')
+      plan = (body) => {
+        assert.ok(text(body).includes('接着做'))
+        assert.ok(!text(body).includes('bridge-permissions'))
+        return [{ text: '执行器已切换' }]
+      }
+      const elevated = await again.prompt('核对执行权限')
+      if (failed) throw failed
+      assert.equal(elevated.text, '执行器已切换', elevated.error)
+      assert.equal(work.snapshot().sessions[0].fullAccess, true)
+      assert.equal(work.snapshot().native.fullAccess, false)
+      await again.sessionAccess(false)
+      plan = (body) => {
+        assert.ok(text(body).includes('执行器已切换'))
+        return [{ text: '回到逐次审批' }]
+      }
+      assert.equal((await again.prompt('再核对')).text, '回到逐次审批')
+      if (failed) throw failed
+      assert.equal(work.snapshot().sessions[0].fullAccess, false)
+      t.diagnostic('真实 Codex 逐次审批、会话完全访问、撤权三次接入均核实权限，同来源上下文保留')
     } finally {
       await again.close()
     }
@@ -612,7 +635,11 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
               '审批期间未交付插话'
             )
           }
-          await act(work, { type: 'approve', id: request.approval!.id, accept: true })
+          await forwarded.answerApproval(true)
+          await until(
+            '中转审批已送达',
+            (s) => !s.sessions.some((x) => x.approval?.id === request.approval!.id)
+          )
         }
         assert.ok(approvals > 0)
         assert.equal((await reply).text, '已从末端读取')

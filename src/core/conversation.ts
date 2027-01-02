@@ -7,7 +7,7 @@ import { isWorkTool } from '../antigravity/mcp.ts'
 import { isWorkOp } from './work-ops.ts'
 import { beginTool, toolOutcome, safeTool, recordCommand, executorPacket } from './tool-diagnostic.ts'
 import type { NativeEvent, Opened } from '../native/types.ts'
-import type { Provider, Session } from '../protocol.ts'
+import { approvalTimeoutSeconds, type Provider, type Session } from '../protocol.ts'
 import type { AgentsEvent, CodexEvent, CompactionEvent, ResponseWaitEvent } from './api.ts'
 import { record, safeId } from './center.ts'
 import { commandEvent } from './commands.ts'
@@ -582,27 +582,31 @@ export class Conversation {
       seq: this.trace.data.toolSeq
     })
     this.view.approval = ask
-    this.options.event({
-      type: 'tool',
-      text: '等待工作机确认，请打开「个人设备桥」侧栏核对并批准或拒绝。',
-      notice: true
-    })
+    // 只在工作机进程内传给绑定的窗口，窗口决定哪些内容可显示在宿主记录中。
+    this.options.event({ type: 'approval', ask, root: this.view.path })
     this.approvalTimer = setTimeout(() => {
       try {
         this.approve(ask.id, false, true)
       } catch {
         this.fail('审批过期。', 'APPROVAL_TIMEOUT')
       }
-    }, 90000)
+    }, approvalTimeoutSeconds * 1000)
     this.channel.changed()
   }
 
-  approve(id: string, accept: boolean, expired = false) {
+  approve(
+    id: string,
+    accept: boolean,
+    expired = false,
+    via: 'chat' | 'panel' | 'control' = 'panel',
+    grant = false
+  ) {
     const [current] = this.asks
     if (!current || this.view.approval?.id !== id) throw Error('该审批已经失效。')
     const tool = this.trace?.data.tool ?? (current.ask.kind === 'edit' ? 'edit' : 'shell')
     this.trace?.step(expired ? 'timeout' : accept ? 'approved' : 'denied', {
       tool,
+      reason: expired ? 'approval_timeout' : 'approval_' + via + (grant ? '_session' : ''),
       seq: this.trace.data.toolSeq
     })
     if (!accept)
@@ -617,6 +621,11 @@ export class Conversation {
     clearTimeout(this.approvalTimer)
     this.asks.shift()
     this.view.approval = null
+    this.options.event({
+      type: 'approvalEnd',
+      id,
+      result: expired ? 'expired' : accept ? 'allowed' : 'denied'
+    })
     current.answer(accept === true && expired !== true, expired === true)
     this.show()
     this.channel.changed()
