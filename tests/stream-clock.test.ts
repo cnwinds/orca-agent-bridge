@@ -160,6 +160,34 @@ test('只解析 Codex 响应流重试字段，支持断行、ANSI 和超长错�
   ])
 })
 
+test('Codex 只采信同轮采样重试和带线程、轮次的成功握手，忽略预连接和异常日志', () => {
+  const reports: unknown[] = []
+  const read = retryReader(
+    (...args) => reports.push(args),
+    (...args) => reports.push(['connected', ...args])
+  )
+  const stamp = '2027-01-01T03:00:01.015Z  '
+  const turn = 'turn{otel.name="session_task.turn" thread.id=thread-main turn.id=turn-main model=test}:'
+  const handshake =
+    'responses_websocket.connect{transport="responses_websocket" api.path="/responses"}: codex_api::endpoint::responses_websocket: successfully connected to Responses WebSocket status=101'
+  const retry =
+    stamp +
+    'WARN ' +
+    turn +
+    ' codex_core::responses_retry: retrying response stream turn_id=turn-main request=Sampling retries=1 max_retries=5 delay=206ms error_kind="stream"'
+  const connected = stamp + 'INFO ' + turn + handshake
+  read(retry.replace('turn_id=turn-main', 'turn_id=other') + '\n')
+  read(retry.replace('Sampling', 'Compact') + '\n' + retry + '\n')
+  read(stamp + 'INFO ' + handshake + '\n')
+  read(connected.replace('101', '403') + '\n' + connected + ' PRIVATE_MARKER\n')
+  read(connected.slice(0, 45))
+  read(connected.slice(45) + '\r\n')
+  assert.deepEqual(reports, [
+    [turnId, 1, 5],
+    ['connected', threadId, turnId]
+  ])
+})
+
 test('等待、重试与恢复仅同步给支持的工作机，长时间静默只提示一次', async (t) => {
   const { events, notify, finish, sendTurn } = fixture(t)
   let now = 0
@@ -179,7 +207,10 @@ test('等待、重试与恢复仅同步给支持的工作机，长时间静默�
   assert.equal(events.length, 1)
   notify('error', { willRetry: true, error: { message: 'PRIVATE_MARKER' } })
   notify('error', { willRetry: true })
-  assert.deepEqual(events.slice(1), [{ ...wait, phase: 'retrying', sequence: 2, elapsedSeconds: 1875 }])
+  tick(1999)
+  assert.deepEqual(events, [wait])
+  tick(1)
+  assert.deepEqual(events.slice(1), [{ ...wait, phase: 'retrying', sequence: 2, elapsedSeconds: 1877 }])
   notify('item/agentMessage/delta', { delta: 'ok' })
   assert.deepEqual(events[2], { type: 'responseWait', phase: 'cleared', sequence: 3 })
   tick(15000)
@@ -209,7 +240,10 @@ test('Codex 同次重试的两路通知只显示一次，后续无计数时清�
     retry(turn: object, attempt: number, max: number): void
   }
   internals.retry(internals.turn, 2, 7)
+  t.mock.timers.tick(1500)
   notify('error', { willRetry: true, error: { message: 'Reconnecting... 2/7' } })
+  assert.equal(events.length, 0)
+  t.mock.timers.tick(500)
   assert.equal(events.length, 1)
   notify('error', { willRetry: true, error: { message: 'Reconnecting... 3/7 PRIVATE_MARKER' } })
   assert.equal(events.length, 2)
@@ -219,10 +253,57 @@ test('Codex 同次重试的两路通知只显示一次，后续无计数时清�
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_MARKER/)
 })
 
+test('短重试只显示正常进展，连续重试从首次信号起等 2 秒，取最新次数', async (t) => {
+  const { events, notify, sendTurn, finish } = fixture(t)
+  await sendTurn(true)
+  const retry = (count: number) =>
+    notify('error', { willRetry: true, error: { message: 'Reconnecting... ' + count + '/5' } })
+  retry(1)
+  t.mock.timers.tick(1999)
+  notify('item/agentMessage/delta', { delta: '继续' })
+  t.mock.timers.tick(5000)
+  assert.deepEqual(events, [{ type: 'delta', text: '继续' }])
+  retry(1)
+  t.mock.timers.tick(1100)
+  retry(2)
+  t.mock.timers.tick(899)
+  assert.equal(events.length, 1)
+  t.mock.timers.tick(1)
+  retry(3)
+  assert.deepEqual(
+    events.slice(1).map((e) => 'attempt' in e && [e.attempt, e.maxAttempts]),
+    [
+      [2, 5],
+      [3, 5]
+    ]
+  )
+  notify('item/started', { item: { type: 'reasoning', id: 'item' } })
+  assert.deepEqual(events.at(-1), { type: 'responseWait', phase: 'cleared', sequence: 3 })
+  finish()
+})
+
+test('重试提示未显示时失败、取消或结束，立即结算且不串到下一轮', async (t) => {
+  const { events, notify, sendTurn, agent, finish } = fixture(t)
+  for (const status of ['failed', 'interrupted', 'completed']) {
+    await sendTurn(true)
+    notify('error', { willRetry: true })
+    t.mock.timers.tick(1000)
+    if (status === 'interrupted') agent.cancel()
+    finish(status)
+    assert.equal(events.at(-1)?.type, status === 'completed' ? 'complete' : 'failure')
+  }
+  await sendTurn(true)
+  t.mock.timers.tick(3000)
+  assert.ok(!events.some((e) => e.type === 'responseWait'))
+  finish()
+})
+
 test('执行命令与压缩期间不显示模型等待或重试，结束后重新计时', async (t) => {
   const { events, notify, sendTurn } = fixture(t)
   await sendTurn(true)
   for (const item of [{ type: 'commandExecution', id: 'cmd' }, compact]) {
+    notify('error', { willRetry: true })
+    t.mock.timers.tick(500)
     notify('item/started', { item })
     notify('error', { willRetry: true })
     t.mock.timers.tick(minute)

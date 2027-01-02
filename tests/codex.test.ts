@@ -235,6 +235,14 @@ test('进程日志中的重试显示真实次数，取消后同一会话可继�
   assert.equal((await next('complete')).text, '状态正常 2')
 })
 
+test('同轮握手已经恢复，首段文字在两秒后到达也不显示重试', async (t) => {
+  const { agent, events, next } = fixture(t)
+  await agent.start()
+  await agent.send('retry-recovered', undefined, undefined, { responseWait: true })
+  assert.equal((await next('complete')).text, '恢复')
+  assert.ok(!events.some((e) => e.type === 'responseWait'))
+})
+
 test('进程退出或执行器断开时结束当前会话', async (t) => {
   for (const message of ['exit', 'disconnect']) {
     const { agent, next } = fixture(t)

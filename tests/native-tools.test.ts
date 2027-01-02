@@ -18,7 +18,7 @@ import type { Counts } from '../src/core/meter.ts'
 
 type Args = Record<string, unknown>
 type Body = Args & { model: string; messages: Args[]; tools?: Args[] }
-type Reply = { text?: string; call?: [string, Args]; hold?: boolean; status?: number }
+type Reply = { text?: string; call?: [string, Args]; hold?: boolean; status?: number; delayMs?: number }
 type Tool = Parameters<ConstructorParameters<typeof TextSession>[0]['tool']>[0]
 type Respond = (body: Body, i: number) => Reply
 
@@ -149,6 +149,7 @@ async function cli(t: TestContext, kind: 'claude' | 'opencode', respond: Respond
     requests.push(body)
     const reply = respond(body, requests.length - 1)
     if (reply.hold) return void held.push(res)
+    if (reply.delayMs) await wait(reply.delayMs)
     if (reply.status) {
       res.writeHead(reply.status, { 'content-type': 'application/json' })
       return res.end(
@@ -248,7 +249,9 @@ test('真实 OpenCode 内部处理 503 时，未收到重试事件不猜测次�
 })
 
 test('真实 Claude Code 上游重试通过系统通知传递，错误详情不进入状态', { timeout: 90000 }, async (t) => {
-  const f = await cli(t, 'claude', (_, i) => (i === 0 ? { status: 529 } : { text: '完成' }))
+  const f = await cli(t, 'claude', (_, i) =>
+    i === 0 ? { status: 529 } : { text: '完成', delayMs: 2500 }
+  )
   if (!f) return
   await f.session.send('重试测试', undefined, f.model, { responseWait: true }, 'retry')
   const states = f.events.filter((e) => e.type === 'responseWait')

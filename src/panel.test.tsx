@@ -106,6 +106,7 @@ const authorize = { type: 'Button', text: '会话授权' }
 const revoke = { type: 'Button', text: '撤销会话授权' }
 const allowFull = { text: '确认开启完全访问' }
 const device = (label: string) => ({ type: 'ListItem', label })
+const station = (name: string) => ({ type: 'ListItem', text: new RegExp('^' + name + '(?:\\s|$)') })
 const add = { label: '开放其他服务' }
 
 test('准备期间保留配对输入，下载显示进度且不影响配对', async () => {
@@ -1149,7 +1150,7 @@ test('已有工作机建组后配置整组模型，收紧会提示，解散需�
   delete s.host.devices[0].groupId
   await view.press({ text: '确认解散分组' })
   assert.deepEqual(actions[3], { type: 'deleteGroup', id: 'office' })
-  assert.ok(view.find(device('主机')))
+  assert.ok(view.find(station('主机')))
   await clean(view)
 })
 
@@ -1172,10 +1173,10 @@ test('配对选择只适用于当次请求，组员共用配置且保留单机�
   s.host.devices = [{ id: 'a', name: '甲', online: true, groupId: 'g', access: group.access }]
   await view.press({ text: '号码一致，允许' })
   assert.deepEqual(actions[0], { type: 'decide', id: 'a', accept: true, code: p.code, groupId: 'g' })
-  assert.ok(!view.find(device('甲')))
+  assert.ok(!view.find(station('甲')))
   assert.ok(view.find({ text: '1/1' }))
   await view.toggle({ type: 'Collapsible', label: '研发' })
-  await view.press(device('甲'))
+  await view.press(station('甲'))
   assert.ok(!view.find(add))
   await view.toggle({ label: '允许二次分享' })
   assert.deepEqual(actions[1], { type: 'setRelay', id: 'a', enabled: true })
@@ -1183,7 +1184,7 @@ test('配对选择只适用于当次请求，组员共用配置且保留单机�
   assert.ok(view.find(add))
   assert.ok(!view.find({ label: '允许二次分享' }))
   await view.press(back)
-  await view.press(device('甲'))
+  await view.press(station('甲'))
   await view.select({ label: '工作机分组' }, 'none')
   assert.ok(view.find({ text: /退出后保留当前模型/ }))
   delete s.host.devices[0].groupId
@@ -1200,7 +1201,7 @@ test('分组可添加旧工作机并编辑中转模型，设备入组后旧授�
   s.host.relayModels = [{ id: 'relay-one', name: '演示中转' }]
   const { view, actions, post } = await render(s)
   assert.ok(view.find({ text: '0/0' }))
-  assert.ok(!view.find(device('甲')))
+  assert.ok(!view.find(station('甲')))
   await view.press({ text: '配置' })
   await view.select({ label: '添加组员' }, 'a')
   assert.ok(view.find({ text: /收紧权限会断开/ }))
@@ -1217,7 +1218,7 @@ test('分组可添加旧工作机并编辑中转模型，设备入组后旧授�
   delete s.host.devices[0].groupId
   await post()
   await view.toggle({ type: 'Collapsible', label: '未分组' })
-  await view.press(device('甲'))
+  await view.press(station('甲'))
   await view.select(add, 'pi')
   await view.select({ label: '开放范围' }, 'all')
   s.host.devices[0].groupId = 'g'
@@ -1234,7 +1235,7 @@ test('Codex 指定模型重试期间不显示上次的登录提示，读到模�
   let resolve!: (value: State) => void
   const result = new Promise<State>((done) => (resolve = done))
   const { view, actions, snapshot } = await renderDiag(s, () => result)
-  await view.press(device('电脑一'))
+  await view.press(station('电脑一'))
   await view.press(device('Codex'))
   const warning = { text: '需登录后才能读取模型。' }
   assert.ok(view.find(warning))
@@ -1263,7 +1264,7 @@ test('设备权限只修改选中的设备和服务，指定模型从目录勾�
     { id: 'second', name: '电脑二', online: true, access: { codex: '*' } }
   ]
   const { view, actions, post } = await render(s)
-  await view.press(device('电脑二'))
+  await view.press(station('电脑二'))
   assert.ok(view.find(device('Codex')))
   assert.ok(!view.find(device('Pi')))
   await view.select(add, 'pi')
@@ -1322,7 +1323,7 @@ test('模型较多时可以搜索和翻页，保存失败时留在原页', async
     models: Array.from({ length: 23 }, (_, i) => ({ model: 'model-' + i, displayName: 'Model ' + i }))
   }
   const { view, actions, post } = await render(s)
-  await view.press(device('电脑'))
+  await view.press(station('电脑'))
   await view.press(device('Gemini'))
   assert.equal(view.find({ label: 'old' })?.props.description, '中心当前没有此模型')
   assert.ok(view.find({ text: '1 / 3' }))
@@ -1355,12 +1356,93 @@ test('中心停止后仍可查看和移除设备，但不能修改权限或添�
   s.host.devices = [{ id: 'd', name: '电脑', online: false, access: { codex: '*' } }]
   const { view, actions } = await render(s)
   assert.ok(!view.find({ text: '添加' }))
-  await view.press(device('电脑'))
+  await view.press(station('电脑'))
   assert.ok(view.find({ text: '启动中心后可以调整。' }))
   assert.ok(!view.find(add))
   await view.press({ text: '移除设备' })
   await view.press({ text: '确认移除设备' })
   assert.deepEqual(actions, [{ type: 'revoke', id: 'd' }])
+  await clean(view)
+})
+
+test('中心工作机行区分相同备注和原名，徽标只显示本机上报的版本，整行进入对应详情', async () => {
+  const s = running()
+  const update = { version: '0.19.1', target: '0.19.9', percent: 43, canUpdate: false }
+  s.host.devices = [
+    {
+      id: 'a',
+      alias: '书房',
+      name: '甲',
+      online: true,
+      access: { pi: '*' },
+      update: { ...update, phase: 'downloading', source: 'folder' }
+    },
+    {
+      id: 'b',
+      alias: '书房',
+      name: '乙',
+      online: false,
+      access: { pi: '*' },
+      update: { ...update, phase: 'available', canUpdate: true }
+    },
+    { id: 'c', alias: '丙', name: '丙', online: true, access: {} }
+  ]
+  const { view, post, actions } = await render(s)
+  const [a, b] = view.findAll(station('书房'))
+  assert.ok(a.text.includes('（甲）') && a.text.includes('下载 43%'))
+  assert.ok(b.text.includes('（乙）') && b.text.includes('离线 · v0.19.1'))
+  assert.equal(a.props.icon, 'download')
+  assert.equal(b.props.icon, 'terminal')
+  assert.equal(view.find({ type: 'Badge', text: 'v0.19.1' })?.props.tone, 'success')
+  assert.equal(view.find({ type: 'Badge', text: '离线 · v0.19.1' })?.props.tone, 'neutral')
+  assert.ok(view.find({ type: 'List', label: '书房（甲） · 在线 · v0.19.1' }))
+  assert.ok(!view.find({ text: /可更新|0\.19\.9|（丙）/ }))
+  const c = view.find(station('丙'))!
+  assert.ok(c.text.includes('在线') && !c.text.includes('v0.'))
+  assert.equal(c.props.icon, 'bot')
+  await view.press(b)
+  assert.ok(view.find({ text: '原名 乙' }))
+  await view.press(back)
+  s.host.devices[0].online = false
+  s.host.devices[0].update!.phase = 'installing'
+  delete s.host.devices[1].update
+  await post()
+  const [first, second] = view.findAll(station('书房'))
+  assert.ok(first.text.includes('等待重连') && first.text.includes('离线 · v0.19.1'))
+  assert.ok(second.text.includes('离线') && !second.text.includes('v0.'))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('十个服务和中转共享设备状态，限额只在启用时提示，更新与访问限制可同时看到', async () => {
+  const s = usageSample()
+  const d = s.host.devices[0]
+  const row = station('工作机 alpha')
+  const { view, post } = await render(s)
+  for (const provider of providerIds) {
+    d.access = { [provider]: '*' }
+    await post()
+    assert.equal(view.find(row)?.props.icon, 'terminal')
+    assert.ok(!view.find(row)?.text.includes('未开放模型'))
+  }
+  d.access = {}
+  d.relays = ['relay']
+  s.host.usage.settings.mode = 'smart'
+  d.usage!.limit.daily = d.usage!.today.turns
+  await post()
+  assert.equal(view.find(row)?.props.icon, 'gauge')
+  assert.ok(view.find(row)?.text.includes('已达日限'))
+  d.update = { version: '0.19.1', target: '0.19.2', phase: 'error', percent: 0, canUpdate: true }
+  d.usage!.limit.paused = true
+  await post()
+  assert.equal(view.find(row)?.props.icon, 'error')
+  assert.ok(view.find(row)?.text.includes('更新失败'))
+  assert.ok(view.find(row)?.text.includes('已暂停'))
+  assert.ok(!view.find(row)?.text.includes('已达日限'))
+  s.host.usage.settings.mode = 'observe'
+  await post()
+  assert.ok(!view.find(row)?.text.includes('已暂停'))
+  assert.ok(view.find(row)?.text.includes('更新失败'))
   await clean(view)
 })
 
@@ -1384,9 +1466,14 @@ test('同名工作机按设备编号更新，进度、重试和重连只影响�
     { id: 'second-device', name: '工作机', access: { pi: '*' }, online: true, update }
   ]
   const { view, actions, post } = await render(s)
-  const rows = view.findAll(device('工作机'))
-  assert.equal(rows[0].props.description, '设备 first-de')
-  assert.equal(rows[1].props.description, '设备 second-d · 可更新')
+  const rows = view.findAll(station('工作机'))
+  assert.ok(rows[0].text.includes('#first-de'))
+  assert.ok(rows[1].text.includes('#second-d'))
+  assert.equal(rows[0].props.icon, 'terminal')
+  assert.equal(rows[1].props.icon, 'download')
+  assert.ok(rows[1].text.includes('可更新'))
+  assert.ok(view.find({ type: 'Badge', text: 'v0.9.1' }))
+  assert.ok(view.find({ type: 'Badge', text: 'v0.9.2' }))
   await view.press(rows[1])
   const target = s.host.devices[1]
   const request = {
@@ -1432,7 +1519,10 @@ test('同名工作机按设备编号更新，进度、重试和重连只影响�
   await view.press({ text: '重试' })
   assert.deepEqual(actions, [request, request])
   await view.press(back)
-  assert.equal(view.findAll(device('工作机'))[1].props.description, '设备 second-d · 更新失败')
+  const failed = view.findAll(station('工作机'))[1]
+  assert.equal(failed.props.icon, 'error')
+  assert.ok(failed.text.includes('#second-d') && failed.text.includes('更新失败'))
+  assert.equal(view.find({ type: 'Text', text: '更新失败' })?.props.tone, 'danger')
   await clean(view)
 })
 
@@ -1441,7 +1531,7 @@ test('未上报、离线、无发布包和版本较高时都不提供更新', as
   s.host.devices = [{ id: 'device', name: '演示工作机', access: {}, online: true }]
   const { view, actions, post } = await render(s)
   const d = s.host.devices[0]
-  await view.press(device('演示工作机'))
+  await view.press(station('演示工作机'))
   assert.ok(view.find({ text: '尚未开放服务' }))
   assert.ok(view.find({ text: '工作机插件版本未知' }))
   assert.ok(view.find({ text: '请在工作机手动更新插件。' }))
@@ -1484,8 +1574,10 @@ test('旧版工作机显示真实安装状态并引导确认中心传包', async
     }
   ]
   const { view, actions, post } = await render(s)
-  assert.equal(view.findAll(device('工作机'))[0].props.description, '正在核对版本')
-  await view.press(device('工作机'))
+  assert.equal(view.find(station('工作机'))?.props.icon, 'refresh')
+  assert.ok(view.find(station('工作机'))?.text.includes('核对版本'))
+  assert.ok(!view.find({ text: /43%/ }))
+  await view.press(station('工作机'))
   assert.ok(view.find({ text: '工作机插件 v0.9.1 · 正在核对版本' }))
   assert.ok(!view.find({ label: '工作机 插件下载进度' }))
   const d = s.host.devices[0]
@@ -1523,7 +1615,8 @@ test('旧版工作机显示真实安装状态并引导确认中心传包', async
     })
   )
   await view.press(back)
-  assert.equal(view.findAll(device('工作机'))[0].props.description, '待旧版工作机处理')
+  assert.equal(view.find(station('工作机'))?.props.icon, 'warning')
+  assert.equal(view.find({ type: 'Text', text: '待工作机确认' })?.props.tone, 'warning')
   assert.deepEqual(actions, [])
   await clean(view)
 })
@@ -1535,7 +1628,7 @@ test('设备详情移除更新来源，仍能查看状态、修改备注和手�
   const d = s.host.devices[0]
   Object.assign(d, { updateSource: 'original' })
   const { view, actions, post } = await render(s)
-  await view.press(device('工作机'))
+  await view.press(station('工作机'))
   function checkDetails() {
     assert.ok(!view.find({ label: '更新来源' }))
     assert.ok(!view.find({ text: /更新来源|沿用原来源|不支持由中心指定来源/ }))
@@ -1844,12 +1937,20 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   const { view, actions, post } = await render(s)
   const mine = { type: 'Collapsible', label: '我的用量' }
   assert.equal(view.valueOf(mine), false)
+  const summary = ['今日 6 轮', '已知 0.03M Token', '部分估价 $0.13', '拦截 2 次']
+  for (const text of summary) assert.ok(view.find({ text }))
   assert.ok(!view.find({ label: '统计周期' }))
   await view.toggle(mine)
+  assert.ok(!view.find({ text: '今日 6 轮' }))
   assert.ok(!view.find({ text: '用量概览' }))
   assert.ok(view.find({ text: '0.03M' }))
   await view.select({ label: '统计周期' }, 'week')
   assert.ok(view.find({ text: '0.27M' }))
+  await view.toggle(mine)
+  for (const text of summary) assert.ok(view.find({ text }))
+  assert.ok(!view.find({ text: /0\.27M/ }))
+  await view.toggle(mine)
+  assert.equal(view.valueOf({ label: '统计周期' }), 'week')
   await view.press({ text: '查看明细' })
   assert.ok(view.find({ text: '缓存命中' }))
   await view.toggle(more)
@@ -1880,12 +1981,62 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   await clean(view)
 })
 
+test('我的用量跟随当前中心和今日快照，区分未用、漏报、零值、部分估价和同步异常', async () => {
+  const s = ready()
+  const { today, yesterday, week, seven, month } = usageSample().host.devices[0].usage!
+  const usage = { today, yesterday, week, seven, month }
+  s.client.id = 'source'
+  s.client.usage = usage
+  const { view, post, actions } = await render(s)
+  const mine = { type: 'Collapsible', label: '我的用量' }
+  const summary = (...values: string[]) => {
+    assert.equal(view.valueOf(mine), false)
+    for (const text of values) assert.ok(view.find({ type: 'Text', text }), text)
+  }
+  Object.assign(today, { turns: 3, tokens: 0, reported: 0, priced: 0, nanoUsd: 0, blocked: 0 })
+  await post()
+  summary('今日 3 轮', 'Token 未知', '未估价')
+  today.reported = 3
+  await post()
+  summary('今日 3 轮', '0.00M Token', '未估价')
+  Object.assign(today, { tokens: 3000, priced: 1000, nanoUsd: 30000 })
+  await post()
+  summary('今日 3 轮', '< 0.01M Token', '部分估价 < $0.01')
+  await view.toggle(mine)
+  s.client = { ...s.client, id: 'other', usage: { ...usage, today: yesterday } }
+  await post()
+  summary('今日 12 轮', '0.16M Token', '估价 $0.50', '拦截 2 次')
+  assert.ok(!view.find({ text: '今日 3 轮' }))
+  Object.assign(yesterday, { turns: 0, reported: 0, tokens: 0, priced: 0, nanoUsd: 0 })
+  await post()
+  summary('今日未使用', '拦截 2 次')
+  assert.ok(!view.find({ text: /0\.16M|未估价|估价 \$/ }))
+  yesterday.blocked = 0
+  await post()
+  summary('今日未使用')
+  assert.ok(!view.find({ text: /拦截 2 次/ }))
+  s.client.usage = 'error'
+  await post()
+  assert.ok(!view.find(mine))
+  assert.ok(view.find({ text: '暂时无法读取本机用量。' }))
+  delete s.client.usage
+  await post()
+  assert.ok(!view.find(mine))
+  assert.ok(view.find({ text: /尚未收到本机用量/ }))
+  s.client.usage = 'off'
+  await post()
+  assert.ok(!view.find(mine))
+  assert.ok(!view.find({ text: /今日未使用|尚未收到本机用量/ }))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
 test('中心设备页按设备保存备注和二次共享权限', async () => {
   const s = usageSample()
   const id = 'relay-' + 'a'.repeat(64)
   s.host.relayModels = [{ id, name: '书房 · Pi · 测试模型' }]
   const { view, actions } = await render(s)
-  await view.press(device('工作机 alpha'))
+  await view.press(station('工作机 alpha'))
   assert.ok(!view.find({ text: '保存备注' }))
   assert.ok(!view.find({ text: /把本机授权给它/ }))
   assert.ok(view.find({ text: /中转机可见对话与工具数据/ }))
@@ -1979,8 +2130,8 @@ test('分组默认收起，保留在线数、配置和今日合计，更新或�
   for (const d of s.host.devices) d.groupId = 'one'
   const { view, post, actions } = await render(s)
   const group = { type: 'Collapsible', label: '开发' }
-  const alpha = device('工作机 alpha')
-  const beta = device('工作机 beta')
+  const alpha = station('工作机 alpha')
+  const beta = station('工作机 beta')
   assert.ok(!view.find(alpha))
   assert.ok(!view.find(beta))
   assert.ok(view.find({ text: '1/2' }))
@@ -2047,8 +2198,8 @@ test('分组标题实时显示在线数和总数，独立展开后刷新仍保�
     groupId: i < 6 ? 'team' : 'test'
   }))
   const { view, post, actions } = await render(s)
-  const first = device('电脑0')
-  const last = device('电脑6')
+  const first = station('电脑0')
+  const last = station('电脑6')
   assert.ok(view.find({ text: '5/6' }))
   assert.ok(view.find({ text: '0/1' }))
   assert.ok(!view.find(first) && !view.find(last))
@@ -2084,10 +2235,11 @@ test('中心列表始终显示今日 Token 和估价，切换详情周期不改�
   const { view, post } = await render(s)
   assert.ok(view.find({ text: '今日 已知 0.03M Token' }))
   assert.ok(view.find({ text: '部分估价 $0.13' }))
-  assert.equal(view.find(device('工作机 beta'))?.props.description, '已暂停')
+  assert.equal(view.find(station('工作机 beta'))?.props.icon, 'pause')
+  assert.ok(view.find(station('工作机 beta'))?.text.includes('已暂停'))
   assert.ok(view.find({ text: '今日 1.95M Token' }))
   assert.ok(view.find({ text: '估价 $9.50' }))
-  await view.press(device('工作机 beta'))
+  await view.press(station('工作机 beta'))
   await view.select({ label: '统计周期' }, 'yesterday')
   assert.ok(view.find({ text: '$0.50' }))
   await view.press(back)
@@ -2113,7 +2265,7 @@ test('设备用量按周期切换，概览保留统计缺口，展开后才列�
   const show = { text: '查看明细' }
   assert.equal(view.findAll({ text: '今日 已知 0.03M Token' }).length, 2)
   assert.equal(view.findAll({ text: '部分估价 $0.13' }).length, 2)
-  await view.press(device('工作机 alpha'))
+  await view.press(station('工作机 alpha'))
   assert.ok(!view.find({ type: 'Collapsible', label: /^限额/ }))
   for (const text of [
     '用量概览',
@@ -2206,7 +2358,7 @@ test('概览和明细显示合并请求按标准档估价，区分未上报与�
   Object.assign(day, combined)
   Object.assign(day.models[0], combined)
   const { view } = await render(s)
-  await view.press(device('工作机 alpha'))
+  await view.press(station('工作机 alpha'))
   assert.ok(view.find({ text: '$1.72' }))
   assert.ok(view.find({ text: '1 轮未返回 Token' }))
   assert.ok(!view.find({ text: /已知用量中有/ }))
@@ -2223,7 +2375,7 @@ test('模型名和用量分列，长名称可展开，刷新保留明细，切�
   model.model = 'example-provider/a-very-long-model-name-for-the-narrow-sidebar'
   model.reported = 3
   const { view, actions, post } = await render(s)
-  await view.press(device('工作机 alpha'))
+  await view.press(station('工作机 alpha'))
   const name = { type: 'Text', text: model.model }
   assert.equal(view.find(name)?.props.truncate, true)
   assert.equal(view.find({ type: 'Box', text: /^已知 0\.03M.*4 轮$/ })?.props.shrink, false)
@@ -2236,7 +2388,7 @@ test('模型名和用量分列，长名称可展开，刷新保留明细，切�
   assert.equal(view.find(name)?.props.truncate, true)
   await view.press({ text: '查看明细' })
   await view.press(back)
-  await view.press(device('工作机 beta'))
+  await view.press(station('工作机 beta'))
   assert.ok(view.find({ text: '查看明细' }))
   assert.ok(!view.find({ text: '缓存命中' }))
   assert.deepEqual(actions, [])
@@ -2260,7 +2412,7 @@ test('用量未知、已知为零和没有使用分别显示，拦截次数独�
     models: []
   })
   const { view, post } = await render(s)
-  await view.press(device('工作机 alpha'))
+  await view.press(station('工作机 alpha'))
   assert.ok(view.find({ text: '未知' }))
   assert.ok(view.find({ text: '1 轮未返回 Token' }))
   assert.ok(!view.find({ text: '0.00M' }))
@@ -2285,12 +2437,12 @@ test('每台工作机单独设置限额，切换设备不沿用草稿', async ()
   const daily = { label: '每日上限（轮，0 不限）' }
   const save = { text: '保存限额' }
   const limits = { type: 'Collapsible', label: /^限额/ }
-  await view.press(device('工作机 alpha'))
+  await view.press(station('工作机 alpha'))
   assert.equal(view.find(limits)?.label, '限额 · 普通优先级 · 每日 20 轮')
   await view.toggle(limits)
   await view.type(daily, '30', { replace: true })
   await view.press(back)
-  await view.press(device('工作机 beta'))
+  await view.press(station('工作机 beta'))
   assert.equal(view.valueOf(limits), false)
   await view.toggle(limits)
   assert.equal(view.valueOf(daily), '0')
@@ -2308,7 +2460,8 @@ test('每台工作机单独设置限额，切换设备不沿用草稿', async ()
   assert.deepEqual(actions, [{ type: 'setDeviceLimit', id: 'beta', limit }])
   assert.equal(view.find(limits)?.label, '限额 · 已暂停')
   await view.press(back)
-  assert.equal(view.find(device('工作机 beta'))?.props.description, '已暂停')
+  assert.ok(view.find(station('工作机 beta'))?.text.includes('已暂停'))
+  assert.equal(view.find({ type: 'Text', text: '已暂停' })?.props.tone, 'warning')
   await clean(view)
 })
 
@@ -2395,7 +2548,7 @@ test('选中的登录全部失效时只在对应服务的权限页恢复默认',
   s.host.codexPool = { enabled: true, ids: ['a'], error: '无法读取 Codex 账号' }
   const { view, actions, post } = await render(s)
   assert.ok(!view.find({ text: '无法读取 Codex 账号' }))
-  await view.press(device('工作机'))
+  await view.press(station('工作机'))
   await view.press(device('Pi'))
   assert.ok(!view.find({ text: '恢复默认登录' }))
   await view.press(back)
@@ -2569,7 +2722,7 @@ test('诊断日志可从中心、设备和工作机进入，保留返回路径�
   await view.press(back)
   assert.ok(view.find({ text: '运行中' }))
 
-  await view.press(device('工作电脑'))
+  await view.press(station('工作电脑'))
   await view.press({ text: '诊断日志' })
   assert.deepEqual(actions[2], { type: 'diagnostics', query: { device: 'dev-1' } })
   await view.press(back)
@@ -3047,7 +3200,7 @@ test('从授权页直达出错程序，返回保留草稿，撤权时清理草�
     ]
   }
   const { view, actions, post } = await render(s)
-  await view.press(device('电脑一'))
+  await view.press(station('电脑一'))
   await view.press(device('Pi'))
   const scope = { label: '开放范围' }
   await view.select(scope, 'off')

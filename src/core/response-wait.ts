@@ -11,12 +11,20 @@ export function retryCounts(attempt: unknown, max: unknown): [number?, number?] 
   return max >= attempt ? [attempt, max] : []
 }
 
-// Codex 有些流重试只写入本进程 stderr，没有对应的 app-server 错误通知。
-// 仅识别带轮次的 Sampling 重试。错误正文、地址、请求和线程信息都不进入事件。
+// Codex 部分重试和握手成功只写入本进程 stderr。只识别当前采样重试和带线程、
+// 轮次的 Responses WebSocket 握手。启动时的预连接没有轮次，不能用来结束重试。
+const header = /^\d{4}-\d\d-\d\dT[\d:.]+Z\s+(WARN|INFO)\s+(.+?)\r?$/
+const turnScope =
+  /^turn\{otel\.name="session_task\.turn" thread\.id=([\w-]{1,128}) turn\.id=([\w-]{1,128})(?: [^{}]*)?\}:\s*(.+)$/
 const retryLine =
-  /^\d{4}-\d\d-\d\dT[\d:.]+Z\s+WARN\s+codex_core::responses_retry:\s+retrying response stream\s+turn_id=([a-zA-Z0-9_-]{1,128})\s+request=Sampling(?:\s+retries=(\d+))?(?:\s+max_retries=(\d+))?(?=\s|$)/
+  /^codex_core::responses_retry:\s+retrying response stream\s+turn_id=([\w-]{1,128})\s+request=Sampling(?:\s+retries=(\d+))?(?:\s+max_retries=(\d+))?(?=\s|$)/
+const connectedLine =
+  'responses_websocket.connect{transport="responses_websocket" api.path="/responses"}: codex_api::endpoint::responses_websocket: successfully connected to Responses WebSocket status=101'
 
-export function retryReader(report: (turn: string, attempt?: number, max?: number) => void) {
+export function retryReader(
+  report: (turn: string, attempt?: number, max?: number) => void,
+  connected?: (thread: string, turn: string) => void
+) {
   let prefix = ''
   return (chunk: string) => {
     let pos = 0
@@ -25,11 +33,18 @@ export function retryReader(report: (turn: string, attempt?: number, max?: numbe
       const limit = Math.min(end < 0 ? chunk.length : end, pos + 1024 - prefix.length)
       prefix += chunk.slice(pos, limit)
       if (end < 0) return
-      const line = prefix.replace(/\x1b\[[0-9;]*m/g, '')
-      const match = retryLine.exec(line)
+      const line = header.exec(prefix.replace(/\x1b\[[0-9;]*m/g, ''))
       prefix = ''
       pos = end + 1
-      if (match) report(match[1], ...retryCounts(Number(match[2]), Number(match[3])))
+      if (!line) continue
+      const scope = turnScope.exec(line[2])
+      if (line[1] === 'INFO') {
+        if (scope?.[3] === connectedLine) connected?.(scope[1], scope[2])
+        continue
+      }
+      const match = retryLine.exec(scope?.[3] ?? line[2])
+      if (match && (!scope || scope[2] === match[1]))
+        report(match[1], ...retryCounts(Number(match[2]), Number(match[3])))
     }
   }
 }
@@ -75,12 +90,26 @@ export class ResponseClock {
     const prev = this.retrying
     // 只合并完全相同的通知。新通知缺少的字段不能从上次重试继承。
     if (prev && attempt === prev.attempt && maxAttempts === prev.maxAttempts) return
-    clearTimeout(this.timer)
-    this.timer = undefined
     this.retrying = {
       ...(attempt !== undefined && { attempt }),
       ...(maxAttempts !== undefined && { maxAttempts })
     }
+    // 同一段重试只等一次。期间收到的新次数覆盖旧值，不往后推迟显示。
+    if (prev) {
+      if (!this.timer) this.showRetry()
+      return
+    }
+    clearTimeout(this.timer)
+    const timer = setTimeout(() => {
+      if (this.timer !== timer) return
+      this.timer = undefined
+      this.showRetry()
+    }, 2000)
+    this.timer = timer
+    timer.unref()
+  }
+
+  private showRetry() {
     this.showing = true
     this.emit({
       type: 'responseWait',

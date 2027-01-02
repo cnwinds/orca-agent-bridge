@@ -19,6 +19,7 @@ import {
   type Tone
 } from 'orca'
 import { agentNames, type NativeCommand, type Session, type State } from '../protocol'
+import { tokens, usagePrice } from '../usage-format'
 import { aliasField } from './aliases'
 import { usagePanel } from './device'
 import { confirming, entry, guarded, localName, nameInput, note, refreshButton, withHelp } from './parts'
@@ -578,10 +579,22 @@ function ownUsage(s: State) {
   if (data === 'off') return null
   if (data === 'error') return note('暂时无法读取本机用量。', 'warning')
   const opened = read(workUsage)
+  const { today } = data
   return (
-    <Collapsible title="我的用量" open={opened} onChange={(v) => set(workUsage, v)}>
-      {opened && usagePanel(data, null)}
-    </Collapsible>
+    <Stack gap="none">
+      <Collapsible title="我的用量" open={opened} onChange={(v) => set(workUsage, v)}>
+        {opened && usagePanel(data, null)}
+      </Collapsible>
+      {/* 折叠标题的 description 只显示一行。按项换行，避免窄栏截掉估价或拦截次数。 */}
+      {!opened && (
+        <Row justify="between" gap="xs" wrap>
+          {note(today.turns ? '今日 ' + today.turns + ' 轮' : '今日未使用')}
+          {today.turns > 0 && note(tokens(today))}
+          {today.turns > 0 && note(usagePrice(today))}
+          {today.blocked > 0 && note('拦截 ' + today.blocked + ' 次', 'warning')}
+        </Row>
+      )}
+    </Stack>
   )
 }
 

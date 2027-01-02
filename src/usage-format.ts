@@ -55,6 +55,15 @@ export function partialEstimate(s: Pick<UsageTotals, 'reported' | 'turns' | 'pri
   return s.priced < s.tokens || s.reported < s.turns
 }
 
+// 设备列表、折叠用量和分组合计使用同一套缺报与估价标记。
+export function usagePrice(
+  s: Pick<UsageTotals, 'reported' | 'turns' | 'priced' | 'tokens' | 'nanoUsd'>,
+  missing = false
+) {
+  if (!s.priced) return '未估价'
+  return (missing || partialEstimate(s) ? '部分估价 ' : '估价 ') + priceLabel(s)
+}
+
 // 按当前成员合计原始数值，离线和暂停前的消费也归入当天。缺少记录不等于没有使用。
 export function groupToday(members: readonly Device[]) {
   const total = { turns: 0, reported: 0, tokens: 0, priced: 0, nanoUsd: 0 }
@@ -75,9 +84,7 @@ export function groupToday(members: readonly Device[]) {
   const counted = missing && total.reported === total.turns ? '已知 ' : ''
   return {
     tokens: '今日合计 ' + counted + tokens(total),
-    price: total.priced
-      ? (missing || partialEstimate(total) ? '部分估价 ' : '估价 ') + priceLabel(total)
-      : '未估价'
+    price: usagePrice(total, missing)
   }
 }
 

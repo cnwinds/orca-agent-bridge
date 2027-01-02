@@ -209,7 +209,7 @@ test('真实 Pi 上游暂时不可用时按本轮配置报告重试上限，不�
     (_, i) => (i < 3 ? { status: 503 } : { text: ['恢复'] }),
     undefined,
     undefined,
-    { enabled: true, maxRetries: 6, baseDelayMs: 50 }
+    { enabled: true, maxRetries: 6, baseDelayMs: 2600 }
   )
   if (!f) return
   await f.session.send('测试', undefined, model, { responseWait: true }, 'retry')

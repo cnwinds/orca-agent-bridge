@@ -160,11 +160,22 @@ for await (const data of createInterface({ input: process.stdin })) {
       }
       // 坏行之后仍按正常回合继续输出。
       if (message === 'bad-frame') process.stdout.write('invalid\n')
-      if (message === 'retry-log') {
+      if (message === 'retry-log' || message === 'retry-recovered') {
+        const connected = (thread, turn) =>
+          '2027-01-02T00:00:01.000Z  INFO turn{otel.name="session_task.turn" thread.id=' +
+          thread + ' turn.id=' + turn + ' model=test}:responses_websocket.connect{transport="responses_websocket" api.path="/responses"}: codex_api::endpoint::responses_websocket: successfully connected to Responses WebSocket status=101\n'
         process.stderr.write(
           '2026-12-04T00:00:00.000Z  WARN codex_core::responses_retry: retrying response stream' +
-            ' turn_id=' + turnId + ' request=Sampling retries=1 max_retries=5 error=' + credential + '\n'
+            ' turn_id=' + turnId + ' request=Sampling retries=1 max_retries=5 error=' + credential + '\n' +
+            connected(childId, turnId) + connected(threadId, 'expired')
         )
+        if (message === 'retry-recovered') {
+          process.stderr.write(connected(threadId, turnId))
+          setTimeout(() => {
+            item('item/agentMessage/delta', { itemId: 'answer', delta: '恢复' })
+            finish()
+          }, 2300)
+        }
         break
       }
       if (message === 'failure') {

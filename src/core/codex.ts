@@ -296,7 +296,10 @@ export class CodexSession implements AgentSession {
       cwd: opts.cwd,
       env: {
         ...opts.env,
-        RUST_LOG: (opts.env.RUST_LOG || 'warn') + ',codex_core::responses_retry=warn',
+        // tasks 的 turn 上下文用于排除预连接、子任务和上一轮的握手。
+        RUST_LOG:
+          (opts.env.RUST_LOG || 'warn') +
+          ',codex_core::responses_retry=warn,codex_core::tasks=info,codex_api::endpoint::responses_websocket=info',
         CODEX_EXEC_SERVER_URL: 'none'
       },
       shell: false,
@@ -306,10 +309,17 @@ export class CodexSession implements AgentSession {
     proc.stderr.setEncoding('utf8')
     proc.stderr.on(
       'data',
-      retryReader((id, attempt, max) => {
-        const turn = this.turn
-        if (turn?.id === id && !turn.outcome) this.retry(turn, attempt, max)
-      })
+      retryReader(
+        (id, attempt, max) => {
+          const turn = this.turn
+          if (turn?.id === id && !turn.outcome && !turn.cancelling) this.retry(turn, attempt, max)
+        },
+        (thread, id) => {
+          const turn = this.turn
+          if (thread === this.threadId && turn?.id === id && !turn.outcome && !turn.cancelling)
+            this.reconnected(turn)
+        }
+      )
     )
     proc.stderr.on('error', () => {})
     proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。', 'PROCESS_INPUT'))
@@ -773,6 +783,14 @@ export class CodexSession implements AgentSession {
     turn.wait.retry(attempt, max)
   }
 
+  private reconnected(turn: Turn) {
+    if (!turn.retrying) return
+    turn.retrying = false
+    this.trace()?.note({ connection: 'reconnected' })
+    this.trace()?.step?.('reconnected')
+    turn.wait.retryEnd()
+  }
+
   // 只更新界面和重试诊断。
   private track(turn: Turn, method: string, p: JsonObject) {
     if (turn.cancelling) return
@@ -787,12 +805,12 @@ export class CodexSession implements AgentSession {
       main &&
       turn.retrying &&
       ((method === 'item/agentMessage/delta' && text(p.delta).trim()) ||
-        (method === 'item/started' && object(p.item) && p.item.type === 'commandExecution') ||
+        (method === 'item/started' &&
+          object(p.item) &&
+          ['commandExecution', 'agentMessage', 'reasoning'].includes(text(p.item.type))) ||
         (method === 'turn/completed' && object(p.turn) && p.turn.status === 'completed'))
     ) {
-      turn.retrying = false
-      this.trace()?.note({ connection: 'reconnected' })
-      this.trace()?.step?.('reconnected')
+      this.reconnected(turn)
     }
     if (method === 'item/agentMessage/delta' && text(p.delta).trim() && !turn.steps.size)
       this.updateWait(turn)

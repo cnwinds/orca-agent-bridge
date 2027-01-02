@@ -97,7 +97,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
 
   let plan: (body: Body, child: boolean) => Out[] | Promise<Out[]> = () => [{ text: '好' }]
   let inputTokens = 1
-  let dropNextStream = false
+  let dropNextStream: 'fast' | 'afterWait' | undefined
   let failed: unknown
   let count = 0
   const api = createServer(async (req, res) => {
@@ -110,12 +110,15 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         (req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw).toString('utf8')
       )
       if (dropNextStream) {
-        dropNextStream = false
-        const waiting = await until('等待模型响应', (s) =>
-          s.sessions.some((row) => row.responseWait?.phase === 'waiting')
-        )
-        const state = waiting.sessions.find((row) => row.responseWait)?.responseWait
-        assert.ok(state && state.elapsedSeconds >= 15 && state.attempt === undefined)
+        const drop = dropNextStream
+        dropNextStream = undefined
+        if (drop === 'afterWait') {
+          const waiting = await until('等待模型响应', (s) =>
+            s.sessions.some((row) => row.responseWait?.phase === 'waiting')
+          )
+          const state = waiting.sessions.find((row) => row.responseWait)?.responseWait
+          assert.ok(state && state.elapsedSeconds >= 15 && state.attempt === undefined)
+        }
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         res.end(
           'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_drop","status":"in_progress","output":[]}}\n\n'
@@ -755,7 +758,16 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
         t.diagnostic('真实 Codex 同窗直连和中转切换通过，未夹带原对话，命令由末端审批并执行')
 
         // 在首段文字前关闭响应流。由真实 CLI 重试，桥只同步状态，不重发消息。
-        dropNextStream = true
+        dropNextStream = 'fast'
+        plan = () => [{ text: '快速恢复' }]
+        const quick = await forwarded.prompt('短暂断流后继续')
+        if (failed) throw failed
+        assert.equal(quick.text, '快速恢复')
+        assert.ok(!quick.events.some((e) => e.type.startsWith('auto_retry_')))
+        assert.equal(quick.events.filter((e) => e.type === 'turn_end').length, 1)
+        t.diagnostic('真实 Codex 短暂断流恢复，Pi 未闪现重试活动')
+
+        dropNextStream = 'afterWait'
         plan = async () => {
           const current = await until('重试状态', (s) =>
             s.sessions.some((row) => row.responseWait?.phase === 'retrying' && row.responseWait.attempt)

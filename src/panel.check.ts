@@ -197,10 +197,18 @@ const day = {
     }
   ]
 }
+const withUsage: State = {
+  ...compact,
+  client: {
+    ...compact.client,
+    usage: { today: day, yesterday: day, week: day, seven: day, month: day }
+  }
+}
 const devices: Device[] = [
   {
     id: '34190682',
     name: '工作电脑',
+    alias: '设计机',
     online: true,
     access: { codex: '*', claude: '*', gemini: ['gemini-4-neon'] },
     update: { ...update, phase: 'current' },
@@ -272,6 +280,31 @@ const center: State = {
   }
 }
 const stopped: State = { ...fresh, host: { ...fresh.host, autoStart: true } }
+const deviceStates: State = {
+  ...center,
+  host: {
+    ...center.host,
+    devices: [
+      ...devices,
+      {
+        ...devices[0],
+        id: 'download',
+        alias: '构建机',
+        name: 'LONG-WORKSTATION-NAME-0123456789',
+        update: { ...update, version: '0.19.1', phase: 'downloading', percent: 43 }
+      },
+      {
+        ...devices[0],
+        id: 'error',
+        alias: '测试机',
+        name: '主机',
+        update: { ...update, version: '0.19.2', phase: 'error' },
+        usage: { ...devices[0].usage!, limit: { paused: true, daily: 0, weight: 1 } }
+      },
+      { id: 'old', name: '旧设备', online: false, access: { pi: '*' } }
+    ]
+  }
+}
 const grouped: State = {
   ...center,
   host: {
@@ -299,6 +332,7 @@ export default defineCheck({
   partial: { theme: 'light', ...at(partial) },
   busy: at(busy),
   compact: at(compact),
+  withUsage: at(withUsage),
   several: at(several),
   approval: { theme: 'light', ...at(approval) },
   local: at(local),
@@ -306,6 +340,7 @@ export default defineCheck({
   centers: { theme: 'light', ...at(centers) },
   stopped: at(stopped),
   center: at(center),
+  deviceStates: at(deviceStates),
   grouped: at(grouped),
   requested: { theme: 'light', ...at(requested) }
 })

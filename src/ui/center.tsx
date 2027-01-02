@@ -9,6 +9,8 @@ import {
   Heading,
   IconButton,
   Input,
+  List,
+  ListItem,
   read,
   RelativeTime,
   Row,
@@ -16,15 +18,17 @@ import {
   set,
   Stack,
   Switch,
-  Text
+  Text,
+  type IconName,
+  type Tone
 } from 'orca'
 import { providerIds, type Device, type DeviceGroup, type State } from '../protocol'
-import { groupToday, partialEstimate, priceLabel, tokens } from '../usage-format'
+import { groupToday, percent, tokens, usagePrice } from '../usage-format'
 import { accessPage, devicePage, groupPage, updatePhase } from './device'
 import { groupOptions, modelSummary, newGroupPage } from './groups'
 import { diagnosticsButton } from './diagnostics'
 import { addressSelect, endpoint, interfaceLabel } from './listen'
-import { entry, localName, nameInput, note, refreshButton, withHelp } from './parts'
+import { localName, nameInput, note, refreshButton, withHelp } from './parts'
 import { settingsPage } from './settings'
 import {
   act,
@@ -292,58 +296,94 @@ function invite(s: State) {
   )
 }
 
-// 操作状态和用量分开显示，暂停或更新中的设备仍可核对当天费用。
-function summary(s: State, d: Device): string {
-  const usage = s.host.usage.settings.mode === 'off' ? undefined : d.usage
-  const limited = s.host.usage.settings.mode === 'smart' || s.host.usage.settings.mode === 'fixed'
-  const items: string[] = []
-  if (s.host.devices.some((other) => other.id !== d.id && other.name === d.name))
-    items.push('设备 ' + d.id.slice(0, 8))
-  if (!d.relays?.length && !providerIds.some((id) => d.access[id]?.length)) items.push('还没有开放模型')
-  else if (usage && limited && usage.limit.paused) items.push('已暂停')
-  else if (usage && limited && usage.limit.daily && usage.today.turns >= usage.limit.daily)
-    items.push('已达每日上限')
-  const update = {
-    current: '',
-    available: d.update?.canUpdate ? '可更新' : '',
-    disabled: '',
-    newer: '',
-    unavailable: '',
-    offline: '',
-    requesting: '正在更新',
-    downloading: d.update?.source === 'git' ? '正在核对版本' : '正在更新',
-    waiting: d.update?.needsSourceChange ? '待旧版工作机处理' : '等待更新',
-    installing: d.update?.source === 'git' ? '正在从 GitHub 安装' : '正在更新',
-    error: '更新失败'
-  }[updatePhase(d)]
-  if (update) items.push(update)
-  return items.join(' · ')
+type Indicator = { icon: IconName; text: string; tone: Tone }
+
+function updateIndicator(d: Device): Indicator | undefined {
+  const u = d.update
+  if (!u?.version) return
+  switch (updatePhase(d)) {
+    case 'available':
+      if (u.canUpdate) return { icon: 'download', text: '可更新', tone: 'accent' }
+      return
+    case 'requesting':
+      return { icon: 'refresh', text: '已请求更新', tone: 'accent' }
+    case 'downloading':
+      return u.source === 'git'
+        ? { icon: 'refresh', text: '核对版本', tone: 'accent' }
+        : { icon: 'download', text: '下载 ' + percent(u.percent), tone: 'accent' }
+    case 'waiting':
+      return u.needsSourceChange
+        ? { icon: 'warning', text: '待工作机确认', tone: 'warning' }
+        : { icon: 'pause', text: '等待空闲', tone: 'neutral' }
+    case 'installing':
+      return { icon: 'refresh', text: d.online ? '安装中' : '等待重连', tone: 'accent' }
+    case 'error':
+      return { icon: 'error', text: '更新失败', tone: 'danger' }
+  }
+}
+
+function accessIndicator(s: State, d: Device): Indicator | undefined {
+  if (!d.relays?.length && !providerIds.some((id) => d.access[id]?.length))
+    return { icon: 'bot', text: '未开放模型', tone: 'neutral' }
+  const { mode } = s.host.usage.settings
+  if (!d.usage || (mode !== 'smart' && mode !== 'fixed')) return
+  const { limit, today } = d.usage
+  if (limit.paused) return { icon: 'pause', text: '已暂停', tone: 'warning' }
+  if (limit.daily && today.turns >= limit.daily)
+    return { icon: 'gauge', text: '已达日限', tone: 'warning' }
 }
 
 function deviceRow(s: State, d: Device) {
   const today = s.host.usage.settings.mode === 'off' ? undefined : d.usage?.today
-  const price = today?.priced
-    ? (partialEstimate(today) ? '部分估价 ' : '估价 ') + priceLabel(today)
-    : '未估价'
-  const title = d.alias || d.name
-  const original = d.alias && d.alias !== d.name ? '原名 ' + d.name : ''
-  const description = [original, summary(s, d)].filter(Boolean).join(' · ')
+  const name = d.alias || d.name
+  const original = name === d.name ? '' : '（' + d.name + '）'
+  const duplicate = s.host.devices.some((other) => other.id !== d.id && other.name === d.name)
+  const connection = d.online ? '在线' : '离线'
+  const version = d.update?.version ? 'v' + d.update.version : ''
+  const update = updateIndicator(d)
+  const access = accessIndicator(s, d)
   return (
-    <Stack key={d.id} gap="none">
-      {entry(
-        d.id,
-        title,
-        () => go({ at: 'device', id: d.id }),
-        <Badge tone={d.online ? 'success' : 'neutral'}>{d.online ? '在线' : '离线'}</Badge>,
-        description
-      )}
-      {today && (
-        <Box direction="row" justify="between" gap="xs" wrap paddingX="sm" paddingY="xs">
-          {note(today.turns ? '今日 ' + tokens(today) : '今日未使用')}
-          {today.turns > 0 && note(price)}
-        </Box>
-      )}
-    </Stack>
+    <List key={d.id} label={[name + original, connection, version].filter(Boolean).join(' · ')}>
+      <ListItem
+        icon={update?.icon ?? access?.icon ?? 'terminal'}
+        onPress={() => go({ at: 'device', id: d.id })}
+      >
+        <Row justify="between" align="start" gap="xs">
+          <Box grow minWidth={0} gap="xs">
+            <Row gap="none" wrap>
+              <Text weight="medium" size="sm">
+                {name}
+              </Text>
+              {original && note(original)}
+            </Row>
+            {(duplicate || update || access) && (
+              <Row gap="sm" wrap>
+                {duplicate && note('#' + d.id.slice(0, 8))}
+                {[update, access].map(
+                  (item) =>
+                    item && (
+                      <Text key={item.text} size="xs" tone={item.tone} muted={item.tone === 'neutral'}>
+                        {item.text}
+                      </Text>
+                    )
+                )}
+              </Row>
+            )}
+          </Box>
+          <Box shrink={false}>
+            <Badge tone={d.online ? 'success' : 'neutral'}>
+              {version ? (d.online ? version : '离线 · ' + version) : connection}
+            </Badge>
+          </Box>
+        </Row>
+        {today && (
+          <Row justify="between" gap="xs" wrap>
+            {note(today.turns ? '今日 ' + tokens(today) : '今日未使用')}
+            {today.turns > 0 && note(usagePrice(today))}
+          </Row>
+        )}
+      </ListItem>
+    </List>
   )
 }
 
