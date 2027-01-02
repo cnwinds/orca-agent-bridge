@@ -70,7 +70,14 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
       const pending = prompt('/bridge-permissions')
       const card = await wait((p) => p.type === 'extension_ui_request' && p.method === 'select', from)
       assert.ok(card.options.includes(value))
+      card.answered = true
       child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: card.id, value }) + '\n')
+      if (value === '本会话完全访问') {
+        const result = await pending
+        assert.match(result.text, /立即生效/)
+        assert.ok(!result.events.some((e) => e.method === 'confirm'))
+        return
+      }
       const confirm = await wait(
         (p) => p.type === 'extension_ui_request' && p.method === 'confirm',
         from
@@ -93,7 +100,7 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
       )
       const from = frames.length
       child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: card.id, value }) + '\n')
-      if (value === '允许本次') return
+      if (value !== '本项目完全访问') return
       const { id } = await wait((p) => p.type === 'extension_ui_request' && p.method === 'confirm', from)
       child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id, confirmed: true }) + '\n')
     },

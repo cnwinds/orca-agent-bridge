@@ -1,5 +1,13 @@
 import { assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
-import { initialState, type Action, type CliItem, type Session, type State } from './protocol'
+import {
+  agentNames,
+  initialState,
+  providerIds,
+  type Action,
+  type CliItem,
+  type Session,
+  type State
+} from './protocol'
 import * as panel from './panel'
 
 function sample() {
@@ -92,7 +100,10 @@ const tabs = { label: '使用方式' }
 const back = { text: '‹ 返回' }
 const settings = { label: '中心设置' }
 const more = { type: 'Collapsible', label: '更多' }
-const full = { label: '完全访问' }
+const full = { type: 'Switch', label: /「.+」完全访问$/ }
+const idle = { type: 'Collapsible', label: /^(其他)?空闲会话 · / }
+const authorize = { type: 'Button', text: '会话授权' }
+const revoke = { type: 'Button', text: '撤销会话授权' }
 const allowFull = { text: '确认开启完全访问' }
 const device = (label: string) => ({ type: 'ListItem', label })
 const add = { label: '开放其他服务' }
@@ -255,6 +266,199 @@ test('使用中显示服务和模型，可停止，排队时显示倒计时并�
   await clean(view)
 })
 
+test('同一中心三个项目会话只显示一个项目开关，运行中自动移出折叠组', async () => {
+  const s = active(
+    true,
+    { id: 'two', effort: 'ultra', status: 'busy' },
+    { id: 'three', agent: 'pi', model: 'team/a' }
+  )
+  s.client.id = 'primary'
+  s.centers = [s.client]
+  for (const session of s.sessions)
+    Object.assign(session, { center: s.client.host, centerId: s.client.id, access: 'project' })
+  Object.assign(s.sessions[0], { project: '项目二', path: 'D:\\next', effort: 'max' })
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ label: '添加中心' }))
+  assert.ok(!view.find({ text: 'Codex、Pi' }))
+  await view.press({ label: '模型使用说明' })
+  assert.ok(view.find({ text: /Codex、Pi。新建 Pi Chat/ }))
+  await view.press({ label: '模型使用说明' })
+  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra · ultra' }))
+  assert.ok(view.find({ label: '空闲会话 · 2' }))
+  assert.ok(!view.find({ text: '项目二' }))
+  assert.ok(!view.find({ text: 'Pi · team/a' }))
+  assert.equal(view.findAll({ text: s.client.host }).length, 1)
+  assert.equal(view.findAll({ type: 'Switch' }).length, 1)
+  assert.equal(view.valueOf({ label: '「项目一」完全访问' }), true)
+  assert.ok(!view.find({ text: /跟随项目设置|不再询问|项目完全访问/ }))
+  await view.toggle(idle)
+  assert.ok(view.find({ text: '项目二' }))
+  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra · max' }))
+  assert.equal(view.findAll({ text: '项目完全访问' }).length, 1)
+  assert.equal(view.findAll({ type: 'Switch' }).length, 1)
+  assert.ok(view.find({ text: 'Pi · team/a' }))
+  s.sessions[1].waitSeconds = 4
+  await post()
+  assert.ok(view.find({ text: 'Pi · team/a' }))
+  await view.toggle(idle)
+  s.sessions[1].status = 'ready'
+  delete s.sessions[1].waitSeconds
+  s.sessions[2].status = 'busy'
+  await post()
+  assert.ok(view.find({ text: 'Pi · team/a' }))
+  assert.ok(!view.find({ text: / · ultra$/ }))
+  await view.press({ text: '停止' })
+  assert.deepEqual(actions, [{ type: 'cancel', id: 'three' }])
+  s.sessions[2].status = 'ready'
+  await post()
+  assert.ok(view.find({ label: '空闲会话 · 3' }))
+  assert.ok(view.find({ text: '已就绪' }))
+  assert.ok(!view.find({ text: '使用中' }))
+  await clean(view)
+})
+
+test('各适配器只按真实状态展示项目、模型、档位和权限，不隐藏接入、审批与停止', async () => {
+  const s = active()
+  const session = s.sessions[0]
+  const { view, post } = await render(s)
+  for (const agent of providerIds) {
+    Object.assign(session, { agent, status: 'starting', access: 'ask', model: 'sample' })
+    await post()
+    assert.ok(!view.find(idle))
+    assert.ok(view.find({ text: agentNames[agent] + ' · sample' }))
+    assert.ok(view.find({ label: '正在接入' }))
+    assert.ok(!view.find({ text: '停止' }))
+    session.status = 'busy'
+    session.approval = { id: agent, command: 'ls', cwd: session.path, reason: '' }
+    await post()
+    assert.ok(view.find({ text: '等你确认' }))
+    assert.ok(view.find({ text: '停止' }))
+    assert.ok(!view.find(authorize))
+    session.approval = null
+    session.access = 'relay'
+    await post()
+    assert.ok(view.find({ text: '中转 · 逐次审批' }))
+    assert.ok(!view.find(authorize))
+    assert.ok(!view.find(revoke))
+  }
+  await clean(view)
+})
+
+test('临时授权空闲时仍可一键撤销，切中心和重连不误授，撤权过渡状态可见', async () => {
+  const s = active(false, {
+    id: 'other',
+    agent: 'pi',
+    model: 'team/a',
+    access: 'session',
+    center: '备用',
+    centerId: 'b',
+    fullAccess: true
+  })
+  s.client.id = 'a'
+  s.centers = [s.client, { ...s.client, id: 'b', host: '备用' }]
+  const second = s.sessions[1]
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ label: '其他空闲会话 · 1' }))
+  assert.ok(view.find({ text: '项目一 · 备用 · 空闲' }))
+  assert.ok(view.find({ label: '个人中心 · 「项目一」完全访问' }))
+  assert.ok(view.find({ text: 'Pi · team/a' }))
+  assert.equal(view.find(revoke)?.disabled, false)
+  await view.toggle(idle)
+  s.client = s.centers[1]
+  s.centers[1].status = 'connecting'
+  await post()
+  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra' }))
+  await view.toggle(idle)
+  second.access = 'ask'
+  await view.press(revoke)
+  assert.deepEqual(actions, [{ type: 'setSessionAccess', id: 'other', fullAccess: false }])
+  assert.ok(view.find({ text: /本轮仍有完全访问权限/ }))
+  assert.ok(!view.find(revoke))
+  second.fullAccess = false
+  await post()
+  assert.ok(view.find({ label: '空闲会话 · 2' }))
+  await view.toggle(idle)
+  assert.ok(!view.find(authorize))
+  await clean(view)
+})
+
+test('会话确认跟随同一个任务，收起、所属中心离线或出现审批时清除旧确认', async () => {
+  const s = active()
+  s.client.id = 'a'
+  s.centers = [s.client, { ...s.client, id: 'b', host: '备用' }]
+  const session = s.sessions[0]
+  Object.assign(session, { access: 'ask', center: '备用', centerId: 'b' })
+  const { view, actions, post } = await render(s)
+  const confirm = { text: '确认开启本会话完全访问' }
+  await view.toggle(idle)
+  await view.press(authorize)
+  await view.toggle(idle)
+  await view.toggle(idle)
+  assert.ok(!view.find(confirm))
+  await view.press(authorize)
+  session.status = 'busy'
+  await post()
+  assert.ok(view.find(confirm))
+  assert.ok(!view.find(idle))
+  s.centers[1].status = 'offline'
+  await post()
+  assert.ok(!view.find(confirm))
+  assert.ok(!view.find(authorize))
+  s.centers[1].status = 'online'
+  await post()
+  assert.ok(!view.find(confirm))
+  await view.press(authorize)
+  session.approval = { id: 'request', command: 'ls', cwd: session.path, reason: '' }
+  await post()
+  assert.ok(!view.find(confirm))
+  assert.ok(!view.find(authorize))
+  session.approval = null
+  await post()
+  assert.ok(!view.find(confirm))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
+test('运行中打开会话授权后任务结束，确认仍可见，旧中心只显示已知权限', async () => {
+  const s = active(false, { id: 'old', fullAccess: true })
+  const current = s.sessions[0]
+  Object.assign(current, { access: 'ask', status: 'busy' })
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ text: '完全访问' }))
+  assert.ok(!view.find(revoke))
+  assert.equal(view.findAll(authorize).length, 1)
+  await view.press(authorize)
+  current.status = 'ready'
+  await post()
+  assert.equal(view.valueOf(idle), true)
+  await view.press({ text: '确认开启本会话完全访问' })
+  assert.deepEqual(actions, [{ type: 'setSessionAccess', id: current.id, fullAccess: true }])
+  await clean(view)
+})
+
+test('折起服务列表后仍展示同步异常和中转风险，添加中心与项目权限互不影响', async () => {
+  const s = active()
+  s.client.hasRelays = true
+  s.client.catalogErrors = { pi: '目录没有更新。' }
+  s.client.usage = 'off'
+  const { view, actions, post } = await render(s)
+  assert.ok(view.find({ text: /Pi 本次同步失败.*目录没有更新/ }))
+  assert.ok(view.find({ text: /两台中心均可见对话/ }))
+  assert.ok(!view.find({ text: '中心已关闭用量统计。' }))
+  await view.toggle(more)
+  assert.ok(view.find({ text: '中心已关闭用量统计。' }))
+  await view.press({ label: '添加中心' })
+  assert.ok(view.find({ label: '一次性邀请' }))
+  await view.press({ label: '收起添加中心' })
+  assert.ok(!view.find({ label: '一次性邀请' }))
+  assert.ok(view.find(full))
+  s.workspace = null
+  await post()
+  assert.ok(!view.find(full))
+  assert.deepEqual(actions, [])
+  await clean(view)
+})
+
 test('等待模型时显示时长，明确重试才显示次数，压缩、排队和审批优先', async () => {
   const s = active()
   const [session] = s.sessions
@@ -361,9 +565,12 @@ test('多个会话分别显示所属项目和进度，切换项目后仍能单�
   s.workspace = { id: 'w3', name: '项目三', path: 'D:\\third' }
   s.native.path = s.workspace.path
   const { view, actions, post } = await render(s)
-  assert.ok(view.find({ text: 'Codex · gpt-6.3-astra' }))
+  assert.ok(!view.find({ text: 'Codex · gpt-6.3-astra' }))
+  assert.ok(view.find({ text: 'Codex · gpt-next' }))
   assert.ok(view.find({ text: 'Pi · team/a' }))
-  assert.ok(view.find({ text: '项目二 · 完全访问' }))
+  assert.ok(view.find({ text: '项目二' }))
+  assert.ok(view.find({ text: '完全访问' }))
+  assert.ok(view.find({ label: '「项目三」完全访问' }))
   assert.equal(view.findAll({ label: '正在处理' }).length, 2)
   assert.ok(view.find({ label: '模型使用说明' }), '有会话时仍可新建')
   assert.ok(!view.find({ text: /切回/ }))
@@ -409,46 +616,41 @@ test('开启完全访问需要确认，授权变化后旧确认失效，关闭�
   await clean(view)
 })
 
-test('会话权限开关授予需确认，撤权立即，授权后立即显示为完全访问', async () => {
+test('独立的会话授权入口保留风险确认，项目授权只读，撤销会话授权立即生效', async () => {
   const s = active(false)
   const [session] = s.sessions
   session.status = 'busy'
   session.access = 'ask'
   const { view, actions, post } = await render(s)
-  const sessionFull = { label: '本会话完全访问' }
-  assert.equal(view.valueOf(sessionFull), false)
-  assert.ok(view.find({ text: '执行命令和修改文件前先询问。' }))
-  await view.toggle(sessionFull)
+  assert.ok(String(view.find(authorize)?.props.tooltip).includes('逐次审批'))
+  await view.press(authorize)
   assert.deepEqual(actions, [])
   assert.ok(view.find({ text: /改动项目外的文件和联网/ }))
   assert.ok(view.find({ text: /确认后立即生效，不打断正在运行的任务/ }))
   await view.press({ text: '取消' })
-  assert.equal(view.valueOf(sessionFull), false)
-  await view.toggle(sessionFull)
+  assert.ok(!view.find(revoke))
+  await view.press(authorize)
   session.access = 'session'
   await post()
   assert.ok(!view.find({ text: '确认开启本会话完全访问' }))
   session.access = 'ask'
   session.fullAccess = false
   await post()
-  await view.toggle(sessionFull)
+  await view.press(authorize)
   session.access = 'session'
   await view.press({ text: '确认开启本会话完全访问' })
   assert.deepEqual(actions, [{ type: 'setSessionAccess', id: 's1', fullAccess: true }])
-  assert.equal(view.valueOf(sessionFull), true)
-  assert.ok(view.find({ text: '项目一 · 完全访问' }))
-  assert.ok(view.find({ text: '本会话完全访问已生效，命令和文件修改不再询问。' }))
-  // 撤权立即发送，无需确认。
-  session.access = 'session'
-  await post()
+  assert.ok(!view.find(authorize))
+  assert.ok(String(view.find(revoke)?.props.tooltip).includes('撤销本会话完全访问'))
   session.access = 'ask'
-  await view.toggle(sessionFull)
+  await view.press(revoke)
   assert.deepEqual(actions[1], { type: 'setSessionAccess', id: 's1', fullAccess: false })
   assert.ok(!view.find({ text: '确认开启本会话完全访问' }))
   session.access = 'project'
   await post()
-  assert.ok(view.find({ text: '跟随项目设置，当前为完全访问。' }))
-  assert.equal(view.find(sessionFull)?.disabled, true)
+  assert.ok(view.find({ text: '项目完全访问' }))
+  assert.ok(!view.find(revoke))
+  assert.ok(!view.find(authorize))
   await clean(view)
 })
 
@@ -459,9 +661,10 @@ test('中转会话不能开启本会话完全访问，审批卡只保留单次�
   session.access = 'relay'
   session.approval = { id: 'relay1', command: 'ls', cwd: session.path, reason: '' }
   const { view, actions } = await render(s)
-  const sessionFull = { label: '本会话完全访问' }
-  assert.equal(view.find(sessionFull)?.disabled, true)
-  assert.ok(view.find({ text: '中转模型始终逐次审批，不能开启本会话完全访问。' }))
+  assert.ok(view.find({ text: '中转 · 逐次审批' }))
+  assert.ok(!view.find({ label: '本会话完全访问' }))
+  assert.ok(!view.find(authorize))
+  assert.equal(view.findAll({ text: '中转模型始终逐次审批，不能开启本会话完全访问。' }).length, 1)
   assert.ok(!view.find({ type: 'Button', text: '本会话完全访问' }))
   await view.press({ text: '仅允许这一次' })
   assert.deepEqual(actions, [{ type: 'approve', id: 'relay1', accept: true }])
@@ -696,7 +899,7 @@ test('各会话的审批在任意页签和项目都可处理，旧状态和不�
   await clean(view)
 })
 
-test('审批卡可为直连 ask 会话确认完全访问，本轮后续不再询问，多张卡确认互不共用', async () => {
+test('审批卡提前说明风险，选择本会话完全访问只批准对应卡片，不再二次确认', async () => {
   const s = active(false, { id: 's2', project: '项目二', path: 'D:\\next' })
   const [first, second] = s.sessions
   for (const session of s.sessions) {
@@ -709,6 +912,7 @@ test('审批卡可为直连 ask 会话确认完全访问，本轮后续不再询
   const escalate = { type: 'Button', text: '本会话完全访问' }
   const confirmText = { text: '确认开启本会话完全访问' }
   assert.equal(view.findAll(escalate).length, 2)
+  assert.ok(!view.find(authorize))
   first.access = 'project'
   await post()
   assert.equal(view.findAll(escalate).length, 1)
@@ -718,21 +922,11 @@ test('审批卡可为直连 ask 会话确认完全访问，本轮后续不再询
   first.access = 'ask'
   await post()
   assert.equal(view.findAll(escalate).length, 2)
-  await view.press(view.findAll(escalate)[0])
-  assert.deepEqual(actions, [])
-  assert.ok(view.find({ text: /批准本次操作，并立即允许/ }))
+  assert.ok(view.find({ text: /立即批准本次操作/ }))
   assert.ok(view.find({ text: /改动项目外的文件和联网/ }))
-  assert.equal(view.findAll(confirmText).length, 1)
-  await view.press(view.findAll(escalate)[0])
-  assert.equal(view.findAll(confirmText).length, 1)
-  second.approval = null
-  await post()
-  assert.ok(!view.find(confirmText))
-  second.approval = { id: 'req2', command: 'pwd', cwd: second.path, reason: '' }
-  await post()
-  await view.press(view.findAll(escalate)[1])
   second.access = 'session'
-  await view.press(confirmText)
+  await view.press(view.findAll(escalate)[1])
+  assert.ok(!view.find(confirmText))
   assert.deepEqual(actions, [{ type: 'approve', id: 'req2', accept: true, scope: 'session' }])
   await clean(view)
 })
@@ -1648,7 +1842,10 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
   s.client.usage = { today, yesterday, week, seven, month }
   s.centers = [s.client, { id: 'b', host: '备用', status: 'offline', code: '', saved: true }]
   const { view, actions, post } = await render(s)
-  assert.ok(view.find({ text: '我的用量' }))
+  const mine = { type: 'Collapsible', label: '我的用量' }
+  assert.equal(view.valueOf(mine), false)
+  assert.ok(!view.find({ label: '统计周期' }))
+  await view.toggle(mine)
   assert.ok(!view.find({ text: '用量概览' }))
   assert.ok(view.find({ text: '0.03M' }))
   await view.select({ label: '统计周期' }, 'week')
@@ -1672,7 +1869,7 @@ test('工作机按中心切换只读统计和备注，选中离线中心仍能�
     approval: { id: 'ask', command: 'echo test', cwd: s.workspace!.path, reason: '' }
   })
   await post()
-  assert.ok(!view.find({ text: '我的用量' }))
+  assert.ok(!view.find(mine))
   await view.press({ text: '仅允许这一次' })
   assert.deepEqual(actions.at(-1), { type: 'approve', id: 'ask', accept: true })
   await view.press({ text: '重新连接' })

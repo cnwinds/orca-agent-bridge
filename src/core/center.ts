@@ -518,6 +518,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
           fullAccess: packet.fullAccess === true,
           nativeControls: packet.nativeControls === true,
           steering: packet.steer === 1,
+          liveEdits: !packet.relayed && packet.liveEdits === 1,
           tools: packet.tools === 2 ? 2 : undefined,
           chat: !packet.relayed && packet.chat === 1,
           thread: typeof packet.thread === 'string' ? packet.thread : undefined,
@@ -555,6 +556,7 @@ export function serveConnection(link: Link, runtime: Runtime) {
 
 type CentralOptions = {
   steering: boolean
+  liveEdits: boolean
   tools?: 2
   workspace: string
   model: string
@@ -999,6 +1001,10 @@ class Central {
     if (!address || typeof address === 'string') throw fault('EXECUTOR_FAILED')
     this.dir = codexDirectory('device-session-')
     if (saved && !threads?.canResume(saved)) saved = undefined
+    // thread/resume 不能更换动态工具。两端能力变化时仅重建受限线程，保留原记录。
+    const liveEdits = options.liveEdits && !fullAccess
+    const toolsChanged = !!saved && !fullAccess && (saved.liveEdits === true) !== liveEdits
+    if (toolsChanged) saved = undefined
     let activeThread: SavedThread | undefined
     const codex = (this.agent = new CodexSession({
       binary: config.binary,
@@ -1009,6 +1015,9 @@ class Central {
       workspace,
       nativeControls,
       fullAccess,
+      ...(liveEdits && {
+        queryAccess: (id: string) => this.send({ kind: 'accessQuery', turn: this.clientTurn, id })
+      }),
       persist: chat,
       onSteerReady,
       trace: () => this.trace,
@@ -1025,10 +1034,12 @@ class Central {
         // 先登记归属再告知工作机，工作机记下的会话一定能在这里找到。
         if (e.type === 'ready' && e.thread) {
           activeThread = { ...owner, id: e.thread, home, at: Date.now() }
+          if (liveEdits) activeThread.liveEdits = true
           threads?.put(activeThread)
           threads?.hold(e.thread, codex.exited)
           if (limitedAccount && accountKey && limitedAccount !== accountKey)
             return this.emit({ ...e, accountChanged: true })
+          if (toolsChanged) return this.emit({ ...e, toolsChanged: true })
         }
         if (e.type === 'failure' && e.reason === 'usageLimitExceeded') {
           if (!accountKey || !activeThread) return this.emit({ type: 'failure', text: e.text })
@@ -1078,6 +1089,19 @@ class Central {
     }
     const a = this.agent
     if (!a) throw Error()
+    if (packet.kind === 'accessResult') {
+      if (
+        a instanceof CodexSession &&
+        !this.relayed &&
+        this.state === 'busy' &&
+        this.clientTurn &&
+        packet.turn === this.clientTurn &&
+        safeId(packet.id) &&
+        typeof packet.fullAccess === 'boolean'
+      )
+        a.accessResult(packet.id, packet.fullAccess)
+      return
+    }
     if (packet.kind === 'image' && this.state === 'ready') {
       if (!isImage(packet)) throw Error('图片无效。')
       const images = [...this.images, { mimeType: packet.mimeType, data: packet.data }]
@@ -1162,6 +1186,17 @@ class Central {
     ) {
       this.approval = ''
       const expired = !packet.accept && packet.expired === true
+      const detail = packet.editFailure
+      const editFailure =
+        this.approvalTool === 'edit' &&
+        !packet.accept &&
+        !expired &&
+        (detail === 'preview_limit' ||
+          detail === 'invalid_request' ||
+          detail === 'conflict' ||
+          detail === 'permission_denied')
+          ? detail
+          : undefined
       this.trace?.step(expired ? 'timeout' : packet.accept ? 'approved' : 'denied', {
         tool: this.approvalTool
       })
@@ -1172,9 +1207,9 @@ class Central {
           confirmed: false,
           tool: this.approvalTool,
           toolPhase: expired ? 'timeout' : 'denied',
-          toolReason: expired ? 'approval_timeout' : 'rejected'
+          toolReason: expired ? 'approval_timeout' : (editFailure ?? 'rejected')
         })
-      a.approve(packet.id, packet.accept)
+      a.approve(packet.id, packet.accept, editFailure)
     } else if (packet.kind === 'cancel' && this.state === 'busy') {
       this.trace?.fail('CANCELLED', { stoppedBy: 'user', canContinue: true })
       this.approval = ''

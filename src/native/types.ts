@@ -24,6 +24,7 @@ export type Opened = {
   effort?: string
   thread?: string
   resumed?: boolean
+  toolsChanged?: true
   accountChanged?: true
 }
 // 一个 Pi Chat 窗口在工作机上的会话。各窗口互不影响。

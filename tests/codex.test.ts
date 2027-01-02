@@ -269,6 +269,41 @@ test('显式接受或拒绝单次受控编辑，同时提出的第二项随后�
   }
 })
 
+test('Codex 只向支持实时授权的工作机查询，查询取消和过期回执不影响下一轮', async (t) => {
+  const queries: string[] = []
+  const { agent, events, next } = fixture(t, 'live-edits', { queryAccess: (id) => queries.push(id) })
+  await agent.start()
+  await agent.send('query-invalid')
+  assert.match((await next('complete')).text, /无法核对工作机权限/)
+  assert.deepEqual(queries, [])
+  const query = async (message: string) => {
+    events.length = 0
+    const at = queries.length
+    await agent.send(message)
+    for (let n = 0; n < 200 && queries.length === at; n++) await sleep(10)
+    assert.equal(queries.length, at + 1)
+    return queries[at]
+  }
+  const stale = await query('query-cancel')
+  agent.cancel()
+  await next('failure')
+  for (const full of [false, true]) {
+    const id = await query('query-current')
+    agent.accessResult(stale, !full)
+    agent.accessResult(id, full)
+    agent.accessResult(id, !full)
+    assert.match((await next('complete')).text, full ? /已获完全访问/ : /逐次审批/)
+  }
+  for (const ok of [false, true]) {
+    events.length = 0
+    await agent.send('edit-long')
+    const edit = await next('edit')
+    assert.equal(edit.after.length, 5000)
+    agent.approve(edit.id, ok, ok ? undefined : 'preview_limit')
+    assert.match((await next('complete')).text, ok ? /完成本次文本写入/ : /3000 字符/)
+  }
+})
+
 test('主动阻止无效编辑并使中断回合的写入审批失效', async (t) => {
   const { agent, events, next } = fixture(t)
   await agent.start()

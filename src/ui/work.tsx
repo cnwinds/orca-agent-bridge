@@ -29,12 +29,15 @@ import {
   busy,
   centersOf,
   confirm,
+  idleExpanded,
   installing,
   invitation,
   locked,
+  revoking,
   selectedCenterId,
   sessionAccessKey,
   workMore,
+  workUsage,
   type ClientState
 } from './store'
 
@@ -128,7 +131,8 @@ function status(s: State): [string, Tone] {
       return ['已断开', 'neutral']
   }
   if (s.nativeCommands?.pi === 'changed') return ['未接入', 'warning']
-  if (s.sessions.some((session) => session.centerId === s.client.id)) return ['使用中', 'success']
+  if (s.sessions.some((x) => x.centerId === s.client.id && (x.status !== 'ready' || x.approval)))
+    return ['使用中', 'success']
   if (s.client.configuring || !s.client.agents) return ['同步中', 'neutral']
   return s.native.status === 'armed' ? ['已就绪', 'success'] : ['未接入', 'warning']
 }
@@ -146,35 +150,46 @@ function linkStatus(c: ClientState): [string, Tone] {
   }
 }
 
+const modelHelp = '新建 Pi Chat，选择带 🔗 的模型。'
+const providers = (s: State) => (s.native.providers ?? []).map((id) => agentNames[id]).join('、')
+
 function header(s: State) {
   const single = centersOf(s).length === 1
   const [label, tone] = status(s)
   const name = displayName(s.client)
   const original = originalName(s.client)
   const opened = read(addingCenter)
+  const compact =
+    s.sessions.length > 0 &&
+    s.client.status === 'online' &&
+    s.nativeCommands?.pi !== 'changed' &&
+    s.native.status === 'armed' &&
+    !!s.client.agents?.length
+  const bar = (
+    <Box direction="row" align="center" gap="xs">
+      <Box grow minWidth={0} direction="row" align="center" gap="xs">
+        <Text weight="semibold" truncate>
+          {name}
+        </Text>
+        <Badge tone={tone}>{label}</Badge>
+      </Box>
+      <Row gap="none">
+        {single && removeButton(s.client)}
+        <IconButton
+          size="sm"
+          variant="ghost"
+          icon={opened ? 'close' : 'add'}
+          label={opened ? '收起添加中心' : '添加中心'}
+          disabled={busy()}
+          onPress={() => set(addingCenter, !opened)}
+        />
+        {refreshButton()}
+      </Row>
+    </Box>
+  )
   return (
     <Stack gap="xs">
-      <Row justify="between" gap="xs">
-        <Row gap="xs">
-          <Text weight="semibold" truncate>
-            {name}
-          </Text>
-          <Badge tone={tone}>{label}</Badge>
-        </Row>
-        <Row gap="none">
-          {single && removeButton(s.client)}
-          <Button
-            size="sm"
-            variant="ghost"
-            icon="add"
-            disabled={busy()}
-            onPress={() => set(addingCenter, !opened)}
-          >
-            继续添加
-          </Button>
-          {refreshButton()}
-        </Row>
-      </Row>
+      {compact ? withHelp('模型使用', [providers(s), modelHelp].filter(Boolean).join('。'), bar) : bar}
       {original && note('原名 ' + original)}
       {single && confirmRemoval(s.client)}
     </Stack>
@@ -272,19 +287,28 @@ function commands(s: State) {
   })
 }
 
+function showProjectAccess(s: State) {
+  return (
+    s.client.status === 'online' &&
+    s.nativeCommands?.pi !== 'changed' &&
+    !!s.native.grantId &&
+    !!s.workspace &&
+    s.workspace.path === s.native.path
+  )
+}
+
 function permission(s: State) {
-  const { grantId, fullAccess, path } = s.native
-  if (!grantId) return null
+  const { grantId, fullAccess } = s.native
+  if (!grantId || !showProjectAccess(s)) return null
   const key = 'full/' + grantId
   const project = '「' + s.workspace?.name + '」'
-  const here = s.client.status === 'online' && s.workspace?.path === path && !installing(s)
   const change = (full: boolean) => act({ type: 'setFullAccess', grantId, fullAccess: full })
   return (
     <Stack gap="xs">
       <Switch
-        label="完全访问"
+        label={(centersOf(s).length > 1 ? displayName(s.client) + ' · ' : '') + project + '完全访问'}
         checked={fullAccess}
-        disabled={!here || (fullAccess ? locked() : busy())}
+        disabled={installing(s) || read(revoking) || (!fullAccess && busy())}
         onChange={(full) => {
           if (full === fullAccess) return
           // 收回权限立即生效，放开权限需要确认。
@@ -297,15 +321,9 @@ function permission(s: State) {
         '开启完全访问',
         '在' +
           project +
-          '中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。中转模型仍逐次审批。确认后立即生效，不打断正在运行的任务。',
+          '中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。中转模型仍逐次审批。确认后立即生效，不打断正在运行的任务。重启后仍有效。',
         () => change(true)
-      ) ??
-        note(
-          fullAccess
-            ? '仅限' + project + '。此中心直连模型的命令和文件修改不再询问。'
-            : project + '执行命令和修改文件前先问你。',
-          fullAccess ? 'warning' : undefined
-        )}
+      )}
     </Stack>
   )
 }
@@ -330,102 +348,166 @@ function responseWaitText({
   return parts.join(' · ')
 }
 
-function sessionPermission(s: State, { id, access, fullAccess, centerId }: Session) {
-  if (!access) return null
-  const key = sessionAccessKey(id)
+// 已由当前项目开关说明的权限不再重复。其他项目和中心必须单独标明。
+function sessionPermission(s: State, session: Session) {
+  const { id, access, fullAccess, centerId, approval } = session
+  if (!access) return fullAccess ? note('完全访问') : null
+  if (access === 'relay') return note('中转 · 逐次审批')
+  if (access === 'project') {
+    const here =
+      centerId === s.client.id &&
+      session.path === s.native.path &&
+      s.native.fullAccess &&
+      showProjectAccess(s)
+    return here ? null : note('项目完全访问')
+  }
+  if (access === 'session')
+    return (
+      <Button
+        size="xs"
+        variant="ghost"
+        tone="warning"
+        tooltip="撤销本会话完全访问，正在以完全访问运行的任务会停止"
+        disabled={installing(s) || read(revoking)}
+        onPress={() => act({ type: 'setSessionAccess', id, fullAccess: false })}
+      >
+        撤销会话授权
+      </Button>
+    )
+  if (fullAccess) return note('已撤销，本轮仍有完全访问权限', 'warning')
+  // 正在审批时直接用顶端的卡片处理，不给同一会话提供第二个授权入口。
+  if (approval) return null
   const online = centerId
-    ? s.centers.some((c) => c.id === centerId && c.status === 'online')
+    ? centersOf(s).some((c) => c.id === centerId && c.status === 'online')
     : s.client.status === 'online'
-  const relay = access === 'relay'
-  // 项目授权由项目开关管理，本会话开关只控制会话级授权。
-  const project = access === 'project'
-  const checked = access === 'session' || project
-  const change = (full: boolean) => act({ type: 'setSessionAccess', id, fullAccess: full })
-  let text: string
-  let tone: 'warning' | undefined
-  if (relay) text = '中转模型始终逐次审批，不能开启本会话完全访问。'
-  else if (checked) {
-    text = project ? '跟随项目设置，当前为完全访问。' : '本会话完全访问已生效，命令和文件修改不再询问。'
-    tone = 'warning'
-  } else if (fullAccess) {
-    text = '已收回本会话完全访问，当前轮次仍为完全访问。'
-    tone = 'warning'
-  } else text = '执行命令和修改文件前先询问。'
+  if (!online || installing(s)) return note('逐次审批')
   return (
-    <Stack gap="xs">
-      <Switch
-        label="本会话完全访问"
-        checked={checked}
-        disabled={!online || installing(s) || relay || project || (!checked && busy())}
-        onChange={(full) => {
-          if (relay || project || full === checked) return
-          // 收回本会话权限立即生效，放开需要确认。
-          if (!full) return change(false)
-          set(confirm, key)
-        }}
-      />
-      {confirming(
-        key,
-        '开启本会话完全访问',
-        '本会话中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。确认后立即生效，不打断正在运行的任务。仅对本次会话有效，中转模型仍逐次审批。',
-        () => change(true)
-      ) ?? note(text, tone)}
-    </Stack>
+    <Button
+      size="xs"
+      variant="ghost"
+      tooltip="当前逐次审批。开启完全访问，仅限本会话"
+      disabled={locked()}
+      onPress={() => set(confirm, sessionAccessKey(id))}
+    >
+      会话授权
+    </Button>
   )
 }
 
+function keepVisible({ access, fullAccess }: Session) {
+  return access === 'session' || (fullAccess && (!access || access === 'ask'))
+}
+
 function activity(s: State, session: Session) {
-  const { id, agent, model, label, effort, project, center } = session
-  const { status, approval, waitSeconds, access, compaction, responseWait } = session
+  const { id, agent, model, label, effort, project, center, centerId } = session
+  const { status, approval, waitSeconds, compaction, responseWait } = session
   const running = status === 'busy'
-  const fullAccess = session.fullAccess || access === 'session' || access === 'project'
-  const place = [center, project + (fullAccess ? ' · 完全访问' : '')].filter(Boolean).join(' · ')
-  const waiting = !approval && !compaction && !waitSeconds && responseWait ? responseWait : undefined
+  const idle = status === 'ready' && !approval
+  const showCenter = centersOf(s).length > 1 || centerId !== s.client.id
+  const place = [project, showCenter && center].filter(Boolean).join(' · ')
+  const pinned = idle && keepVisible(session)
+  const waiting = running && !approval && !compaction && !waitSeconds && responseWait
+  const queued = running && !approval && !compaction && !!waitSeconds
+  const access = sessionPermission(s, session)
   return (
-    <Stack key={id} gap="xs">
-      <Text size="sm" weight="medium">
-        {[agentNames[agent], label || model, effort].filter(Boolean).join(' · ')}
-      </Text>
-      {note(place)}
-      {(running || status === 'starting') && (
-        <Row justify="between" gap="xs">
-          {approval ? (
-            <Text size="sm" tone="warning">
-              等你确认
-            </Text>
-          ) : (
-            <Spinner
-              label={
-                !running
-                  ? '正在接入'
-                  : compaction
-                    ? '正在压缩上下文'
-                    : waitSeconds
-                      ? '排队中 · ' + waitSeconds + ' 秒'
-                      : waiting
-                        ? waiting.phase === 'retrying'
-                          ? '正在重试'
-                          : '正在等待模型响应'
-                        : '正在处理'
-              }
-            />
-          )}
-          {running && (
-            <Button
-              icon="stop"
-              variant="outline"
-              size="sm"
-              disabled={locked()}
-              onPress={() => act({ type: 'cancel', id })}
-            >
-              {waitSeconds && !approval && !compaction ? '取消排队' : '停止'}
-            </Button>
-          )}
-        </Row>
-      )}
+    <Box
+      key={id}
+      background={idle ? 'none' : 'muted'}
+      padding={idle ? 'none' : 'sm'}
+      radius="md"
+      gap="xs"
+    >
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Text size="sm" weight="semibold">
+          {pinned ? place + ' · 空闲' : place}
+        </Text>
+        {idle ? (
+          access
+        ) : (
+          <Row gap="xs" align="center">
+            {approval ? (
+              <Text size="sm" tone="warning">
+                等你确认
+              </Text>
+            ) : (
+              <Spinner
+                label={
+                  !running
+                    ? '正在接入'
+                    : compaction
+                      ? '正在压缩上下文'
+                      : queued
+                        ? '排队中 · ' + waitSeconds + ' 秒'
+                        : waiting
+                          ? waiting.phase === 'retrying'
+                            ? '正在重试'
+                            : '正在等待模型响应'
+                          : '正在处理'
+                }
+              />
+            )}
+            {running && (
+              <Button
+                icon="stop"
+                variant="outline"
+                size="sm"
+                disabled={locked()}
+                onPress={() => act({ type: 'cancel', id })}
+              >
+                {queued ? '取消排队' : '停止'}
+              </Button>
+            )}
+          </Row>
+        )}
+      </Row>
+      <Row justify="between" align="center" gap="xs" wrap>
+        {note([agentNames[agent], label || model, effort].filter(Boolean).join(' · '))}
+        {!idle && access}
+      </Row>
       {running && compaction && !approval && note(compactionText(compaction))}
-      {running && waiting && note(responseWaitText(waiting))}
-      {sessionPermission(s, session)}
+      {waiting && note(responseWaitText(waiting))}
+      {session.access === 'ask' &&
+        !approval &&
+        confirming(
+          sessionAccessKey(id),
+          '开启本会话完全访问',
+          '仅限「' +
+            place +
+            '」的这次会话。直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。确认后立即生效，不打断正在运行的任务。关闭或断开后失效。',
+          () => act({ type: 'setSessionAccess', id, fullAccess: true })
+        )}
+    </Box>
+  )
+}
+
+function sessions(s: State) {
+  if (!s.sessions.length) return null
+  const active: Session[] = []
+  const granted: Session[] = []
+  const idle: Session[] = []
+  for (const session of s.sessions) {
+    if (session.status !== 'ready' || session.approval) active.push(session)
+    // 即便会话空闲，也不能把临时授权的撤销入口和撤权过渡提示折起来。
+    else if (keepVisible(session)) granted.push(session)
+    else idle.push(session)
+  }
+  const expanded = read(idleExpanded)
+  return (
+    <Stack gap="sm">
+      {active.map((x) => activity(s, x))}
+      {granted.map((x) => activity(s, x))}
+      {idle.length > 0 && (
+        <Collapsible
+          title={(granted.length ? '其他空闲会话 · ' : '空闲会话 · ') + idle.length}
+          open={expanded}
+          onChange={(open) => {
+            if (!open && idle.some((x) => read(confirm) === sessionAccessKey(x.id))) set(confirm, '')
+            set(idleExpanded, open)
+          }}
+        >
+          {expanded && <Stack gap="sm">{idle.map((x) => activity(s, x))}</Stack>}
+        </Collapsible>
+      )}
     </Stack>
   )
 }
@@ -434,10 +516,10 @@ function ready(s: State) {
   const available = s.native.providers ?? []
   const missing =
     s.client.agents?.filter((id) => !available.includes(id) || s.client.catalogErrors?.[id]) ?? []
-  const names = (ids: typeof available) => ids.map((id) => agentNames[id]).join('、')
+  if (s.sessions.length && !s.client.hasRelays && !s.client.canRelay && !missing.length) return null
   return (
     <Stack gap="xs">
-      {withHelp('模型使用', '新建 Pi Chat，选择带 🔗 的模型。', note(names(available)))}
+      {!s.sessions.length && withHelp('模型使用', modelHelp, note(providers(s)))}
       {s.client.hasRelays &&
         note(
           '标为「中转」的模型会经另一台中心处理。两台中心均可见对话和工具数据，命令和修改始终在本机逐次审批。',
@@ -493,14 +575,13 @@ function ownUsage(s: State) {
     return s.client.id && s.client.status === 'online' && s.client.agents
       ? note('尚未收到本机用量。请确认中心支持用量同步。')
       : null
-  if (typeof data === 'object') return usagePanel(data, '我的用量')
+  if (data === 'off') return null
+  if (data === 'error') return note('暂时无法读取本机用量。', 'warning')
+  const opened = read(workUsage)
   return (
-    <Stack gap="xs">
-      <Text size="sm" weight="semibold">
-        我的用量
-      </Text>
-      {data === 'off' ? note('中心已关闭用量统计。') : note('暂时无法读取本机用量。', 'warning')}
-    </Stack>
+    <Collapsible title="我的用量" open={opened} onChange={(v) => set(workUsage, v)}>
+      {opened && usagePanel(data, null)}
+    </Collapsible>
   )
 }
 
@@ -512,6 +593,7 @@ function options(s: State) {
     <Collapsible title="更多" open={opened} onChange={(v) => set(workMore, v)}>
       {opened && (
         <Stack gap="sm">
+          {s.client.usage === 'off' && note('中心已关闭用量统计。')}
           {id && (
             <Stack gap="xs">
               <Text size="sm" weight="medium">
@@ -580,7 +662,6 @@ export function work(s: State) {
   const adding = read(addingCenter)
   return (
     <Stack gap="sm">
-      {centerList(s)}
       {header(s)}
       {adding && (
         <Box background="muted" padding="sm" radius="md" gap="xs">
@@ -613,10 +694,11 @@ export function work(s: State) {
         </Button>
       )}
       {commands(s)}
-      {s.sessions.map((session) => activity(s, session))}
+      {sessions(s)}
       {s.sessions.length > 0 && <Separator />}
+      {permission(s)}
       {online && session(s)}
-      {online && s.nativeCommands?.pi !== 'changed' && permission(s)}
+      {centerList(s)}
       {ownUsage(s)}
       {updating(s)}
       {saved && link !== 'pending' && (

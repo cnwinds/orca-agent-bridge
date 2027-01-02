@@ -690,6 +690,8 @@ export function createPiServer(
         if (t.cancelling) return finish(t, '')
         if (agent === 'codex' && ready.accountChanged)
           note('当前账号额度已用尽，已切换至其他可用账号，正在继续任务。')
+        else if (fresh && ready.toolsChanged)
+          note('工作机编辑工具已变更，已新建会话，将从本机记录补充可用的上下文。')
         else if (fresh && !change) note('中心未能恢复原会话，已新建会话，将从本机记录补充可用的上下文。')
         extra = { images: [...earlier, ...attached].slice(-imageLimit.count), context }
         if (!extended) whole = withContext(message, context)

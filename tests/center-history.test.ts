@@ -149,6 +149,28 @@ test('会话只能由原来的设备在原来的项目里恢复，中心重启�
   assert.deepEqual([back.thread, back.resumed], [thread, true])
 })
 
+test('Codex 编辑工具升级和回退时重建一次，能力相同时继续原线程', async (t) => {
+  const { runtime, device, saved } = setup(t)
+  const work = device(runtime())
+  const old = await work.start()
+  work.stop()
+  const fresh = await work.start({ liveEdits: 1, thread: old.thread })
+  assert.equal(fresh.toolsChanged, true)
+  assert.equal(fresh.resumed, false)
+  assert.notEqual(fresh.thread, old.thread)
+  work.stop()
+  const same = device(runtime(), work.id)
+  const resumed = await same.start({ liveEdits: 1, thread: fresh.thread })
+  assert.equal(resumed.resumed, true)
+  assert.equal(resumed.thread, fresh.thread)
+  assert.equal(resumed.toolsChanged, undefined)
+  same.stop()
+  const legacy = await same.start({ thread: fresh.thread })
+  assert.equal(legacy.toolsChanged, true)
+  assert.equal(legacy.resumed, false)
+  assert.equal(saved().length, 3)
+})
+
 test('旧版工作机仍使用不保存的会话，也不会收到新的标识', { timeout: 30000 }, async (t) => {
   const { runtime, device, saved } = setup(t)
   const work = device(runtime())

@@ -1,5 +1,6 @@
 import { test, type TestContext } from 'node:test'
 import { strict as assert } from 'node:assert'
+import { randomUUID } from 'node:crypto'
 import {
   chmodSync,
   existsSync,
@@ -84,6 +85,29 @@ test('仅允许唯一局部替换，保持换行、BOM 和相邻文本', (t) => 
   change.apply()
   assert.equal(readFileSync(file, 'utf8'), body.replace('old', '新版'))
   assert.throws(() => change.apply())
+})
+
+test('Codex 完全访问放开预览长度和整篇精确替换，保留文件身份、路径、唯一匹配和字节上限', (t) => {
+  const { root, other } = project(t)
+  const edit = (path: string, before: string, after: string) =>
+    prepareEdit(root, { type: 'edit', id: 'live', path, before, after }, true)
+  const file = join(root, 'note')
+  const long = '字'.repeat(349525) + '!'
+  assert.equal(Buffer.byteLength(long), 1024 * 1024)
+  edit('note', '', long).apply()
+  assert.throws(() => edit('note', '', 'overwrite'))
+  assert.throws(() => edit('note', '字', 'ambiguous'))
+  assert.throws(() => edit('note', '!', 'too long'))
+  assert.throws(() => edit('note', long, long + '!'))
+  assert.throws(() => edit('../other', '', 'outside'))
+  assert.throws(() => edit('.env', '', 'sensitive'))
+  symlinkSync(other, join(root, 'link'), dirLink)
+  assert.throws(() => edit('link/file', '', 'outside'))
+  edit('note', long, 'short').apply()
+  const stale = edit('note', 'short', 'overwrite')
+  writeFileSync(file, 'changed')
+  assert.throws(() => stale.apply())
+  assert.equal(readFileSync(file, 'utf8'), 'changed')
 })
 
 test('审批期间删除、修改、同内容替换或者移到链接目录都要重审', (t) => {
@@ -621,8 +645,17 @@ test('Codex 授权本会话后，已排队和后续的审批直接放行，撤�
   })
   const { sid } = sent.at(-1)!
   const event = (e: unknown) => incoming({ sid, kind: 'event', event: e })
+  assert.equal(sent.at(-1)!.liveEdits, 1)
+  const query = (turn: unknown) => incoming({ sid, kind: 'accessQuery', turn, id: randomUUID() })
+  const access = () => sent.filter((p) => p.kind === 'accessResult').map((p) => p.fullAccess)
+  query('idle')
   event({ type: 'ready', model: 'test', fullAccess: false })
   chat.send('运行')
+  const turn = sent.at(-1)!.turn
+  incoming({ sid, kind: 'accessQuery', turn, id: 'invalid' })
+  query('other')
+  query(turn)
+  assert.deepEqual(access(), [false])
   const ask = (id: string) => event({ type: 'approval', id, command: 'ls ' + id, cwd: root, reason: '' })
   const approvals = () => sent.filter((p) => p.kind === 'approve').map((p) => [p.id, p.accept])
   for (const id of ['a', 'b', 'c']) ask(id)
@@ -635,10 +668,26 @@ test('Codex 授权本会话后，已排队和后续的审批直接放行，撤�
     ['a', 'b', 'c', 'd'].map((id) => [id, true])
   )
   assert.deepEqual(shown, ['ls a'])
+  query(turn)
+  assert.deepEqual(access(), [false, true])
+  const file = join(root, 'live.txt')
+  writeFileSync(file, 'old')
+  const long = 'x'.repeat(5000)
+  const edit = (id: string, before: string, after: string) =>
+    event({ type: 'edit', id, path: 'live.txt', before, after, fullAccess: true })
+  edit('long', 'old', long)
+  assert.equal(readFileSync(file, 'utf8'), long)
+  assert.deepEqual(approvals().at(-1), ['long', true])
   elevated = false
+  query(turn)
+  assert.deepEqual(access(), [false, true, false])
+  edit('revoked', long, 'forbidden')
+  assert.deepEqual(approvals().at(-1), ['revoked', false])
+  assert.equal(sent.at(-1)!.editFailure, 'preview_limit')
+  assert.equal(readFileSync(file, 'utf8'), long)
   ask('e')
   assert.deepEqual(shown, ['ls a', 'ls e'])
-  assert.equal(approvals().length, 4)
+  assert.equal(approvals().length, 6)
   chat.stop()
 })
 

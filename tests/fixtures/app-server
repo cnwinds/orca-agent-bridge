@@ -110,7 +110,13 @@ for await (const data of createInterface({ input: process.stdin })) {
         assert.equal(params.config.web_search, 'live')
       } else {
         const [tool] = params.dynamicTools
-        assert.equal(params.dynamicTools.length, 1)
+        const live = mode === 'live-edits'
+        assert.equal(params.dynamicTools.length, live ? 2 : 1)
+        assert.equal(tool.inputSchema.properties.after.maxLength, live ? 1048576 : 3000)
+        if (live) {
+          assert.equal(params.dynamicTools[1].name, 'get_workstation_access')
+          assert.match(params.developerInstructions, /get_workstation_access/)
+        }
         assert.equal(tool.name, 'propose_file_edit')
         assert.deepEqual(tool.inputSchema.required, ['path', 'before', 'after'])
         assert.equal(tool.inputSchema.additionalProperties, false)
@@ -201,11 +207,21 @@ for await (const data of createInterface({ input: process.stdin })) {
         command('child', { threadId: childId, turnId: 'child-turn' })
         break
       }
+      if (message.startsWith('query-')) {
+        request('query', 'item/tool/call', {
+          tool: 'get_workstation_access', threadId, turnId, environmentId,
+          arguments: message === 'query-invalid' ? { fullAccess: true } : {}
+        })
+        break
+      }
       if (message.startsWith('edit')) {
         const args = { path: 'src/main.ts', before: 'old', after: 'new' }
         const call = { tool: 'propose_file_edit', threadId, turnId, arguments: args }
         const invoke = (id, overrides = {}) => request(id, 'item/tool/call', { ...call, ...overrides })
-        if (message === 'edit-invalid') {
+        if (message === 'edit-long') {
+          args.after = '文'.repeat(5000)
+          invoke('large-edit')
+        } else if (message === 'edit-invalid') {
           invoke(41, { threadId: 'other' })
           invoke(42, { turnId: 'other' })
           invoke(43, { tool: 'not_allowed' })
@@ -269,7 +285,15 @@ for await (const data of createInterface({ input: process.stdin })) {
       finish('interrupted')
       break
     case undefined:
-      if (id === 'edit-request') {
+      if (id === 'query' || id === 'large-edit') {
+        if (message === 'query-cancel') {
+          assert.equal(result.success, false)
+          break
+        }
+        const text = result.contentItems[0].text
+        item('item/completed', { item: { id: 'decision', type: 'agentMessage', text } })
+        finish()
+      } else if (id === 'edit-request') {
         assert.equal(result.contentItems[0].type, 'inputText')
         if (message !== 'edit-cancel') first = result.success
         else assert.equal(result.success, false)

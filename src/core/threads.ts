@@ -11,6 +11,8 @@ export type SavedThread = {
   // 上轮因额度中断时仅保留中心侧的身份摘要。下次接入优先选其他可用登录。
   limitedAccount?: string
   full: boolean
+  // Codex 恢复会话时沿用首次创建的动态工具。
+  liveEdits?: true
   at: number
 }
 

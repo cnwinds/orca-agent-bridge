@@ -524,16 +524,18 @@ function usageHeading(stats: UsageSummary, expanded: boolean) {
 }
 
 // 设备用量和工作机「我的用量」共用同一份五周期统计组件。
-export function usagePanel(data: Record<UsagePeriod, UsageSummary>, title = '用量概览') {
+export function usagePanel(data: Record<UsagePeriod, UsageSummary>, title: string | null = '用量概览') {
   const selected = read(period)
   const stats = data[selected]
   const expanded = read(usageExpanded)
   const listed = stats.models.reduce((n, m) => n + m.turns, 0)
   return (
     <Stack gap="sm">
-      <Text size="sm" weight="semibold">
-        {title}
-      </Text>
+      {title && (
+        <Text size="sm" weight="semibold">
+          {title}
+        </Text>
+      )}
       <Tabs
         label="统计周期"
         value={selected}

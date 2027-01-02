@@ -8,10 +8,11 @@ import { isWorkOp } from './work-ops.ts'
 import { beginTool, toolOutcome, safeTool, recordCommand, executorPacket } from './tool-diagnostic.ts'
 import type { NativeEvent, Opened } from '../native/types.ts'
 import { approvalTimeoutSeconds, type Provider, type Session } from '../protocol.ts'
-import type { AgentsEvent, CodexEvent, CompactionEvent, ResponseWaitEvent } from './api.ts'
+import type { AgentsEvent, CodexEvent, CompactionEvent, EditFailure, ResponseWaitEvent } from './api.ts'
 import { record, safeId } from './center.ts'
 import { commandEvent } from './commands.ts'
-import { prepareEdit } from './edit.ts'
+import { prepareEdit, PreviewLimit } from './edit.ts'
+import { systemCode } from './runtime-io.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
 import { fitsSteer, legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
 import { within } from './platform.ts'
@@ -192,6 +193,7 @@ export class Conversation {
         fullAccess,
         nativeControls: true,
         steer: 1,
+        ...(agent === 'codex' && !fullAccess && { liveEdits: 1 }),
         ...((agent === 'cursor' || agent === 'dsh') && { tools: 2 }),
         ...(chat && { chat: 1, ...(thread && { thread }) }),
         ...serviceFlag(agent)
@@ -215,6 +217,24 @@ export class Conversation {
     if (this.ended) return
     try {
       if (packet.kind === 'agyTool') return this.tool(packet)
+      if (packet.kind === 'accessQuery') {
+        if (
+          this.executor &&
+          !this.view.fullAccess &&
+          this.view.status === 'busy' &&
+          !this.cancelling &&
+          this.turn &&
+          packet.turn === this.turn &&
+          safeId(packet.id)
+        )
+          this.transmit({
+            kind: 'accessResult',
+            id: packet.id,
+            turn: this.turn,
+            fullAccess: this.options.elevated?.() === true
+          })
+        return
+      }
       if (packet.kind === 'exec') {
         if (this.work) throw Error()
         executorPacket(this.trace, packet.request, true)
@@ -458,6 +478,7 @@ export class Conversation {
         model: view.model,
         effort: e.effort,
         ...(e.accountChanged === true && { accountChanged: true as const }),
+        ...(e.toolsChanged === true && { toolsChanged: true as const }),
         ...(typeof e.thread === 'string' &&
           /^[A-Za-z0-9_-]{1,64}$/.test(e.thread) && { thread: e.thread, resumed: e.resumed === true })
       })
@@ -509,10 +530,19 @@ export class Conversation {
 
   private edit(e: Extract<CodexEvent, { type: 'edit' }>) {
     const { path } = this.view
-    const reply = (accept: boolean, expired?: boolean) =>
-      this.transmit({ kind: 'approve', id: e.id, accept, ...(expired && { expired: true }) })
+    const reply = (accept: boolean, expired?: boolean, editFailure?: EditFailure) =>
+      this.transmit({
+        kind: 'approve',
+        id: e.id,
+        accept,
+        ...(expired && { expired: true }),
+        ...(editFailure && { editFailure })
+      })
+    const denied = (err: unknown) => ['EACCES', 'EPERM', 'EROFS'].includes(systemCode(err))
     try {
-      const edit = prepareEdit(path, e)
+      // 以本机实时授权为准。查询回执、模型参数和中心的启动模式都不能授予写权限。
+      const elevated = this.options.elevated?.() === true
+      const edit = prepareEdit(path, e, elevated)
       this.ask(
         {
           kind: 'edit',
@@ -523,40 +553,54 @@ export class Conversation {
         },
         (ok, expired) => {
           if (ok) {
+            if (elevated && !this.options.elevated?.()) return reply(false)
             try {
               edit.apply()
               this.trace?.step('completed', { tool: 'edit' })
               this.options.event({ type: 'tool', text: '已写入 ' + e.path })
-            } catch {
+            } catch (err) {
+              const reason = denied(err) ? 'permission_denied' : 'conflict'
               this.trace?.warn('TOOL_FAILED', {
                 stage: 'tool',
                 tool: 'edit',
                 toolPhase: 'failed',
-                toolReason: 'conflict'
+                toolReason: reason
               })
-              this.options.event({ type: 'tool', text: '目标已更改或无法写入，修改未应用。' })
-              ok = false
+              this.options.event({
+                type: 'tool',
+                text:
+                  reason === 'permission_denied'
+                    ? '系统拒绝写入，请检查文件和父目录的写权限。'
+                    : '目标已更改或无法写入，修改未应用。'
+              })
+              return reply(false, false, reason)
             }
           }
           reply(ok, expired)
         }
       )
     } catch (err) {
+      const reason =
+        err instanceof PreviewLimit
+          ? 'preview_limit'
+          : denied(err)
+            ? 'permission_denied'
+            : 'invalid_request'
       this.trace?.warn('TOOL_DENIED', {
         stage: 'tool',
         tool: 'edit',
         toolPhase: 'denied',
-        toolReason: 'invalid_request',
+        toolReason: reason,
         stoppedBy: 'policy'
       })
       this.options.event({
         type: 'tool',
         text:
-          err instanceof Error && /[\u4e00-\u9fff]/.test(err.message)
+          err instanceof Error && !('code' in err) && /[\u4e00-\u9fff]/.test(err.message)
             ? err.message
             : '文件不符合修改要求。'
       })
-      reply(false)
+      reply(false, false, reason)
       this.channel.changed()
     }
   }

@@ -95,12 +95,29 @@ const other: Session = {
   fullAccess: true
 }
 const busy: State = { ...ready, sessions: [session] }
+// 同一中心下，两个项目的会话共用各自的长期授权。只有一个会话在运行。
+const projectSession: Session = {
+  ...session,
+  center: ready.client.host,
+  access: 'project',
+  fullAccess: true
+}
+const compact: State = {
+  ...ready,
+  native: { ...ready.native, fullAccess: true },
+  sessions: [
+    { ...other, center: ready.client.host, access: 'project', status: 'ready' },
+    projectSession,
+    { ...projectSession, id: 'three', status: 'ready', effort: 'max' }
+  ]
+}
 const several: State = {
   ...ready,
   sessions: [
-    { ...session, compaction: { elapsedSeconds: 12, timeoutSeconds: 1800 } },
-    { ...other, waitSeconds: 6 },
-    { ...other, id: 'three', status: 'ready' }
+    { ...session, access: 'ask', compaction: { elapsedSeconds: 12, timeoutSeconds: 1800 } },
+    { ...other, access: 'session', waitSeconds: 6 },
+    { ...other, access: 'session', id: 'three', status: 'ready' },
+    { ...plain, access: 'relay', id: 'four', status: 'ready' }
   ]
 }
 const approval: State = {
@@ -281,6 +298,7 @@ export default defineCheck({
   ready: at(ready),
   partial: { theme: 'light', ...at(partial) },
   busy: at(busy),
+  compact: at(compact),
   several: at(several),
   approval: { theme: 'light', ...at(approval) },
   local: at(local),

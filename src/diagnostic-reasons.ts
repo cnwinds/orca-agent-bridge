@@ -3,6 +3,7 @@ const reasons: Record<string, string> = {
   file_not_found: '文件不存在',
   permission_denied: '访问被拒绝',
   invalid_file: '文件类型或内容不支持',
+  preview_limit: '超过逐次审批的编辑范围',
   conflict: '状态冲突',
   rejected: '操作被拒绝',
   cancelled: '操作已取消',

@@ -45,6 +45,7 @@ export type CodexEvent =
       // 保存在中心、以后可以恢复的 Codex 会话。
       thread?: string
       resumed?: boolean
+      toolsChanged?: true
       accountChanged?: true
     }
   | { type: 'delta'; text: string }
@@ -56,6 +57,8 @@ export type CodexEvent =
 
 export type StartOptions = {
   onSteerReady?: () => void
+  // 仅支持实时权限查询的直连工作机提供。结果只用于告知模型。
+  queryAccess?: (id: string) => void
   trace?: () => Trace | undefined
   meter?: Meter
   expectedEmail?: string
@@ -77,12 +80,13 @@ export type StartOptions = {
   emit: (event: CodexEvent, failure?: Code) => void
 }
 
+export type EditFailure = 'preview_limit' | 'invalid_request' | 'conflict' | 'permission_denied'
 export interface AgentSession {
   // 只有明确未写入时才允许工作机改为排队。回调对应本次输入，不得复用到下一轮。
   steer?(text: string, images: Image[], accepted: () => void, deferred: () => void): boolean
   start(): Promise<void>
   send(text: string, effort?: string, model?: string, extra?: Extra): Promise<void>
-  approve(id: string, accept: boolean): void
+  approve(id: string, accept: boolean, editFailure?: EditFailure): void
   cancel(): void
   close(): void
 }

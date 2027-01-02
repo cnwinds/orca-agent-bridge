@@ -4,9 +4,10 @@ import { pluginVersion } from './version.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { posix, win32 } from 'node:path'
-import type { AgentSession, CodexEvent, StartOptions } from './api.ts'
+import type { AgentSession, CodexEvent, EditFailure, StartOptions } from './api.ts'
 import { cleanCatalog, safeEffort, safeModel, type ModelCatalog } from './models.ts'
 import { commandEvent } from './commands.ts'
+import { editSizeLimit, fitsEdit } from './edit.ts'
 import { recordCommand } from './tool-diagnostic.ts'
 import { dataUrl, withContext, type Extra, type Image } from './input.ts'
 import { lineReader } from './lines.ts'
@@ -77,6 +78,12 @@ const FEATURE_OFF = [
 const missingThread = '中心已没有这份会话。'
 const NOT_ALLOWED = '需要在工作机确认的命令，不能申请网络、额外权限或永久授权。'
 
+const ACCESS_TOOL = {
+  name: 'get_workstation_access',
+  description: '查询当前工作机实际执行权限，不会申请或改变权限。授权可能在本轮内变化。',
+  inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  deferLoading: false
+}
 const EDIT_TOOL = {
   name: 'propose_file_edit',
   description:
@@ -94,18 +101,28 @@ const EDIT_TOOL = {
   deferLoading: false
 }
 
-function validEdit(args: unknown): args is { path: string; before: string; after: string } {
+const LIVE_EDIT_TOOL = {
+  ...EDIT_TOOL,
+  description:
+    '在工作机项目内编辑普通 UTF-8 文本。即使显示 read-only 也可提交，由工作机核对实时授权。path 为相对路径，before 为唯一匹配的原文，留空仅可新建文件，after 为非空新文本。逐次审批每段限 3000 字符且只能局部替换。完全访问可整篇精确替换，文件和各段最多 1 MiB。禁止敏感路径。',
+  inputSchema: {
+    ...EDIT_TOOL.inputSchema,
+    properties: {
+      path: EDIT_TOOL.inputSchema.properties.path,
+      before: { type: 'string', maxLength: editSizeLimit },
+      after: { type: 'string', minLength: 1, maxLength: editSizeLimit }
+    }
+  }
+}
+
+function validEdit(
+  args: unknown,
+  live: boolean
+): args is { path: string; before: string; after: string } {
   if (!object(args) || Object.keys(args).length !== 3) return false
   const { path, before, after } = args
   if (typeof path !== 'string' || typeof before !== 'string' || typeof after !== 'string') return false
-  if (
-    !path ||
-    path.length > 512 ||
-    before.length > 3000 ||
-    after.length > 3000 ||
-    !after ||
-    before === after
-  )
+  if (!path || path.length > 512 || !fitsEdit(before, after, live) || !after || before === after)
     return false
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(path + before + after))
     return false
@@ -234,6 +251,7 @@ export class CodexSession implements AgentSession {
   private turn?: Turn
   // 依次交给工作机确认，只有第一项正在显示。
   private approvals: Approval[] = []
+  private accessQueries = new Map<string, RpcId>()
   private readonly children = new Map<string, Child>()
   // 恢复的会话在第一条消息时才绑定工作机。
   private environments?: JsonObject[]
@@ -412,7 +430,11 @@ export class CodexSession implements AgentSession {
         ...(opts.model ? { model: opts.model } : {}),
         developerInstructions: full
           ? '本次会话已在工作机获授权。仅在所选工作机环境执行任务，可用项目命令、apply_patch 和联网查询。仅处理用户请求的内容，避免无关改动。不得读取登录令牌或私钥。'
-          : '只在已选工作机目录操作。编辑或新建文本只能调用 propose_file_edit，等待工作机确认结果。禁止通过命令、apply_patch 或其他手段写入。请求被拒绝后不换其他途径重试。子任务没有 propose_file_edit，只能查阅和运行命令，修改由主任务提交。不要读取密钥、令牌或登录配置。',
+          : '只在已选工作机目录操作。即使启动时显示 read-only，也可以用 propose_file_edit 在工作机编辑或新建文本。请实际提交并核对工具结果，不要仅凭启动时的沙箱提示判定文件不可写。' +
+            (opts.queryAccess
+              ? '工作机可在本轮内授权。命令获批后准备修改文件，或准备告知用户权限不足时，先调用 get_workstation_access 核对当前权限。已获完全访问就继续完成任务，无需用户再发消息。只有工作机确认完全访问时才可通过工作机命令写入。'
+              : '禁止通过命令写入。') +
+            '本轮不要使用 apply_patch。请求被拒绝后不换其他途径重试。子任务没有编辑工具时由主任务提交修改。不要读取密钥、令牌或登录配置。',
         config: { mcp_servers: mcpServers, web_search: full ? 'live' : 'disabled' }
       }
       const confirmed = (reply: JsonObject, resumed: boolean) => {
@@ -449,7 +471,7 @@ export class CodexSession implements AgentSession {
       reply ??= await this.rpc('thread/start', {
         ...policy,
         ephemeral: !opts.persist,
-        dynamicTools: full ? [] : [EDIT_TOOL],
+        dynamicTools: full ? [] : opts.queryAccess ? [LIVE_EDIT_TOOL, ACCESS_TOOL] : [EDIT_TOOL],
         environments
       })
       if (!confirmed(reply, resumed) || !object(reply.thread)) {
@@ -732,7 +754,14 @@ export class CodexSession implements AgentSession {
   }
 
   private updateWait(turn: Turn) {
-    if (turn.steps.size || turn.compaction || turn.cancelling || turn.outcome || this.approvals.length)
+    if (
+      turn.steps.size ||
+      turn.compaction ||
+      turn.cancelling ||
+      turn.outcome ||
+      this.approvals.length ||
+      this.accessQueries.size
+    )
       turn.wait.tool()
     else turn.wait.result()
   }
@@ -1052,15 +1081,24 @@ export class CodexSession implements AgentSession {
     }
     if (method === 'item/tool/call') {
       const args = p.arguments
-      if (
+      const valid =
         !this.opts.fullAccess &&
-        this.approvals.length < MAX_APPROVALS &&
+        this.approvals.length + this.accessQueries.size < MAX_APPROVALS &&
         this.current(p) &&
         (p.environmentId == null || p.environmentId === this.opts.environmentId) &&
-        p.tool === EDIT_TOOL.name &&
-        !p.namespace &&
-        validEdit(args)
+        !p.namespace
+      if (
+        valid &&
+        p.tool === ACCESS_TOOL.name &&
+        this.opts.queryAccess &&
+        object(args) &&
+        !Object.keys(args).length
       ) {
+        const query = randomUUID()
+        this.turn?.wait.tool()
+        this.accessQueries.set(query, id)
+        this.opts.queryAccess(query)
+      } else if (valid && p.tool === EDIT_TOOL.name && validEdit(args, !!this.opts.queryAccess)) {
         this.prompt(id, {
           type: 'edit',
           id: randomUUID(),
@@ -1077,7 +1115,8 @@ export class CodexSession implements AgentSession {
           stoppedBy: 'policy',
           confirmed: false
         })
-        this.editResult(id, false)
+        if (p.tool === ACCESS_TOOL.name) this.toolResult(id, false, '无法核对工作机权限，未更改权限。')
+        else this.editResult(id, false, 'invalid_request')
       }
       return
     }
@@ -1153,11 +1192,38 @@ export class CodexSession implements AgentSession {
     })
   }
 
-  private editResult(id: RpcId, success: boolean): void {
-    const message = success
-      ? '工作机已批准并完成本次文本写入。'
-      : '工作机拒绝或无法完成此次编辑。不得改用命令写入。'
+  accessResult(query: string, fullAccess: boolean): void {
+    const id = this.accessQueries.get(query)
+    if (id === undefined || !this.turn || this.turn.cancelling) return
+    this.accessQueries.delete(query)
+    const message = fullAccess
+      ? '工作机当前已获完全访问，本轮立即生效。可用 propose_file_edit 编辑项目文件，包括整篇精确替换，也可在工作机执行写入命令。'
+      : '工作机当前逐次审批。请用 propose_file_edit 提交局部编辑，等待工作机确认。不可通过命令写入。'
+    this.toolResult(id, true, message)
+    this.updateWait(this.turn)
+  }
+
+  private toolResult(id: RpcId, success: boolean, message: string): void {
     this.write({ id, result: { success, contentItems: [{ type: 'inputText', text: message }] } })
+  }
+
+  private editResult(id: RpcId, success: boolean, failure?: EditFailure): void {
+    const reasons: Record<EditFailure, string> = {
+      preview_limit:
+        '未写入。逐次审批只允许局部替换，原文和新文各限 3000 字符。请用 propose_file_edit 提交较小的修改。',
+      invalid_request: '未写入。请核对项目相对路径、原文是否唯一匹配、文件类型和大小。',
+      conflict: '未写入。文件已变化或无法写入，请重新核对目标文件。',
+      permission_denied: '未写入。工作机操作系统拒绝访问，请检查文件和父目录的写权限。'
+    }
+    this.toolResult(
+      id,
+      success,
+      success
+        ? '工作机已批准并完成本次文本写入。'
+        : failure
+          ? reasons[failure]
+          : '工作机拒绝或无法完成此次编辑。不得改用命令写入。'
+    )
   }
 
   // 请求来自本轮的主任务，或由它分派且仍在进行的子任务。
@@ -1182,12 +1248,12 @@ export class CodexSession implements AgentSession {
     this.emit(next.event)
   }
 
-  approve(id: string, accept: boolean): void {
+  approve(id: string, accept: boolean, editFailure?: EditFailure): void {
     const [approval] = this.approvals
     if (this.closed || !approval || !this.turn || approval.event.id !== id)
       throw new Error('审批已失效。')
     this.approvals.shift()
-    if (approval.event.type === 'edit') this.editResult(approval.rpcId, accept === true)
+    if (approval.event.type === 'edit') this.editResult(approval.rpcId, accept === true, editFailure)
     else this.write({ id: approval.rpcId, result: { decision: accept === true ? 'accept' : 'decline' } })
     this.show()
     this.updateWait(this.turn)
@@ -1198,6 +1264,9 @@ export class CodexSession implements AgentSession {
     if (!turn || turn.cancelling || this.closed) return
     turn.cancelling = true
     turn.wait.tool()
+    for (const id of this.accessQueries.values())
+      this.write({ id, result: { success: false, contentItems: [] } })
+    this.accessQueries.clear()
     for (const { rpcId, event } of this.approvals.splice(0)) {
       if (event.type === 'edit') this.editResult(rpcId, false)
       else this.write({ id: rpcId, result: { decision: 'cancel' } })
@@ -1235,6 +1304,7 @@ export class CodexSession implements AgentSession {
   private finish(): void {
     this.turn?.wait.close()
     this.approvals = []
+    this.accessQueries.clear()
     this.turn = undefined
   }
 

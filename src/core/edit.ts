@@ -12,22 +12,36 @@ export function ordinaryPart(part: string) {
   return !!part && part.trim() === part && !control.test(part) && !special.test(part)
 }
 
-export function prepareEdit(root: string, request: Edit) {
+export const editSizeLimit = 1024 * 1024
+export class PreviewLimit extends Error {}
+
+export function fitsEdit(before: string, after: string, elevated: boolean) {
+  return elevated
+    ? Buffer.byteLength(before) <= editSizeLimit && Buffer.byteLength(after) <= editSizeLimit
+    : before.length <= 3000 && after.length <= 3000
+}
+
+export function prepareEdit(root: string, request: Edit, elevated = false) {
   const { path, before, after } = request
   if (
     !path ||
     typeof path !== 'string' ||
     path.length > 512 ||
     typeof before !== 'string' ||
-    before.length > 3000 ||
     !after ||
     typeof after !== 'string' ||
-    after.length > 3000 ||
-    before === after ||
+    before === after
+  )
+    throw Error('请提供有效的路径、原文和非空替换内容。')
+  if (!fitsEdit(before, after, elevated)) {
+    if (!elevated) throw new PreviewLimit('逐次审批时原文和新文各限 3000 字符。')
+    throw Error('原文和新文各限 1 MiB。')
+  }
+  if (
     control.test(path + before + after) ||
     [path, before, after].some((v) => Buffer.from(v).toString() !== v)
   )
-    throw Error('请提供简短、可显示的 UTF-8 文本差异。')
+    throw Error('请提供可显示的 UTF-8 文本差异。')
   const parts = path.split(/[\\/]/)
   if (!parts.every(ordinaryPart)) throw Error('请使用项目内的普通文本文件。')
   const file = join(root, ...parts)
@@ -42,7 +56,7 @@ export function prepareEdit(root: string, request: Edit) {
         throw Error('路径不存在、包含链接或已离开工作区。')
       if (current === file) {
         if (!before) throw Error('同名文件已经存在，拒绝覆盖。')
-        if (!stat.isFile() || stat.size > 1024 * 1024 || stat.nlink !== 1 || !(stat.mode & 0o200))
+        if (!stat.isFile() || stat.size > editSizeLimit || stat.nlink !== 1 || !(stat.mode & 0o200))
           throw Error('仅允许修改可写、无硬链接、1 MiB 内的普通文件。')
         const data = readFileSync(current)
         const text = data.toString('utf8')
@@ -55,10 +69,11 @@ export function prepareEdit(root: string, request: Edit) {
   const old = inspect()
   const text = old?.text ?? ''
   const index = text.indexOf(before)
-  if (before && (index === -1 || text.lastIndexOf(before) !== index || text === before))
-    throw Error('原文需在目标文件中唯一匹配，且不能覆盖整个已有文件。')
+  if (before && (index === -1 || text.lastIndexOf(before) !== index))
+    throw Error('原文需在目标文件中唯一匹配。')
+  if (before && text === before && !elevated) throw new PreviewLimit('逐次审批不能覆盖整个已有文件。')
   const next = text.slice(0, index) + after + text.slice(index + before.length)
-  if (Buffer.byteLength(next) > 1024 * 1024) throw Error('修改后的文件超过 1 MiB。')
+  if (Buffer.byteLength(next) > editSizeLimit) throw Error('修改后的文件超过 1 MiB。')
   const line = text.slice(0, index).split('\n').length
   const preview = before
     ? '修改 ' + path + ' · 第 ' + line + ' 行\n\n原文\n' + before + '\n\n改为\n' + after

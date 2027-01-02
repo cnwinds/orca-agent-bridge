@@ -18,18 +18,7 @@ import {
   type OrcaNode
 } from 'orca'
 import type { Action, Session, State } from '../protocol'
-import {
-  act,
-  approvalAccessKey,
-  busy,
-  confirm,
-  deviceName,
-  go,
-  locked,
-  openedHelp,
-  refresh,
-  type View
-} from './store'
+import { act, busy, confirm, deviceName, go, locked, openedHelp, refresh, type View } from './store'
 
 export function note(text: OrcaNode, tone?: 'warning' | 'danger') {
   return (
@@ -249,7 +238,6 @@ function approval(s: State, { approval: a, project, center, centerId, access }: 
     ? s.centers.some((c) => c.id === centerId && c.status === 'online')
     : s.client.status === 'online'
   const answer = (accept: boolean) => act({ type: 'approve', id: a.id, accept })
-  const escalateKey = approvalAccessKey(a.id)
   const escalate = () => act({ type: 'approve', id: a.id, accept: true, scope: 'session' })
   return (
     <Callout
@@ -271,37 +259,30 @@ function approval(s: State, { approval: a, project, center, centerId, access }: 
           ? note('内容或路径为空，或包含不可见字符，只能拒绝。', 'danger')
           : note(edit ? '超时自动拒绝。' : '输出会发往中心。超时自动拒绝。')}
         {access === 'relay' && note('中转模型始终逐次审批，不能开启本会话完全访问。')}
-        {confirming(
-          escalateKey,
-          '开启本会话完全访问',
-          '批准本次操作，并立即允许本会话中该中心的直连模型用你的身份执行命令、改动项目外的文件和联网，不再询问。仅对本次会话有效，中转模型仍逐次审批。',
-          escalate
-        ) ?? (
-          <Row gap="xs">
-            <Button
-              variant="solid"
-              tone="accent"
-              size="sm"
-              disabled={!safe || !online || busy()}
-              onPress={() => answer(true)}
-            >
-              仅允许这一次
+        {access === 'ask' &&
+          note(
+            '选择「本会话完全访问」会立即批准本次操作，允许以你的身份执行命令、改动项目外的文件和联网，不再询问。关闭或断开后失效。',
+            'warning'
+          )}
+        <Row gap="xs">
+          <Button
+            variant="solid"
+            tone="accent"
+            size="sm"
+            disabled={!safe || !online || busy()}
+            onPress={() => answer(true)}
+          >
+            仅允许这一次
+          </Button>
+          {access === 'ask' && (
+            <Button variant="outline" size="sm" disabled={!safe || !online || busy()} onPress={escalate}>
+              本会话完全访问
             </Button>
-            {access === 'ask' && (
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!safe || !online || busy()}
-                onPress={() => set(confirm, escalateKey)}
-              >
-                本会话完全访问
-              </Button>
-            )}
-            <Button variant="outline" size="sm" disabled={busy()} onPress={() => answer(false)}>
-              拒绝
-            </Button>
-          </Row>
-        )}
+          )}
+          <Button variant="outline" size="sm" disabled={busy()} onPress={() => answer(false)}>
+            拒绝
+          </Button>
+        </Row>
       </Stack>
     </Callout>
   )

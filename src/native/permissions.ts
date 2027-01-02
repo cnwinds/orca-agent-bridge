@@ -170,7 +170,13 @@ export function permissionDialogs(
           method: 'select',
           title,
           options,
-          message: [where(offered), scopeText[scope], ask && (detail || hiddenDetails), ask && expiry]
+          message: [
+            where(offered),
+            scopeText[scope],
+            options.includes(session) && '选择「' + session + '」将' + changes[session].text,
+            ask && (detail || hiddenDetails),
+            ask && expiry
+          ]
             .filter(Boolean)
             .join('\n\n')
         },
@@ -189,6 +195,14 @@ export function permissionDialogs(
           if (p.value === inspectElsewhere) return end(hiddenDetails)
           if (p.value === deny || p.value === once) return answer(p.value === once)
           const { enable, lasting, text, result } = changes[p.value]
+          const apply = () => {
+            if (ask) return answer(true, offered, lasting ? 'project' : 'session')
+            const change = lasting ? target.projectAccess : target.sessionAccess
+            if (!change) return failed()
+            void change(offered, enable, () => active === current).then(() => end(result), failed)
+          }
+          // 本会话授权只在当前会话有效，选择卡已说明风险和失效时机，不再二次确认。
+          if (p.value === session) return apply()
           send(
             { method: 'confirm', title: p.value + '？', message: where(offered) + '\n' + text },
             (p) => {
@@ -199,10 +213,7 @@ export function permissionDialogs(
               )
                 return failed()
               if (!p.confirmed) return show()
-              if (ask) return answer(true, offered, lasting ? 'project' : 'session')
-              const change = lasting ? target.projectAccess : target.sessionAccess
-              if (!change) return failed()
-              void change(offered, enable, () => active === current).then(() => end(result), failed)
+              apply()
             }
           )
         }

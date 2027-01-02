@@ -447,7 +447,9 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       assert.equal(after - before, 3)
       assert.equal(readFileSync(outside, 'utf8').trim(), 'ok')
       assert.equal(
-        granted.events.filter((e) => e.type === 'extension_ui_request' && e.method === 'select').length,
+        granted.events.filter(
+          (e) => e.type === 'extension_ui_request' && ['select', 'confirm'].includes(e.method)
+        ).length,
         1
       )
       assert.equal(work.snapshot().sessions[0].fullAccess, false)
@@ -455,12 +457,73 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       t.diagnostic('真实 Codex 同一轮执行三条命令，授权后只确认 1 次，并立即写入项目外的文件')
       await again.access('撤销本会话完全访问')
 
-      await again.access('本项目完全访问')
+      // 在受限线程里先查实时权限，再通过读取命令的审批卡开启项目授权。
+      // 仍在当轮时整篇替换短文件，再替换超过逐次预览限制的长原文。
+      const editFile = join(wd, 'project-marker.txt')
+      writeFileSync(editFile, 'first edit')
+      const accessQuery = { exec: 'text(await tools.get_workstation_access({}))' }
+      const change = (before: string, after: string) => ({
+        exec:
+          'text(await tools.propose_file_edit(' +
+          JSON.stringify({ path: 'project-marker.txt', before, after }) +
+          '))'
+      })
+      const longText = '文'.repeat(5000)
+      let editing = 0
+      plan = (body) => {
+        const last = JSON.stringify(body.input.at(-1))
+        switch (++editing) {
+          case 1:
+            assert.ok(text(body).includes('get_workstation_access'))
+            assert.ok(text(body).includes('准备告知用户权限不足时'))
+            return [accessQuery]
+          case 2:
+            assert.match(last, /工作机当前逐次审批/)
+            return [
+              {
+                exec:
+                  process.platform === 'win32'
+                    ? 'text((await tools.exec_command({cmd: "Get-Content -LiteralPath project-marker.txt"})).output)'
+                    : 'text((await tools.exec_command({cmd: "cat project-marker.txt"})).output)'
+              }
+            ]
+          case 3:
+            assert.match(last, /first edit/)
+            return [accessQuery]
+          case 4:
+            assert.match(last, /工作机当前已获完全访问/)
+            return [change('first edit', longText)]
+          case 5:
+            assert.equal(readFileSync(editFile, 'utf8'), longText)
+            return [change(longText, 'done')]
+          default:
+            assert.equal(readFileSync(editFile, 'utf8'), 'done')
+            return [{ text: '本轮已写入' }]
+        }
+      }
+      const project = again.prompt('授权并编辑文件')
+      await until('等待读取命令审批', (s) => !!s.sessions[0]?.approval)
+      await again.answerApproval(false, '本项目完全访问')
+      const edited = await project
+      if (failed) throw failed
+      assert.equal(edited.text, '本轮已写入', edited.error)
+      assert.deepEqual(
+        edited.events.filter((e) => ['select', 'confirm'].includes(e.method)).map((e) => e.method),
+        ['select', 'confirm']
+      )
       assert.equal(work.snapshot().sessions[0].fullAccess, false)
       assert.equal(work.snapshot().sessions[0].access, 'project')
+      let patched = false
       plan = (body) => {
         assert.ok(text(body).includes('接着做'))
         assert.ok(!text(body).includes('bridge-permissions'))
+        if (!patched) {
+          patched = true
+          const patch =
+            '*** Begin Patch\n*** Update File: project-marker.txt\n@@\n-done\n+patched\n*** End Patch'
+          return [{ exec: 'text(await tools.apply_patch(' + JSON.stringify(patch) + '))' }]
+        }
+        assert.equal(readFileSync(editFile, 'utf8').trim(), 'patched')
         return [{ text: '执行器已切换' }]
       }
       const elevated = await again.prompt('核对执行权限')
@@ -475,7 +538,9 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       assert.equal((await again.prompt('再核对')).text, '回到逐次审批')
       if (failed) throw failed
       assert.equal(work.snapshot().sessions[0].fullAccess, false)
-      t.diagnostic('真实 Codex 逐次审批、项目完全访问、撤权三次接入均核实权限，同来源上下文保留')
+      t.diagnostic(
+        '真实 Codex 实时查询权限，项目授权当轮整篇替换 5000 字，下一轮原生补丁写入，撤权后恢复审批'
+      )
     } finally {
       await again.close()
     }

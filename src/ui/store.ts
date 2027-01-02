@@ -21,7 +21,7 @@ export type ClientState = State['client']
 export const current = atom<State | null>(null)
 export const failure = atom('')
 const waiting = atom<boolean | Provider>(false)
-const revoking = atom(false)
+export const revoking = atom(false)
 
 export const page = atom<Page>('work')
 export const view = atom<View>({ at: 'home' })
@@ -29,9 +29,8 @@ export const openedHelp = atom('')
 export const runtimeDetail = atom<CliId | null>(null)
 // 正在二次确认的操作。同一时刻只有一项。
 export const confirm = atom('')
-// 确认键按会话或审批编号区分，避免多张卡片共用同一项确认。
+// 确认键按会话编号区分。
 export const sessionAccessKey = (id: string) => 'session/' + id
-export const approvalAccessKey = (id: string) => 'approval-session/' + id
 
 // 邀请和草稿只存在当前面板内，均不写入插件或工作区偏好。
 export const invitation = atom('')
@@ -58,6 +57,9 @@ export const pool = atom<{ agent: PoolAgent; ids: string[] | null } | null>(null
 export const aliasDraft = atom<{ kind: 'center' | 'device'; id: string; value: string } | null>(null)
 export const addingCenter = atom(false)
 export const workMore = atom(false)
+export const workUsage = atom(false)
+// 工作机的会话跨中心展示，刷新计时或切换中心不改变展开状态。
+export const idleExpanded = atom(false)
 // 中心侧工作机的二次分享授权草稿。
 export const relays = atom<{ id: string; models: string[]; query: string; page: number } | null>(null)
 
@@ -254,6 +256,7 @@ export function receive(s: State, force = false) {
   if (old && switched) {
     set(openedHelp, '')
     set(workMore, false)
+    set(workUsage, false)
     set(usageExpanded, false)
     const draft = read(aliasDraft)
     if (draft?.kind === 'center') set(aliasDraft, null)
@@ -297,21 +300,18 @@ export function receive(s: State, force = false) {
     const id = active.slice('session/'.length)
     const before = old.sessions.find((x) => x.id === id)
     const after = s.sessions.find((x) => x.id === id)
-    if (!after || after.access !== before?.access || after.fullAccess !== before?.fullAccess)
-      set(confirm, '')
-  }
-  if (old && active.startsWith('approval-session/')) {
-    const id = active.slice('approval-session/'.length)
-    const before = old.sessions.find((x) => x.approval?.id === id)
-    const after = s.sessions.find((x) => x.approval?.id === id)
     if (
       !after ||
-      after.approval?.id !== id ||
       after.access !== before?.access ||
-      after.access !== 'ask' ||
-      !same(before?.approval, after.approval)
+      after.fullAccess !== before?.fullAccess ||
+      after.centerId !== before?.centerId ||
+      after.path !== before?.path ||
+      after.approval ||
+      installing(s) ||
+      (after.centerId && !now.some((c) => c.id === after.centerId && c.status === 'online'))
     )
       set(confirm, '')
+    else if (after.status === 'ready' && before?.status !== 'ready') set(idleExpanded, true)
   }
   if (
     old &&
