@@ -95,7 +95,7 @@ bridge host models pi
 bridge host access "$device" pi "$model"
 ```
 
-`model` 取自中心模型列表的 `model` 字段。多项用逗号分隔。`all` 包括将来新增的模型，`off` 收回该智能体。收紧授权会断开旧连接。按需为其他服务重复授权。
+`model` 取自中心模型列表的 `model` 字段。多项用逗号分隔。`all` 包括将来新增的模型，`off` 收回该智能体。收紧授权只结束使用失权模型的会话，连接保留。按需为其他服务重复授权。
 
 ### 让多台工作机共用模型
 
@@ -113,7 +113,7 @@ bridge host approve "$pending" "$group"
 bridge host group-set "$other" "$group"
 ```
 
-组员使用 `host group-access` 和 `host group-relays` 统一调整直连和中转模型，参数与单机命令相同。收紧权限会断开受影响的设备。二次分享开关仍用 `host relay` 按设备设置。
+组员使用 `host group-access` 和 `host group-relays` 统一调整直连和中转模型，参数与单机命令相同。收紧权限只结束失去授权的会话。二次分享开关仍用 `host relay` 按设备设置。
 
 用 `host group-rename <组编号> <新名称>` 改名。`host group-set <设备编号> none` 退出分组，`host group-delete <组编号> confirm` 解散分组。两种操作都保留当前模型为单机配置。
 
@@ -134,7 +134,7 @@ hostcli agent send "$chatId" '继续说明测试入口'
 
 `project` 是工作机的具体项目绝对路径。项目已在 Orca 登记时跳过 `repo add`。`projectId` 来自 `work projects`，只在当前配置中使用。`route` 用工作机 `work models` 返回的完整 `model`，其中包含中心标识。同名模型也能区分。可选 `--effort` 使用该模型列出的档位。`chatId` 来自 Orca 的启动结果或 `agent list`。后续可用 `hostcli agent wait "$requestId"` 等待 `agent send` 返回的请求完成。
 
-项目工具由工作机执行。默认逐次审批。连接到同一 Pi Chat 的客户端可在会话内选择「允许本次」「本会话完全访问」「本项目完全访问」或「拒绝」。空闲时单独发送 `/bridge-permissions` 查看和管理权限。长期授权需在工作机管理端确认。中转仅允许逐次审批，普通聊天回复不能代替点击。
+项目工具由工作机执行。默认逐次审批。连接到同一 Pi Chat 的客户端可在会话内选择「允许本次」「本会话完全访问」「本项目完全访问」或「拒绝」。空闲时单独发送 `/bridge-permissions` 查看、开启或撤销会话和项目授权。中转仅允许逐次审批，普通聊天回复不能代替点击。
 
 没有连接聊天界面时，在工作机管理终端用桥的会话编号查看待批命令，再按审批编号决定。审批详情可能含项目内容，只在可信终端查看。若聊天卡片未显示或提示内容需要在本机核对，也用以下入口。每项审批有 90 秒期限，切换入口不会重置期限。
 
@@ -146,17 +146,17 @@ bridge work approve "$approvalId"
 # 如需停止会话，使用 bridge work cancel "$sessionId"
 ```
 
-完全访问允许以你的身份执行命令、联网和修改项目外的文件。临时授权限于当前直连会话，不保存到项目。以下命令按需选择。授权后本轮继续受原沙箱限制，下一轮才使用新执行器。撤权会立即停止使用完全访问的执行器。
+完全访问允许以你的身份执行命令、联网和修改项目外的文件。会话授权限于当前直连会话，不保存到项目。授权后立即生效，包括正在进行的这一轮。撤权也立即生效，正在以完全访问运行的任务会停止。以下命令按需选择。
 
 ```bash
-# 批准这一次操作，同时授予本会话下一轮完全访问
+# 批准这一次操作，同时授予本会话完全访问
 bridge work approve-session "$approvalId" confirm
 # 单独开启或撤销会话授权，编号从 work sessions 获取
 bridge work session-access on "$sessionId" confirm
 bridge work session-access off "$sessionId"
 ```
 
-`work sessions` 的 `access` 表示下轮策略，取值为 `ask`、`session`、`project` 或 `relay`。`fullAccess` 表示当前执行器的真实权限。重建执行器会改变桥的会话编号，请重新查询。打开项目开关不会代为批准正在等待的操作，仍需单独确认。
+`work sessions` 的 `access` 表示当前授权，取值为 `ask`、`session`、`project` 或 `relay`。`fullAccess` 表示会话启动时是否为完全访问，中途授权的会话到下一轮才变为 `true`，不影响授权生效。下一轮重建会话会改变桥的会话编号，请重新查询。打开项目开关不会代为批准正在等待的那一项，仍需单独确认，之后的操作不再询问。
 
 工作机的 `work sessions` 在各服务等待模型响应满 15 秒或收到明确重试通知时返回 `responseWait`。`phase` 为 `waiting` 或 `retrying`，`elapsedSeconds` 是已等待的秒数。上游报告当前次数时提供 `attempt`，同时报告上限时才有 `maxAttempts`。恢复、执行工具或结束后移除 `responseWait`。
 

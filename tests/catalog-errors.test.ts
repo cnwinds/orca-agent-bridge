@@ -12,6 +12,7 @@ import { Diagnostics, Fault, fault, messages, sanitize, type Code } from '../src
 import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
 import { RuntimeError } from '../src/core/runtime-io.ts'
 import type { Link } from '../src/core/transport.ts'
+import type { Usage } from '../src/core/usage.ts'
 
 const diagnostics = () => new Diagnostics(new DiagnosticStore(undefined, sanitize))
 
@@ -69,6 +70,61 @@ test('中转区分会话数与授权，只转述匹配的上游关闭分类', as
     assert.equal(logged.fullAccess, false)
     assert.doesNotMatch(JSON.stringify(logged), /私密/)
   }
+})
+test('中转排队等额度时取消只答复一次，发送失败时结算已占用的额度，会话可继续', async () => {
+  const { client, link, clientLink, downstream } = fixture()
+  downstream({ kind: 'nativeFeatures', version: 1, agents: ['codex'], sessions: 8, canRelay: true })
+  const sent: Packet[] = []
+  const events: Packet[] = []
+  let broken = false
+  clientLink.send = (p) => {
+    if (broken && (p as Packet).kind === 'prompt') throw Error('发送失败')
+    sent.push(p as Packet)
+  }
+  link.send = (p) => void events.push((p as Packet).event as Packet)
+  const finished: unknown[] = []
+  let admit = ({ signal }: { signal: AbortSignal }): Promise<{ id?: number }> =>
+    new Promise((_, reject) => signal.addEventListener('abort', () => reject(Error('已取消'))))
+  const usage = {
+    enabled: true,
+    admit: (input: { signal: AbortSignal }) => admit(input),
+    finish: (id: number, _device: string, result: string) => finished.push([id, result])
+  } as unknown as Usage
+  const relay = new RelaySession(
+    {
+      id: 'relay-test',
+      name: 'test',
+      agent: 'codex',
+      row: cleanCatalog({ data: [{ model: 'test' }] }).data[0],
+      upstream: client
+    },
+    link,
+    randomUUID(),
+    usage,
+    () => true,
+    () => {}
+  )
+  relay.start({ workspace: '/sample' })
+  const { sid } = sent[0]
+  downstream({ kind: 'event', sid, event: { type: 'ready', model: 'test', fullAccess: false } })
+  relay.receive({ kind: 'prompt', text: '一' })
+  relay.receive({ kind: 'cancel' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['ready', 'complete']
+  )
+  admit = async () => ({ id: 7 })
+  broken = true
+  relay.receive({ kind: 'prompt', text: '二' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(events.at(-1)!.type, 'failure')
+  assert.deepEqual(finished, [[7, 'failure']])
+  broken = false
+  relay.receive({ kind: 'prompt', text: '三' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sent.at(-1)!.text, '三')
+  relay.stop()
 })
 type Packet = Record<string, unknown>
 function fixture() {

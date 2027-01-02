@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import { test, type TestContext } from 'node:test'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { rm } from 'node:fs/promises'
@@ -19,11 +19,11 @@ const fakeServer = `Promise.all([import('node:fs'), import('node:readline')]).th
     const msg = JSON.parse(line)
     if (msg.method === 'initialize') return send({ id: msg.id, result: { sessionId: 'test' } })
     if (msg.method !== 'process/start') return
-    fs.appendFileSync('started.log', 'x')
+    fs.appendFileSync('started.log', msg.params.sandbox ? 'S' : 'N')
     if (externalError)
       return send({ id: msg.id, error: { code: -32001, message: '外部程序错误内容 /secret' } })
     const processId = msg.params.processId
-    send({ id: msg.id, result: { processId, sandboxType: 'restricted' } })
+    send({ id: msg.id, result: { processId, sandboxType: msg.params.sandbox ? 'restricted' : 'none' } })
     const output = Buffer.from('ok')
     const length = Buffer.alloc(8)
     length.writeBigUInt64LE(2n)
@@ -54,13 +54,15 @@ function toolsFor(
   t: TestContext,
   root: string,
   binary: string,
-  outputLauncher?: { source: string; digest: string }
+  outputLauncher?: { source: string; digest: string },
+  elevated?: () => boolean
 ) {
   const asks: { ask: Ask; answer: (ok: boolean, expired?: boolean) => void }[] = []
   const tools = new WorkTools({
     binary,
     workspace: root,
     fullAccess: false,
+    elevated,
     active: () => true,
     request: (ask, answer) => asks.push({ ask, answer }),
     event: () => {},
@@ -225,6 +227,51 @@ test('工作机命令透传本机固定提示，替换外部程序错误内容',
     return true
   })
 })
+
+test('等待确认时获得完全访问，这条和后续命令不带沙箱，收回后恢复', async (t) => {
+  const { root, outputLauncher, closers } = workspace(t)
+  let elevated = false
+  const { tools, asks } = toolsFor(t, root, process.execPath, outputLauncher, () => elevated)
+  closers.push(() => tools.close())
+  const run = () => tools.run('run_command', { command: 'echo test' })
+  const started = () => readFileSync(join(root, 'started.log'), 'utf8')
+  const waiting = run()
+  await until(() => asks.length === 1)
+  elevated = true
+  asks[0].answer(true)
+  assert.match(await waiting, /退出码 0/)
+  assert.match(await run(), /退出码 0/)
+  assert.equal(asks.length, 1)
+  assert.equal(started(), 'NN')
+  assert.equal(tools.unrestricted, false, '命令结束后不再占用')
+  // 启动命令的瞬间收回授权，不能继续不带沙箱执行。
+  const racing = run()
+  elevated = false
+  await assert.rejects(racing)
+  assert.equal(started(), 'NN')
+  const last = run()
+  await until(() => asks.length === 2)
+  asks[1].answer(true)
+  assert.match(await last, /退出码 0/)
+  assert.equal(started(), 'NNS')
+})
+
+test(
+  '执行器初始化期间获得授权时，仍核对输出启动器',
+  { skip: !win && '仅 Windows 使用输出启动器' },
+  async (t) => {
+    const { root, outputLauncher, closers } = workspace(t)
+    let elevated = false
+    const { tools, asks } = toolsFor(t, root, process.execPath, outputLauncher, () => elevated)
+    closers.push(() => tools.close())
+    const running = tools.run('run_command', { command: 'echo test' })
+    elevated = true
+    writeFileSync(outputLauncher.source, 'replaced')
+    await assert.rejects(running, /启动器校验失败/)
+    assert.equal(asks.length, 0)
+    assert.equal(existsSync(join(root, 'started.log')), false)
+  }
+)
 
 test('执行器退出提示来自固定的进程诊断文案', async (t) => {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'approval-exit-')))

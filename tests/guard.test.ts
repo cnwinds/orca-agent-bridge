@@ -237,7 +237,7 @@ type Response = {
   }
   error?: { message: string }
 }
-function harness(t: TestContext, active?: () => boolean) {
+function harness(t: TestContext, active?: () => boolean, elevated?: () => boolean) {
   const { root, other, teardown } = project(t)
   const replies = new Map<number, Response>()
   const asks: { request: Ask; answer: (ok: boolean) => void }[] = []
@@ -257,7 +257,8 @@ function harness(t: TestContext, active?: () => boolean) {
     binary: process.execPath,
     workspace: root,
     fullAccess: !!active,
-    active,
+    active: active ?? (elevated && (() => true)),
+    elevated,
     publish: (data) => {
       const r = data as Response
       replies.set(r.id, r)
@@ -297,13 +298,14 @@ function harness(t: TestContext, active?: () => boolean) {
   return { agent, root, other, asks, replies, send, reply, run, argv, sandbox, permissions }
 }
 
-test('旧中心不确认权限、中心自行要求提权或会话断开时都清除授权', (t) => {
+test('旧中心不确认权限时不建立会话，中心要求的审批在本机拒绝，断开后清除授权', (t) => {
   const { root, teardown } = project(t)
   writeFileSync(join(root, 'exec-server'), 'process.stdin.resume()')
   const state = initialState()
   state.workspace = { id: 'one', name: '测试', path: root }
   let incoming!: (packet: unknown) => void
   let sid = ''
+  const sent: unknown[] = []
   const link: Link = {
     id: 'center',
     name: '测试中心',
@@ -314,6 +316,7 @@ test('旧中心不确认权限、中心自行要求提权或会话断开时都�
     },
     send(packet) {
       sid = (packet as { sid: string }).sid
+      sent.push(packet)
     }
   }
   const center = new CenterClient({ link, state, binary: process.execPath, changed: () => {} })
@@ -350,7 +353,13 @@ test('旧中心不确认权限、中心自行要求提权或会话断开时都�
   assert.deepEqual(status(), ['ready'])
   assert.throws(() => start(true), /请先结束/, '旧版中心只能有一个会话')
   chat.send('运行')
-  incoming({ sid, kind: 'event', event: { type: 'approval', id: 'bad' } })
+  for (const type of ['approval', 'edit']) {
+    incoming({ sid, kind: 'event', event: { type, id: 'bad' } })
+    assert.deepEqual(sent.at(-1), { kind: 'approve', id: 'bad', accept: false, sid })
+  }
+  const pending = () => state.sessions.map((s) => [s.status, s.approval])
+  assert.deepEqual(pending(), [['busy', null]])
+  chat.stop()
   assert.deepEqual(state.sessions, [])
   start(true)
   incoming({ sid: previous, kind: 'event', event: { type: 'ready', model: 'test', fullAccess: true } })
@@ -515,6 +524,152 @@ test('命令、目录必须精确一致才能用一次性授权，子进程不�
   allow()
   agent.turn(true)
   await refused()
+})
+
+test('执行器已退出但后台进程仍占用输出时，及时报告而不是一直等待', { timeout: 20000 }, async (t) => {
+  const { root, teardown } = project(t)
+  // 后台进程继承标准输出，执行器随后退出。
+  writeFileSync(
+    join(root, 'exec-server'),
+    `const { spawn } = require('node:child_process')
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {
+      stdio: ['ignore', 'inherit', 'ignore'], detached: true, windowsHide: true
+    })
+    require('node:fs').writeFileSync('child.pid', String(child.pid))
+    child.unref()
+    setTimeout(() => process.exit(3), 200)`
+  )
+  const started = Date.now()
+  const reason = await new Promise<string>((resolve) => {
+    const agent = new LocalExecutor({
+      binary: process.execPath,
+      workspace: root,
+      fullAccess: false,
+      publish() {},
+      request() {},
+      failed: resolve
+    })
+    teardown.push(() => agent.close())
+  })
+  const elapsed = Date.now() - started
+  process.kill(Number(readFileSync(join(root, 'child.pid'), 'utf8')))
+  assert.match(reason, /Codex/)
+  assert.ok(elapsed < 6000, String(elapsed))
+})
+
+test('Codex 送审时的引号写法与本机不同，同一条命令只确认一次', async (t) => {
+  const { agent, root, run, reply, asks } = harness(t)
+  agent.turn(true)
+  const script = `ps aux | grep "orca" && echo 'a b' $HOME \\ done`
+  const allow = (command: string) => agent.allowOnce({ id: 'one', command, cwd: root, reason: '' })
+  const quoted = "'" + script.replaceAll("'", `'"'"'`) + "'"
+  const double = '"' + script.replace(/[\\"$`]/g, '\\$&') + '"'
+  for (const body of [quoted, double]) {
+    allow('/bin/bash -lc ' + body)
+    assert.ok((await reply(run({ argv: ['/bin/bash', '-lc', script] }))).result)
+    assert.equal(asks.length, 0, body)
+  }
+  // 参数有任何不同都要重新确认，引号不完整的文本不能当作已批准。
+  for (const command of [
+    '/bin/bash -lc ' + quoted + ' extra',
+    '/bin/bash -lc ' + quoted.replace('orca', 'Orca'),
+    '/bin/sh -lc ' + quoted,
+    '/bin/bash -lc ' + script,
+    '/bin/bash -lc ' + quoted.slice(0, -1)
+  ]) {
+    allow(command)
+    const id = run({ argv: ['/bin/bash', '-lc', script] })
+    const prompt = asks.shift()
+    assert.ok(prompt, command)
+    prompt.answer(false)
+    assert.ok((await reply(id)).error)
+  }
+})
+
+test('Codex 授权本会话后，已排队和后续的审批直接放行，撤权后恢复询问', async (t) => {
+  const { root, teardown } = project(t)
+  writeFileSync(join(root, 'exec-server'), 'process.stdin.resume()')
+  const state = initialState()
+  state.workspace = { id: 'one', name: '测试', path: root }
+  let incoming!: (packet: unknown) => void
+  const sent: Record<string, unknown>[] = []
+  const link: Link = {
+    id: 'center',
+    name: '测试中心',
+    close() {},
+    onClose() {},
+    onMessage(f) {
+      incoming = f
+    },
+    send: (packet) => void sent.push(packet as Record<string, unknown>)
+  }
+  const center = new CenterClient({ link, state, binary: process.execPath, changed: () => {} })
+  teardown.push(() => center.dispose())
+  incoming({ kind: 'nativeFeatures', version: 1, agents: ['codex'] })
+  let elevated = false
+  const shown: string[] = []
+  const chat = center.open({
+    project: { name: '测试', path: root },
+    model: '',
+    agent: 'codex',
+    fullAccess: false,
+    elevated: () => elevated,
+    event: (e) => {
+      if (e.type === 'approval') shown.push(e.ask.command)
+    },
+    ended: () => {}
+  })
+  const { sid } = sent.at(-1)!
+  const event = (e: unknown) => incoming({ sid, kind: 'event', event: e })
+  event({ type: 'ready', model: 'test', fullAccess: false })
+  chat.send('运行')
+  const ask = (id: string) => event({ type: 'approval', id, command: 'ls ' + id, cwd: root, reason: '' })
+  const approvals = () => sent.filter((p) => p.kind === 'approve').map((p) => [p.id, p.accept])
+  for (const id of ['a', 'b', 'c']) ask(id)
+  assert.deepEqual(shown, ['ls a'])
+  elevated = true
+  chat.approve(state.sessions[0].approval!.id, true)
+  ask('d')
+  assert.deepEqual(
+    approvals(),
+    ['a', 'b', 'c', 'd'].map((id) => [id, true])
+  )
+  assert.deepEqual(shown, ['ls a'])
+  elevated = false
+  ask('e')
+  assert.deepEqual(shown, ['ls a', 'ls e'])
+  assert.equal(approvals().length, 4)
+  chat.stop()
+})
+
+test('中途授权后，等待确认和后续的命令都去掉沙箱，收回后恢复受限和询问', async (t) => {
+  let elevated = false
+  const { agent, run, reply, asks, sandbox } = harness(t, undefined, () => elevated)
+  const box = async (id: number) => (await reply(id)).result?.params?.sandbox
+  agent.turn(true)
+  const once = run()
+  const { request, answer } = asks.shift()!
+  answer(true)
+  assert.deepEqual(await box(once), sandbox, '只允许一次时仍在沙箱内执行')
+  assert.equal(agent.unrestricted, false)
+  const waiting = run()
+  elevated = true
+  asks.shift()!.answer(true)
+  assert.equal(await box(waiting), null)
+  assert.equal(agent.unrestricted, true)
+  for (const patch of [{}, { sandbox: null }]) assert.equal(await box(run(patch)), null)
+  // 授权期间放行的审批随这次执行用掉，收回后不能再用一次。
+  agent.allowOnce(request)
+  assert.equal(await box(run()), null)
+  assert.equal(asks.length, 0)
+  elevated = false
+  assert.ok((await reply(run({ sandbox: null }))).error)
+  const last = run()
+  asks.shift()!.answer(true)
+  assert.deepEqual(await box(last), sandbox)
+  elevated = true
+  agent.turn(false)
+  assert.ok((await reply(run())).error, '没有进行中的回合时不能执行')
 })
 
 test('子任务同时执行的命令各自确认，互不影响', async (t) => {

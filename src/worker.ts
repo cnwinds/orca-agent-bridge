@@ -16,7 +16,9 @@ import { createDispatch } from './control/dispatch.ts'
 
 const waiting = (s: State) => s.sessions.some((session) => session.approval)
 const unrestricted = (s: State) =>
-  s.sessions.length ? s.sessions.some((session) => session.fullAccess) : s.native.fullAccess
+  s.sessions.length
+    ? s.sessions.some((v) => v.fullAccess || v.access === 'session' || v.access === 'project')
+    : s.native.fullAccess
 
 function statusText(s: State) {
   const { sessions, native } = s

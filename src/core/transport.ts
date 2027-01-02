@@ -28,6 +28,8 @@ export type Link = {
   revoked?: boolean
   autoUpdate?: boolean
   announce?: (policyOnly?: boolean) => void
+  // 授权收紧后核对已有会话。
+  restricted?: () => void
   updateStatus?: (info: DeviceUpdate) => void
   requestUpdate?: (current: string, target: string) => void
   id: string
@@ -57,6 +59,8 @@ type Packet = Record<string, unknown>
 const PROTOCOL = 'device-bridge/1'
 const PREFIX = 'DB1.'
 const MAX_FRAME = 8 * 1024 * 1024
+// 对端长时间不读取时只能断开，否则积压会耗尽内存。
+const MAX_BACKLOG = 128 * 1024 * 1024
 const PENDING_MS = 120_000
 const HELLO_MS = 12_000
 const KEY_DEVICE = 'bridge-host-key'
@@ -251,6 +255,7 @@ class Channel implements Link {
   revoked?: boolean
   autoUpdate?: boolean
   announce?: (policyOnly?: boolean) => void
+  restricted?: () => void
   updateStatus?: (info: DeviceUpdate) => void
   requestUpdate?: (current: string, target: string) => void
   readonly socket: tls.TLSSocket
@@ -301,13 +306,13 @@ class Channel implements Link {
     this.name = name
     this.active = true
     this.handshake = undefined
-    this.limit(55_000)
+    // 认证后不再计时。链路是否中断由系统的 TCP 检测决定，电脑短暂休眠后仍可继续。
+    clearTimeout(this.deadline)
+    this.socket.setKeepAlive(true, 30_000)
+    // 0.19.9 及更早的对端超过 55 秒没有收到数据会断开，仍需定时发送。
     this.heartbeat = setInterval(() => {
-      try {
-        this.write({ kind: 'pulse' })
-      } catch {
-        this.close()
-      }
+      // 还有数据在排队时对端会持续收到内容，不必再发。
+      if (!this.ended && !this.socket.writableLength) this.write({ kind: 'pulse' })
     }, 18_000)
     this.heartbeat.unref()
   }
@@ -315,9 +320,10 @@ class Channel implements Link {
   write(packet: Packet) {
     if (this.ended) throw new Error('设备连接已断开')
     const body = Buffer.from(JSON.stringify(packet))
-    if (body.length > (this.active ? MAX_FRAME : 4096) || this.socket.writableLength > MAX_FRAME * 2) {
+    if (body.length > (this.active ? MAX_FRAME : 4096)) throw new Error('单条数据过长')
+    if (this.socket.writableLength > MAX_BACKLOG) {
       this.close()
-      throw new Error('单条数据过长或设备连接拥堵')
+      throw new Error('设备连接拥堵')
     }
     const head = Buffer.alloc(4)
     head.writeUInt32BE(body.length)
@@ -325,8 +331,6 @@ class Channel implements Link {
   }
 
   private consume(data: Buffer) {
-    // 慢速网络传一张图片可能超过心跳时限，收到任何数据都说明对方仍在线。
-    if (this.active) this.deadline?.refresh()
     let pos = 0
     while (pos < data.length && !this.ended) {
       const target = this.body ?? this.header
@@ -336,24 +340,34 @@ class Channel implements Link {
       if (this.index < target.length) return
       this.index = 0
       if (!this.body) {
+        // 长度无效时后面的数据已经无法对齐，只能断开。
         const size = this.header.readUInt32BE()
         if (size < 2 || size > (this.active ? MAX_FRAME : 4096)) return this.close()
         this.body = Buffer.allocUnsafe(size)
         continue
       }
-      const packet: Packet = JSON.parse(this.body.toString('utf8'))
+      const body = this.body.toString('utf8')
       this.body = null
-      if (!packet || typeof packet !== 'object' || Array.isArray(packet)) return this.close()
-      if (!this.active) {
-        if (!this.handshake) return this.close()
-        this.handshake(packet)
+      if (this.active) {
+        this.deliver(body)
         continue
       }
-      if (packet.kind === 'pulse') continue
-      if (packet.kind !== 'data') return this.close()
+      const packet: Packet = JSON.parse(body)
+      if (!packet || typeof packet !== 'object' || Array.isArray(packet) || !this.handshake)
+        return this.close()
+      this.handshake(packet)
+    }
+  }
+
+  // 已认证的对端发来无法处理的包时只忽略这一个。
+  private deliver(body: string) {
+    try {
+      const packet: Packet | null = JSON.parse(body)
+      if (packet?.kind !== 'data') return
       if (this.receiver) this.receiver(packet.data)
-      else if (this.early.length < 4) this.early.push(packet.data)
-      else return this.close()
+      else this.early.push(packet.data)
+    } catch {
+      /* 处理方已各自记录原因。 */
     }
   }
 
@@ -624,9 +638,8 @@ export class Hub {
       this.sockets.add(socket)
       socket.once('close', () => this.sockets.delete(socket))
     })
-    server.on('error', () => {
-      if (this.servers.get(address) === server) void this.stop()
-    })
+    // 监听期间的错误来自个别连接接入失败，不影响已有连接。启动失败由 bind 报告。
+    server.on('error', () => {})
     return server
   }
 
@@ -722,12 +735,16 @@ export class Hub {
     const next = deviceName(name)
     if (next === this.name) return
     this.name = next
-    for (const channel of this.online.values()) {
-      try {
-        channel.send({ kind: 'hostName', name: next })
-      } catch {
-        channel.close()
-      }
+    for (const channel of this.online.values())
+      this.notify(() => channel.send({ kind: 'hostName', name: next }))
+  }
+
+  // 公告没有送达时不影响会话。连接已断开的由断开事件收尾，重连后会重新公告。
+  private notify(send: () => void) {
+    try {
+      send()
+    } catch {
+      /* 同上。 */
     }
   }
 
@@ -737,11 +754,7 @@ export class Hub {
     this.autoUpdate = enabled
     for (const channel of this.online.values()) {
       channel.autoUpdate = enabled
-      try {
-        channel.announce?.(true)
-      } catch {
-        channel.close()
-      }
+      this.notify(() => channel.announce?.(true))
     }
   }
 
@@ -865,17 +878,9 @@ export class Hub {
       link.access = restoreAccess(next.access)
       link.relays = [...(next.relays ?? [])]
       link.canRelay = enabled
-      // 收紧使已有会话、待处理请求和旧模型目录同时失效。放宽只刷新公告。
-      if (tightened) {
-        link.revoked = true
-        link.close()
-      } else {
-        try {
-          link.announce?.()
-        } catch {
-          link.close()
-        }
-      }
+      // 收紧立即生效，只结束失去授权的会话。公告使工作机重新读取模型目录。
+      if (tightened) link.restricted?.()
+      this.notify(() => link.announce?.())
     }
     this.changed()
   }
@@ -1062,11 +1067,7 @@ export class Hub {
       const relays = device && this.permissions(device).relays
       if (!relays?.length) continue
       link.relays = [...relays]
-      try {
-        link.announce?.()
-      } catch {
-        link.close()
-      }
+      this.notify(() => link.announce?.())
     }
   }
 

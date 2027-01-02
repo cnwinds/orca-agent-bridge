@@ -16,8 +16,7 @@ type Invoke = (
   cwd: string,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
-  stdin?: string,
-  activity?: () => void
+  stdin?: string
 ) => Promise<string>
 
 export function binaryPath() {
@@ -40,7 +39,7 @@ export function binaryPath() {
   return realpathSync.native(binary)
 }
 
-const invoke: Invoke = async (args, cwd, env, signal, stdin, activity) => {
+const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
   const binary = binaryPath()
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
@@ -61,7 +60,6 @@ const invoke: Invoke = async (args, cwd, env, signal, stdin, activity) => {
         return
       }
       chunks.push(data)
-      activity?.()
     })
     proc.once('error', reject)
     proc.stdin.on('error', () => proc.kill())
@@ -94,8 +92,7 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
       mkdirSync(join(home, 'agents'), { recursive: true })
       const env: NodeJS.ProcessEnv = { ...cleanEnv(), KIRO_HOME: home, NO_COLOR: '1', DO_NOT_TRACK: '1' }
       if (process.env.KIRO_API_KEY) env.KIRO_API_KEY = process.env.KIRO_API_KEY
-      const command = (args: string[], text?: string, activity?: () => void) =>
-        run(args, cwd, env, signal, text, activity)
+      const command = (args: string[], text?: string) => run(args, cwd, env, signal, text)
       const [namePart, actual] = (await command(['--version'])).trim().split(/\s+/)
       if (namePart !== 'kiro-cli' || actual !== versions.kiro)
         throw new AgentError(
@@ -135,8 +132,7 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
           '--output-format',
           'text'
         ],
-        input.prompt,
-        input.activity
+        input.prompt
       )
       signal.throwIfAborted()
       return result.trim()

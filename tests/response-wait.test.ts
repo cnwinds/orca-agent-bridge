@@ -96,14 +96,14 @@ for (const agent of providers.filter(extraAgent)) {
     })
     receive({ kind: 'nativeModels', agent, sid: randomUUID() })
     await flush()
-    // 模型已列出，启动会话时模拟 CLI 准备较慢。中心和工作机都不能抢先断开。
+    // 模型已列出，启动会话时模拟 CLI 准备超过半小时。中心和工作机都不能抢先断开。
     let release!: () => void
     preparing = new Promise<void>((resolve) => {
       release = resolve
     })
     w.start()
     await flush()
-    await tick(75_000)
+    await tick(31 * 60_000)
     release()
     await w.ready
     const wait = () => w.view.responseWait
@@ -136,9 +136,7 @@ for (const agent of providers.filter(extraAgent)) {
     first.retry?.(9, 8)
     await flush()
     assert.deepEqual(wait(), { phase: 'retrying', elapsedSeconds: 625 })
-    await tick(700_000)
-    first.activity?.()
-    await tick(700_000)
+    await tick(1_400_000)
     first.retry?.(4, 8)
     await flush()
     assert.deepEqual(wait(), { phase: 'retrying', attempt: 4, maxAttempts: 8, elapsedSeconds: 2025 })

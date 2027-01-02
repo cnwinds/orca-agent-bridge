@@ -3,6 +3,7 @@ import { mkdtempSync, realpathSync, readdirSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
+import { lineReader } from '../core/lines.ts'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { retryCounts } from '../core/response-wait.ts'
@@ -92,8 +93,6 @@ async function invoke(
     let counted = false
     let accepted = false
     let text = ''
-    let partial = ''
-    let bytes = 0
     let stopping = false
     let force: NodeJS.Timeout | undefined
     const timer = input ? undefined : setTimeout(() => stop('中心 Pi 请求超时。', 'TIMEOUT'), 15000)
@@ -193,27 +192,21 @@ async function invoke(
         stop()
       }
     }
+    const read = lineReader(
+      32 * 1024 * 1024,
+      (line) => {
+        const value: unknown = JSON.parse(line)
+        if (record(value) && !stopping) handle(value)
+      },
+      () => {}
+    )
     child.on('error', () => stop(failed))
     child.stdin.on('error', () => stop(failed))
     child.stderr.resume()
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (s: string) => {
       if (stopping) return
-      bytes += Buffer.byteLength(s)
-      if (bytes > 32 * 1024 * 1024) return stop(failed)
-      partial += s
-      let i
-      try {
-        while (!stopping && (i = partial.indexOf('\n')) >= 0) {
-          const value = JSON.parse(partial.slice(0, i))
-          partial = partial.slice(i + 1)
-          if (!record(value)) return stop(failed)
-          input?.activity?.()
-          handle(value)
-        }
-      } catch {
-        stop(failed)
-      }
+      read(s)
     })
     child.once('close', () => {
       clearTimeout(force)

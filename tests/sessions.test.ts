@@ -109,46 +109,34 @@ test('停止、出错和关闭只影响对应的会话', { timeout: 20000 }, asy
   assert.equal(f.work.snapshot().sessions.length, 3)
 })
 
-test('达到上限时让出最久没有使用的空闲会话，全部忙碌时提示等待', { timeout: 20000 }, async (t) => {
+test('达到上限时不关闭空闲会话，由用户关闭窗口后再重新发送', { timeout: 20000 }, async (t) => {
   const f = await fixture(t, 2)
   const [one, two, three] = await Promise.all([f.pi(), f.pi(), f.pi()])
   await f.once(one, '一')
   await f.once(two, '二')
+  assert.match((await three.prompt('三')).errorMessage, /最多保留 2 个会话/)
+  assert.equal(f.of('stop').length, 0)
   await f.once(one, '一的追问')
-  const third = await f.busy(three, '三')
-  assert.deepEqual(
-    f.of('stop').map((p) => p.sid),
-    [f.of('start')[1].sid],
-    '第二个窗口最久没有使用'
-  )
-  assert.equal(two.socket.destroyed, false)
-  const fourth = await f.busy(one, '一继续')
-  assert.match((await two.prompt('二等待')).errorMessage, /已达 2 个/)
-  third.complete('完成')
-  await third.result
-  const resumed = await f.busy(two, '二重发')
-  assert.match(resumed.packet.text, /答 二/, '让出的窗口再次发送时带上之前的问答')
-  resumed.complete('好')
-  fourth.complete('好')
-  await Promise.all([resumed.result, fourth.result])
+  assert.equal(f.of('start').length, 2, '空闲会话继续使用原来的上下文')
+  two.socket.destroy()
+  await f.until((s) => s.sessions.length === 1)
+  await f.once(three, '三重发')
   assert.equal(f.work.snapshot().sessions.length, 2)
 })
 
-test('旧版中心仍逐个使用，新窗口接替空闲会话，忙碌时不抢占', { timeout: 20000 }, async (t) => {
+test('旧版中心仍逐个使用，新窗口不抢占已有会话', { timeout: 20000 }, async (t) => {
   const f = await workstation(t, { agents: ['pi'], onPrompt: (p) => !p.text.endsWith('长任务') })
   await f.armed('pi')
   const [one, two] = await Promise.all([f.pi(), f.pi({ cwd: f.second.path })])
   await one.prompt('一')
-  await two.prompt('二')
-  assert.equal(f.work.snapshot().sessions.length, 1)
-  const running = two.prompt('长任务')
+  assert.match((await two.prompt('二')).errorMessage, /请先结束现有会话/)
+  const running = one.prompt('长任务')
   await f.until((s) => s.sessions[0]?.status === 'busy')
-  assert.match((await one.prompt('三')).errorMessage, /另一个 Pi Chat/)
+  assert.match((await two.prompt('三')).errorMessage, /请先结束现有会话/)
   const { sid } = f.of('prompt').at(-1)!
   f.link().send({ kind: 'event', sid, event: { type: 'complete', text: '完成' } })
   assert.equal((await running).content, '完成')
   // 读取目录时不能启动会话，先等目录读完。
-  await one.prompt('四')
   one.socket.destroy()
   await f.until((s) => !s.sessions.length && !s.client.configuring)
   const held = f.hold()
@@ -268,13 +256,16 @@ test('窗口按启动目录绑定项目，不在列表中或已移除的项目�
   assert.equal(f.of('start')[0].workspace, f.second.path)
   const outside = await f.pi({ cwd: join(f.first.path, '..') })
   assert.match((await outside.prompt('外部')).errorMessage, /不是本机 Orca 中的项目/)
+  // 核对不通过只拒绝这条消息。项目恢复后沿用原会话，换了编号就不再是原来的项目。
   f.list(f.first)
   assert.match((await one.prompt('二')).errorMessage, /已从 Orca 移除/)
-  assert.deepEqual(f.work.snapshot().sessions, [])
   f.list(f.first, { ...f.second, id: 'renewed' })
-  await f.once(one, '三')
+  assert.match((await one.prompt('三')).errorMessage, /已从 Orca 移除/)
+  f.list(f.first, f.second)
+  await f.once(one, '四')
+  assert.equal(f.of('start').length, 1)
   rmSync(f.second.path, { recursive: true, force: true, maxRetries: 3 })
-  assert.match((await one.prompt('四')).errorMessage, /目录已变化/)
+  assert.match((await one.prompt('五')).errorMessage, /目录已变化/)
   assert.equal(f.of('prompt').length, 2)
 })
 

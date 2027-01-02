@@ -26,6 +26,8 @@ type Options = {
   binary: string
   workspace: string
   fullAccess: boolean
+  // 用户在本轮中途授权完全访问时返回真，收回后立即返回假。
+  elevated?: () => boolean
   active: () => boolean
   request: (a: Ask, answer: (ok: boolean, expired?: boolean) => void) => void
   event: (e: CommandEvent) => void
@@ -125,10 +127,18 @@ export class WorkTools {
   private readonly outputs = new CommandOutputs()
   private closed = false
   private current?: AbortController
+  private agent?: LocalExecutor
   private rg: string | null
   constructor(options: Options) {
     this.opts = options
     this.rg = options.rg === undefined ? locateRg(options.binary) : options.rg
+  }
+  // 正有命令不带沙箱运行。
+  get unrestricted() {
+    return this.agent?.unrestricted === true
+  }
+  private full() {
+    return this.opts.fullAccess || this.opts.elevated?.() === true
   }
   cancel() {
     this.current?.abort()
@@ -155,7 +165,7 @@ export class WorkTools {
     try {
       return await runWorkOp(tool, args, {
         workspace: root,
-        fullAccess: this.opts.fullAccess,
+        fullAccess: this.full(),
         signal: task.signal,
         check,
         request: this.opts.request,
@@ -222,7 +232,7 @@ export class WorkTools {
         throw new ToolError('仅支持写入 1 MiB 以内的 UTF-8 文本。')
       if (old && !(old.mode & 0o200)) throw new ToolError('文件不可写。', 'permission_denied')
       if (old?.text === content) return '内容没有变化。'
-      if (!this.opts.fullAccess) {
+      if (!this.full()) {
         if (
           content.length > 3000 ||
           (old?.text.length ?? 0) > 3000 ||
@@ -322,7 +332,8 @@ export class WorkTools {
     timeoutMs: number,
     signal: AbortSignal
   ): Promise<ShellResult> {
-    const { workspace, fullAccess, active, event, request, binary } = this.opts
+    const { workspace, active, event, request, binary } = this.opts
+    const full = this.full()
     if (!binary)
       return Promise.reject(
         new WorkOpError('permission_denied', '请先在工作机的运行环境中准备 Codex 执行器。')
@@ -333,7 +344,7 @@ export class WorkTools {
       return Promise.reject(new WorkOpError('permission_denied', '执行目录超出项目范围或包含链接。'))
     const id = randomUUID()
     const win = process.platform === 'win32'
-    const collector = win && !fullAccess ? (this.opts.outputLauncher ?? distribution()) : undefined
+    const collector = win && !full ? (this.opts.outputLauncher ?? distribution()) : undefined
     const verify = collector && new VerifiedOutput()
     const script = 'try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n' + command
     const argv = collector
@@ -354,7 +365,7 @@ export class WorkTools {
             script
           ]
         : ['/bin/sh', '-c', command]
-    const sandbox = fullAccess
+    const sandbox = full
       ? null
       : {
           cwd,
@@ -403,6 +414,7 @@ export class WorkTools {
             params: { processId: id, graceful: false }
           })
         agent.close()
+        this.agent = undefined
         if (!error && verify && !verify.verify())
           error = '工作机未能核对命令输出完整性。命令可能已执行，请先检查结果，避免重复操作。'
         if (error) capture.cancel()
@@ -422,7 +434,8 @@ export class WorkTools {
       const agent = new LocalExecutor({
         workspace,
         binary,
-        fullAccess,
+        fullAccess: this.opts.fullAccess,
+        elevated: this.opts.elevated,
         active: live,
         request: (ask, answer) => {
           let answered = false
@@ -444,6 +457,8 @@ export class WorkTools {
           })
         },
         failed: (why) => finish(why, 'failed', 'executor_error'),
+        // 缺少一段输出时不能把剩余部分当作完整结果。
+        skipped: () => finish('命令输出无法完整读取。命令可能已执行，请先检查结果。'),
         publish(raw, rejection) {
           if (done) return
           if (!live()) return finish(cancelled, 'cancelled')
@@ -461,6 +476,9 @@ export class WorkTools {
             )
           if (msg.id === 1) {
             if (!msg.result?.sessionId) return finish('工作机执行器初始化失败。')
+            // 初始化期间获得授权时不再经过审批，启动前仍要核对。
+            if (collector && !verifiedLauncher(collector))
+              return finish('命令输出启动器校验失败，请重新安装插件。')
             agent.receive({ method: 'initialized', params: {} })
             agent.receive({
               id: 2,
@@ -470,7 +488,10 @@ export class WorkTools {
             return
           }
           if (msg.id === 2) {
-            if (msg.result?.processId !== id || (!fullAccess && msg.result.sandboxType === 'none'))
+            if (
+              msg.result?.processId !== id ||
+              (!agent.unrestricted && msg.result.sandboxType === 'none')
+            )
               return finish('命令权限确认失败。')
             started = true
           } else if (msg.params?.processId === id) {
@@ -486,6 +507,7 @@ export class WorkTools {
           if (started && closed && exitCode !== undefined) finish()
         }
       })
+      this.agent = agent
       // 没有任何输出的长任务也必须在授权失效时停止。
       const watch = setInterval(() => {
         if (!live()) finish(cancelled, 'cancelled')

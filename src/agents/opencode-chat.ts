@@ -5,8 +5,9 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkMcp } from '../antigravity/mcp.ts'
+import { lineReader } from '../core/lines.ts'
 import type { Counts } from '../core/meter.ts'
-import { noteActivity, record, type Host, type Input, type Packet } from './process-chat.ts'
+import { record, type Host, type Input, type Packet } from './process-chat.ts'
 import { AgentError, type WorkChat } from './types.ts'
 
 export type OpenCodeChatOptions = {
@@ -17,7 +18,7 @@ export type OpenCodeChatOptions = {
     env: NodeJS.ProcessEnv,
     model: string,
     effort: string | undefined,
-    query: Pick<Input, 'signal' | 'activity'>
+    query: Pick<Input, 'signal'>
   ) => Promise<void>
   usage: (tokens: Packet) => Counts | undefined
   messages: { failed: string; cancelled: string }
@@ -47,19 +48,19 @@ export class OpenCodeChat implements WorkChat {
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-chat-')))
     this.cwd = join(this.root, 'work')
     mkdirSync(this.cwd, { mode: 0o700 })
-    this.server = new WorkMcp(host.tool, host.trace, host.activity)
+    this.server = new WorkMcp(host.tool, host.trace)
   }
 
-  async start({ model, effort, openingSignal, activity }: Host) {
+  async start({ model, effort, openingSignal }: Host) {
     this.context = this.options.context(await this.server.listen())
-    await this.check(model, effort, openingSignal, activity)
+    await this.check(model, effort, openingSignal)
   }
 
-  private async check(model: string, effort?: string, parent?: AbortSignal, activity?: () => void) {
+  private async check(model: string, effort?: string, parent?: AbortSignal) {
     const key = model + '\n' + (effort ?? '')
     if (!this.context || this.checked.has(key)) return
     const signal = parent ? AbortSignal.any([parent, this.closing.signal]) : this.closing.signal
-    await this.options.check(this.context.env, model, effort, { signal, activity })
+    await this.options.check(this.context.env, model, effort, { signal })
     signal.throwIfAborted()
     this.checked.add(key)
   }
@@ -68,7 +69,7 @@ export class OpenCodeChat implements WorkChat {
     await this.settled
     input.signal.throwIfAborted()
     if (this.closed || !this.context) throw new AgentError(this.options.messages.failed)
-    await this.check(input.model, input.effort, input.signal, input.activity)
+    await this.check(input.model, input.effort, input.signal)
     if (this.closed) throw new AgentError(this.options.messages.cancelled)
     input.signal.throwIfAborted()
     const done = this.turn(input, this.context.env)
@@ -94,7 +95,6 @@ export class OpenCodeChat implements WorkChat {
       let cause: Code | undefined
       let error = ''
       let finished = false
-      let partial = ''
       const stop = (why: string, code: Code = 'REQUEST_FAILED') => {
         if (error) return
         cause = code
@@ -110,10 +110,17 @@ export class OpenCodeChat implements WorkChat {
         if (sessionID) this.session ||= sessionID
         const part = record(msg.part) ? msg.part : {}
         if (msg.type === 'error') return stop(failed)
-        // 其他工具均已关闭，出现时说明配置没有生效。
-        if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_'))
-          return stop(failed, 'TOOL_DENIED')
-        noteActivity(this.host, input)
+        // 其他工具均已关闭，误用时 OpenCode 会自行拒绝。确实执行了才说明配置没有生效。
+        if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_')) {
+          const ran = part.tool !== 'invalid' && !(record(part.state) && part.state.status === 'error')
+          if (ran) return stop(failed, 'TOOL_DENIED')
+          trace?.warn('TOOL_DENIED', {
+            stage: 'tool',
+            tool: 'other',
+            toolPhase: 'denied',
+            toolReason: 'unknown_tool'
+          })
+        }
         if (msg.type === 'text' && typeof part.text === 'string') input.delta(part.text)
         else if (msg.type === 'reasoning' && typeof part.text === 'string' && part.text.trim())
           input.progress?.()
@@ -127,26 +134,22 @@ export class OpenCodeChat implements WorkChat {
       child.stdin.on('error', () => stop(failed, 'PROCESS_INPUT'))
       child.stderr.resume()
       child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk: string) => {
-        partial += chunk
-        if (partial.length > 32 * 1024 * 1024) return stop(failed, 'STREAM_TOO_LARGE')
-        let i
-        try {
-          while (!error && (i = partial.indexOf('\n')) >= 0) {
-            const line = partial.slice(0, i).trim()
-            partial = partial.slice(i + 1)
-            if (!line) continue
-            const value: unknown = JSON.parse(line)
-            if (!record(value)) throw Error()
-            handle(value)
-            if (!error) trace?.note({ last: 'rpc' })
-          }
-        } catch (e) {
-          stop(failed, e instanceof SyntaxError ? 'STREAM_INVALID_JSON' : 'STREAM_INVALID_EVENT')
-        }
-      })
+      const read = lineReader(
+        32 * 1024 * 1024,
+        (line) => {
+          if (error) return
+          const value: unknown = JSON.parse(line)
+          if (!record(value)) throw Error()
+          handle(value)
+          trace?.note({ last: 'rpc' })
+        },
+        (code) => trace?.warn(code)
+      )
+      child.stdout.on('data', read)
       child.once('close', (code, signal) => {
         this.stop = undefined
+        // 最后一行可能没有换行。
+        read('\n')
         input.signal.removeEventListener('abort', abort)
         if (!input.signal.aborted && (error || code !== 0 || !finished))
           trace?.fail(cause ?? (code !== 0 ? 'PROCESS_EXITED' : 'RESULT_MISSING'), {

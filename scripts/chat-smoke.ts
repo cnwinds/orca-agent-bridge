@@ -418,9 +418,46 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       const next = (await again.rpc('get_entries', { since: leafId })).data.entries
       assert.equal(next.at(-1).message.content[0].text, '接着做')
       t.diagnostic('重新打开后，中心恢复了原来的 Codex 会话')
-      await again.sessionAccess(true)
+
+      // 同一轮连续执行三条命令。授权后不再询问，第二条随即能写项目外的文件，只读沙箱做不到。
+      const outside = join(temp, 'outside.txt').replaceAll('\\', '/')
+      const reads = (body: Body) => text(body).split(marker).length
+      let step = 0
+      let before = 0
+      let after = 0
+      plan = (body) => {
+        if (!step) before = reads(body)
+        after = reads(body)
+        if (++step > 3) return [{ text: '三条都执行了' }]
+        const win = process.platform === 'win32'
+        const read = win
+          ? 'Get-Content -LiteralPath .\\\\marker.txt -TotalCount ' + step
+          : 'head -n ' + step + " './marker.txt'"
+        const write = win
+          ? "; Set-Content -LiteralPath '" + outside + "' -Value ok"
+          : "; echo ok > '" + outside + "'"
+        const cmd = read + (step === 2 ? write : '')
+        return [{ exec: 'const r = await tools.exec_command({cmd: "' + cmd + '"}); text(r.output)' }]
+      }
+      const running = again.prompt('连续执行三条命令')
+      await again.answerApproval(false, '本会话完全访问')
+      const granted = await running
+      if (failed) throw failed
+      assert.equal(granted.text, '三条都执行了', granted.error)
+      assert.equal(after - before, 3)
+      assert.equal(readFileSync(outside, 'utf8').trim(), 'ok')
+      assert.equal(
+        granted.events.filter((e) => e.type === 'extension_ui_request' && e.method === 'select').length,
+        1
+      )
       assert.equal(work.snapshot().sessions[0].fullAccess, false)
       assert.equal(work.snapshot().sessions[0].access, 'session')
+      t.diagnostic('真实 Codex 同一轮执行三条命令，授权后只确认 1 次，并立即写入项目外的文件')
+      await again.access('撤销本会话完全访问')
+
+      await again.access('本项目完全访问')
+      assert.equal(work.snapshot().sessions[0].fullAccess, false)
+      assert.equal(work.snapshot().sessions[0].access, 'project')
       plan = (body) => {
         assert.ok(text(body).includes('接着做'))
         assert.ok(!text(body).includes('bridge-permissions'))
@@ -430,8 +467,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       if (failed) throw failed
       assert.equal(elevated.text, '执行器已切换', elevated.error)
       assert.equal(work.snapshot().sessions[0].fullAccess, true)
-      assert.equal(work.snapshot().native.fullAccess, false)
-      await again.sessionAccess(false)
+      await again.access('撤销本项目完全访问')
       plan = (body) => {
         assert.ok(text(body).includes('执行器已切换'))
         return [{ text: '回到逐次审批' }]
@@ -439,7 +475,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
       assert.equal((await again.prompt('再核对')).text, '回到逐次审批')
       if (failed) throw failed
       assert.equal(work.snapshot().sessions[0].fullAccess, false)
-      t.diagnostic('真实 Codex 逐次审批、会话完全访问、撤权三次接入均核实权限，同来源上下文保留')
+      t.diagnostic('真实 Codex 逐次审批、项目完全访问、撤权三次接入均核实权限，同来源上下文保留')
     } finally {
       await again.close()
     }

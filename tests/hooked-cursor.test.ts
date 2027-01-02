@@ -8,71 +8,50 @@ import { createServer, type Server } from 'node:http'
 import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { cursorHook } from '../src/agents/hooked/cursor-hook.ts'
-import { cursorProfile, inspectProfile, verified } from '../src/agents/hooked/profiles.ts'
+import { cursorProfile, inspectProfile } from '../src/agents/hooked/profiles.ts'
 import { preload } from '../src/agents/hooked/preload.ts'
 import { cursorEvents } from '../src/agents/hooked/cursor-events.ts'
-import type { HookChannel } from '../src/agents/hooked/channel.ts'
-import type { Input } from '../src/agents/process-chat.ts'
-import { Fault } from '../src/core/diagnostics.ts'
+import type { Details, Trace } from '../src/core/diagnostics.ts'
 import type { Counts } from '../src/core/meter.ts'
 
 // cursorEvents 离线测试：合成事件，不发请求，不依赖 CLI。
-function eventsSetup(
-  text: string,
-  options: {
-    receipts?: Array<string | { name: string; id: string }>
-    resume?: string
-    confirm?: (model: unknown) => boolean
-  } = {}
-) {
+function eventsSetup() {
   const deltas: string[] = []
   const usages: Counts[] = []
-  const retries: Array<{ attempt?: number; maxAttempts?: number; args: number }> = []
-  let retryEnds = 0
+  const retries: unknown[] = []
+  const confirmed: unknown[][] = []
+  const warnings: unknown[][] = []
+  const opened: string[] = []
   let progress = 0
-  let saved = ''
-  const input: Input = {
-    model: 'composer-2.5',
-    text,
-    signal: new AbortController().signal,
-    delta: (part) => deltas.push(part),
-    progress: () => void progress++,
-    usage: (counts) => usages.push(counts),
-    retry: (...args: [attempt?: number, maxAttempts?: number]) => {
-      retries.push({ attempt: args[0], maxAttempts: args[1], args: args.length })
+  const events = cursorEvents({
+    input: {
+      model: 'composer-2.5',
+      text: '检查',
+      signal: new AbortController().signal,
+      delta: (part) => deltas.push(part),
+      progress: () => void progress++,
+      usage: (counts) => usages.push(counts),
+      retry: (...counts) => retries.push(counts),
+      retryEnd: () => retries.push('end')
     },
-    retryEnd: () => void retryEnds++
-  }
-  const receipts = (options.receipts ?? ['read']).map((row) =>
-    typeof row === 'string' ? { name: row, id: 'c1' } : row
-  )
-  const channel = {
-    consume(names: readonly string[], id?: string) {
-      const i = receipts.findIndex((r) => names.includes(r.name) && (!id || !r.id || r.id === id))
-      if (i < 0) throw Error('没有对应的工作机调用。')
-      receipts.splice(i, 1)
-    }
-  } as unknown as HookChannel
-  const confirm = options.confirm ?? ((model) => model === 'composer-2.5')
-  const events = cursorEvents(
-    input,
-    channel,
-    confirm,
-    (id) => {
-      saved = id
-    },
-    options.resume
-  )
-  const packet = (p: object) => events.packet({ ...p })
+    channel: { confirm: (...call) => void confirmed.push(call) },
+    trace: {
+      note() {},
+      step() {},
+      warn: (code: string, details: Details) => warnings.push([code, details.tool])
+    } as unknown as Trace,
+    confirm: (model) => model === 'composer-2.5',
+    opened: (id) => opened.push(id)
+  })
   return {
+    ...events,
     deltas,
     usages,
     retries,
-    retryEnds: () => retryEnds,
-    progress: () => progress,
-    saved: () => saved,
-    packet,
-    finish: () => events.finish()
+    confirmed,
+    warnings,
+    opened,
+    progress: () => progress
   }
 }
 const init = (session = 'session-1', model = 'composer-2.5') => ({
@@ -81,766 +60,181 @@ const init = (session = 'session-1', model = 'composer-2.5') => ({
   model,
   session_id: session
 })
-const echo = (text: string) => ({
-  type: 'user',
-  message: { role: 'user', content: [{ type: 'text', text }] }
-})
-test('Cursor 仅非空推理增量通知进展，推理内容不进入答复', () => {
-  const s = eventsSetup('检查')
-  s.packet(init())
-  s.packet(echo('检查'))
-  s.packet({ type: 'thinking', subtype: 'delta', text: '  ' })
-  s.packet({ type: 'thinking', subtype: 'delta', text: '片段' })
-  s.packet({ type: 'thinking', subtype: 'completed', text: '片段' })
-  assert.equal(s.progress(), 1)
-  assert.deepEqual(s.deltas, [])
-})
-const usage = (overrides: object) => ({
+const usage = (id: string) => ({
   type: 'usage',
   subtype: 'model_call',
-  model_call_id: 'mc1',
-  session_id: 'session-1',
+  model_call_id: id,
   usage: {
     inputTokens: 10,
     outputTokens: 5,
     cacheReadTokens: 2,
     cacheWriteTokens: 1,
-    totalTokens: 18,
-    ...overrides
+    totalTokens: 18
   }
 })
-const toolCall = (subtype: string, callId = 'c1', key = 'readToolCall') => ({
+const toolCall = (subtype: string, id: string, key: string, result: object = {}) => ({
   type: 'tool_call',
   subtype,
-  call_id: callId,
-  session_id: 'session-1',
-  tool_call: { [key]: {} }
+  call_id: id,
+  tool_call: { [key]: { args: {}, result }, toolCallId: id }
 })
 const assistant = (...parts: string[]) => ({
   type: 'assistant',
-  session_id: 'session-1',
   message: { content: parts.map((text) => ({ type: 'text', text })) }
 })
-const result = (overrides: object) => ({
+const result = (overrides: object = {}) => ({
   type: 'result',
   subtype: 'success',
   is_error: false,
   result: 'final',
-  session_id: 'session-1',
-  usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 },
   ...overrides
 })
-const throwsCode = (fn: () => void, code: string, tool?: string) => {
-  assert.throws(fn, (err: unknown) => {
-    assert.ok(err instanceof Fault)
-    assert.equal(err.code, code)
-    if (tool) assert.equal(err.details.tool, tool)
-    return true
-  })
-}
-const webStart = (
-  kind: 'search' | 'fetch',
-  call = 'w1',
-  extras: { session?: string; arg?: string; toolCallId?: string; outerId?: string } = {}
-) => {
-  const toolCallId = extras.toolCallId ?? call
-  const key = kind === 'search' ? 'webSearchToolCall' : 'webFetchToolCall'
-  const args =
-    kind === 'search'
-      ? { searchTerm: extras.arg ?? 'synthetic-term', toolCallId }
-      : { url: extras.arg ?? 'https://example.invalid/page', toolCallId }
-  return {
-    type: 'tool_call',
-    subtype: 'started',
-    call_id: call,
-    session_id: extras.session ?? 'session-1',
-    model_call_id: 'mc-web',
-    timestamp_ms: 1,
-    tool_call: {
-      [key]: { args },
-      hookAdditionalContexts: [],
-      toolCallId: extras.outerId ?? call,
-      startedAtMs: '1'
-    }
-  }
-}
-const webQuery = (
-  kind: 'search' | 'fetch',
-  id: number,
-  call = 'w1',
-  extras: { session?: string; arg?: string; skipApproval?: boolean } = {}
-) => ({
-  type: 'interaction_query',
-  subtype: 'request',
-  query_type: kind === 'search' ? 'webSearchRequestQuery' : 'webFetchRequestQuery',
-  session_id: extras.session ?? 'session-1',
-  timestamp_ms: 2,
-  query: {
-    id,
-    [kind === 'search' ? 'webSearchRequestQuery' : 'webFetchRequestQuery']:
-      kind === 'search'
-        ? { args: { searchTerm: extras.arg ?? 'synthetic-term', toolCallId: call } }
-        : {
-            args: { url: extras.arg ?? 'https://example.invalid/page', toolCallId: call },
-            skipApproval: extras.skipApproval ?? false
-          }
-  }
-})
-const webReply = (
-  kind: 'search' | 'fetch',
-  id: number,
-  extras: { session?: string; approved?: boolean; reason?: string } = {}
-) => ({
-  type: 'interaction_query',
-  subtype: 'response',
-  query_type: kind === 'search' ? 'webSearchRequestQuery' : 'webFetchRequestQuery',
-  session_id: extras.session ?? 'session-1',
-  timestamp_ms: 3,
-  response: {
-    id,
-    [kind === 'search' ? 'webSearchRequestResponse' : 'webFetchRequestResponse']: extras.approved
-      ? { approved: {} }
-      : { rejected: { reason: extras.reason ?? 'User Rejected' } }
-  }
-})
-const webDone = (
-  kind: 'search' | 'fetch',
-  call = 'w1',
-  extras: { session?: string; result?: object; toolCallId?: string } = {}
-) => {
-  const toolCallId = extras.toolCallId ?? call
-  const key = kind === 'search' ? 'webSearchToolCall' : 'webFetchToolCall'
-  const args =
-    kind === 'search'
-      ? { searchTerm: 'synthetic-term', toolCallId }
-      : { url: 'https://example.invalid/page', toolCallId }
-  return {
-    type: 'tool_call',
-    subtype: 'completed',
-    call_id: call,
-    session_id: extras.session ?? 'session-1',
-    model_call_id: 'mc-web',
-    timestamp_ms: 4,
-    tool_call: {
-      [key]: { args, result: extras.result ?? { rejected: { reason: 'User Rejected' } } },
-      hookAdditionalContexts: [],
-      toolCallId,
-      startedAtMs: '1',
-      completedAtMs: '2'
-    }
-  }
-}
-const rejectWeb = (s: ReturnType<typeof eventsSetup>, kind: 'search' | 'fetch', call = 'w1', id = 1) => {
-  s.packet(webStart(kind, call))
-  s.packet(webQuery(kind, id, call))
-  s.packet(webReply(kind, id))
-  s.packet(webDone(kind, call))
-}
 
-test('cursorEvents：正常流输出增量与用量并保存会话', () => {
-  const s = eventsSetup('任务说明')
+test('cursorEvents：输出增量、进展、回执和总用量，会话建立时即可续聊', () => {
+  const s = eventsSetup()
   s.packet(init())
-  s.packet(echo('任务说明'))
-  s.packet({ type: 'thinking', session_id: 'session-1' })
-  s.packet(usage({}))
-  s.packet(toolCall('started'))
-  s.packet(toolCall('completed'))
+  assert.deepEqual(s.opened, ['session-1'])
+  s.packet({ type: 'thinking', subtype: 'delta', text: '  ' })
+  s.packet({ type: 'thinking', subtype: 'delta', text: '片段' })
+  s.packet({ type: 'thinking', subtype: 'completed', text: '片段' })
+  s.packet(usage('mc1'))
+  s.packet(toolCall('started', 'c1', 'readToolCall'))
+  s.packet(toolCall('completed', 'c1', 'readToolCall'))
   s.packet(assistant('回答一 ', '回答二'))
-  s.packet(result({}))
+  s.packet(result({ usage: { inputTokens: 3, outputTokens: 4, totalTokens: 7 } }))
   s.finish()
+  assert.equal(s.progress(), 1)
+  assert.deepEqual(s.confirmed, [['read', 'c1']])
   assert.deepEqual(s.deltas, ['回答一 ', '回答二'])
   assert.deepEqual(s.usages, [{ total: 7, input: 3, output: 4, cached: 0, aggregate: true }])
-  assert.equal(s.saved(), 'session-1')
-})
-test('cursorEvents：结果无用量时回退到逐次调用的用量', () => {
-  const s = eventsSetup('任务说明')
-  s.packet(init())
-  s.packet(echo('任务说明'))
-  s.packet(usage({}))
-  s.packet(result({ usage: undefined }))
-  s.finish()
-  assert.deepEqual(s.usages, [{ total: 18, input: 13, output: 5, cached: 2, write: 1 }])
-})
-const reconnecting = {
-  type: 'connection',
-  subtype: 'reconnecting',
-  session_id: 'session-1',
-  timestamp_ms: 100,
-  attempt: 1,
-  endpoint_url: 'https://example.invalid/never-display'
-}
-const reconnected = { type: 'connection', subtype: 'reconnected', session_id: 'session-1' }
-const retry = {
-  type: 'retry',
-  subtype: 'starting',
-  session_id: 'session-1',
-  attempt: 1,
-  is_resume: true
-}
-const checkpoint = {
-  type: 'retry',
-  subtype: 'resuming',
-  session_id: 'session-1',
-  attempt: 1,
-  checkpoint_turn_count: 0
-}
-function startedTurn() {
-  const s = eventsSetup('检查')
-  s.packet(init())
-  s.packet(echo('检查'))
-  return s
-}
-test('Cursor 只忽略重连后已经核对过且完全相同的单次完成通知', () => {
-  const s = startedTurn()
-  const done = toolCall('completed')
-  s.packet(toolCall('started'))
-  s.packet(done)
-  throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
-  s.packet(reconnecting)
-  assert.deepEqual(s.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
-  s.packet(reconnected)
-  assert.equal(s.retryEnds(), 1)
-  throwsCode(
-    () => s.packet({ ...done, tool_call: { readToolCall: { result: { other: true } } } }),
-    'TOOL_SEQUENCE'
-  )
-  s.packet(done)
-  assert.deepEqual(s.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
-  assert.equal(s.retryEnds(), 1)
-  throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
-  throwsCode(() => s.packet(toolCall('started')), 'TOOL_SEQUENCE')
-  s.packet(result({}))
-  s.finish()
-})
-test('Cursor 区分完成缺少开始、工具类型错配和仍未完成，不能冒用其他回执', () => {
-  const s = startedTurn()
-  const failure = (reason: string) => (e: unknown) =>
-    e instanceof Fault &&
-    e.code === 'TOOL_SEQUENCE' &&
-    e.details.toolReason === reason &&
-    e.details.confirmed === false
-  assert.throws(() => s.packet(toolCall('completed')), failure('missing_start'))
-  s.packet(toolCall('started'))
-  assert.throws(() => s.packet(toolCall('completed', 'c1', 'shellToolCall')), failure('mismatched_type'))
-  assert.throws(() => s.packet(result({})), failure('pending_calls'))
-  s.packet(toolCall('completed'))
+  assert.deepEqual(s.warnings, [])
 })
 
-test('Cursor 重连和检查点恢复保留正文、工具回执、网页拒绝状态与去重用量', () => {
-  const s = startedTurn()
+test('cursorEvents：没有总用量时按模型调用去重上报，没有正文时使用最终结果', () => {
+  const s = eventsSetup()
+  s.packet(init())
+  for (const id of ['mc1', 'mc1', 'mc2']) s.packet(usage(id))
+  s.packet(result())
+  s.finish()
+  const one = { total: 18, input: 13, output: 5, cached: 2, write: 1 }
+  assert.deepEqual(s.usages, [one, one])
+  assert.deepEqual(s.deltas, ['final'])
+  const empty = eventsSetup()
+  empty.packet(init())
+  empty.packet(result({ result: '' }))
+  empty.finish()
+  assert.equal(empty.deltas.join(''), '')
+})
+
+test('cursorEvents：重连和重试如实上报次数，恢复时清除，不推断上限', () => {
+  const s = eventsSetup()
+  const connection = (subtype: string, attempt?: unknown) =>
+    s.packet({ type: 'connection', subtype, attempt })
+  const retry = (subtype: string, attempt?: unknown) => s.packet({ type: 'retry', subtype, attempt })
+  s.packet(init())
+  connection('reconnecting', 1)
+  connection('reconnecting', 2)
+  connection('reconnected')
   s.packet(assistant('之前'))
-  s.packet(usage({}))
-  s.packet(toolCall('started'))
-  s.packet(webStart('fetch'))
-  s.packet(webQuery('fetch', 1, 'w1'))
-  for (const p of [reconnecting, retry, checkpoint, reconnected]) s.packet(p)
-  assert.deepEqual(s.retries, [
-    { attempt: 1, maxAttempts: undefined, args: 1 },
-    { attempt: 1, maxAttempts: undefined, args: 1 }
-  ])
-  assert.equal(s.retryEnds(), 1)
-  assert.equal(s.progress(), 0)
-  assert.equal(s.saved(), '')
-  assert.deepEqual(s.deltas, ['之前'])
-  throwsCode(() => s.packet(result({})), 'TOOL_SEQUENCE')
-  throwsCode(() => s.packet(toolCall('started')), 'TOOL_SEQUENCE')
-  s.packet(toolCall('completed'))
-  s.packet(webReply('fetch', 1))
-  s.packet(webDone('fetch'))
-  s.packet(usage({}))
+  s.packet(toolCall('completed', 'c1', 'shellToolCall'))
+  retry('starting', 3)
+  retry('resuming', 3)
+  for (const unknown of [0, -1, 1.5, 'x']) retry('starting', unknown)
+  s.packet(toolCall('completed', 'c1', 'shellToolCall'))
   s.packet(assistant('之后'))
-  s.packet(result({ usage: undefined }))
+  s.packet(result())
   s.finish()
+  assert.deepEqual(s.retries, [[1], [2], 'end', [3], 'end', [], [], [], []])
   assert.deepEqual(s.deltas, ['之前', '之后'])
-  assert.equal(s.usages.length, 1)
-  assert.equal(s.saved(), 'session-1')
-  throwsCode(() => s.packet(reconnecting), 'SESSION_MISMATCH')
+  assert.deepEqual(s.warnings, [])
 })
 
-test('Cursor 尚无输出或工具时可重试，已经开始的操作不允许从头重跑', () => {
-  const restart = { ...retry, is_resume: false }
-  const s = startedTurn()
-  s.packet(reconnecting)
-  s.packet(restart)
-  s.packet(reconnected)
-  s.packet(toolCall('started'))
-  throwsCode(() => s.packet(restart), 'CURSOR_RETRY_BLOCKED')
-  s.packet(toolCall('completed'))
-  throwsCode(() => s.packet(restart), 'CURSOR_RETRY_BLOCKED')
-  const visible = startedTurn()
-  visible.packet(assistant('已有内容'))
-  throwsCode(() => visible.packet(restart), 'CURSOR_RETRY_BLOCKED')
-})
-
-test('Cursor 只接受本轮回显之后的有效通知，检查点必须匹配，不能夹带执行请求', () => {
-  const before = eventsSetup('检查')
-  before.packet(init())
-  throwsCode(() => before.packet(reconnecting), 'ECHO_MISMATCH')
-  for (const p of [
-    { ...retry, session_id: 'different' },
-    { ...reconnecting, session_id: undefined }
-  ])
-    throwsCode(() => startedTurn().packet(p), 'SESSION_MISMATCH')
-  for (const p of [
-    { ...reconnecting, subtype: 'unknown' },
-    { ...reconnecting, attempt: -1 },
-    { ...reconnecting, endpoint_url: {} },
-    { ...reconnected, tool_call: {} },
-    { ...retry, is_resume: 'true' },
-    { ...retry, attempt: 1.5 },
-    checkpoint,
-    { ...retry, subtype: 'unknown' },
-    { ...retry, timestamp_ms: -1 }
-  ])
-    throwsCode(() => startedTurn().packet(p), 'STREAM_INVALID_EVENT')
-  const s = startedTurn()
-  s.packet(retry)
-  throwsCode(() => s.packet({ ...checkpoint, attempt: 2 }), 'STREAM_INVALID_EVENT')
-  throwsCode(() => s.packet({ ...checkpoint, checkpoint_turn_count: -1 }), 'STREAM_INVALID_EVENT')
-  throwsCode(() => s.packet(result({})), 'CURSOR_RETRY_BLOCKED')
-  throwsCode(() => s.finish(), 'CURSOR_RETRY_BLOCKED')
-})
-
-test('Cursor 连接重试报告当前次数，恢复连接时清除且不推断上限', () => {
-  const s = startedTurn()
-  s.packet(reconnecting)
-  s.packet({ ...reconnecting, attempt: 2, timestamp_ms: 101 })
-  assert.deepEqual(s.retries, [
-    { attempt: 1, maxAttempts: undefined, args: 1 },
-    { attempt: 2, maxAttempts: undefined, args: 1 }
-  ])
-  assert.equal(s.retryEnds(), 0)
-  s.packet(reconnected)
-  assert.equal(s.retryEnds(), 1)
-  s.packet(reconnected)
-  assert.equal(s.retryEnds(), 1)
-  assert.deepEqual(
-    s.retries.map((row) => row.attempt),
-    [1, 2]
-  )
-  s.packet(result({}))
-  s.finish()
-})
-
-test('Cursor 重试开始报告当前次数，检查点恢复只清除不重复计数', () => {
-  const s = startedTurn()
-  s.packet({ ...retry, attempt: 2 })
-  assert.deepEqual(s.retries, [{ attempt: 2, maxAttempts: undefined, args: 1 }])
-  assert.equal(s.retryEnds(), 0)
-  s.packet({ ...checkpoint, attempt: 2 })
-  assert.deepEqual(s.retries, [{ attempt: 2, maxAttempts: undefined, args: 1 }])
-  assert.equal(s.retryEnds(), 1)
-  s.packet(assistant('继续'))
-  s.packet(result({}))
-  s.finish()
-  assert.deepEqual(s.deltas, ['继续'])
-})
-
-test('Cursor 从头重试报告次数，已有输出或工具后阻止且不报告', () => {
-  const restart = { ...retry, is_resume: false }
-  const ok = startedTurn()
-  ok.packet(reconnecting)
-  ok.packet(restart)
-  assert.deepEqual(
-    ok.retries.map((row) => row.attempt),
-    [1, 1]
-  )
-  ok.packet(reconnected)
-  assert.equal(ok.retryEnds(), 1)
-  ok.packet(result({}))
-  ok.finish()
-  const tool = startedTurn()
-  tool.packet(toolCall('started'))
-  throwsCode(() => tool.packet(restart), 'CURSOR_RETRY_BLOCKED')
-  assert.deepEqual(tool.retries, [])
-  assert.equal(tool.retryEnds(), 0)
-  const visible = startedTurn()
-  visible.packet(assistant('已有内容'))
-  throwsCode(() => visible.packet(restart), 'CURSOR_RETRY_BLOCKED')
-  assert.deepEqual(visible.retries, [])
-  assert.equal(visible.retryEnds(), 0)
-})
-
-test('Cursor 非法连接和重试包不报告次数也不清除', () => {
-  const before = eventsSetup('检查')
-  before.packet(init())
-  throwsCode(() => before.packet(reconnecting), 'ECHO_MISMATCH')
-  assert.deepEqual(before.retries, [])
-  assert.equal(before.retryEnds(), 0)
-  for (const p of [
-    { ...reconnecting, session_id: 'different' },
-    { ...reconnecting, subtype: 'unknown' },
-    { ...reconnecting, attempt: 0 },
-    { ...reconnecting, attempt: -1 },
-    { ...reconnecting, attempt: 1.5 },
-    { ...reconnecting, endpoint_url: {} },
-    { ...reconnecting, extra: true },
-    { ...reconnected, session_id: 'different' },
-    { ...reconnected, tool_call: {} },
-    { ...retry, session_id: 'different' },
-    { ...retry, is_resume: 'true' },
-    { ...retry, attempt: 0 },
-    { ...retry, subtype: 'unknown' },
-    { ...retry, extra: true },
-    checkpoint
-  ]) {
-    const s = startedTurn()
-    assert.throws(() => s.packet(p))
-    assert.deepEqual(s.retries, [])
-    assert.equal(s.retryEnds(), 0)
+test('cursorEvents：工具完成通知按类型核对回执，不要求开始通知和先后次序', () => {
+  const s = eventsSetup()
+  s.packet(init())
+  const names = {
+    readToolCall: 'read',
+    readFileToolCall: 'read',
+    writeToolCall: 'write',
+    editToolCall: 'write',
+    editFileToolCall: 'write',
+    deleteToolCall: 'delete',
+    lsToolCall: 'ls',
+    grepToolCall: 'grep',
+    globToolCall: 'grep',
+    shellToolCall: 'shell'
   }
-  const pending = startedTurn()
-  pending.packet(retry)
-  assert.deepEqual(pending.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
-  throwsCode(() => pending.packet({ ...checkpoint, attempt: 2 }), 'STREAM_INVALID_EVENT')
-  throwsCode(() => pending.packet({ ...checkpoint, checkpoint_turn_count: -1 }), 'STREAM_INVALID_EVENT')
-  assert.deepEqual(pending.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
-  assert.equal(pending.retryEnds(), 0)
-  throwsCode(() => pending.finish(), 'CURSOR_RETRY_BLOCKED')
-  assert.equal(pending.retryEnds(), 0)
-})
-
-test('Cursor 重连后拒绝重放仍保持原有语义', () => {
-  const s = startedTurn()
-  const done = toolCall('completed')
-  s.packet(toolCall('started'))
-  s.packet(done)
-  s.packet(reconnecting)
-  s.packet(reconnected)
-  s.packet(done)
-  throwsCode(() => s.packet(done), 'TOOL_SEQUENCE')
-  assert.deepEqual(s.retries, [{ attempt: 1, maxAttempts: undefined, args: 1 }])
-  assert.equal(s.retryEnds(), 1)
-  s.packet(result({}))
+  for (const key of Object.keys(names)) s.packet(toolCall('completed', key, key))
+  // 被拒绝的调用没有执行，不需要核对回执。
+  s.packet(toolCall('completed', 'denied', 'readToolCall', { rejected: { reason: 'denied' } }))
+  // 仍有开始后未完成的调用时，以最终结果为准。
+  s.packet(toolCall('started', 'open', 'shellToolCall'))
+  s.packet(result())
   s.finish()
+  assert.deepEqual(
+    s.confirmed,
+    Object.entries(names).map(([key, name]) => [name, key])
+  )
+  assert.deepEqual(s.warnings, [])
 })
 
-test('cursorEvents：模型确认失败与坏会话标识都拒绝', () => {
-  assert.throws(() => {
-    const s = eventsSetup('任务说明', { confirm: () => false })
-    s.packet(init())
-  })
-  assert.throws(() => {
-    const s = eventsSetup('任务说明')
-    s.packet(init('bad session!'))
-  })
-  assert.throws(() => {
-    const s = eventsSetup('任务说明', { resume: 'session-9' })
-    s.packet(init())
-  })
-})
-test('cursorEvents：首条后必须回显同一用户文本', () => {
-  for (const bad of [
-    { type: 'assistant', message: { content: [] } },
-    echo('别的文本'),
-    { type: 'user', message: { role: 'assistant', content: [{ type: 'text', text: '任务说明' }] } },
-    {
-      type: 'user',
-      message: {
-        role: 'user',
-        content: [
-          { type: 'text', text: '任务说明' },
-          { type: 'text', text: '任务说明' }
-        ]
-      }
-    }
-  ]) {
-    const s = eventsSetup('任务说明')
-    s.packet(init())
-    assert.throws(() => s.packet(bad))
-  }
-})
-test('cursorEvents：会话串号、缺失转发记录与异常事件都中止', () => {
-  const s = eventsSetup('任务说明')
+test('cursorEvents：网页工具被拒绝或失败、出现未知工具时记入诊断并继续，实际执行了才结束本轮', () => {
+  const s = eventsSetup()
   s.packet(init())
-  s.packet(echo('任务说明'))
-  assert.throws(() => s.packet({ ...init('session-2') }))
-  assert.throws(() =>
-    s.packet({
-      type: 'usage',
-      subtype: 'model_call',
-      session_id: 'session-1',
-      usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }
-    })
-  )
-  assert.throws(() => s.packet(toolCall('started', 'c1', 'unknownToolCall')))
-  s.packet(toolCall('started', 'c9'))
-  assert.throws(() => s.packet(toolCall('started', 'c9')))
-  assert.throws(() => s.packet(toolCall('completed', 'c9')), /没有对应的工作机调用/)
-  assert.throws(() => s.packet(toolCall('completed', 'c1')))
-  assert.throws(() =>
-    s.packet({
-      type: 'assistant',
-      session_id: 'session-1',
-      message: { content: [{ type: 'tool_use' }] }
-    })
-  )
-  assert.throws(() => s.packet(result({ result: '' })))
-  assert.throws(() => s.packet(result({ is_error: true })))
-  assert.throws(() => s.packet(result({ subtype: 'error' })))
-  assert.throws(() => s.packet({ type: 'unknown' }))
-  assert.throws(() => s.finish())
-})
-test('cursorEvents：缺少启动记录的完成事件由回环拒绝', () => {
-  const s = eventsSetup('任务说明', { receipts: [] })
-  s.packet(init())
-  s.packet(echo('任务说明'))
-  s.packet(toolCall('started', 'c1'))
-  assert.throws(() => s.packet(toolCall('completed', 'c1')), /没有对应的工作机调用/)
-})
-test('cursorEvents：未结束前调用 finish 报错，成功但仍有未完成调用时报错', () => {
-  const a = eventsSetup('任务说明')
-  a.packet(init())
-  assert.throws(() => a.finish())
-  const b = eventsSetup('任务说明')
-  b.packet(init())
-  b.packet(echo('任务说明'))
-  b.packet(toolCall('started'))
-  assert.throws(() => b.packet(result({})))
-})
-test('cursorEvents：CLI 拒绝的网页搜索与读取可完成且不消耗工作机回执', () => {
-  const s = eventsSetup('任务说明', { receipts: [] })
-  s.packet(init())
-  s.packet(echo('任务说明'))
-  rejectWeb(s, 'search', 'w1', 1)
-  rejectWeb(s, 'fetch', 'w2', 2)
+  const rejected = { rejected: { reason: 'User Rejected' } }
+  s.packet(toolCall('completed', 'w1', 'webSearchToolCall', rejected))
+  s.packet(toolCall('completed', 'w2', 'webFetchToolCall', rejected))
+  s.packet(toolCall('completed', 'w3', 'webFetchToolCall', { error: { message: '失败' } }))
+  s.packet(toolCall('completed', 'x1', 'futureToolCall', { success: {} }))
   s.packet(assistant('仅用已有知识'))
-  s.packet(result({}))
+  s.packet(result())
   s.finish()
+  assert.deepEqual(s.warnings, [
+    ['WEB_DENIED', 'webSearch'],
+    ['WEB_DENIED', 'webFetch'],
+    ['CURSOR_TOOL_UNSUPPORTED', 'webFetch'],
+    ['CURSOR_TOOL_UNSUPPORTED', 'other']
+  ])
+  assert.deepEqual(s.confirmed, [])
   assert.deepEqual(s.deltas, ['仅用已有知识'])
-  assert.equal(s.saved(), 'session-1')
-})
-test('cursorEvents：网页拒绝可与已登记工具交错，回执仍逐条核对', () => {
-  const s = eventsSetup('任务说明', {
-    receipts: [
-      { name: 'read', id: 'c1' },
-      { name: 'grep', id: 'c2' }
-    ]
-  })
-  s.packet(init())
-  s.packet(echo('任务说明'))
-  s.packet(toolCall('started', 'c1'))
-  s.packet(webStart('search', 'w1'))
-  s.packet(webStart('fetch', 'w2'))
-  s.packet(webQuery('search', 11, 'w1'))
-  s.packet(toolCall('completed', 'c1'))
-  s.packet(webQuery('fetch', 12, 'w2'))
-  s.packet(toolCall('started', 'c2', 'grepToolCall'))
-  s.packet(webReply('fetch', 12))
-  s.packet(webReply('search', 11))
-  s.packet(webDone('fetch', 'w2'))
-  s.packet(toolCall('completed', 'c2', 'grepToolCall'))
-  s.packet(webDone('search', 'w1'))
-  s.packet(result({}))
-  s.finish()
-  assert.equal(s.saved(), 'session-1')
-})
-test('cursorEvents：网页拒绝的错序、伪造、批准和未完成都中止', () => {
-  const started = () => {
-    const s = eventsSetup('任务说明', { receipts: [] })
-    s.packet(init())
-    s.packet(echo('任务说明'))
-    return s
-  }
-  {
-    const s = started()
-    throwsCode(() => s.packet(webQuery('search', 1, 'w1')), 'TOOL_SEQUENCE', 'webSearch')
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    throwsCode(() => s.packet(webReply('search', 1)), 'TOOL_SEQUENCE', 'webSearch')
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    s.packet(webQuery('search', 1))
-    throwsCode(() => s.packet(webDone('search')), 'TOOL_SEQUENCE', 'webSearch')
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    throwsCode(() => s.packet(result({})), 'TOOL_SEQUENCE')
-    throwsCode(() => s.finish(), 'TOOL_SEQUENCE')
-  }
-  {
-    const s = started()
-    throwsCode(
-      () => s.packet(webStart('search', 'w1', { session: 'session-2' })),
-      'SESSION_MISMATCH',
-      'webSearch'
-    )
-  }
-  {
-    const s = started()
-    throwsCode(
-      () => s.packet(webStart('search', 'w1', { toolCallId: 'other', outerId: 'w1' })),
-      'TOOL_SEQUENCE',
-      'webSearch'
-    )
-  }
-  {
-    const s = started()
-    throwsCode(() => s.packet(webStart('search', 'w1', { outerId: '' })), 'TOOL_SEQUENCE', 'webSearch')
-  }
-  {
-    const s = started()
-    s.packet(webStart('fetch'))
-    throwsCode(
-      () => s.packet(webQuery('fetch', 4, 'w1', { skipApproval: true })),
-      'CURSOR_INTERACTION_INVALID',
-      'webFetch'
-    )
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    throwsCode(() => s.packet(webQuery('fetch', 1, 'w1')), 'TOOL_SEQUENCE', 'webFetch')
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    throwsCode(
-      () => s.packet(webQuery('search', 1, 'w1', { arg: 'different' })),
-      'CURSOR_INTERACTION_INVALID',
-      'webSearch'
-    )
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    s.packet(webQuery('search', 1))
-    throwsCode(() => s.packet(webReply('search', 9)), 'TOOL_SEQUENCE', 'webSearch')
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    s.packet(webQuery('search', 1))
-    throwsCode(
-      () => s.packet(webReply('search', 1, { approved: true })),
-      'CURSOR_INTERACTION_INVALID',
-      'webSearch'
-    )
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    s.packet(webQuery('search', 1))
-    throwsCode(
-      () =>
-        s.packet({
-          ...webReply('search', 1),
-          response: {
-            id: 1,
-            webSearchRequestResponse: { rejected: { reason: 'User Rejected' }, approved: {} }
-          }
-        }),
-      'CURSOR_INTERACTION_INVALID',
-      'webSearch'
-    )
-  }
-  {
-    const s = started()
-    s.packet(webStart('fetch'))
-    s.packet(webQuery('fetch', 3, 'w1'))
-    s.packet(webReply('fetch', 3))
-    throwsCode(
-      () =>
-        s.packet(
-          webDone('fetch', 'w1', { result: { success: { url: 'https://example.invalid/page' } } })
-        ),
-      'CURSOR_TOOL_UNSUPPORTED',
-      'webFetch'
-    )
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    throwsCode(() => s.packet(webStart('search')), 'TOOL_SEQUENCE', 'webSearch')
-  }
-  {
-    const s = started()
-    throwsCode(
-      () =>
-        s.packet({
-          type: 'tool_call',
-          subtype: 'started',
-          call_id: 'w1',
-          session_id: 'session-1',
-          tool_call: {
-            webSearchToolCall: { args: { searchTerm: 'synthetic-term', toolCallId: 'w1' } },
-            readToolCall: {},
-            toolCallId: 'w1'
-          }
-        }),
-      'CURSOR_TOOL_UNSUPPORTED',
-      'other'
-    )
-  }
-  {
-    const s = started()
-    throwsCode(
-      () =>
-        s.packet({
-          type: 'interaction_query',
-          subtype: 'request',
-          query_type: 'askQuestionInteractionQuery',
-          session_id: 'session-1',
-          query: { id: 1, askQuestionInteractionQuery: {} }
-        }),
-      'CURSOR_INTERACTION_INVALID'
-    )
-  }
-  {
-    const s = started()
-    s.packet(webStart('search'))
-    s.packet(webQuery('search', 1))
-    throwsCode(
-      () =>
-        s.packet({
-          ...webQuery('search', 1),
-          query: {
-            id: 1,
-            webSearchRequestQuery: { args: { searchTerm: 'synthetic-term', toolCallId: 'w1' } },
-            webFetchRequestQuery: { args: { url: 'https://example.invalid/page', toolCallId: 'w1' } }
-          }
-        }),
-      'CURSOR_INTERACTION_INVALID',
-      'webSearch'
-    )
-  }
-})
-test('cursorEvents：异常改用固定错误码，工作机回执缺失仍走原异常', () => {
-  throwsCode(() => {
-    const s = eventsSetup('任务说明', { confirm: () => false })
-    s.packet(init())
-  }, 'MODEL_MISMATCH')
-  throwsCode(() => {
-    const s = eventsSetup('任务说明')
-    s.packet(init('bad session!'))
-  }, 'SESSION_MISMATCH')
-  throwsCode(() => {
-    const s = eventsSetup('任务说明')
-    s.packet(init())
-    s.packet(echo('别的文本'))
-  }, 'ECHO_MISMATCH')
-  const s = eventsSetup('任务说明')
-  s.packet(init())
-  s.packet(echo('任务说明'))
-  throwsCode(() => s.packet({ ...init('session-2') }), 'SESSION_MISMATCH')
-  throwsCode(
-    () => s.packet(toolCall('started', 'c1', 'unknownToolCall')),
-    'CURSOR_TOOL_UNSUPPORTED',
-    'other'
-  )
-  s.packet(toolCall('started', 'c9'))
-  throwsCode(() => s.packet(toolCall('started', 'c9')), 'TOOL_SEQUENCE')
-  assert.throws(() => s.packet(toolCall('completed', 'c9')), /没有对应的工作机调用/)
-  throwsCode(() => s.packet({ type: 'unknown' }), 'STREAM_INVALID_EVENT')
-  throwsCode(() => s.packet(result({ result: '' })), 'TOOL_SEQUENCE')
-  throwsCode(() => s.finish(), 'TOOL_SEQUENCE')
+  for (const key of ['webSearchToolCall', 'webFetchToolCall'])
+    assert.throws(() => s.packet(toolCall('completed', 'w4', key, { success: {} })), {
+      code: 'CURSOR_TOOL_UNSUPPORTED'
+    })
 })
 
+test('cursorEvents：回显不同、会话编号异常和未知事件不影响本轮', () => {
+  const s = eventsSetup()
+  s.packet(init('bad session!'))
+  assert.deepEqual(s.opened, [])
+  for (const packet of [
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '别的文本' }] } },
+    { type: 'interaction_query', subtype: 'request', query_type: 'future', query: { id: 1 } },
+    { type: 'assistant', message: { content: [{ type: 'tool_use' }, null] } },
+    { type: 'usage', subtype: 'model_call', usage: {} },
+    { type: 'tool_call', subtype: 'completed', call_id: 'c1' },
+    { type: 'future' },
+    {},
+    init('session-2')
+  ])
+    s.packet(packet)
+  s.packet(assistant('完成'))
+  s.packet(result())
+  s.finish()
+  assert.deepEqual(s.opened, ['session-2'])
+  assert.deepEqual(s.deltas, ['完成'])
+  assert.deepEqual(s.usages, [])
+})
+
+test('cursorEvents：模型不符、结果非成功或没有最终结果时结束本轮', () => {
+  assert.throws(() => eventsSetup().packet(init('session-1', 'other')), { code: 'MODEL_MISMATCH' })
+  for (const bad of [{ is_error: true }, { subtype: 'error' }])
+    assert.throws(() => eventsSetup().packet(result(bad)), { code: 'RESULT_MISSING' })
+  const s = eventsSetup()
+  s.packet(init())
+  s.packet(assistant('部分'))
+  assert.throws(() => s.finish(), { code: 'RESULT_MISSING' })
+})
 // 执行器编解码测试：需要本机已固定的 Cursor CLI。缺 CLI 时整组跳过。
 const cliDir = join(process.env.LOCALAPPDATA ?? '', 'cursor-agent', 'versions', cursorProfile.version)
 let pinned = false
@@ -858,19 +252,6 @@ const cliOption = {
   skip: pinned ? false : '本机没有已固定的 Cursor CLI，跳过执行器测试',
   timeout: 120000
 }
-
-const forwarded = [
-  'read',
-  'redacted-read',
-  'write',
-  'delete',
-  'ls',
-  'grep',
-  'shell',
-  'shell-stream',
-  'request-context',
-  'mcp-state'
-]
 
 type Call = { name: string; op: string; args: Record<string, unknown> }
 function respond(op: string, args: Record<string, unknown>): unknown {

@@ -19,7 +19,7 @@ type Binding = {
   windows: Windows
   // 每个 Pi Chat 窗口各有一个会话，cwd 是 Orca 启动它的目录。
   window: (cwd: string, event: (event: NativeEvent) => void) => NativeWindow
-  closed: (reason: string) => void
+  closed: () => void
   // 中心支持图片、恢复会话和子任务，可以列出 Ultra 这类强度。
   chat?: boolean
   // 启动器程序，用来缩小图片。
@@ -29,7 +29,7 @@ type Binding = {
 }
 // Orca 一次最多发送 64 MB 图片，编码后更长。
 const inputLimit = 96 * 1024 * 1024
-const outputLimit = 64 * 1024 * 1024
+const outputLimit = 128 * 1024 * 1024
 const lifetime = 5 * 60 * 1000
 // 窗口打开后一直保持连接，闲置窗口不占用中心会话。
 const connections = 64
@@ -45,6 +45,7 @@ export class NativeLease {
   private readonly sockets = new Map<TLSSocket, NativeServer | undefined>()
   private listener?: Server
   private renewal?: NodeJS.Timeout
+  private endpoint?: { port: number; certificate: string }
   private closed = false
   constructor(directory: string, binding: Binding) {
     this.path = routeFile(directory)
@@ -64,35 +65,41 @@ export class NativeLease {
     const ready = once(server, 'listening', { signal: this.abort.signal })
     server.listen({ host: '127.0.0.1', port: 0, exclusive: true, signal: this.abort.signal })
     await ready
-    server.on('error', () => this.close('Pi Chat 连接异常，正在重新接入。'))
+    // 此后的错误来自个别窗口接入失败，不影响已打开的窗口。
+    server.on('error', () => {})
     const addr = server.address()
     if (this.closed || !addr || typeof addr === 'string' || addr.address !== '127.0.0.1') {
       server.close()
       throw Error('未能在本机启动 Pi Chat 连接。')
     }
-    const publish = () =>
-      atomicWrite(
-        this.path,
-        JSON.stringify({
-          port: addr.port,
-          windows: ['pi'],
-          certificate: identity.cert,
-          expires: Date.now() + lifetime,
-          token: this.token
-        })
-      )
-    publish()
-    // 进程崩溃时路由仍在五分钟内过期。重载后的实例有自己的令牌，旧实例不能覆盖它。
-    this.renewal = setInterval(() => {
-      if (this.closed) return
-      try {
-        if (!this.owns()) return this.close('Pi Chat 授权已被替换。')
-        publish()
-      } catch {
-        this.close('无法续期 Pi Chat 授权，请检查启动器目录。')
-      }
-    }, lifetime / 2)
+    this.endpoint = { port: addr.port, certificate: identity.cert }
+    this.publish()
+    // 进程崩溃时路由仍在五分钟内过期。
+    this.renewal = setInterval(() => this.renew(), lifetime / 2)
     this.renewal.unref()
+  }
+
+  private publish() {
+    atomicWrite(
+      this.path,
+      JSON.stringify({
+        ...this.endpoint,
+        // 中心都不可用时不接受新窗口，已打开的窗口等中心恢复后继续使用。
+        windows: this.directory.catalog.data.length ? ['pi'] : [],
+        expires: Date.now() + lifetime,
+        token: this.token
+      })
+    )
+  }
+  // 重载后的实例有自己的令牌，旧实例不能覆盖它。已经打开的窗口继续使用当前连接。
+  private renew() {
+    if (this.closed || !this.endpoint) return
+    try {
+      if (this.owns()) this.publish()
+      else clearInterval(this.renewal)
+    } catch {
+      /* 暂时无法写入时下次再试，不影响已打开的窗口。 */
+    }
   }
 
   private owns() {
@@ -102,8 +109,10 @@ export class NativeLease {
     return Object.keys(this.binding.windows) as Provider[]
   }
   updateCenters(centers: CenterCatalog[]) {
+    const available = !!this.directory.catalog.data.length
     this.directory = combinedDirectory(centers)
     this.binding.centers = centers
+    if (available !== !!this.directory.catalog.data.length) this.renew()
   }
   // 已打开的窗口沿用原来的列表，发送时再按新目录核对。
   // retain 中的服务这次没有读到目录时沿用旧目录，避免中断正在使用它的会话。
@@ -134,12 +143,9 @@ export class NativeLease {
       { ...window, catalog, find, route: resolve },
       (packet) => {
         if (socket.destroyed || !socket.writable) return
-        const frame = JSON.stringify(packet) + '\n'
-        if (frame.length > outputLimit || socket.writableLength > 2 * outputLimit) {
-          socket.destroy()
-          return
-        }
-        socket.write(frame)
+        // 窗口长时间不读取时只能断开，否则积压会耗尽内存。
+        if (socket.writableLength > outputLimit) return void socket.destroy()
+        socket.write(JSON.stringify(packet) + '\n')
       },
       args,
       {
@@ -187,19 +193,23 @@ export class NativeLease {
     if (this.closed || this.sockets.size >= connections) return socket.destroy()
     this.sockets.set(socket, undefined)
     let api: NativeServer | undefined
-    const read = lineReader(inputLimit, (line) => {
-      if (this.closed || socket.destroyed) return
-      if (api) {
-        if (line.trim()) api.receive(JSON.parse(line))
-        return
+    const read = lineReader(
+      inputLimit,
+      (line) => {
+        if (this.closed || socket.destroyed) return
+        if (api) return api.receive(JSON.parse(line))
+        const launch = this.authenticate(line)
+        if (!launch) return void socket.destroy()
+        api = this.serve(socket, launch)
+        this.sockets.set(socket, api)
+        socket.setTimeout(0)
+        socket.write('OK\n')
+      },
+      // 通过认证的窗口发来坏数据时只忽略这一条。
+      () => {
+        if (!api) socket.destroy()
       }
-      const launch = this.authenticate(line)
-      if (!launch) return socket.destroy()
-      api = this.serve(socket, launch)
-      this.sockets.set(socket, api)
-      socket.setTimeout(0)
-      socket.write('OK\n')
-    })
+    )
     let early = 0
     socket.once('close', () => {
       this.sockets.delete(socket)
@@ -208,16 +218,12 @@ export class NativeLease {
     socket.setTimeout(5000, () => socket.destroy())
     socket.setEncoding('utf8')
     socket.on('data', (chunk: string) => {
-      try {
-        // 没有通过认证的连接只能发送很少的数据。
-        if (!api && (early += chunk.length) > 16384 && !chunk.includes('\n')) return socket.destroy()
-        read(chunk)
-      } catch {
-        socket.destroy()
-      }
+      // 没有通过认证的连接只能发送很少的数据。
+      if (!api && (early += chunk.length) > 16384 && !chunk.includes('\n')) return socket.destroy()
+      read(chunk)
     })
   }
-  close(reason = '') {
+  close() {
     if (this.closed) return
     this.closed = true
     clearInterval(this.renewal)
@@ -230,10 +236,10 @@ export class NativeLease {
       /* 路由最迟五分钟后过期，不影响本机使用。 */
     }
     for (const [socket, api] of this.sockets) {
-      api?.event({ type: 'closed', text: reason || '设备桥已结束此次会话。' })
+      api?.event({ type: 'closed', text: '设备桥已结束此次会话。' })
       if (socket.writable) socket.end()
       if (!socket.destroyed) socket.setTimeout(1000, () => socket.destroy())
     }
-    this.binding.closed(reason)
+    this.binding.closed()
   }
 }

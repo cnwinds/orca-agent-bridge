@@ -4,7 +4,9 @@ import { randomUUID } from 'node:crypto'
 import { setImmediate as flush, setTimeout as sleep } from 'node:timers/promises'
 import type { Link } from '../src/core/transport.ts'
 import type { Access, ExtraAgent } from '../src/protocol.ts'
-import { serveConnection } from '../src/core/center.ts'
+import { serveConnection, type Runtime } from '../src/core/center.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
+import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
 import { cleanCatalog } from '../src/core/models.ts'
 import { restrict } from '../src/core/access.ts'
 import type { TextAgent } from '../src/agents/types.ts'
@@ -28,17 +30,19 @@ function mockCenter() {
       return 'done'
     }
   })
-  return {
-    calls,
-    runtime: {
-      binary: 'unused',
-      adapters: {
-        ...Object.fromEntries(extras.map((id) => [id, fixture(id)])),
-        pi: fixture('pi'),
-        cursor: fixture('cursor')
-      }
+  const runtime: Runtime & { adapters: Record<'pi' | 'cursor', TextAgent> } = {
+    binary: 'unused',
+    adapters: {
+      ...Object.fromEntries(extras.map((id) => [id, fixture(id)])),
+      pi: fixture('pi'),
+      cursor: fixture('cursor')
     }
   }
+  return { calls, runtime }
+}
+async function until(check: () => unknown) {
+  for (let i = 0; i < 1000 && !check(); i++) await sleep(5)
+  assert.ok(check())
 }
 
 function setup(access: Access, center = mockCenter()) {
@@ -82,16 +86,36 @@ function setup(access: Access, center = mockCenter()) {
     assert.ok(response.catalog)
     return response.catalog.data.map((row: { model: string }) => row.model)
   }
+  // 发送一条消息，返回本轮的结算。
+  async function ask(fields: Record<string, unknown> = {}) {
+    const from = out.length
+    packet('prompt', { text: 'first', turn: randomUUID(), ...fields })
+    const reply = () =>
+      out
+        .slice(from)
+        .find(
+          (p) =>
+            p.sid === (fields.sid ?? sid) && ['complete', 'failure', 'closed'].includes(p.event?.type)
+        )
+    await until(reply)
+    return reply().event
+  }
   async function first() {
     assert.equal(out.at(-1)?.event?.type, 'ready')
-    packet('prompt', { text: 'first', turn: randomUUID() })
-    const deadline = Date.now() + 5000
-    while (!['complete', 'failure', 'closed'].includes(out.at(-1)?.event?.type) && Date.now() < deadline)
-      await sleep(5)
-    assert.equal(out.at(-1)?.event?.type, 'complete')
-    assert.equal(out.at(-1).event.text, 'done')
+    assert.deepEqual(await ask(), { type: 'complete', text: 'done' })
   }
-  return { packet, start, link, calls: center.calls, out, models, first, closed: () => closed }
+  return {
+    packet,
+    start,
+    link,
+    calls: center.calls,
+    out,
+    models,
+    ask,
+    first,
+    raw: (data: unknown) => receive(data),
+    closed: () => closed
+  }
 }
 function deniedCatalog(reply: Record<string, unknown>) {
   assert.equal(reply.kind, 'nativeModels')
@@ -235,17 +259,18 @@ test('不同设备共享同一智能体时目录分别过滤，缓存命中仍�
   assert.equal(home.out.at(-1).event.type, 'closed')
   work.start(flags)
   assert.equal(work.out.at(-1).event.model, 'team/other')
-  work.packet('prompt', { text: 'denied', model: 'team/allowed', turn: randomUUID(), fullAccess: true })
-  assert.equal(work.out.at(-1).event.type, 'closed')
+  const refused = await work.ask({ text: 'denied', model: 'team/allowed', fullAccess: true })
+  assert.equal(refused.type, 'failure')
+  assert.match(refused.text, /未授权/)
   assert.deepEqual(center.calls, ['catalog pi', 'catalog pi'])
   home.link.access = { pi: ['team/default', 'team/allowed'] }
   home.link.announce?.()
   assert.deepEqual(await home.models('pi'), ['team/default', 'team/allowed'])
   assert.deepEqual(await work.models('pi'), ['team/other'])
   home.start({ ...flags, model: 'team/allowed' })
-  work.start(flags)
   await home.first()
-  await work.first()
+  // 被拒绝的会话仍然保留，换回已授权的模型即可继续。
+  assert.equal((await work.ask({ model: 'team/other' })).type, 'complete')
   assert.deepEqual(center.calls, ['catalog pi', 'catalog pi', 'pi team/allowed', 'pi team/other'])
 })
 
@@ -282,18 +307,100 @@ test('已就绪后授权被收回，首轮省略模型时也要重新检查当�
   device.start(flags)
   assert.equal(device.out.at(-1).event.type, 'ready')
   device.link.access = { cursor: ['team/other'] }
-  device.packet('prompt', { text: 'denied', turn: randomUUID() })
-  assert.equal(device.out.at(-1).event.type, 'closed')
+  assert.equal((await device.ask({ text: 'denied' })).type, 'failure')
   assert.deepEqual(device.calls, ['catalog cursor'])
+  assert.equal((await device.ask({ model: 'team/other' })).type, 'complete')
+  assert.deepEqual(device.calls, ['catalog cursor', 'cursor team/other'])
+})
+
+test('收紧授权只结束失去授权的会话，仍有权的空闲和执行中会话继续可用', async (t) => {
+  const center = mockCenter()
+  const diagnostics = (center.runtime.diagnostics = new Diagnostics(
+    new DiagnosticStore(undefined, sanitize)
+  ))
+  const signals = new Map<string, AbortSignal>()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  for (const id of ['pi', 'cursor'] as const)
+    center.runtime.adapters[id].run = async ({ model, signal }) => {
+      signals.set(id + ' ' + model, signal)
+      await gate
+      return 'done'
+    }
+  const device = setup({ pi: '*', cursor: '*' }, center)
+  t.after(() => device.link.close())
+  await device.models('pi')
+  await device.models('cursor')
+  function open(agent: string, model: string) {
+    const sid = randomUUID()
+    device.start({ sid, agent, model, nativeControls: true })
+    assert.equal(device.out.at(-1).event.type, 'ready')
+    return sid
+  }
+  const idleLost = open('pi', 'team/default')
+  const idleKept = open('pi', 'team/allowed')
+  const busyLost = device.ask({ sid: open('pi', 'team/default') })
+  const busyKept = device.ask({ sid: open('cursor', 'team/other') })
+  await until(() => signals.size === 2)
+
+  const from = device.out.length
+  device.link.access = { pi: ['team/allowed'], cursor: ['team/other'] }
+  device.link.restricted!()
+  const ended = device.out.slice(from)
+  assert.deepEqual(
+    ended.map((p) => p.event.type),
+    ['closed', 'closed']
+  )
+  assert.equal(ended[0].sid, idleLost)
+  assert.match((await busyLost).text, /未授权/)
+  assert.equal(signals.get('pi team/default')!.aborted, true)
+  assert.equal(signals.get('cursor team/other')!.aborted, false)
+  const page = await diagnostics.query({}, [])
+  assert.deepEqual(
+    page.rows.map((r) => r.code),
+    ['ACCESS_REVOKED', 'ACCESS_REVOKED']
+  )
+
+  // 已结束的会话不再接收消息，其余会话照常完成。
+  device.packet('prompt', { sid: idleLost, text: 'denied', turn: randomUUID() })
+  release()
+  assert.equal((await busyKept).type, 'complete')
+  assert.equal((await device.ask({ sid: idleKept })).type, 'complete')
+  assert.deepEqual([...signals.keys()], ['pi team/default', 'cursor team/other', 'pi team/allowed'])
+  assert.equal(device.closed(), false)
+})
+
+test('会话准备期间收紧其他授权，不结束仍有权的会话', async (t) => {
+  const center = mockCenter()
+  let preparing: Promise<void> | undefined
+  center.runtime.ensureCli = async () => preparing
+  const device = setup({ pi: ['team/allowed'], cursor: '*' }, center)
+  t.after(() => device.link.close())
+  await device.models('pi')
+  let release!: () => void
+  preparing = new Promise((resolve) => {
+    release = resolve
+  })
+  device.start({ agent: 'pi', model: 'team/allowed', nativeControls: true })
+  const from = device.out.length
+  device.link.access = { pi: ['team/allowed'] }
+  device.link.restricted!()
+  release()
+  await until(() => device.out.length > from)
+  assert.equal(device.out.at(-1).event.type, 'ready')
+  await device.first()
 })
 
 test('同一工作机可同时进行多个会话，超限、出错或目录读取只影响对应的请求', async (t) => {
   const center = mockCenter()
   const running = new Map<string, () => void>()
   const sids = Array.from({ length: 8 }, () => randomUUID())
+  const extra = randomUUID()
   center.runtime.adapters.pi.run = ({ prompt }) =>
     new Promise((resolve) => {
-      const sid = sids.find((id) => prompt.includes(id))!
+      const sid = [...sids, extra].find((id) => prompt.includes(id))!
       running.set(sid, () => resolve('答 ' + sid))
     })
   const device = setup({ pi: '*' }, center)
@@ -305,17 +412,16 @@ test('同一工作机可同时进行多个会话，超限、出错或目录读�
     device.start({ ...flags, sid })
     device.packet('prompt', { sid, text: sid, turn: randomUUID() })
   }
-  for (let i = 0; i < 100 && running.size < 8; i++) await sleep(5)
-  assert.equal(running.size, 8)
-  const extra = randomUUID()
+  await until(() => running.size === 8)
   device.start({ ...flags, sid: extra })
   assert.equal(device.out.at(-1).event.type, 'closed')
   assert.match(device.out.at(-1).event.text, /已达 8 个/)
   // 会话进行中也能读取目录。
   assert.equal((await device.models('pi')).length, 3)
-  const [bad, stopped, ...rest] = sids
-  device.packet('prompt', { sid: bad, text: 5, turn: 'bad' })
-  assert.equal(events(bad).at(-1), 'closed')
+  // 执行中收到的坏消息只忽略这一条，本轮照常完成。
+  const [stopped, ...rest] = sids
+  device.packet('prompt', { sid: rest[0], text: 5, turn: 'bad' })
+  assert.deepEqual(events(rest[0]), ['ready'])
   device.packet('stop', { sid: stopped })
   // 腾出的位置可以立即使用。
   device.start({ ...flags, sid: extra })
@@ -329,12 +435,66 @@ test('同一工作机可同时进行多个会话，超限、出错或目录读�
   running.get(stopped)!()
   await flush()
   assert.ok(!events(stopped).includes('complete'))
-  assert.equal(device.closed(), false)
+  // 重复的启动请求不影响已有会话。
+  const count = device.out.length
   device.start({ ...flags, sid: extra })
-  assert.ok(device.closed(), '重复的会话编号按协议错误处理')
+  assert.equal(device.out.length, count)
+  const answer = device.ask({ sid: extra, text: extra })
+  await until(() => running.has(extra))
+  running.get(extra)!()
+  assert.deepEqual(await answer, { type: 'complete', text: '答 ' + extra })
+  assert.equal(device.closed(), false)
 })
 
-test('未知或冲突的服务不能回落到 Codex', () => {
+test('单个坏包只记录诊断，不断开连接，也不影响空闲和执行中的会话', async (t) => {
+  const center = mockCenter()
+  const diagnostics = (center.runtime.diagnostics = new Diagnostics(
+    new DiagnosticStore(undefined, sanitize)
+  ))
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  center.runtime.adapters.cursor.run = async () => {
+    await gate
+    return 'done'
+  }
+  const device = setup({ pi: '*', cursor: '*' }, center)
+  t.after(() => device.link.close())
+  await device.models('pi')
+  await device.models('cursor')
+  const [idle, busy] = [randomUUID(), randomUUID()]
+  const flags = { nativeControls: true, model: 'team/default' }
+  device.start({ ...flags, agent: 'pi', sid: idle })
+  device.start({ ...flags, agent: 'cursor', sid: busy })
+  const running = device.ask({ sid: busy })
+  const from = device.out.length
+  const broken = [
+    null,
+    'text',
+    [],
+    { kind: 'prompt' },
+    { kind: 'prompt', sid: 'short' },
+    { kind: 'nativeModels', sid: randomUUID(), agent: 'other' },
+    { kind: 'start', sid: idle, agent: 'pi' }
+  ]
+  for (const packet of broken) device.raw(packet)
+  device.packet('unknown', { sid: idle })
+  device.packet('result', { sid: busy, data: { method: 'initialize' } })
+  assert.equal(device.out.length, from)
+  const page = await diagnostics.query({ code: 'PROTOCOL_INVALID' }, [])
+  assert.equal(page.rows.filter((r) => r.stage === 'connect').length, broken.length)
+
+  const failed = await device.ask({ sid: idle, text: 5 })
+  assert.equal(failed.type, 'failure')
+  assert.equal((await device.ask({ sid: idle })).type, 'complete')
+  release()
+  assert.equal((await running).type, 'complete')
+  assert.deepEqual(device.calls, ['catalog pi', 'catalog cursor', 'pi team/default'])
+  assert.equal(device.closed(), false)
+})
+
+test('未知或冲突的服务不能回落到 Codex，只拒绝这一次启动', async () => {
   for (const item of [
     { agent: 'other' },
     { agent: 'pi', agy: true },
@@ -344,8 +504,14 @@ test('未知或冲突的服务不能回落到 Codex', () => {
   ]) {
     const srv = setup({ codex: '*', pi: '*' })
     srv.start(item)
-    assert.ok(srv.closed())
+    assert.equal(srv.out.at(-1).event.type, 'closed')
+    assert.match(srv.out.at(-1).event.text, /协议/)
     assert.deepEqual(srv.calls, [])
+    assert.equal(srv.closed(), false)
+    await srv.models('pi')
+    srv.start({ agent: 'pi', nativeControls: true })
+    await srv.first()
+    srv.link.close()
   }
 })
 test('旧客户端直接请求未授权的 Codex 模型被中心拒绝', () => {
@@ -359,7 +525,9 @@ test('旧客户端直接请求未授权的 Codex 模型被中心拒绝', () => {
 })
 for (const agent of ['cursor', 'pi'] as const)
   test(agent + ' 过滤默认模型，校验启动和后续换模，不能从另一服务借用同名模型', async () => {
-    const { link, calls, out, packet, start } = setup({ [agent]: ['team/allowed', 'team/other'] })
+    const { link, calls, out, packet, start, first, ask } = setup({
+      [agent]: ['team/allowed', 'team/other']
+    })
     try {
       assert.deepEqual(out[0].agents, [agent])
       const flags = { nativeControls: true, agent }
@@ -380,16 +548,15 @@ for (const agent of ['cursor', 'pi'] as const)
       }
       start(flags)
       assert.equal(out.at(-1).event.model, 'team/allowed')
-      packet('prompt', { text: 'first', turn: randomUUID() })
-      for (let i = 0; i < 100 && out.at(-1)?.event.type !== 'complete'; i++) await sleep(5)
-      assert.equal(out.at(-1).event.type, 'complete')
-      out.length = 0
-      packet('prompt', { text: 'second', model: 'team/other', turn: randomUUID() })
-      for (let i = 0; i < 100 && out.at(-1)?.event.type !== 'complete'; i++) await sleep(5)
-      assert.equal(out.at(-1).event.type, 'complete')
-      packet('prompt', { text: 'third', model: 'team/default', turn: randomUUID() })
-      assert.equal(out.at(-1).event.type, 'closed')
-      assert.deepEqual(calls, ['catalog ' + agent, agent + ' team/allowed', agent + ' team/other'])
+      await first()
+      assert.equal((await ask({ text: 'second', model: 'team/other' })).type, 'complete')
+      const ran = ['catalog ' + agent, agent + ' team/allowed', agent + ' team/other']
+      const refused = await ask({ text: 'third', model: 'team/default' })
+      assert.equal(refused.type, 'failure')
+      assert.match(refused.text, /未授权/)
+      assert.deepEqual(calls, ran)
+      assert.equal((await ask({ text: 'fourth', model: 'team/allowed' })).type, 'complete')
+      assert.deepEqual(calls, [...ran, agent + ' team/allowed'])
     } finally {
       link.close()
     }

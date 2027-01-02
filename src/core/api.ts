@@ -55,14 +55,11 @@ export type CodexEvent =
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
-  startupActivity?: () => void
   onSteerReady?: () => void
   trace?: () => Trace | undefined
   meter?: Meter
   expectedEmail?: string
   onLimited?: () => void
-  // 压缩未完成时不能继续复用同一条中心线程。
-  onResumeBlocked?: (blocked: boolean) => void
   nativeControls?: boolean
   fullAccess?: boolean
   // 工作机支持恢复会话和子任务状态。旧版工作机仍使用不保存的临时会话。

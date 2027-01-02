@@ -61,29 +61,32 @@ function post(packet) {
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
       },
       (res) => {
-        if (res.statusCode !== 200) stop()
         let text = ''
         res.setEncoding('utf8')
-        res.on('error', stop)
+        res.on('error', reject)
         res.on('data', (part) => {
           text += part
-          if (text.length > 8 * 1024 * 1024) stop()
         })
         res.on('end', () => {
           try {
+            if (res.statusCode !== 200) throw Error()
             resolve(JSON.parse(text))
-          } catch {
-            stop()
+          } catch (e) {
+            reject(e)
           }
         })
       }
     )
-    req.on('error', stop)
+    req.on('error', reject)
     req.end(body)
   })
 }
 let root, windows
+// 握手失败时消息还没有交付，直接退出。之后单个请求出错只作为该工具的错误返回。
 async function connect() {
+  await handshake().catch(stop)
+}
+async function handshake() {
   const reply = await post({
     type: 'hello',
     challenge: config.challenge,
@@ -101,5 +104,9 @@ async function connect() {
   windows = reply.windows
   if (!(await post({ type: 'ready', ready: reply.ready })).ok) stop()
 }
-const call = (name, id, op, args) => post({ type: 'call', name, id: id || '', op, args })
+const call = (name, id, op, args) =>
+  post({ type: 'call', name, id: id || '', op, args }).catch(() => ({
+    error: 'failed',
+    message: 'Workstation channel failed.'
+  }))
 `

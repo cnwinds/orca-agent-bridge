@@ -42,7 +42,7 @@ async function until(label: string, ready: () => boolean) {
 }
 
 test(
-  '两台工作机先按设备授权，再入组共用模型，收紧时清缓存并按最新授权重连',
+  '两台工作机先按设备授权，再入组共用模型，收紧时只结束失权会话并更新目录，连接和窗口保留',
   { timeout: 30000 },
   async (t) => {
     const lookups: string[] = []
@@ -151,6 +151,14 @@ test(
       const models = async () => (await chat.models()).map((m) => m.name)
       return { ...chat, models }
     }
+    // 公告后工作机异步读取目录，等它换成最新授权的模型。
+    const listed = (work: Controller, name: string) =>
+      until(work.snapshot().name + '更新目录', () => {
+        const names = work.workModels().map((m) => m.displayName)
+        return (
+          !work.snapshot().client.configuring && names.length === 1 && names[0].endsWith(' · ' + name)
+        )
+      })
     const aId = await pair(a),
       bId = await pair(b)
     assert.notEqual(aId, bId)
@@ -186,15 +194,14 @@ test(
     assert.equal(a.snapshot().sessions[0].model, 'team/b')
     const before = b.snapshot()
     await perform(center, { type: 'setAccess', id: aId, agent: 'pi', models: ['team/a'] })
-    await until('甲断开连接', () => a.snapshot().client.status === 'offline')
-    const offline = a.snapshot()
-    assert.equal(offline.native.status, 'idle')
-    await until('原授权窗口断开', () => first.socket.destroyed)
-    assert.equal(offline.client.agents, undefined)
-    assert.equal(offline.sessions.length, 0)
-    await until('甲自动重连', () => a.snapshot().client.agents !== undefined)
+    await until('甲的失权会话结束', () => !a.snapshot().sessions.length)
+    await listed(a, 'a')
     assert.equal(a.snapshot().client.status, 'online')
     assert.deepEqual(a.snapshot().client.agents, ['pi'])
+    assert.equal(first.socket.destroyed, false)
+    // 旧窗口仍列出原来的模型，发送时按最新授权拒绝。
+    assert.equal((await first.prompt('越权')).stopReason, 'error')
+    assert.equal(runs, 2)
     const renewed = await open(a, 1)
     assert.deepEqual(await renewed.models(), ['🔗 测试中心 · a'])
     assert.equal((await renewed.rpc('set_model', { provider: 'team', modelId: 'b' })).success, false)
@@ -211,7 +218,7 @@ test(
     assert.ok(devices.every((d) => d.online))
     assert.equal(runs, 3)
 
-    // 直接沿用甲现有的模型。乙加入时失去 Cursor 和原 Pi 模型，旧窗口必须断开。
+    // 直接沿用甲现有的模型。乙加入时失去 Cursor 和原 Pi 模型，原会话必须结束。
     const { host } = await perform(center, { type: 'createGroup', name: '工作室', deviceId: aId })
     const [group] = host.groups
     assert.deepEqual(group.access, { pi: ['team/a'] })
@@ -230,13 +237,18 @@ test(
     })
     assert.match(missing.error, /上游授权/)
     await perform(center, { type: 'setDeviceGroup', id: bId, groupId: group.id })
-    await until('乙原窗口断开', () => second.socket.destroyed)
+    await until('乙原会话结束', () => !b.snapshot().sessions.length)
+    await listed(b, 'a')
     const shared = await open(b, 1)
     assert.deepEqual(await shared.models(), ['🔗 测试中心 · a'])
-    assert.equal(renewed.socket.destroyed, false)
+    assert.equal(a.snapshot().sessions.length, 1, '甲的会话不受乙入组影响')
+    await shared.prompt('测试')
+    await until('乙以组内模型建立会话', () => b.snapshot().sessions[0]?.status === 'ready')
     await perform(center, { type: 'hostModels', agent: 'pi' })
     await perform(center, { type: 'setGroupAccess', id: group.id, agent: 'pi', models: ['team/b'] })
-    await until('整组旧授权失效', () => renewed.socket.destroyed && shared.socket.destroyed)
+    await until('整组旧授权失效', () => [a, b].every((m) => !m.snapshot().sessions.length))
+    await Promise.all([listed(a, 'b'), listed(b, 'b')])
+    for (const chat of [first, second, renewed, shared]) assert.equal(chat.socket.destroyed, false)
     const both = await Promise.all([open(a, 1), open(b, 1)])
     for (const chat of both) {
       assert.deepEqual(await chat.models(), ['🔗 测试中心 · b'])

@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { EventEmitter, once } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { serveConnection } from '../src/core/center.ts'
 import { Conversation } from '../src/core/conversation.ts'
 import { cleanCatalog } from '../src/core/models.ts'
@@ -20,7 +21,7 @@ import { diagnosticSummary } from '../src/core/diagnostic-copy.ts'
 import { Diagnostics, deviceKey, sanitize, validRef, type Code } from '../src/core/diagnostics.ts'
 import { deviceUpdates } from '../src/update/device.ts'
 import { UpdateClient } from '../src/update/channel.ts'
-import type { UpdateState } from '../src/protocol.ts'
+import type { Diagnostic, UpdateState } from '../src/protocol.ts'
 
 const marker = 'never-print-private'
 test('运行环境诊断摘要只包含已知步骤、退出码和安全字段', async () => {
@@ -66,43 +67,77 @@ const restart = {
   attempt: 1,
   is_resume: false
 }
-const scenarios: [Code | undefined, unknown[], string?][] = [
-  ['CURSOR_TOOL_UNSUPPORTED', [sample, echo, tool('unknownToolCall')]],
-  ['CURSOR_RETRY_BLOCKED', [sample, echo, tool('shellToolCall'), reconnect, restart], 'retry'],
-  ['STREAM_INVALID_EVENT', [sample, echo, { ...reconnect, attempt: marker }], 'connection'],
-  ['STREAM_INVALID_EVENT', [sample, echo, { type: 'usage', subtype: 'model_call' }], 'usage'],
-  ['MODEL_MISMATCH', [{ ...sample, model: 'different' }]],
-  ['STREAM_INVALID_JSON', ['{' + marker]],
-  ['RESULT_MISSING', [sample, echo]],
-  ['PROCESS_EXITED', [sample, echo, reconnect], 'connection'],
-  ['TOOL_RECEIPT_MISSING', [sample, echo, tool('readToolCall'), tool('readToolCall', 'completed')]],
-  [
-    'TOOL_SEQUENCE',
-    [sample, echo, tool('shellToolCall'), reconnect, tool('shellToolCall')],
-    'connection'
-  ],
-  [
-    undefined,
-    [
+const success = { type: 'result', subtype: 'success', is_error: false, result: 'ok' }
+type Scenario = {
+  name: string
+  packets: unknown[]
+  // 只结束本轮的首因，以及进程的收尾方式。
+  code?: Code
+  exit?: number
+  stoppedBy?: string
+  last?: string
+  fullAccess?: boolean
+  // 只记入诊断，不影响本轮的警告。
+  warning?: Partial<Diagnostic>
+}
+const scenarios: Scenario[] = [
+  {
+    name: '模型不符',
+    packets: [{ ...sample, model: 'different' }, success],
+    code: 'MODEL_MISMATCH',
+    exit: 1,
+    stoppedBy: 'plugin'
+  },
+  { name: '没有结果', packets: [sample, echo], code: 'RESULT_MISSING', exit: 0, stoppedBy: 'process' },
+  {
+    name: '进程退出',
+    packets: [sample, echo, reconnect],
+    code: 'PROCESS_EXITED',
+    exit: 7,
+    stoppedBy: 'process',
+    last: 'connection',
+    fullAccess: true
+  },
+  {
+    name: '工具无法识别',
+    packets: [sample, echo, tool('unknownToolCall'), tool('unknownToolCall', 'completed'), success],
+    warning: { code: 'CURSOR_TOOL_UNSUPPORTED', tool: 'other', toolReason: 'unsupported' }
+  },
+  {
+    name: '一行损坏',
+    packets: [sample, echo, '{' + marker, success],
+    warning: { code: 'STREAM_INVALID_JSON' }
+  },
+  {
+    name: '完成的工具没有回执',
+    packets: [sample, echo, tool('readToolCall'), tool('readToolCall', 'completed'), success],
+    warning: { code: 'TOOL_RECEIPT_MISSING', tool: 'read', toolReason: 'missing_receipt' },
+    fullAccess: true
+  },
+  {
+    name: '重连、重试和重复通知',
+    packets: [
       sample,
       echo,
+      tool('shellToolCall'),
       reconnect,
+      { ...reconnect, attempt: marker },
       restart,
       { type: 'connection', subtype: 'reconnected', session_id: 'example' },
-      { type: 'result', subtype: 'success', is_error: false, result: 'ok' }
+      tool('shellToolCall'),
+      { type: 'usage', subtype: 'model_call' },
+      success
     ]
-  ]
+  }
 ]
-for (const [code, packets, last] of scenarios) {
-  const name = (code ?? '正常结算') + (last ? ' ' + last : '')
-  test('中心首因与工作机提示贯通，关闭事件不覆盖 ' + name, async () => {
+for (const scenario of scenarios) {
+  const { name, packets, code, exit = 0, fullAccess = false, warning } = scenario
+  test((code ? '失败只结束本轮，两端记录同一首因：' : '本轮照常完成：') + name, async () => {
     const center = local(),
       work = local(),
       pipe = new EventEmitter()
-    let receive!: (x: unknown) => void,
-      close!: () => void,
-      terminated = false,
-      submitted = 0
+    let receive!: (x: unknown) => void, close!: () => void
+    const turns = [packets, [sample, echo, success]]
     const link: Link = {
       id: randomUUID(),
       name: marker,
@@ -128,24 +163,24 @@ for (const [code, packets, last] of scenarios) {
             this.closed = true
           },
           async run(this: { drive: (...args: unknown[]) => Promise<void> }, input: Input) {
-            submitted++
+            const rows = turns.shift()!
             const child = Object.assign(new EventEmitter(), {
               stdout: new PassThrough(),
               stderr: new PassThrough(),
               stdin: new PassThrough(),
               pid: 1,
-              exitCode: null,
+              exitCode: null as number | null,
               signalCode: null,
-              kill() {
-                terminated = true
-                queueMicrotask(() => child.emit('close', 1))
-              }
+              kill: () => quit(1)
             })
+            const quit = (status: number) => {
+              if (child.exitCode !== null) return
+              child.exitCode = status
+              queueMicrotask(() => child.emit('close', status))
+            }
             const channel = Object.assign(Object.create(HookChannel.prototype), {
               host,
-              receipts: [],
-              calls: new Set(),
-              waiting: new Set(),
+              done: new Set(),
               close() {},
               onReady(fn: () => void) {
                 fn()
@@ -153,18 +188,20 @@ for (const [code, packets, last] of scenarios) {
             })
             const spec = {
               prompt: marker,
-              ...cursorEvents(
+              ...cursorEvents({
                 input,
                 channel,
-                (x) => x === marker,
-                () => {}
-              )
+                trace: host.trace?.(),
+                confirm: (x) => x === marker,
+                opened: () => {}
+              })
             }
             const done = this.drive(input, spec, child, channel)
             child.stderr.write(marker)
-            for (const p of packets)
-              child.stdout.write((typeof p === 'string' ? p : JSON.stringify(p)) + '\n')
-            if (!terminated) child.emit('close', code === 'PROCESS_EXITED' ? 7 : 0)
+            child.stdout.once('end', () => quit(rows === packets ? exit : 0))
+            child.stdout.end(
+              rows.map((p) => (typeof p === 'string' ? p : JSON.stringify(p)) + '\n').join('')
+            )
             return done
           }
         })
@@ -174,26 +211,27 @@ for (const [code, packets, last] of scenarios) {
     const pending = once(pipe, 'reply', { signal: AbortSignal.timeout(2000) })
     receive({ kind: 'nativeModels', agent: 'cursor', sid: randomUUID() })
     assert.ok((await pending)[0].catalog)
-    let reason = '',
-      ref: unknown,
-      diagnostic: unknown
+    const refs: unknown[] = []
+    const ended: string[] = []
+    const settled: { type: string; text?: string }[] = []
+    let diagnostic: unknown
     const w = new Conversation(
       {
         diagnostics: work,
         agent: 'cursor',
         project: { name: marker, path: '/sample' },
         model: marker,
-        fullAccess: code === 'TOOL_SEQUENCE',
+        fullAccess,
         chat: true,
-        event() {},
-        ended: (s) => {
-          reason = s
-        }
+        event: (e) => {
+          if (e.type === 'complete' || e.type === 'failure') settled.push(e)
+        },
+        ended: (s) => ended.push(s)
       },
       {
         binary: '',
         send: (p) => {
-          if (p.kind === 'prompt') ref = p.ref
+          if (p.kind === 'prompt') refs.push(p.ref)
           queueMicrotask(() => receive(p))
         },
         backlog: () => 0,
@@ -205,42 +243,56 @@ for (const [code, packets, last] of scenarios) {
       if (p.diagnostic) diagnostic = p.diagnostic
       w.receive(p)
     })
+    async function send() {
+      const count = settled.length
+      w.send(marker)
+      for (let i = 0; i < 500 && settled.length === count; i++) await sleep(4)
+      assert.equal(settled.length, count + 1)
+      assert.equal(w.view.status, 'ready')
+      return settled.at(-1)!
+    }
     try {
       w.start()
       await w.ready
-      w.send(marker)
-      await new Promise((r) => setImmediate(r))
+      const first = await send()
+      const [ref] = refs
+      assert.ok(validRef(ref))
       const a = await center.query({ device: link.id }, []),
         b = await work.query({}, [])
-      assert.equal(submitted, 1)
-      assert.equal(a.total, code ? 1 : 0)
-      assert.equal(b.total, a.total)
-      assert.ok(validRef(ref))
+      assert.equal(a.total, code || warning ? 1 : 0)
+      assert.equal(b.total, code ? 1 : 0)
+      assert.ok(!JSON.stringify({ a, b, first, diagnostic }).includes(marker))
+      const [row] = a.rows
+      if (row) {
+        assert.deepEqual(
+          [row.ref, row.device, row.fullAccess, row.delivered],
+          [ref, deviceKey(link.id), fullAccess, true]
+        )
+      }
       if (code) {
+        assert.equal(first.type, 'failure')
+        assert.ok(first.text!.includes('[' + code + ' · ' + ref + ']'))
         assert.deepEqual(diagnostic, { ref, code })
-        assert.ok(reason.includes(code) && reason.includes(ref))
-        assert.equal(a.rows[0].code, code)
-        if (last) assert.equal(a.rows[0].last, last)
-        assert.equal(a.rows[0].ref, ref)
-        assert.equal(a.rows[0].fullAccess, code === 'TOOL_SEQUENCE')
-        assert.equal(b.rows[0].fullAccess, code === 'TOOL_SEQUENCE')
-        if (code === 'TOOL_SEQUENCE') {
-          assert.equal(a.rows[0].tool, 'shell')
-          assert.equal(a.rows[0].toolReason, 'duplicate_start')
-          assert.equal(a.rows[0].connection, 'reconnecting')
-        }
-        if (code === 'TOOL_RECEIPT_MISSING') {
-          assert.equal(a.rows[0].tool, 'read')
-          assert.equal(a.rows[0].toolReason, 'missing_receipt')
-        }
-        assert.equal(a.rows[0].delivered, true)
-        assert.equal(a.rows[0].exit, terminated ? 1 : code === 'PROCESS_EXITED' ? 7 : 0)
-        assert.equal(a.rows[0].stoppedBy, terminated ? 'plugin' : 'process')
-        assert.equal(a.rows[0].device, deviceKey(link.id))
-        assert.equal(b.rows[0].ref, ref)
-        assert.equal(b.rows[0].code, code)
-        assert.ok(!JSON.stringify({ a, b, reason, diagnostic }).includes(marker))
-      } else assert.equal(w.view.status, 'ready')
+        assert.deepEqual(
+          [row.code, row.level, row.exit, row.stoppedBy, row.canContinue],
+          [code, 'error', exit, scenario.stoppedBy, true]
+        )
+        if (scenario.last) assert.equal(row.last, scenario.last)
+        assert.deepEqual(
+          [b.rows[0].code, b.rows[0].ref, b.rows[0].fullAccess, b.rows[0].canContinue],
+          [code, ref, fullAccess, true]
+        )
+      } else {
+        assert.deepEqual(first, { type: 'complete', text: 'ok' })
+        assert.equal(diagnostic, undefined)
+        if (warning) assert.partialDeepStrictEqual(row, { ...warning, level: 'warning' })
+      }
+      // 无论上一条结果如何，同一会话都能继续，也不再追加诊断。
+      assert.deepEqual(await send(), { type: 'complete', text: 'ok' })
+      assert.equal(new Set(refs).size, 2)
+      assert.equal((await center.query({}, [])).total, a.total)
+      assert.equal((await work.query({}, [])).total, b.total)
+      assert.deepEqual(ended, [])
     } finally {
       w.stop()
       close()
@@ -249,6 +301,23 @@ for (const [code, packets, last] of scenarios) {
     }
   })
 }
+
+test('首因之前的同类警告合并保留，首因之后不再追加或改写', async () => {
+  const d = local()
+  const trace = d.begin('center', 'stream', { agent: 'cursor' })
+  trace.warn('STREAM_INVALID_JSON')
+  trace.warn('STREAM_INVALID_JSON')
+  const cause = { ref: trace.ref, code: 'PROCESS_EXITED' }
+  assert.deepEqual(trace.fail('PROCESS_EXITED', { exit: 7 }), cause)
+  assert.deepEqual(trace.fail('REQUEST_FAILED'), cause)
+  trace.warn('STREAM_TOO_LARGE')
+  const { rows } = await d.query({}, [])
+  assert.deepEqual(rows.map((r) => [r.code, r.level, r.exit]).sort(), [
+    ['PROCESS_EXITED', 'error', 7],
+    ['STREAM_INVALID_JSON', 'warning', undefined]
+  ])
+  await d.close()
+})
 
 test('真正落盘后重启与复制只含固定字段，清空后不再恢复', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'diag-local-'))

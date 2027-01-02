@@ -202,9 +202,22 @@ export class RelaySession {
     try {
       this.link.send({ ...packet, sid: this.sid })
     } catch {
-      this.trace?.fail('CONNECTION_LOST', { stage: 'transmit', stoppedBy: 'peer' })
-      this.stop()
+      // 连接已断开时由断开事件收尾。
+      this.trace?.warn('CONNECTION_LOST', { stage: 'transmit', stoppedBy: 'peer' })
     }
+  }
+  // 消息没有交给上游时只结束本轮。已经传到上游的图片一并作废。
+  private refuse(text: string, code: Code) {
+    this.trace?.fail(code, { canContinue: true })
+    this.trace = undefined
+    this.finish('failure')
+    this.phase = 'ready'
+    this.send({
+      kind: 'event',
+      event: { type: 'failure', text },
+      ...(this.ref && { diagnostic: { code, ref: this.ref } })
+    })
+    this.upstream?.send({ kind: 'cancel' })
   }
   fail(text: string, code?: Code) {
     if (this.phase === 'closed') return
@@ -233,7 +246,8 @@ export class RelaySession {
     if (packet.kind === 'event' && packet.event && typeof packet.event === 'object') {
       const e = packet.event as Packet
       if (e.type === 'ready') {
-        if (this.phase !== 'opening' || e.model !== this.entry.row.model || e.fullAccess === true)
+        if (this.phase !== 'opening') return
+        if (e.model !== this.entry.row.model || e.fullAccess === true)
           return this.fail(denied, 'ACCESS_DENIED')
         this.phase = 'ready'
         this.send({
@@ -276,6 +290,7 @@ export class RelaySession {
       return
     }
     if (packet.kind === 'prompt') {
+      if (this.phase !== 'ready') return this.trace?.warn('PROTOCOL_INVALID')
       this.ref = validRef(packet.ref) ? packet.ref : undefined
       this.trace = this.diagnostics?.begin(
         'center',
@@ -285,23 +300,25 @@ export class RelaySession {
         this.ref
       )
       if (
-        this.phase !== 'ready' ||
         (packet.model !== undefined && packet.model !== wire(this.entry.id)) ||
         (packet.effort !== undefined && !safeEffort(packet.effort))
       )
-        return this.fail(denied, 'ACCESS_DENIED')
-      const trace = this.trace
-      void this.prompt(packet).catch((e) => {
-        if (trace === this.trace)
-          this.fail(
-            '中转请求失败。',
-            e instanceof Fault && relayErrors.has(e.code) ? e.code : 'REQUEST_FAILED'
-          )
-      })
+        return this.refuse(denied, 'ACCESS_DENIED')
+      const checking = (this.checking = new AbortController())
+      void this.prompt(packet, checking)
+        .catch((e) => {
+          // 已取消的一轮由取消时的答复结束。
+          if (!checking.signal.aborted && this.phase !== 'closed')
+            this.refuse(
+              '中转请求失败。',
+              e instanceof Fault && relayErrors.has(e.code) ? e.code : 'REQUEST_FAILED'
+            )
+        })
+        .catch(() => {})
       return
     }
     if (!['result', 'agyResult', 'approve', 'cancel', 'image'].includes(String(packet.kind)))
-      return this.fail(denied, 'ACCESS_DENIED')
+      return this.trace?.warn('PROTOCOL_INVALID')
     if (packet.kind === 'cancel') this.trace?.fail('CANCELLED', { stoppedBy: 'user' })
     if (packet.kind === 'cancel' && this.phase === 'checking') {
       this.checking?.abort()
@@ -311,8 +328,7 @@ export class RelaySession {
     }
     this.upstream!.send(packet)
   }
-  private async prompt(packet: Packet) {
-    const checking = (this.checking = new AbortController())
+  private async prompt(packet: Packet, checking: AbortController) {
     this.phase = 'checking'
     const { agent, row } = this.entry
     const round = randomUUID()
@@ -330,19 +346,10 @@ export class RelaySession {
       })
       if (checking.signal.aborted || !this.allowed()) {
         result.releaseUnsent?.()
-        if (!checking.signal.aborted) this.fail(denied, 'ACCESS_DENIED')
+        if (!checking.signal.aborted) this.check()
         return
       }
-      if (result.error) {
-        this.trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy', canContinue: true })
-        this.phase = 'ready'
-        this.upstream!.send({ kind: 'cancel' })
-        return this.send({
-          kind: 'event',
-          event: { type: 'failure', text: result.error },
-          ...(this.ref && { diagnostic: { ref: this.ref, code: 'POLICY_LIMIT' } })
-        })
-      }
+      if (result.error) return this.refuse(result.error, 'POLICY_LIMIT')
       this.ticket = result.id
       if (result.id) {
         this.turns.set(round, result.id)

@@ -93,20 +93,18 @@ function readRoute(profile: string): Route {
 
 function readOnce(socket: TLSSocket, limit: number, handle: (line: string) => void) {
   let received = false
-  const read = lineReader(limit, (line) => {
-    if (received) return
-    received = true
-    socket.pause()
-    handle(line)
-  })
+  const read = lineReader(
+    limit,
+    (line) => {
+      if (received) return
+      received = true
+      socket.pause()
+      handle(line)
+    },
+    () => socket.destroy()
+  )
   socket.setEncoding('utf8')
-  socket.on('data', (chunk: string) => {
-    try {
-      read(chunk)
-    } catch {
-      socket.destroy()
-    }
-  })
+  socket.on('data', read)
 }
 
 function parseRequest(line: string, token: string): Request {

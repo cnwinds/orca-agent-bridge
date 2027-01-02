@@ -6,7 +6,7 @@ import type { WorkChat } from './types.ts'
 type Call = { id?: string; name: string; args?: Packet }
 type Options = {
   gemini: boolean
-  ask: (model: string, body: Packet, signal: AbortSignal, activity?: () => void) => Promise<Packet>
+  ask: (model: string, body: Packet, signal: AbortSignal) => Promise<Packet>
   usage: (response: Packet, report: Input['usage']) => void
   failure: () => Error
 }
@@ -178,16 +178,7 @@ class ApiChat implements WorkChat {
     return true
   }
 
-  private async turn({
-    model,
-    text,
-    images = [],
-    delta,
-    usage,
-    steerReady,
-    signal: parent,
-    activity
-  }: Input) {
+  private async turn({ model, text, images = [], delta, usage, steerReady, signal: parent }: Input) {
     const signal = AbortSignal.any([parent, this.abort.signal])
     const turn = [this.say('user', text, images)]
     this.imageBytes = images.reduce((sum, { data }) => sum + data.length, 0)
@@ -216,8 +207,7 @@ class ApiChat implements WorkChat {
         const response = await this.options.ask(
           model,
           this.body([...this.turns.flatMap(({ messages }) => messages), ...turn]),
-          signal,
-          activity
+          signal
         )
         this.host.trace?.()?.note({ delivered: true, last: 'result' })
         this.options.usage(response, usage)

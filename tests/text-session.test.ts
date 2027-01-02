@@ -3,7 +3,9 @@ import { existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { HookUnavailable, ToolRefused, type TextAgent, type WorkChat } from '../src/agents/types.ts'
+import { HookChannel, WorkFiles } from '../src/agents/hooked/channel.ts'
 import { TextSession } from '../src/agents/session.ts'
+import { unknownResult } from '../src/antigravity/mcp.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { ModelCatalog } from '../src/core/models.ts'
 import { textLimit } from '../src/core/input.ts'
@@ -371,17 +373,18 @@ test('文本工具超过 12 次仍可完成，保持历史有界、错误脱敏�
   assert.match(inputs[14].prompt, /truncated/)
 })
 
-const minute = 60_000
+// 超过以往所有静默上限。
+const silence = 31 * 60_000
 
-test('从原生降级后连续处理 16 个工具，每步接近 15 分钟也没有整轮期限', async (t) => {
+test('从原生降级后连续处理 16 个工具，每步都静默超过半小时仍可完成', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { session, events, calls, fatal } = fixture(
     (input, i) => {
-      t.mock.timers.tick(14 * minute)
+      t.mock.timers.tick(silence)
       return i < 16 ? action(input) : '完成'
     },
     (data) => {
-      t.mock.timers.tick(80_000)
+      t.mock.timers.tick(silence)
       session.result({ ...data, output: 'ok' })
     },
     '',
@@ -402,12 +405,12 @@ test('从原生降级后连续处理 16 个工具，每步接近 15 分钟也没
   session.close()
 })
 
-test('原生流式输出和推理增量刷新计时，审批和命令独立计时，回执后恢复', async (t) => {
+test('原生流式输出、推理和命令各静默超过半小时，等待提示随进展清除，本轮仍可完成', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { session, events, fatal, calls } = fixture(
     () => assert.fail(),
     (data) => {
-      t.mock.timers.tick(89_000 + 119_000)
+      t.mock.timers.tick(silence)
       session.result({ ...data, output: 'ok' })
     },
     '',
@@ -415,13 +418,13 @@ test('原生流式输出和推理增量刷新计时，审批和命令独立计�
     async (host) => ({
       close() {},
       async send(input) {
-        t.mock.timers.tick(14 * minute)
+        t.mock.timers.tick(silence)
         input.delta('开始')
-        t.mock.timers.tick(14 * minute)
+        t.mock.timers.tick(silence)
         input.progress?.()
-        t.mock.timers.tick(14 * minute)
+        t.mock.timers.tick(silence)
         await host.tool('run_command', { command: 'echo ok' })
-        t.mock.timers.tick(14 * minute)
+        t.mock.timers.tick(silence)
         input.delta('完成')
       }
     })
@@ -434,21 +437,23 @@ test('原生流式输出和推理增量刷新计时，审批和命令独立计�
     ['waiting', 'cleared', 'waiting', 'cleared', 'waiting', 'cleared', 'waiting', 'cleared']
   )
   assert.deepEqual(events.at(-1), { type: 'complete', text: '开始\n\n完成' })
-  t.mock.timers.tick(20 * minute)
+  t.mock.timers.tick(silence)
   assert.deepEqual(fatal, [])
   session.close()
 })
 
-test('原生空白、用量和重试均续时，迟到事件不影响下一轮', async (t) => {
+test('原生长时间只有空白、用量和重试时仍等到结果，迟到事件和用量不影响下一轮', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   type Native = Parameters<WorkChat['send']>[0]
   const entered = deferred<Native>()
+  const done = deferred<void>()
+  const counts: Counts[] = []
   let previous!: Native
   const { session, fatal, events } = fixture(
     () => assert.fail(),
     undefined,
     '',
-    { usage() {}, beforeStep() {}, quota() {} },
+    { usage: (c) => counts.push(c), beforeStep() {}, quota() {} },
     async () => ({
       close() {},
       async send(input) {
@@ -457,7 +462,7 @@ test('原生空白、用量和重试均续时，迟到事件不影响下一轮',
           return input.delta('完成')
         }
         entered.resolve(input)
-        await new Promise<void>((resolve) => input.signal.addEventListener('abort', () => resolve()))
+        await done.promise
       }
     })
   )
@@ -465,29 +470,29 @@ test('原生空白、用量和重试均续时，迟到事件不影响下一轮',
   await session.send('第一轮', undefined, undefined, undefined, 'one')
   const running = session.send('第二轮', undefined, undefined, { responseWait: true }, 'two')
   const input = await entered.promise
-  t.mock.timers.tick(14 * minute)
+  t.mock.timers.tick(silence)
   previous.retry?.(9)
   input.retry?.(1, 6)
-  t.mock.timers.tick(14 * minute)
+  t.mock.timers.tick(silence)
   input.retryEnd?.()
-  t.mock.timers.tick(14 * minute)
+  t.mock.timers.tick(silence)
   input.retry?.(2, 6)
-  t.mock.timers.tick(14 * minute)
+  t.mock.timers.tick(silence)
   previous.delta('迟到')
   previous.progress?.()
   input.delta('  \n')
-  t.mock.timers.tick(14 * minute)
+  t.mock.timers.tick(silence)
   input.usage?.({ total: 8 })
-  t.mock.timers.tick(15 * minute - 1)
   previous.usage?.({ total: 1 })
-  previous.activity?.()
   previous.retry?.(2, 6)
+  t.mock.timers.tick(silence)
   assert.equal(input.signal.aborted, false)
-  t.mock.timers.tick(1)
-  assert.equal(input.signal.aborted, true)
+  input.delta('结果')
+  done.resolve()
   await running
-  assert.equal(fatal.length, 1)
-  assert.match(fatal[0], /15 分钟/)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '  \n结果' })
+  assert.deepEqual(fatal, [])
+  assert.deepEqual(counts, [{ total: 8 }])
   assert.deepEqual(
     events.filter((e) => e.type === 'responseWait').map((e) => e.phase),
     ['waiting', 'retrying', 'cleared', 'waiting', 'retrying', 'cleared']
@@ -530,22 +535,26 @@ test('上游先于工作机回执退出时释放串行队列，迟到回执不�
   assert.deepEqual(events.at(-1), { type: 'complete', text: '新结果' })
 })
 
-test('文本通道无进展满 15 分钟才超时，取消后不遗留计时器', async (t) => {
+test('文本通道长时间无进展也不结束会话，取消后同一会话可继续', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const { session, inputs, fatal } = fixture(() => new Promise<string>(() => {}))
+  const reply = deferred<string>()
+  const { session, inputs, events, fatal } = fixture((_input, i) =>
+    i === 0 ? new Promise<string>(() => {}) : reply.promise
+  )
   await session.start()
   const first = session.send('取消', undefined, undefined, undefined, 'one')
-  t.mock.timers.tick(11 * minute)
+  t.mock.timers.tick(silence)
   assert.equal(inputs[0].signal.aborted, false)
   session.cancel()
   await first
   const next = session.send('等待', undefined, undefined, undefined, 'two')
-  t.mock.timers.tick(15 * minute - 1)
+  t.mock.timers.tick(silence)
   assert.equal(inputs[1].signal.aborted, false)
-  t.mock.timers.tick(1)
+  reply.resolve('完成')
   await next
-  assert.equal(fatal.length, 1)
-  assert.match(fatal[0], /15 分钟/)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.deepEqual(fatal, [])
+  session.close()
 })
 
 test('适配器迟退时，取消后的旧轮次工具请求不会执行或污染新轮次', async () => {
@@ -571,32 +580,164 @@ test('适配器迟退时，取消后的旧轮次工具请求不会执行或污�
   ])
 })
 
-test('工作机回复超限后不再传回模型，下一轮仍能答复', async () => {
-  const { session, inputs, events } = fixture(
+test('工作机的超长结果截断后交给模型，同一轮继续', async () => {
+  const output = 'a'.repeat(2_000_000)
+  const text = fixture(
     (input, i) => (i === 0 ? action(input) : 'ok'),
-    (data) => session.result({ ...data, output: 'a'.repeat(2000000) })
+    (data) => text.session.result({ ...data, output })
   )
-  await session.start()
-  await session.send('oversized', undefined, undefined, undefined, 'one')
-  assert.equal(events.at(-1)?.type, 'failure')
-  await session.send('next', undefined, undefined, undefined, 'two')
-  assert.equal(inputs.length, 2)
-  assert.deepEqual(events.at(-1), { type: 'complete', text: 'ok' })
+  await text.session.start()
+  await text.session.send('oversized', undefined, undefined, undefined, 'one')
+  assert.match(text.inputs[1].prompt, /a{24000} \[truncated\]/)
+  assert.deepEqual(text.events.at(-1), { type: 'complete', text: 'ok' })
+  text.session.close()
+
+  const native = fixture(
+    () => assert.fail(),
+    (data) => native.session.result({ ...data, output }),
+    '',
+    undefined,
+    async (host) => ({
+      close() {},
+      async send(input) {
+        const result = await host.tool('run_command', { command: 'demo' })
+        assert.match(result, /^a{48000}\n\[truncated: first 48000 of 2000000 characters/)
+        input.delta('ok')
+      }
+    })
+  )
+  await native.session.start()
+  await native.session.send('oversized', undefined, undefined, undefined, 'one')
+  assert.deepEqual(native.events.at(-1), { type: 'complete', text: 'ok' })
+  native.session.close()
 })
 
-test('工具回执超过旧上限仍等待，统一静默超时后迟到回复无法重启', async (t) => {
+test('原生正文很长时完整送达，不因长度中断', async () => {
+  const part = '长'.repeat(300_000)
+  const { session, events } = fixture(
+    () => assert.fail(),
+    undefined,
+    '',
+    undefined,
+    async () => ({
+      close() {},
+      async send(input) {
+        for (let i = 0; i < 3; i++) input.delta(part)
+      }
+    })
+  )
+  await session.start()
+  await session.send('长文', undefined, undefined, undefined, 'one')
+  const last = events.at(-1)!
+  assert.ok(last.type === 'complete' && last.text === part.repeat(3))
+  session.close()
+})
+
+test('工具回执超过半小时才到仍然有效', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const pending = deferred<Tool>()
-  const { session, inputs, fatal } = fixture((input) => action(input), pending.resolve)
+  const { session, inputs, events, fatal } = fixture(
+    (input, i) => (i === 0 ? action(input) : '完成'),
+    pending.resolve
+  )
   await session.start()
   const running = session.send('x', undefined, undefined, undefined, 'id')
   const tool = await pending.promise
-  t.mock.timers.tick(15 * minute - 1)
-  assert.equal(fatal.length, 0)
-  t.mock.timers.tick(1)
+  t.mock.timers.tick(silence)
+  session.result({ ...tool, output: '很晚的结果' })
   await running
-  session.result({ ...tool, output: 'late' })
-  assert.equal(fatal.length, 1)
-  assert.equal(inputs.length, 1)
-  await assert.rejects(session.send('next', undefined, undefined, undefined, 'next'))
+  assert.match(inputs[1].prompt, /很晚的结果/)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.deepEqual(fatal, [])
+  session.close()
+})
+
+// 前两次回执格式错误，之后恢复正常。
+const receipts = [{ output: 5 }, { output: 'ok', error: 'yes' }, { output: '正常结果' }]
+
+test('回执格式错误时原生会话的模型得知结果未知，同一轮继续调用工具', async () => {
+  const seen: string[] = []
+  const { session, calls, events, fatal } = fixture(
+    () => assert.fail(),
+    (data) => session.result({ ...data, ...receipts[calls.length - 1] }),
+    '',
+    undefined,
+    async (host) => ({
+      close() {},
+      async send(input) {
+        for (const _ of receipts)
+          seen.push(await host.tool('list_files', { path: '.' }).catch((e: Error) => e.message))
+        input.delta('完成')
+      }
+    })
+  )
+  await session.start()
+  await session.send('任务', undefined, undefined, undefined, 'one')
+  assert.deepEqual(seen, [unknownResult, unknownResult, '正常结果'])
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.deepEqual(fatal, [])
+  session.close()
+})
+
+test('回执格式错误时文本协议的同一轮继续，之后的结果照常使用', async () => {
+  const { session, inputs, calls, events, fatal } = fixture(
+    (input, i) => (i < receipts.length ? action(input) : '完成'),
+    (data) => session.result({ ...data, ...receipts[calls.length - 1] })
+  )
+  await session.start()
+  await session.send('任务', undefined, undefined, undefined, 'one')
+  assert.equal(calls.length, receipts.length)
+  assert.match(inputs[3].prompt, /正常结果/)
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.deepEqual(fatal, [])
+  session.close()
+})
+
+test('回执格式错误时文本协议的模型得知结果未知', async () => {
+  const { session, inputs } = fixture(
+    (input, i) => (i === 0 ? action(input) : '完成'),
+    (data) => session.result({ ...data, output: 5 })
+  )
+  await session.start()
+  await session.send('任务', undefined, undefined, undefined, 'one')
+  session.close()
+  assert.ok(inputs[1].prompt.includes(unknownResult))
+})
+
+test('回执格式错误时 Hook 通道的模型得知结果未知', async () => {
+  const identity = { version: '1.0.0', hashes: {} }
+  let result: Record<string, unknown> = {}
+  const { session, events } = fixture(
+    () => assert.fail(),
+    (data) => session.result({ ...data, output: 5 }),
+    '',
+    undefined,
+    async (host) => ({
+      close() {},
+      async send(input) {
+        const channel = new HookChannel(host, new WorkFiles(host), identity, () => {})
+        try {
+          const { url, challenge } = JSON.parse(await channel.listen())
+          channel.onReady(() => {})
+          const post = async (body: object) => {
+            const headers = { 'Content-Type': 'application/json' }
+            const reply = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body) })
+            return (await reply.json()) as Record<string, unknown>
+          }
+          const { ready } = await post({ type: 'hello', challenge, ...identity })
+          await post({ type: 'ready', ready })
+          const args = { command: 'demo' }
+          result = await post({ type: 'call', name: 'shell', id: 'one', op: 'shell', args })
+        } finally {
+          channel.close()
+        }
+        input.delta('完成')
+      }
+    })
+  )
+  await session.start()
+  await session.send('任务', undefined, undefined, undefined, 'one')
+  session.close()
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  assert.equal(result.message, unknownResult)
 })

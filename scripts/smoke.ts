@@ -516,10 +516,13 @@ test(
             // 会话所在的项目已改指别的目录，批准时也必须拒绝。
             project.path = elsewhere
             const stale = await work.act({ type: 'approve', id: edit.id, accept: true })
-            assert.ok(stale.error)
-            assert.deepEqual(stale.sessions, [])
-            assert.match((await reply).error, /目录已变化/)
+            assert.match(stale.error, /目录已变化/)
+            assert.equal(readFileSync(note, 'utf8'), '一段新值。\n')
+            // 只拒绝这一次批准。会话和待审批的操作保留，仍由用户决定。
             project.path = wd
+            assert.equal(work.snapshot().sessions[0].approval?.id, edit.id)
+            await action(work, { type: 'approve', id: edit.id, accept: false })
+            await finished(reply)
           } else {
             assert.equal(readFileSync(note, 'utf8'), '一段原文。\n')
             await action(work, { type: 'approve', id: edit.id, accept: op === 'accept' })

@@ -185,7 +185,6 @@ async function setup(t: TestContext) {
   return {
     root,
     config,
-    parent,
     env,
     agent,
     catalog,
@@ -232,7 +231,7 @@ test(
   async (t) => {
     const f = await setup(t)
     if (!f) return
-    const { agent, catalog, requests, input, hookMarker, parent, config } = f
+    const { agent, catalog, requests, input, hookMarker, config } = f
     const counts: Counts[] = []
     const first = input({ effort: 'high', usage: (value) => counts.push(value) })
     assert.equal(await agent.run(first), '测试成功\n第二行')

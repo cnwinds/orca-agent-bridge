@@ -36,14 +36,22 @@ export type WindowAccess = {
   scope: AccessScope
   fullAccess: boolean
 }
+type ChangeAccess = (expected: WindowAccess, enabled: boolean, current: () => boolean) => Promise<void>
 export type NativeWindow = {
   // thread 是以前保存在中心的会话。resumed 为假时，中心已经没有它的上下文。
   open: (model: string, provider: Provider, thread?: string, source?: string) => Promise<Opened>
   access?: () => WindowAccess | undefined
   // 仅重新建立这个窗口的执行器，保留本窗口的临时授权。
   reopen?: (model: string, thread?: string) => Promise<Opened>
-  decide?: (id: string, accept: boolean, grant?: WindowAccess) => Promise<void>
-  sessionAccess?: (expected: WindowAccess, enabled: boolean, current: () => boolean) => Promise<void>
+  decide?: (
+    id: string,
+    accept: boolean,
+    grant?: WindowAccess,
+    scope?: 'session' | 'project'
+  ) => Promise<void>
+  sessionAccess?: ChangeAccess
+  // 长期授权，对本项目的全部会话有效，重启后保留。
+  projectAccess?: ChangeAccess
   send: (text: string, effort?: string, model?: string, extra?: Extra) => Promise<void>
   steer?: (turn: string, id: string, text: string, images: Image[]) => Promise<boolean>
   // 中心能否接收图片、长文本和早先的对话。

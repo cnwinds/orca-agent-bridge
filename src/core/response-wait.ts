@@ -16,14 +16,7 @@ export function retryCounts(attempt: unknown, max: unknown): [number?, number?] 
 const retryLine =
   /^\d{4}-\d\d-\d\dT[\d:.]+Z\s+WARN\s+codex_core::responses_retry:\s+retrying response stream\s+turn_id=([a-zA-Z0-9_-]{1,128})\s+request=Sampling(?:\s+retries=(\d+))?(?:\s+max_retries=(\d+))?(?=\s|$)/
 
-// 其他带轮次的结构化日志（例如压缩重试）只续时，不推断用户可见的重试次数。
-const activityLine =
-  /^\d{4}-\d\d-\d\dT[\d:.]+Z\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+codex[_a-z0-9:]+:.*?\bturn[_.]id="?([a-zA-Z0-9_-]{1,128})"?(?=\s|[}:,]|$)/
-
-export function retryReader(
-  report: (turn: string, attempt?: number, max?: number) => void,
-  activity?: (turn: string) => void
-) {
+export function retryReader(report: (turn: string, attempt?: number, max?: number) => void) {
   let prefix = ''
   return (chunk: string) => {
     let pos = 0
@@ -37,15 +30,11 @@ export function retryReader(
       prefix = ''
       pos = end + 1
       if (match) report(match[1], ...retryCounts(Number(match[2]), Number(match[3])))
-      else if (activity) {
-        const scoped = activityLine.exec(line)
-        if (scoped) activity(scoped[1])
-      }
     }
   }
 }
 
-// 每轮独立。只在状态变化时通知工作机，显示计时独立于会话的空闲看门狗。
+// 每轮独立，只在状态变化时通知工作机。
 export class ResponseClock {
   private timer?: NodeJS.Timeout
   private since?: number
@@ -114,5 +103,45 @@ export class ResponseClock {
     if (!this.showing) return
     this.showing = false
     this.emit({ type: 'responseWait', sequence: ++this.sequence, phase: 'cleared' })
+  }
+}
+
+// 一轮内的等待提示。工具执行和等待审批时暂停。只影响显示，不会结束本轮或会话。
+export class TurnWait {
+  private state: 'model' | 'tool' | 'closed' = 'model'
+  private readonly clock?: ResponseClock
+
+  constructor(emit?: (event: ResponseWaitEvent) => void) {
+    if (emit) this.clock = new ResponseClock(emit)
+    this.progress()
+  }
+
+  progress() {
+    if (this.state === 'model') this.clock?.progress()
+  }
+
+  retry(attempt?: number, maxAttempts?: number) {
+    if (this.state === 'model') this.clock?.retry(attempt, maxAttempts)
+  }
+
+  retryEnd() {
+    if (this.state === 'model') this.clock?.recovered()
+  }
+
+  tool() {
+    if (this.state === 'closed') return
+    this.state = 'tool'
+    this.clock?.pause()
+  }
+
+  result() {
+    if (this.state === 'closed') return
+    this.state = 'model'
+    this.progress()
+  }
+
+  close() {
+    this.state = 'closed'
+    this.clock?.pause()
   }
 }

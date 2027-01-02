@@ -264,7 +264,11 @@ export class CenterClient {
   }
   open(options: Omit<ConversationOptions, 'chat'>): Conversation {
     if (this.stopped) throw Error('与中心的连接已断开。')
-    if (this.sessions.size + this.forwarding.size >= this.limit) throw Error('请先结束现有会话。')
+    // 由用户决定结束哪一个，不自行关闭空闲会话。
+    if (this.sessions.size + this.forwarding.size >= this.limit)
+      throw Error(
+        '该中心同时最多保留 ' + this.limit + ' 个会话，请先结束现有会话，例如关闭不用的 Pi Chat 窗口。'
+      )
     if (!safeModel(options.model)) throw Error('请选择有效的模型。')
     this.checkAccess(options.agent)
     const source = this.options

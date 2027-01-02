@@ -8,6 +8,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import { createKiro } from '../src/agents/kiro.ts'
 import type { KiroSpawn } from '../src/agents/kiro-chat.ts'
 import type { WorkCall } from '../src/agents/types.ts'
+import type { Trace } from '../src/core/diagnostics.ts'
 
 type Call = {
   binary: string
@@ -74,6 +75,12 @@ function fixture(
 ) {
   const calls: Call[] = []
   const tools: { name: string; args: Record<string, unknown> }[] = []
+  const warnings: string[] = []
+  const trace = {
+    note() {},
+    fail() {},
+    warn: (code: string) => warnings.push(code)
+  } as unknown as Trace
   let lost = 0
   const spawn: KiroSpawn = (binary, args, settings) => {
     const child = new FakeChild()
@@ -114,6 +121,7 @@ function fixture(
       effort: overrides.effort ?? options.effort,
       windows: true,
       tool,
+      trace: () => trace,
       lost: () => {
         lost += 1
       }
@@ -121,7 +129,7 @@ function fixture(
     t.after(() => chat.close())
     return chat
   }
-  return { agent, calls, tools, open, lost: () => lost }
+  return { agent, calls, tools, warnings, open, lost: () => lost }
 }
 
 function profile(call: Call) {
@@ -387,38 +395,48 @@ test('Kiro V3 先确认启动模型，再加载桥接工具定义、调用工具
   assert.equal(text, 'ok')
 })
 
-test('Kiro V3 拒绝非桥接工具定义、伪造的工具目标和未切换到指定模型的会话', async (t) => {
+test('Kiro 误用其他工具但未执行时继续本轮，确实执行完成才停止', async (t) => {
   for (const [title, rawInput] of [
     ['Tool Load', { id: 'tool::other::read_file' }],
     ['Tool Load', { id: 'tool::bridge::delete_file' }],
     ['Tool Call', { tool_id: 'list_files' }],
     ['Tool Call', { tool_id: 'tool::bridge::read_file::other' }],
     ['Tool Call', {}],
-    ['Tool Call', { tool_id: 'tool::bridge::read_file' }]
+    ['write', {}],
+    ['shell', {}],
+    ['mcp__other__read_file', {}],
+    ['@bridge/delete_file', {}]
   ] as const) {
-    const wrongModel = 'tool_id' in rawInput && rawInput.tool_id === 'tool::bridge::read_file'
-    const f = fixture(t, ({ child }) => {
+    const f = fixture(t, ({ child }, index) => {
       started(child)
+      const tool = { toolCallId: 'tool-1', title, rawInput }
+      update(child, { sessionUpdate: 'tool_call', ...tool, status: 'in_progress' })
       update(child, {
-        sessionUpdate: 'config_option_update',
-        configOptions: [{ id: 'model', currentValue: wrongModel ? 'auto' : 'example' }]
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tool-1',
+        status: index === 0 ? 'failed' : 'completed'
       })
-      update(child, { sessionUpdate: 'tool_call', toolCallId: 'tool-1', title, rawInput })
-      finished(child, 'bad')
+      finished(child, '改用工作机')
     })
     const chat = await f.open()
-    await assert.rejects(
+    let text = ''
+    const send = () =>
       chat.send({
         model: 'example',
         text: 'demo',
         signal: AbortSignal.timeout(3000),
-        delta: () => assert.fail()
-      }),
-      wrongModel ? /模型或请求方式/ : /不允许的工具/
-    )
+        delta: (s) => (text += s)
+      })
+    await send()
+    assert.equal(text, '改用工作机', title)
+    assert.deepEqual(f.warnings, ['TOOL_DENIED'])
+    assert.deepEqual(f.calls[0].child.killed, [])
+    await assert.rejects(send(), /不允许的工具调用/)
+    assert.equal(text, '改用工作机', title)
+    assert.ok(f.calls[1].child.killed.includes('SIGKILL'))
+    assert.equal(f.lost(), 0)
   }
 })
-
 test('Kiro 续聊前检查临时目录和独立档案，拒绝加载后放入的配置', async (t) => {
   for (const kind of ['directory', 'profile']) {
     const f = fixture(t, (call) => {
@@ -436,14 +454,16 @@ test('Kiro 续聊前检查临时目录和独立档案，拒绝加载后放入的
   }
 })
 
-test('Kiro 原生会话接受桥接工具名变体，拒绝其他工具和权限请求', async (t) => {
+test('Kiro 原生会话接受桥接工具名变体，收到权限请求时停止', async (t) => {
   const allowed = fixture(t, (call) => {
     started(call.child)
     for (const title of [
       'list_files',
       'bridge/read_file',
       'mcp__bridge__write_file',
-      '@bridge/run_command'
+      '@bridge/run_command',
+      // 没有名称的更新无法判断是哪个工具，按普通进度处理。
+      ''
     ])
       update(call.child, {
         sessionUpdate: 'tool_call',
@@ -462,31 +482,7 @@ test('Kiro 原生会话接受桥接工具名变体，拒绝其他工具和权限
     delta: (text) => chunks.push(text)
   })
   assert.equal(chunks.join(''), 'ok')
-
-  for (const title of ['write', 'shell', 'mcp__other__read_file', '@bridge/delete_file', '']) {
-    const f = fixture(t, (call) => {
-      started(call.child)
-      update(call.child, {
-        sessionUpdate: 'tool_call',
-        toolCallId: 't1',
-        title,
-        kind: 'edit',
-        status: 'in_progress'
-      })
-      finished(call.child, '不应完成')
-    })
-    const c = await f.open()
-    await assert.rejects(
-      c.send({
-        model: 'example',
-        text: '写文件',
-        signal: new AbortController().signal,
-        delta: () => {}
-      }),
-      /不允许的工具调用/
-    )
-    assert.ok(f.calls[0]!.child.killed.includes('SIGKILL'))
-  }
+  assert.deepEqual(allowed.warnings, [])
 
   const permission = fixture(t, (call) => {
     started(call.child)
@@ -510,7 +506,7 @@ test('Kiro 原生会话接受桥接工具名变体，拒绝其他工具和权限
   )
 })
 
-test('Kiro 原生会话核对串流中的模型、引擎和信任，错误不外泄', async (t) => {
+test('Kiro 模型不符或上游失败只结束本轮，错误不外泄，同一会话可继续', async (t) => {
   const cases: {
     name: string
     pattern: RegExp
@@ -537,18 +533,20 @@ test('Kiro 原生会话核对串流中的模型、引擎和信任，错误不外
       }
     },
     {
-      name: '引擎不符',
+      name: '开始调用工具时仍未切换到指定模型',
       pattern: /模型或请求方式与所选值不一致/,
       handler: (call) => {
-        started(call.child, { engine: 'v2' })
-        finished(call.child, 'x')
-      }
-    },
-    {
-      name: '未使用本次会话指定的工作区选项',
-      pattern: /模型或请求方式与所选值不一致/,
-      handler: (call) => {
-        started(call.child, { workspaceTrust: { trust: 'trusted', source: 'saved' } })
+        started(call.child)
+        update(call.child, {
+          sessionUpdate: 'config_option_update',
+          configOptions: [{ id: 'model', currentValue: 'auto' }]
+        })
+        update(call.child, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tool-1',
+          title: 'Tool Call',
+          rawInput: { tool_id: 'tool::bridge::read_file' }
+        })
         finished(call.child, 'x')
       }
     },
@@ -566,22 +564,6 @@ test('Kiro 原生会话核对串流中的模型、引擎和信任，错误不外
             errorType: 'ThrottlingException'
           }
         })
-      }
-    },
-    {
-      name: '畸形 JSON',
-      pattern: /未完成本次请求/,
-      handler: (call) => {
-        call.child.raw('{"type":"runStarted"')
-        call.child.finish(0)
-      }
-    },
-    {
-      name: '未知事件',
-      pattern: /未完成本次请求/,
-      handler: (call) => {
-        call.child.line({ type: 'unexpectedEvent', data: {} })
-        call.child.finish(0)
       }
     },
     {
@@ -613,7 +595,11 @@ test('Kiro 原生会话核对串流中的模型、引擎和信任，错误不外
     }
   ]
   for (const item of cases) {
-    const f = fixture(t, item.handler)
+    const f = fixture(t, (call, index) => {
+      if (index === 0) return item.handler(call)
+      started(call.child)
+      finished(call.child, '恢复')
+    })
     const chat = await f.open()
     await assert.rejects(
       chat.send({
@@ -628,7 +614,49 @@ test('Kiro 原生会话核对串流中的模型、引擎和信任，错误不外
         return true
       }
     )
+    let text = ''
+    await chat.send({
+      model: 'example',
+      text: '再试',
+      signal: new AbortController().signal,
+      delta: (s) => (text += s)
+    })
+    assert.equal(text, '恢复', item.name)
+    assert.equal(f.lost(), 0)
   }
+})
+
+test('Kiro 跳过坏数据和未知事件，不核对引擎、信任来源和会话编号', async (t) => {
+  const f = fixture(t, ({ child }) => {
+    started(child, { engine: 'v4', workspaceTrust: { trust: 'trusted', source: 'saved' } })
+    update(child, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '前' } })
+    child.raw('{"type":"sessionUpdate"\n[]\n')
+    child.line({ type: 'futureEvent', data: {} })
+    child.line({ jsonrpc: '2.0', method: 'session/future', params: {} })
+    update(
+      child,
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后' } },
+      'session-other'
+    )
+    // 最后一行没有换行符也要处理。
+    child.raw(JSON.stringify({ type: 'runFinished', data: { status: 'completed', finalText: '前后' } }))
+    child.finish(0)
+  })
+  const chat = await f.open()
+  for (let i = 0; i < 2; i++) {
+    let text = ''
+    await chat.send({
+      model: 'example',
+      text: '测试',
+      signal: new AbortController().signal,
+      delta: (s) => (text += s)
+    })
+    assert.equal(text, '前后')
+  }
+  const skipped = ['STREAM_INVALID_JSON', 'STREAM_INVALID_EVENT']
+  assert.deepEqual(f.warnings, [...skipped, ...skipped])
+  assert.equal(f.calls[1].args[f.calls[1].args.indexOf('--resume-id') + 1], 'session-other')
+  assert.equal(f.lost(), 0)
 })
 
 test('Kiro 原生会话支持取消、中断记录，并只续用已完成的会话', async (t) => {

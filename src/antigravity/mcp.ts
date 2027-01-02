@@ -6,6 +6,11 @@ import type { Trace } from '../core/diagnostics.ts'
 type Args = Record<string, unknown>
 type Invoke = (name: string, args: Args) => Promise<string>
 const maxBody = 2 * 1024 * 1024
+// 传给 CLI 的单次工具调用时限，与会话时长无关。
+export const mcpToolTimeoutMs = 240_000
+// 工作机的回执无法识别时告诉模型的内容。操作可能已经执行，不能说成失败或成功。
+export const unknownResult =
+  'The workstation returned an unreadable result. The action may or may not have run. Check the actual state before repeating it.'
 const path = {
   type: 'string',
   description: 'Relative path inside the workstation project.',
@@ -117,7 +122,6 @@ export function validate(name: string, args: Args) {
 }
 
 export class WorkMcp {
-  private readonly activity?: () => void
   private readonly invoke: Invoke
   private readonly trace?: () => Trace | undefined
   private readonly route = '/' + randomBytes(32).toString('hex')
@@ -130,8 +134,7 @@ export class WorkMcp {
     }
   )
 
-  constructor(invoke: Invoke, trace?: () => Trace | undefined, activity?: () => void) {
-    this.activity = activity
+  constructor(invoke: Invoke, trace?: () => Trace | undefined) {
     this.invoke = invoke
     this.trace = trace
   }
@@ -198,8 +201,6 @@ export class WorkMcp {
     }
     if (!record(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string')
       return error(-32600, 'Expected a JSON-RPC 2.0 request.', 400)
-    // 只接收本会话私有路由上的 MCP 事件。保活包不代表上游正在处理任务。
-    if (request.method !== 'ping') this.activity?.()
     if (request.id === undefined) return res.writeHead(202).end()
     if (
       typeof request.id !== 'string' &&

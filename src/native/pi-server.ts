@@ -109,6 +109,8 @@ type Pending = {
 }
 // 按窗口限制排队总量，给一条带大图的合法输入留出空间。
 const queueLimit = 128
+// 连续点击不算再次停止。
+const forceAfter = 2000
 const queueBytes = 96 * 1024 * 1024
 
 type Turn = {
@@ -116,6 +118,7 @@ type Turn = {
   prompt: string
   images: Image[]
   cancelling: boolean
+  cancelledAt?: number
   // 已交给中心，或正在逐张发送图片。
   sending: boolean
   compacting?: boolean
@@ -511,10 +514,6 @@ export function createPiServer(
       // Codex 按消息编号分段，子任务的命令可能夹在同一句话里。
       const afterStep = owner !== 'codex' && t.logged === t.text.length
       const delta = afterStep ? paragraphGap(t.text, e.text) + e.text : e.text
-      if (t.display.length + delta.length > 1024 * 1024) {
-        finish(t, '', '回复过长，已关闭设备桥会话。')
-        return close()
-      }
       if (!t.text)
         write({ type: 'message_start', message: { role: 'assistant', content: [], timestamp: t.stamp } })
       t.text += e.text
@@ -624,6 +623,7 @@ export function createPiServer(
 
   async function run(t: Turn, { model, images: viewable = false }: BridgeModel, level?: string) {
     let opening = false
+    const previous = { owner, origin }
     try {
       const actual = route(model)
       if (!actual || !log) throw Error(unavailable)
@@ -670,12 +670,17 @@ export function createPiServer(
         origin = source
         openedForMenu = t.managing ? ready : undefined
         if (ready.model !== actual.model) {
-          finish(t, '', unavailable)
-          return close()
+          owned = false
+          owner = undefined
+          openedForMenu = undefined
+          target.stop()
+          return finish(t, '', unavailable)
         }
         if (t.cancelling) return finish(t, '')
         if (t.managing) return menu()
-        if (change && target.access?.()?.fullAccess) note('工作机和中心已确认完全访问，本轮开始生效。')
+        const fresh = !!thread && ready.resumed === false
+        // 中心的会话与权限绑定，切换后总是新建，不是恢复失败。
+        if (change) note('已按新权限重新启动会话' + (fresh ? '，将从本机记录补充可用的上下文。' : '。'))
         const from = ready.resumed && thread ? thread.seen : 0
         if (ready.thread) log.link(ready.thread, source)
         const missing = log.exchanges.slice(from, -1).filter((entry) => entry.source === source)
@@ -685,8 +690,7 @@ export function createPiServer(
         if (t.cancelling) return finish(t, '')
         if (agent === 'codex' && ready.accountChanged)
           note('当前账号额度已用尽，已切换至其他可用账号，正在继续任务。')
-        else if (thread && ready.resumed === false)
-          note('中心未能恢复原会话，已新建会话，将从本机记录补充可用的上下文。')
+        else if (fresh && !change) note('中心未能恢复原会话，已新建会话，将从本机记录补充可用的上下文。')
         extra = { images: [...earlier, ...attached].slice(-imageLimit.count), context }
         if (!extended) whole = withContext(message, context)
       }
@@ -696,10 +700,10 @@ export function createPiServer(
       if (t !== turn) return
       // 会话数已达上限等原因会使 open 失败。保留 RPC，供 Orca 结算后在此窗口重试。
       if (opening) {
-        // 升级保护可能在重开前就拒绝接入，此时旧执行器仍归当前窗口所有。
-        if (target.access?.()) target.stop()
-        owned = false
-        owner = undefined
+        // 没有换成新会话时，原会话仍归当前窗口使用。
+        owned = !!target.access?.()
+        owner = owned ? previous.owner : undefined
+        origin = owned ? previous.origin : undefined
         openedForMenu = undefined
       }
       const known = e instanceof Error && /[\u4e00-\u9fff]/.test(e.message)
@@ -766,19 +770,27 @@ export function createPiServer(
       })
     }
     if (p.type === 'abort') {
-      if (turn && !turn.cancelling) {
+      if (turn?.cancelledAt && Date.now() - turn.cancelledAt > forceAfter) {
+        // 智能体没有答复取消，用户再次停止时直接结束会话，窗口保留。
+        target.stop()
+        owned = false
+        owner = undefined
+        origin = undefined
+        openedForMenu = undefined
+        finish(turn, '')
+      } else if (turn && !turn.cancelling) {
         turn.cancelling = true
+        turn.cancelledAt = Date.now()
         permissions.clear()
         endRetry(turn)
         endCompaction(turn)
-        if (turn.managing) {
-          if (!owner && owned) {
-            target.stop()
-            owned = false
-            openedForMenu = undefined
-          }
-          finish(turn, '')
+        // 会话还没有就绪时直接放弃接入，不必等上游答复。
+        if (!owner && owned) {
+          target.stop()
+          owned = false
+          openedForMenu = undefined
         } else if (turn.sending) target.cancel()
+        if (turn.managing) finish(turn, '')
       }
       return reply(p)
     }

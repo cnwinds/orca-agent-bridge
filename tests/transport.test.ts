@@ -474,7 +474,7 @@ test('迁移写入失败或记录版本不兼容时不提供连接，也不覆�
   }
 })
 
-test('同名设备分别保存，新增权限不停会话，收紧权限只断对应设备，重连延续限制', async (t) => {
+test('同名设备分别保存，调整权限不断开连接，收紧时只通知对应设备核对会话，重连延续限制', async (t) => {
   const { hub, center, client, signal, accept, links } = await setup(t)
   const first = await accept(hub.invite().invitation)
   const other = await connect(
@@ -499,10 +499,20 @@ test('同名设备分别保存，新增权限不停会话，收紧权限只断�
   await assert.rejects(hub.setAccess(a.id, 'pi', ['bridge-default']))
   await assert.rejects(hub.setAccess(a.id, 'pi', ['a', '']))
   await assert.rejects(hub.setAccess(a.id, 'other' as 'pi', '*'))
-  const end = closed(first)
+  const checks = [0, 0]
+  links.forEach((link, i) => {
+    link.restricted = () => checks[i]++
+  })
   await hub.setAccess(a.id, 'pi', ['x/b'])
+  assert.deepEqual(links[0].access, { pi: ['x/b'], codex: '*' })
+  assert.deepEqual(checks, [1, 0])
+  await hub.setAccess(a.id, 'cursor', '*')
+  await hub.setAccess(a.id, 'cursor', [])
+  assert.deepEqual(checks, [2, 0])
+  assert.ok(hub.devices().every((d) => d.online))
+  const end = closed(first)
+  first.close()
   await end
-  assert.equal(hub.devices()[1].online, true)
   const after = await connect(client, '我的电脑', null, refusePair, signal)
   assert.deepEqual(links[2].access, { pi: ['x/b'], codex: '*' })
   center.set = async () => {

@@ -28,6 +28,8 @@ export type ConversationOptions = {
   // 要恢复的 Codex 会话。
   thread?: string
   event: (event: NativeEvent) => void
+  // 本窗口当前是否已获准完全访问。中途授权或收回时，正在进行的这一轮随即生效。
+  elevated?: () => boolean
   // 会话结束，且不是由 stop() 的调用方主动结束的。
   ended: (reason: string) => void
 }
@@ -40,7 +42,7 @@ type Channel = {
   closed: () => void
 }
 
-// 连接最多积压 16 MiB，每张图片不超过一帧。
+// 积压低于这个值才继续发送下一张图片，避免长时间占满连接。
 const maxBacklog = 4 * 1024 * 1024
 const maxAsks = 32
 
@@ -120,8 +122,15 @@ export class Conversation {
     this.ready.catch(() => {})
   }
 
+  // 有操作不受沙箱限制，收回授权时必须结束会话。
+  get unrestricted() {
+    return (
+      this.view.fullAccess || this.executor?.unrestricted === true || this.work?.unrestricted === true
+    )
+  }
+
   start() {
-    const { project, model, agent, fullAccess, chat, thread } = this.options
+    const { project, model, agent, fullAccess, elevated, chat, thread } = this.options
     this.trace = this.options.diagnostics?.begin('work', 'start', { agent, model, fullAccess })
     const workspace = project.path
     const active = () => !this.ended && !this.cancelling && this.view.status === 'busy'
@@ -140,6 +149,7 @@ export class Conversation {
           },
           workspace,
           fullAccess,
+          elevated,
           active,
           request: (a, answer) => (active() ? this.ask(a, answer) : answer(false)),
           event: (e) => {
@@ -151,6 +161,7 @@ export class Conversation {
           binary: channel.binary,
           workspace,
           fullAccess,
+          elevated,
           active,
           trace: (text) => {
             if (!this.ended && !text.startsWith('执行命令 · '))
@@ -163,7 +174,8 @@ export class Conversation {
             }
           },
           request: (a, answer) => (this.ended ? answer(false) : this.ask(a, answer)),
-          failed: (why) => this.fail(why, 'EXECUTOR_FAILED')
+          failed: (why) => this.fail(why, 'EXECUTOR_FAILED'),
+          skipped: (code) => this.trace?.warn(code, { stage: 'exec' })
         })
     } catch {
       return this.fail(
@@ -249,32 +261,40 @@ export class Conversation {
       }
       this.handle(packet.event as CodexEvent | { type: 'usageWait'; seconds: number; text: string })
     } catch {
-      this.fail('收到无法核对的会话信息，已安全断开。', 'PROTOCOL_INVALID')
+      // 无法识别的包只忽略这一个。
+      this.trace?.warn('PROTOCOL_INVALID')
     }
   }
 
   private tool({ turn, id, tool, args }: Record<string, unknown>) {
     const work = this.work
+    if (!work || !this.turn || this.cancelling || this.view.status !== 'busy') return
+    const warn = (toolReason: string) =>
+      this.trace?.warn('TOOL_SEQUENCE', {
+        stage: 'tool',
+        tool: safeTool(tool),
+        toolPhase: 'invalid',
+        toolReason,
+        confirmed: false
+      })
+    if (this.turn !== turn) return warn('turn_mismatch')
+    if (!safeId(id)) return warn('invalid_id')
+    const send = (output: string, error: boolean, reason?: string) =>
+      this.transmit({
+        kind: 'agyResult',
+        turn,
+        id,
+        output,
+        error,
+        ...(reason && { toolReason: reason })
+      })
     if (
-      !work ||
-      !this.turn ||
-      this.turn !== turn ||
-      this.cancelling ||
-      this.view.status !== 'busy' ||
-      !safeId(id) ||
       typeof tool !== 'string' ||
       (!isWorkTool(tool) &&
         !((this.options.agent === 'cursor' || this.options.agent === 'dsh') && isWorkOp(tool)))
     ) {
-      if (this.turn && !this.cancelling && this.view.status === 'busy')
-        this.trace?.warn('TOOL_SEQUENCE', {
-          stage: 'tool',
-          tool: safeTool(tool),
-          toolPhase: 'invalid',
-          toolReason: turn !== this.turn ? 'turn_mismatch' : !safeId(id) ? 'invalid_id' : 'unknown_tool',
-          confirmed: false
-        })
-      return
+      warn('unknown_tool')
+      return send('工作机不支持该工具，没有执行。', true, 'unknown_tool')
     }
     this.clearResponseWait()
     const finish = beginTool(this.trace, tool, 'requested')
@@ -282,17 +302,10 @@ export class Conversation {
       if (this.ended || turn !== this.turn || this.cancelling) return
       finish?.(reason ? { reason } : toolOutcome(tool, output, error))
       try {
-        this.transmit({
-          kind: 'agyResult',
-          turn,
-          id,
-          output,
-          error,
-          ...(reason && { toolReason: reason })
-        })
+        send(output, error, reason)
       } catch {
+        // 连接已断开，由断开事件收尾。
         this.trace?.note({ stage: 'transmit', tool, toolPhase: 'failed', toolReason: 'connection_lost' })
-        this.fail('工具响应发送失败。', 'CONNECTION_LOST')
       }
     }
     void work.run(tool, args).then(
@@ -369,7 +382,7 @@ export class Conversation {
     this.options.event({ type: 'responseWait', phase: 'cleared' })
   }
 
-  // 中心负责超时和终止。工作机用单调时钟刷新本地状态，不跨机比较时间或发送心跳。
+  // 只显示等待时间，不据此结束本轮。工作机用单调时钟刷新，不跨机比较时间。
   private compaction({ phase, sequence, timeoutSeconds }: CompactionEvent) {
     const { view } = this
     if (
@@ -452,12 +465,15 @@ export class Conversation {
       return
     }
     if (view.status !== 'busy') {
-      if (e.type === 'failure') return this.fail(e.text)
+      if (e.type === 'failure' && view.status === 'starting') return this.fail(e.text)
       this.channel.changed()
       return
     }
-    if ((this.work || view.fullAccess) && (e.type === 'approval' || e.type === 'edit'))
-      return this.fail('权限协议不一致，已停止完全访问。', 'PROTOCOL_INVALID')
+    // 这类会话的审批只在本机产生，中心发来的一律拒绝。
+    if ((this.work || view.fullAccess) && (e.type === 'approval' || e.type === 'edit')) {
+      this.trace?.warn('TOOL_DENIED', { stage: 'approval', toolReason: 'policy', confirmed: false })
+      return this.transmit({ kind: 'approve', id: e.id, accept: false })
+    }
     if (
       e.type === 'command' ||
       e.type === 'approval' ||
@@ -468,7 +484,11 @@ export class Conversation {
     if (e.type === 'edit') return this.edit(e)
     if (e.type === 'approval') return this.command(e)
     if (e.type === 'agents') return this.options.event(roster(e))
-    if (!('text' in e) || typeof e.text !== 'string') throw Error()
+    if (!('text' in e) || typeof e.text !== 'string') {
+      // 结算缺少文本时仍要结束本轮。
+      if (e.type !== 'complete' && e.type !== 'failure') throw Error()
+      e.text = ''
+    }
     if (e.type === 'command') {
       const event = commandEvent(e)
       if (!event || !isAbsolute(event.cwd) || !within(view.path, event.cwd)) throw Error()
@@ -569,10 +589,26 @@ export class Conversation {
     if (this.asks.length === 1) this.show()
   }
 
+  // 授权后本轮余下的操作不再询问，包括已经在排队的。
   private show() {
-    const next = this.asks[0]
+    const [next] = this.asks
     if (!next) return
-    const { ask } = next
+    if (!this.options.elevated?.()) return this.display(next.ask)
+    this.trace?.step('approved', {
+      tool: this.trace.data.tool ?? (next.ask.kind === 'edit' ? 'edit' : 'shell'),
+      reason: 'approval_granted',
+      seq: this.trace.data.toolSeq
+    })
+    this.asks.shift()
+    try {
+      next.answer(true)
+    } catch {
+      /* 连接已断开，由断开事件收尾。 */
+    }
+    this.show()
+  }
+
+  private display(ask: Ask) {
     this.trace?.step('approval', {
       tool: this.trace.data.tool ?? (ask.kind === 'edit' ? 'edit' : 'shell'),
       seq: this.trace.data.toolSeq
@@ -584,7 +620,7 @@ export class Conversation {
       try {
         this.approve(ask.id, false, true)
       } catch {
-        this.fail('审批过期。', 'APPROVAL_TIMEOUT')
+        /* 审批已处理，或连接已断开。 */
       }
     }, approvalTimeoutSeconds * 1000)
     this.channel.changed()
@@ -595,14 +631,14 @@ export class Conversation {
     accept: boolean,
     expired = false,
     via: 'chat' | 'panel' | 'control' = 'panel',
-    grant = false
+    grant?: 'session' | 'project'
   ) {
     const [current] = this.asks
     if (!current || this.view.approval?.id !== id) throw Error('该审批已经失效。')
     const tool = this.trace?.data.tool ?? (current.ask.kind === 'edit' ? 'edit' : 'shell')
     this.trace?.step(expired ? 'timeout' : accept ? 'approved' : 'denied', {
       tool,
-      reason: expired ? 'approval_timeout' : 'approval_' + via + (grant ? '_session' : ''),
+      reason: expired ? 'approval_timeout' : 'approval_' + via + (grant ? '_' + grant : ''),
       seq: this.trace.data.toolSeq
     })
     if (!accept)
@@ -711,7 +747,8 @@ export class Conversation {
       this.transmit({ kind: 'steer', turn, id, text, images })
       return true
     } catch {
-      this.fail('插话发送失败，已停止会话以避免重复执行。', 'CONNECTION_LOST')
+      // 没有发出，留在队列中。
+      this.steerId = ''
       return false
     }
   }

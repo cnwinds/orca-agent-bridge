@@ -16,6 +16,7 @@ import { managedCli } from '../src/cli/probe.ts'
 import { runtimeDirectory, verifyTree } from '../src/core/runtime.ts'
 import type { CodexEvent } from '../src/core/api.ts'
 import type { Counts, Meter } from '../src/core/meter.ts'
+import type { Trace } from '../src/core/diagnostics.ts'
 
 type Message = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string }
 type Request = {
@@ -491,6 +492,8 @@ async function simulated(t: TestContext) {
   writeFileSync(script, fakePi)
   const received: Wire[] = []
   const lost: unknown[] = []
+  const warnings: string[] = []
+  const trace = { note() {}, warn: (code: string) => warnings.push(code) } as unknown as Trace
   let socket: Socket | undefined
   let chat: Awaited<ReturnType<NonNullable<ReturnType<typeof createPi>['open']>>> | undefined
   const server = createTcpServer((sock) => {
@@ -589,6 +592,7 @@ async function simulated(t: TestContext) {
     model,
     windows: false,
     tool: async () => '',
+    trace: () => trace,
     lost: (reason) => lost.push(reason)
   })
   const until = async <T>(check: () => T | undefined | false): Promise<T> => {
@@ -627,6 +631,7 @@ async function simulated(t: TestContext) {
     chat,
     received,
     lost,
+    warnings,
     send,
     respond,
     until,
@@ -885,7 +890,7 @@ test('模拟 Pi 进程退出时未交付的补充不回调也不重发', { timeo
   assert.equal(f.count(steers), 1)
 })
 
-test('模拟 Pi 取消后无法确认队列已清空时中止进程', { timeout: 20000 }, async (t) => {
+test('模拟 Pi 取消后清空队列失败只记入诊断，会话可继续', { timeout: 20000 }, async (t) => {
   const f = await simulated(t)
   const accepted: number[] = []
   const turn = f.sendText('进行中')
@@ -902,8 +907,77 @@ test('模拟 Pi 取消后无法确认队列已清空时中止进程', { timeout:
   f.respond(abort)
   const clear = await f.waitRpc((packet) => packet.type === 'clear_queue')
   f.respond(clear, {}, false, '队列不可用')
-  await assert.rejects(turn.promise)
-  await f.until(() => f.lost.length === 1)
+  await assert.rejects(turn.promise, /取消/)
+  assert.deepEqual(f.warnings, ['AGENT_RPC_FAILED'])
+  const next = f.sendText('下一轮')
+  f.respond(await f.waitRpc(starts, 1), { disposition: 'started' })
+  f.answer()
+  f.settled()
+  await next.promise
   assert.deepEqual(accepted, [])
   assert.equal(f.count(steers), 1)
+  assert.deepEqual(f.lost, [])
+})
+
+test('模拟 Pi 扩展界面请求一律答复取消，通知类请求忽略，本轮继续', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const turn = f.sendText('需要确认')
+  f.respond(await f.waitRpc(starts), { disposition: 'started' })
+  const methods = ['notify', 'select', 'confirm', 'input', 'editor']
+  for (const method of methods) f.send({ type: 'extension_ui_request', id: 'ui-' + method, method })
+  const isReply = (packet: Wire) => packet.type === 'extension_ui_response'
+  await f.waitRpc(isReply, methods.length - 2)
+  assert.deepEqual(
+    f.received.filter(isReply),
+    methods.slice(1).map((method) => ({
+      type: 'extension_ui_response',
+      id: 'ui-' + method,
+      cancelled: true
+    }))
+  )
+  f.answer()
+  f.settled()
+  await turn.promise
+  assert.deepEqual(f.lost, [])
+})
+
+const aborts = (packet: Wire) => packet.type === 'abort'
+
+test('模拟 Pi 确认提交前取消时等确认后再中止，进程和会话保留', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const turn = f.sendText('尚未确认')
+  const first = await f.waitRpc(starts)
+  turn.controller.abort()
+  await wait(50)
+  assert.equal(f.count(aborts), 0)
+  f.respond(first, { disposition: 'started' })
+  f.respond(await f.waitRpc(aborts))
+  await assert.rejects(turn.promise, /取消/)
+  const next = f.sendText('下一轮')
+  f.respond(await f.waitRpc(starts, 1), { disposition: 'started' })
+  f.answer()
+  f.settled()
+  await next.promise
+  assert.deepEqual(f.lost, [])
+})
+
+test('模拟 Pi 中断失败时等它自己结束本轮，再发送下一条消息', { timeout: 20000 }, async (t) => {
+  const f = await simulated(t)
+  const turn = f.sendText('停不下来')
+  f.respond(await f.waitRpc(starts), { disposition: 'started' })
+  turn.controller.abort()
+  f.respond(await f.waitRpc(aborts), {}, false, '无法中断')
+  await f.until(() => f.warnings.length === 1)
+  assert.deepEqual(f.warnings, ['AGENT_RPC_FAILED'])
+  const next = f.sendText('下一轮')
+  await wait(50)
+  assert.equal(f.count(starts), 1)
+  f.answer()
+  f.settled()
+  await turn.promise
+  f.respond(await f.waitRpc(starts, 1), { disposition: 'started' })
+  f.answer()
+  f.settled()
+  await next.promise
+  assert.deepEqual(f.lost, [])
 })

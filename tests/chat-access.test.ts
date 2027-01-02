@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { test, type TestContext } from 'node:test'
 import { providerIds, type Provider } from '../src/protocol.ts'
 import { gate, workstation, type Packet, type Workstation } from './pi-fixture.ts'
@@ -17,7 +18,13 @@ async function dialog(chat: Chat, method = 'select', from = 0) {
   return find()!
 }
 async function start(t: TestContext, agent: Provider = 'pi') {
-  const f = await workstation(t, { agents: [agent], sessions: 4, chat: true, onPrompt: () => false })
+  const f = await workstation(t, {
+    agents: [agent],
+    sessions: 4,
+    chat: true,
+    threads: agent === 'codex',
+    onPrompt: () => false
+  })
   await f.armed(agent)
   const chat = await f.pi()
   const begin = async (c: Chat, text: string) => {
@@ -35,18 +42,49 @@ async function start(t: TestContext, agent: Provider = 'pi') {
       }
     }
   }
-  const edit = (p: Packet, path = 'file.txt', content = '变更') => {
-    f.link().send({
-      kind: 'agyTool',
-      sid: p.sid,
-      turn: p.turn,
-      id: randomUUID(),
-      tool: 'write_file',
-      args: { path, content }
-    })
+  const tool = (p: Packet, name: string, args: Packet) =>
+    f.link().send({ kind: 'agyTool', sid: p.sid, turn: p.turn, id: randomUUID(), tool: name, args })
+  const edit = (p: Packet, path = 'file.txt', content = '变更') =>
+    tool(p, 'write_file', { path, content })
+  // 只记录命令是否带沙箱，不执行命令。含 hold 的命令一直不结束。
+  writeFileSync(
+    join(f.first.path, 'exec-server'),
+    `const send = (v) => process.stdout.write(JSON.stringify(v) + '\\n')
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const { id, method, params } = JSON.parse(line)
+      if (method === 'initialize') return send({ id, result: { sessionId: 'test' } })
+      if (method !== 'process/start') return
+      const sandboxType = params.sandbox === null ? 'none' : 'restricted'
+      require('node:fs').appendFileSync('sandbox.log', sandboxType + ' ')
+      const { processId } = params
+      send({ id, result: { processId, sandboxType } })
+      if (JSON.stringify(params.argv).includes('hold')) return
+      send({ method: 'process/exited', params: { processId, exitCode: 0 } })
+      send({ method: 'process/closed', params: { processId } })
+    })`
+  )
+  const log = join(f.first.path, 'sandbox.log')
+  const ran = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split(' ') : [])
+  async function choose(c: Chat, card: Packet, value: string) {
+    const from = c.frames.length
+    respond(c, card.id, { value })
+    const confirm = await dialog(c, 'confirm', from)
+    respond(c, confirm.id, { confirmed: true })
+    return confirm
   }
-  return Object.assign(f, { chat, begin, edit })
+  async function menu(c: Chat, options: string[], value: string) {
+    const from = c.frames.length
+    const reply = c.prompt('/bridge-permissions')
+    const card = await dialog(c, 'select', from)
+    assert.deepEqual(card.options, options)
+    if (value === '关闭') respond(c, card.id, { value })
+    else await choose(c, card, value)
+    return (await reply).content as string
+  }
+  return Object.assign(f, { chat, begin, edit, tool, ran, choose, menu })
 }
+const asked = (chat: Chat, from: number) =>
+  chat.frames.slice(from).some((e) => e.type === 'extension_ui_request' && e.method === 'select')
 
 for (const agent of providerIds.filter((a) => a !== 'codex')) {
   test(
@@ -80,7 +118,292 @@ for (const agent of providerIds.filter((a) => a !== 'codex')) {
       assert.doesNotMatch(JSON.stringify(f.of('prompt')), /完全访问|允许本次/)
     }
   )
+
+  for (const [choice, access] of [
+    ['本会话完全访问', 'session'],
+    ['本项目完全访问', 'project']
+  ] as const)
+    test(agent + ' 选择' + choice + '后本轮立即生效', { timeout: 20000 }, async (t) => {
+      const f = await start(t, agent)
+      const { chat } = f
+      const task = await f.begin(chat, '修改')
+      f.edit(task.p, 'one.txt')
+      const at = chat.frames.length
+      const confirm = await f.choose(chat, await dialog(chat), choice)
+      assert.match(confirm.message, /立即生效/)
+      await f.until(() => f.of('agyResult').length === 1)
+      // 超过逐次审批预览上限的内容也能写入。
+      f.edit(task.p, 'two.txt', '长'.repeat(5000))
+      await f.until(() => f.of('agyResult').length === 2)
+      f.tool(task.p, 'run_command', { command: 'echo test' })
+      await f.until(() => f.of('agyResult').length === 3)
+      assert.ok(
+        f.of('agyResult').every((p) => p.error === false),
+        JSON.stringify(f.of('agyResult'))
+      )
+      for (const name of ['one.txt', 'two.txt']) assert.ok(existsSync(join(f.first.path, name)), name)
+      assert.deepEqual(f.ran(), ['none'], '命令应不带沙箱执行')
+      assert.equal(chat.frames.slice(at).filter((e) => e.method === 'select').length, 1)
+      const [session] = f.work.snapshot().sessions
+      assert.equal(session.approval, null)
+      assert.equal(session.access, access)
+      assert.equal(f.of('start').length, 1, '本轮不重启会话')
+      assert.equal(f.stored()?.trust?.projects.length, access === 'project' ? 1 : 0)
+      await task.finish()
+      const next = await f.begin(chat, '继续')
+      assert.equal(f.of('start').at(-1)!.fullAccess, true)
+      await next.finish()
+    })
 }
+
+test('Codex 选择本项目完全访问后，等待确认的命令和后续命令都不带沙箱', { timeout: 20000 }, async (t) => {
+  const f = await start(t, 'codex')
+  const { chat } = f
+  const task = await f.begin(chat, '运行')
+  const cwd = pathToFileURL(f.first.path).href
+  let id = 0
+  const exec = (method: string, params: Packet = {}) =>
+    f.link().send({ kind: 'exec', sid: task.p.sid, request: { id: ++id, method, params } })
+  const sandbox = {
+    cwd,
+    workspaceRoots: [cwd],
+    windowsSandboxLevel: 'restricted-token',
+    permissions: {
+      type: 'managed',
+      file_system: {
+        type: 'restricted',
+        entries: [{ access: 'read', path: { type: 'special', value: { kind: 'root' } } }]
+      },
+      network: 'restricted'
+    }
+  }
+  const run = (box: unknown = sandbox) =>
+    exec('process/start', { processId: 'p' + id, argv: ['ps', 'aux'], cwd, sandbox: box })
+  exec('initialize')
+  run()
+  const at = chat.frames.length
+  await f.choose(chat, await dialog(chat), '本项目完全访问')
+  await f.until(() => f.ran().length === 1)
+  run()
+  run(null)
+  f.link().send({
+    kind: 'event',
+    sid: task.p.sid,
+    event: { type: 'approval', id: 'center', command: 'ls', cwd: f.first.path, reason: '' }
+  })
+  await f.until(() => f.ran().length === 3 && f.of('approve').length === 1)
+  assert.deepEqual(f.ran(), ['none', 'none', 'none'])
+  assert.equal(f.of('approve')[0].accept, true)
+  assert.equal(chat.frames.slice(at).filter((e) => e.method === 'select').length, 1)
+  await task.finish()
+  // 中心的 Codex 会话与权限绑定，切换后新建并补上下文，不能说成恢复失败。
+  const next = await f.begin(chat, '继续')
+  assert.equal(f.of('start').at(-1)!.fullAccess, true)
+  assert.match(next.p.context, /运行[^]*正常结束/)
+  const frames = JSON.stringify(chat.frames)
+  assert.match(frames, /已按新权限重新启动会话，将从本机记录补充可用的上下文/)
+  assert.doesNotMatch(frames, /未能恢复原会话/)
+  await next.finish()
+})
+
+test('两个窗口同时等待确认，先后选择本项目完全访问都能执行', { timeout: 20000 }, async (t) => {
+  const f = await start(t)
+  const other = await f.pi()
+  const a = await f.begin(f.chat, '任务甲')
+  const b = await f.begin(other, '任务乙')
+  f.edit(a.p, 'a.txt')
+  const first = await dialog(f.chat)
+  f.edit(b.p, 'b.txt')
+  const second = await dialog(other)
+  await f.choose(f.chat, first, '本项目完全访问')
+  await f.until(() => f.of('agyResult').length === 1)
+  await f.choose(other, second, '本项目完全访问')
+  await f.until(() => f.of('agyResult').length === 2)
+  for (const name of ['a.txt', 'b.txt']) assert.ok(existsSync(join(f.first.path, name)), name)
+  assert.ok(f.work.snapshot().sessions.every((s) => s.access === 'project'))
+  assert.equal(f.stored()?.trust?.projects.length, 1)
+  for (const task of [a, b]) await task.finish()
+})
+
+test('发送途中停止后，仍可在聊天里开启和撤销授权', { timeout: 20000 }, async (t) => {
+  const f = await start(t)
+  const { chat } = f
+  await (await f.begin(chat, '第一条')).finish()
+  const { projects } = f.services
+  const hold = gate()
+  const checking = gate()
+  f.services.projects = async () => {
+    checking.resolve()
+    await hold.promise
+    return projects()
+  }
+  const sending = chat.prompt('第二条')
+  await checking.promise
+  await chat.rpc('abort')
+  f.services.projects = projects
+  hold.resolve()
+  assert.equal((await sending).stopReason, 'aborted')
+  const ask = ['本会话完全访问', '本项目完全访问', '关闭']
+  assert.match(await f.menu(chat, ask, '本项目完全访问'), /立即生效/)
+  const full = ['撤销本项目完全访问', '关闭']
+  assert.match(await f.menu(chat, full, '撤销本项目完全访问'), /已撤销本项目完全访问/)
+  assert.deepEqual(f.stored()?.trust?.projects, [])
+  assert.equal(f.of('prompt').length, 1)
+})
+
+test('撤销或回滚没有写入磁盘时，在侧栏提示重启前再处理', { timeout: 20000 }, async (t) => {
+  const f = await start(t)
+  const { chat } = f
+  const { save } = f.services
+  const broken = async () => {
+    throw Error('磁盘已满')
+  }
+  const ask = ['本会话完全访问', '本项目完全访问', '关闭']
+  await f.menu(chat, ask, '本项目完全访问')
+  f.services.save = broken
+  await f.menu(chat, ['撤销本项目完全访问', '关闭'], '撤销本项目完全访问')
+  await f.until((s) => /保存失败。重启前/.test(s.error))
+  assert.equal(f.work.snapshot().native.fullAccess, false)
+  assert.equal(f.stored()?.trust?.projects.length, 1)
+
+  // 授权已写入磁盘，但期间操作被拒绝，回滚又没有写入。
+  f.services.save = save
+  await f.act({ type: 'refresh' })
+  const task = await f.begin(chat, '修改')
+  const hold = gate()
+  const saving = gate()
+  f.services.save = async (prefs) => {
+    f.services.save = broken
+    await save(prefs)
+    saving.resolve()
+    await hold.promise
+  }
+  f.edit(task.p)
+  await f.choose(chat, await dialog(chat, 'select', chat.frames.length), '本项目完全访问')
+  await saving.promise
+  await f.act({ type: 'approve', id: f.work.snapshot().sessions[0].approval!.id, accept: false })
+  hold.resolve()
+  await f.until((s) => /保存失败。重启前/.test(s.error))
+  assert.equal(f.work.snapshot().native.fullAccess, false)
+  assert.equal(existsSync(join(f.first.path, 'file.txt')), false)
+  f.services.save = save
+  await task.finish()
+})
+
+test('本轮内撤销授权后恢复询问，不带沙箱的命令仍在运行时结束会话', { timeout: 20000 }, async (t) => {
+  const f = await start(t)
+  const { chat } = f
+  const task = await f.begin(chat, '修改')
+  const { id } = f.work.snapshot().sessions[0]
+  await f.act({ type: 'setSessionAccess', id, fullAccess: true })
+  f.edit(task.p, 'one.txt')
+  await f.until(() => f.of('agyResult').length === 1)
+  assert.ok(existsSync(join(f.first.path, 'one.txt')))
+  await f.act({ type: 'setSessionAccess', id, fullAccess: false })
+  f.edit(task.p, 'two.txt')
+  const card = await dialog(chat)
+  assert.equal(existsSync(join(f.first.path, 'two.txt')), false)
+  respond(chat, card.id, { value: '拒绝' })
+  await f.until(() => f.of('agyResult').length === 2)
+  assert.equal(f.of('agyResult')[1].error, true)
+  await f.act({ type: 'setSessionAccess', id, fullAccess: true })
+  f.tool(task.p, 'run_command', { command: 'hold' })
+  await f.until(() => f.ran().length === 1)
+  await f.act({ type: 'setSessionAccess', id, fullAccess: false })
+  assert.match((await task.result).errorMessage, /执行权限已切换/)
+  assert.deepEqual(f.work.snapshot().sessions, [])
+  const next = await f.begin(chat, '再次发送')
+  assert.equal(f.of('start').at(-1)!.fullAccess, false)
+  await next.finish()
+})
+
+test(
+  '项目授权只针对窗口自己的项目，同项目其他任务随即生效，重启后保留，可在聊天里撤销',
+  { timeout: 30000 },
+  async (t) => {
+    const f = await start(t)
+    const { chat } = f
+    const same = await f.pi()
+    const elsewhere = await f.pi({ cwd: f.second.path })
+    // 侧栏停在另一个项目，不影响窗口授权自己的项目。
+    await f.switchTo(f.second)
+    const a = await f.begin(chat, '任务甲')
+    const b = await f.begin(same, '任务乙')
+    const c = await f.begin(elsewhere, '任务丙')
+    f.edit(a.p, 'a.txt')
+    await f.choose(chat, await dialog(chat), '本项目完全访问')
+    await f.until(() => f.of('agyResult').length === 1)
+    assert.deepEqual(
+      f.stored()?.trust?.projects.map((p) => [p.id, p.path, p.providers]),
+      [[f.first.id, f.first.path, ['pi']]]
+    )
+    assert.equal(f.work.snapshot().native.fullAccess, false)
+    f.edit(b.p, 'b.txt')
+    await f.until(() => f.of('agyResult').length === 2)
+    assert.ok(existsSync(join(f.first.path, 'b.txt')))
+    assert.ok(!asked(same, 0))
+    f.edit(c.p, 'c.txt')
+    respond(elsewhere, (await dialog(elsewhere)).id, { value: '拒绝' })
+    await f.until(() => f.of('agyResult').length === 3)
+    assert.equal(existsSync(join(f.second.path, 'c.txt')), false)
+    for (const task of [a, b, c]) await task.finish()
+
+    await f.restart()
+    await f.armed('pi')
+    const later = await f.pi()
+    const other = await f.pi()
+    const d = await f.begin(later, '重启后')
+    assert.equal(f.of('start').at(-1)!.fullAccess, true)
+    await d.finish()
+    const e = await f.begin(other, '同项目任务')
+    const text = await f.menu(later, ['撤销本项目完全访问', '关闭'], '撤销本项目完全访问')
+    assert.match(text, /已撤销/)
+    assert.match((await e.result).errorMessage, /执行权限已切换/)
+    assert.deepEqual(f.stored()?.trust?.projects, [])
+    const last = await f.begin(later, '撤销后')
+    assert.equal(f.of('start').at(-1)!.fullAccess, false)
+    await last.finish()
+  }
+)
+
+test('项目授权保存失败或保存期间操作已被拒绝时，不执行也不留下授权', { timeout: 20000 }, async (t) => {
+  const f = await start(t)
+  const { chat } = f
+  const task = await f.begin(chat, '修改')
+  const { save } = f.services
+  let failures = 1
+  f.services.save = async (prefs) => {
+    if (failures-- > 0) throw Error('磁盘已满')
+    return save(prefs)
+  }
+  f.edit(task.p)
+  await f.choose(chat, await dialog(chat), '本项目完全访问')
+  await chat.until(() => JSON.stringify(chat.frames).includes('未能确认操作'))
+  const id = () => f.work.snapshot().sessions[0].approval!.id
+  assert.equal(f.work.snapshot().sessions[0].access, 'ask')
+  await f.act({ type: 'approve', id: id(), accept: false })
+  await f.until(() => f.of('agyResult').length === 1)
+
+  const hold = gate()
+  const saving = gate()
+  f.services.save = async (prefs) => {
+    saving.resolve()
+    await hold.promise
+    return save(prefs)
+  }
+  const at = chat.frames.length
+  f.edit(task.p, 'late.txt')
+  await f.choose(chat, await dialog(chat, 'select', at), '本项目完全访问')
+  await saving.promise
+  await f.act({ type: 'approve', id: id(), accept: false })
+  hold.resolve()
+  await f.until(() => f.of('agyResult').length === 2 && !f.stored()?.trust?.projects.length)
+  assert.ok(f.of('agyResult').every((p) => p.error === true))
+  for (const name of ['file.txt', 'late.txt']) assert.ok(!existsSync(join(f.first.path, name)))
+  assert.equal(f.work.snapshot().sessions[0].access, 'ask')
+  f.services.save = save
+  await task.finish()
+})
 
 test('会话二次确认不跨窗口，升权不影响同项目其他任务，撤权关闭执行器', { timeout: 20000 }, async (t) => {
   const f = await start(t)
@@ -123,71 +446,72 @@ test('会话二次确认不跨窗口，升权不影响同项目其他任务，�
   await again.finish()
 })
 
-test(
-  '权限菜单由本机处理，聊天回复无法直接写入长期授权，管理端改动可被核对',
-  { timeout: 20000 },
-  async (t) => {
-    const f = await start(t)
-    const { chat } = f
-    assert.equal((await chat.rpc('get_commands')).data.commands[0].name, 'bridge-permissions')
-    async function menu() {
-      const at = chat.frames.length
-      const reply = chat.prompt('/bridge-permissions')
-      const card = await dialog(chat, 'select', at)
-      respond(chat, card.id, { value: '本项目完全访问' })
-      const confirmation = await dialog(chat, 'confirm', at)
-      return { confirmation, reply }
-    }
-    const first = await menu()
-    respond(chat, first.confirmation.id, { confirmed: true })
-    assert.match((await first.reply).content, /管理端/)
-    assert.equal(f.work.snapshot().native.fullAccess, false)
-    const second = await menu()
-    await f.act({ type: 'setFullAccess', fullAccess: true, grantId: f.work.snapshot().native.grantId! })
-    respond(chat, second.confirmation.id, { confirmed: true })
-    assert.match((await second.reply).content, /本项目完全访问/)
-    assert.equal(f.of('prompt').length, 0)
-    const task = await f.begin(chat, '首条任务')
-    assert.equal(f.of('start').at(-1)!.fullAccess, true)
-    assert.doesNotMatch(JSON.stringify(task.p), /bridge-permissions|完全访问|管理端/)
-    await task.finish()
-  }
-)
+test('权限菜单由本机处理，可开启和撤销项目授权，管理端改动可被核对', { timeout: 20000 }, async (t) => {
+  const f = await start(t)
+  const { chat } = f
+  assert.equal((await chat.rpc('get_commands')).data.commands[0].name, 'bridge-permissions')
+  const ask = ['本会话完全访问', '本项目完全访问', '关闭']
+  const full = ['撤销本项目完全访问', '关闭']
+  // 伪造不在列表中的选项不能改变授权。
+  const at = chat.frames.length
+  const forged = chat.prompt('/bridge-permissions')
+  respond(chat, (await dialog(chat, 'select', at)).id, { value: '撤销本项目完全访问' })
+  assert.match((await forged).content, /已关闭权限管理/)
+  assert.match(await f.menu(chat, ask, '关闭'), /逐次审批/)
+  assert.equal(f.work.snapshot().native.fullAccess, false)
+  assert.match(await f.menu(chat, ask, '本项目完全访问'), /已开启本项目完全访问，立即生效/)
+  assert.equal(f.work.snapshot().native.fullAccess, true)
+  assert.match(await f.menu(chat, full, '撤销本项目完全访问'), /已撤销本项目完全访问/)
+  assert.equal(f.work.snapshot().native.fullAccess, false)
+  // 已有会话授权时可以升级为项目授权。
+  assert.match(await f.menu(chat, ask, '本会话完全访问'), /立即生效/)
+  const session = ['撤销本会话完全访问', '本项目完全访问', '关闭']
+  assert.match(await f.menu(chat, session, '本项目完全访问'), /立即生效/)
+  await f.act({ type: 'setFullAccess', fullAccess: false, grantId: f.work.snapshot().native.grantId! })
+  assert.match(await f.menu(chat, ask, '关闭'), /逐次审批/)
+  await f.act({ type: 'setFullAccess', fullAccess: true, grantId: f.work.snapshot().native.grantId! })
+  assert.match(await f.menu(chat, full, '关闭'), /本项目完全访问/)
+  assert.equal(f.of('prompt').length, 0)
+  const task = await f.begin(chat, '首条任务')
+  assert.equal(f.of('start').at(-1)!.fullAccess, true)
+  assert.doesNotMatch(JSON.stringify(task.p), /bridge-permissions|完全访问|管理端/)
+  await task.finish()
+})
 
-test('权限菜单打开期间从侧栏改权，关闭时报告当前策略和实际生效时间', { timeout: 20000 }, async (t) => {
+test('权限菜单打开期间从侧栏改权，关闭时报告当前策略', { timeout: 20000 }, async (t) => {
   const f = await start(t)
   const { chat } = f
   const reply = chat.prompt('/bridge-permissions')
   const card = await dialog(chat)
   await f.act({ type: 'setFullAccess', fullAccess: true, grantId: f.work.snapshot().native.grantId! })
   respond(chat, card.id, { value: '关闭' })
-  assert.match((await reply).content, /本项目完全访问.*下一轮生效/)
+  assert.match((await reply).content, /当前权限为本项目完全访问/)
   assert.equal(f.of('prompt').length, 0)
 })
 
-test('项目授权尚未在管理端确认时可继续在原会话决定待审批操作', { timeout: 20000 }, async (t) => {
-  const f = await start(t)
-  const { chat } = f
-  const a = await f.begin(chat, '操作')
-  f.edit(a.p)
-  const card = await dialog(chat)
-  const id = f.work.snapshot().sessions[0].approval!.id
-  respond(chat, card.id, { value: '本项目完全访问' })
-  const confirm = await dialog(chat, 'confirm')
-  const at = chat.frames.length
-  respond(chat, confirm.id, { confirmed: true })
-  await chat.rpc('get_state')
-  const next = chat.frames.slice(at).find((e) => e.method === 'select')
-  assert.ok(next, '未完成长期授权，原审批必须仍能在会话中处理')
-  assert.notEqual(card.id, next.id)
-  assert.match(next.message, /管理端/)
-  assert.equal(f.work.snapshot().sessions[0].approval!.id, id)
-  assert.equal(f.work.snapshot().sessions[0].access, 'ask')
-  respond(chat, next.id, { value: '拒绝' })
-  await f.until(() => f.of('agyResult').length === 1)
-  assert.equal(existsSync(join(f.first.path, 'file.txt')), false)
-  await a.finish()
-})
+test(
+  '执行中从管理端授权项目，当前审批仍由用户决定，本轮后续操作不再询问',
+  { timeout: 20000 },
+  async (t) => {
+    const f = await start(t)
+    const { chat } = f
+    const a = await f.begin(chat, '操作')
+    f.edit(a.p)
+    const card = await dialog(chat)
+    const id = f.work.snapshot().sessions[0].approval!.id
+    await f.act({ type: 'setFullAccess', fullAccess: true, grantId: f.work.snapshot().native.grantId! })
+    assert.equal(f.work.snapshot().sessions[0].approval!.id, id)
+    const at = chat.frames.length
+    respond(chat, card.id, { value: '拒绝' })
+    await f.until(() => f.of('agyResult').length === 1)
+    assert.equal(existsSync(join(f.first.path, 'file.txt')), false)
+    f.edit(a.p, 'next.txt')
+    await f.until(() => f.of('agyResult').length === 2)
+    assert.ok(existsSync(join(f.first.path, 'next.txt')))
+    assert.ok(!chat.frames.slice(at).some((e) => e.type === 'extension_ui_request'))
+    await a.finish()
+  }
+)
 
 test('侧栏拒绝与聊天确认并发时，迟到的升权不能执行，也不写入会话权限', { timeout: 20000 }, async (t) => {
   const f = await start(t)
@@ -216,7 +540,7 @@ test('侧栏拒绝与聊天确认并发时，迟到的升权不能执行，也�
   await a.finish()
 })
 
-test('菜单授予和撤销只对原窗口有效，下一轮执行器核实成功才显示已开启', { timeout: 20000 }, async (t) => {
+test('菜单授予和撤销会话权限只对原窗口有效', { timeout: 20000 }, async (t) => {
   const f = await start(t)
   const { chat } = f
   const run = async (choice: string) => {
@@ -229,7 +553,7 @@ test('菜单授予和撤销只对原窗口有效，下一轮执行器核实成�
     respond(chat, confirm.id, { confirmed: true })
     return reply
   }
-  assert.match((await run('本会话完全访问')).content, /下一轮/)
+  assert.match((await run('本会话完全访问')).content, /立即生效/)
   const task = await f.begin(chat, '首条任务')
   assert.equal(f.work.snapshot().sessions[0].access, 'session')
   assert.equal(f.work.snapshot().sessions[0].fullAccess, true)

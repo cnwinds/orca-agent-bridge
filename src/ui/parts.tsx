@@ -274,7 +274,7 @@ function approval(s: State, { approval: a, project, center, centerId, access }: 
         {confirming(
           escalateKey,
           '开启本会话完全访问',
-          '仅本次按旧权限执行，后续轮次生效。本会话中该中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。仅对本次会话有效，中转模型仍逐次审批。',
+          '批准本次操作，并立即允许本会话中该中心的直连模型用你的身份执行命令、改动项目外的文件和联网，不再询问。仅对本次会话有效，中转模型仍逐次审批。',
           escalate
         ) ?? (
           <Row gap="xs">

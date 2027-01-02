@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -110,6 +111,8 @@ type Options = {
   sessions?: number
   // 中心支持图片、恢复会话和子任务。
   chat?: boolean
+  // 每次启动都返回新的中心会话，模拟不能恢复原会话。
+  threads?: boolean
   // 返回 false 时由测试自行回复这条消息。
   onPrompt?: (packet: Packet, link: Link) => boolean
 }
@@ -188,7 +191,13 @@ export async function workstation(t: TestContext, options: Options) {
         }
         if (kind === 'forget') peer.send({ kind: 'forgotten', sid, done: forgets })
         const event = (value: Packet) => peer.send({ kind: 'event', sid, event: value })
-        if (kind === 'start') event({ type: 'ready', model, fullAccess })
+        if (kind === 'start')
+          event({
+            type: 'ready',
+            model,
+            fullAccess,
+            ...(options.threads && { thread: 'thread-' + received.length, resumed: false })
+          })
         if (kind === 'prompt' && options.onPrompt?.(packet, peer) !== false)
           event({ type: 'complete', text: '合成响应' })
       })
@@ -223,7 +232,8 @@ export async function workstation(t: TestContext, options: Options) {
     for (const socket of sockets) socket.destroy()
     await work.shutdown()
     await hub.stop()
-    rmSync(root, { recursive: true, force: true, maxRetries: 3 })
+    // 执行器退出前仍占用项目目录。
+    await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 60 })
   })
   async function until(ready: (s: State) => boolean) {
     for (let i = 0; i < 600; i++) {

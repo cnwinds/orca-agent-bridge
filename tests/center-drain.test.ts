@@ -239,83 +239,74 @@ test(
   }
 )
 
-test('中心排空期间拒绝新会话和已就绪会话的新请求，取消后恢复', { timeout: 15000 }, async () => {
-  const maintenance = new Maintenance()
-  const { runtime, state } = directRuntime(maintenance)
-  const one = device(runtime, { pi: '*' })
-  const two = device(runtime, { pi: '*' })
-  try {
-    // 先准备目录，确保后续拒绝只来自排空。
-    await directModels(one)
-    await directModels(two)
-    const sid = randomUUID()
-    assert.equal((await directStart(one, sid)).event.type, 'ready')
-    assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: false })
+test(
+  '中心排空期间拒绝新会话和已就绪会话的新请求，会话保留，取消后继续',
+  { timeout: 15000 },
+  async () => {
+    const maintenance = new Maintenance()
+    const { runtime, state } = directRuntime(maintenance)
+    const one = device(runtime, { pi: '*' })
+    const two = device(runtime, { pi: '*' })
+    try {
+      // 先准备目录，确保后续拒绝只来自排空。
+      await directModels(one)
+      await directModels(two)
+      const sid = randomUUID()
+      assert.equal((await directStart(one, sid)).event.type, 'ready')
+      assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: false })
 
-    maintenance.begin()
-    assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: true })
+      maintenance.begin()
+      assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: true })
 
-    // 排空期间拒绝新 start，且不增加会话。
-    const deniedSid = randomUUID()
-    const fromDenied = two.out.length
-    two.send({
-      kind: 'start',
-      sid: deniedSid,
-      agent: 'pi',
-      model: 'shared',
-      workspace: '/project',
-      nativeControls: true
-    })
-    const refused = await two.event(deniedSid, fromDenied, '等待拒绝新会话')
-    assert.equal(refused.event.type, 'closed')
-    assert.ok(typeof refused.event.text === 'string' && refused.event.text.length > 0)
-    assert.equal(statusOf(maintenance).sessions, 1)
-    assert.equal(statusOf(maintenance).busy, 0)
+      // 排空期间拒绝新 start，且不增加会话。
+      const deniedSid = randomUUID()
+      const refused = await directStart(two, deniedSid)
+      assert.equal(refused.event.type, 'closed')
+      assert.ok(typeof refused.event.text === 'string' && refused.event.text.length > 0)
+      assert.equal(statusOf(maintenance).sessions, 1)
+      assert.equal(statusOf(maintenance).busy, 0)
 
-    // 排空期间拒绝已就绪会话的新 prompt，不调用适配器。
-    const before = state.runs.length
-    const fromPrompt = one.out.length
-    const ref = 'ERR-1234567890ABCDEF'
-    one.send({ kind: 'prompt', sid, turn: randomUUID(), text: 'tool-token', ref })
-    const rejected = await until(
-      () =>
-        one.out
-          .slice(fromPrompt)
-          .find(
-            (packet) =>
-              packet.sid === sid &&
-              packet.kind === 'event' &&
-              (packet.event?.type === 'failure' || packet.event?.type === 'closed')
-          ),
-      '等待拒绝新请求'
+      // 排空期间拒绝已就绪会话的新 prompt，不调用适配器。会话保留，随消息传来的图片作废。
+      one.send({ kind: 'image', sid, mimeType: 'image/png', data: 'iVBORw0KGgo=' })
+      const before = state.runs.length
+      const fromPrompt = one.out.length
+      const ref = 'ERR-1234567890ABCDEF'
+      one.send({ kind: 'prompt', sid, turn: randomUUID(), text: 'tool-token', ref })
+      const rejected = await one.event(sid, fromPrompt, '等待拒绝新请求')
+      assert.equal(rejected.event.type, 'failure')
+      assert.ok(typeof rejected.event.text === 'string' && rejected.event.text.length > 0)
+      assert.deepEqual(rejected.diagnostic, { code: 'CENTER_UPDATING', ref })
+      assert.equal(state.runs.length, before)
+      assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: true })
+
+      maintenance.cancel()
+      assert.equal(statusOf(maintenance).draining, false)
+      const fromContinued = one.out.length
+      one.send({ kind: 'prompt', sid, turn: randomUUID(), text: '继续' })
+      const continued = await one.event(sid, fromContinued, '等待原会话继续')
+      assert.equal(continued.event.type, 'complete')
+      assert.equal(state.runs.length, before + 1)
+
+      // 取消排空后也可新建会话并正常请求。
+      const resumedSid = randomUUID()
+      assert.equal((await directStart(two, resumedSid)).event.type, 'ready')
+      assert.equal(statusOf(maintenance).busy, 0)
+      const fromResumed = two.out.length
+      two.send({ kind: 'prompt', sid: resumedSid, turn: randomUUID(), text: '普通请求' })
+      const completed = await two.event(resumedSid, fromResumed, '等待恢复请求')
+      assert.equal(completed.event.type, 'complete')
+      assert.equal(statusOf(maintenance).busy, 0)
+      assert.equal(statusOf(maintenance).sessions, 2)
+    } finally {
+      one.close()
+      two.close()
+    }
+    await until(
+      () => statusOf(maintenance).sessions === 0 && statusOf(maintenance).busy === 0,
+      '断开后清理计数'
     )
-    assert.ok(typeof rejected.event.text === 'string' && rejected.event.text.length > 0)
-    assert.deepEqual(rejected.diagnostic, { code: 'CENTER_UPDATING', ref })
-    assert.equal(state.runs.length, before)
-    assert.equal(statusOf(maintenance).busy, 0)
-
-    maintenance.cancel()
-    assert.equal(statusOf(maintenance).draining, false)
-
-    // 取消排空后可新建会话并正常请求。
-    const resumedSid = randomUUID()
-    assert.equal((await directStart(two, resumedSid)).event.type, 'ready')
-    assert.equal(statusOf(maintenance).busy, 0)
-    const fromResumed = two.out.length
-    two.send({ kind: 'prompt', sid: resumedSid, turn: randomUUID(), text: '普通请求' })
-    const completed = await two.event(resumedSid, fromResumed, '等待恢复请求')
-    assert.equal(completed.event.type, 'complete')
-    assert.equal(statusOf(maintenance).busy, 0)
-    assert.ok(statusOf(maintenance).sessions >= 1)
-  } finally {
-    one.close()
-    two.close()
   }
-  await until(
-    () => statusOf(maintenance).sessions === 0 && statusOf(maintenance).busy === 0,
-    '断开后清理计数'
-  )
-})
+)
 
 test('中心直连会话在请求中断开时释放会话和忙碌计数', { timeout: 10000 }, async () => {
   const maintenance = new Maintenance()
@@ -425,23 +416,14 @@ test(
 
       // 打开上游会话期间计入 busy。
       const sid = randomUUID()
-      const fromStart = dev.out.length
-      dev.send({
-        kind: 'start',
-        sid,
-        agent: 'pi',
-        model: relay.wire,
-        workspace: '/project',
-        nativeControls: true,
-        fullAccess: false
-      })
+      const opening = relayStart(dev, sid, relay.wire)
       await until(() => relay.sent.some((packet) => packet.kind === 'start'), '等待上游 start')
       await until(
         () => statusOf(maintenance).sessions === 1 && statusOf(maintenance).busy === 1,
         '打开阶段应计为忙碌'
       )
       relay.reply({ kind: 'event', event: { type: 'ready', model: 'shared', fullAccess: false } })
-      const ready = await dev.event(sid, fromStart, '等待中转就绪')
+      const ready = await opening
       assert.equal(ready.event.type, 'ready')
       assert.equal(ready.event.model, relay.wire)
       assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: false })
@@ -480,7 +462,7 @@ test(
   }
 )
 
-test('中心排空期间拒绝中转的新会话和新请求', { timeout: 15000 }, async () => {
+test('中心排空期间拒绝中转的新会话和新请求，会话保留，取消后继续', { timeout: 15000 }, async () => {
   const maintenance = new Maintenance()
   const relay = relayFixture(maintenance)
   const one = device(relay.runtime, {}, { relays: [relay.route.id], canRelay: true })
@@ -489,19 +471,10 @@ test('中心排空期间拒绝中转的新会话和新请求', { timeout: 15000 
     await relayModels(one)
     await relayModels(two)
     const sid = randomUUID()
-    const fromStart = one.out.length
-    one.send({
-      kind: 'start',
-      sid,
-      agent: 'pi',
-      model: relay.wire,
-      workspace: '/project',
-      nativeControls: true,
-      fullAccess: false
-    })
+    const opening = relayStart(one, sid, relay.wire)
     await until(() => relay.sent.some((packet) => packet.kind === 'start'), '等待上游 start')
     relay.reply({ kind: 'event', event: { type: 'ready', model: 'shared', fullAccess: false } })
-    assert.equal((await one.event(sid, fromStart, '等待中转就绪')).event.type, 'ready')
+    assert.equal((await opening).event.type, 'ready')
 
     maintenance.begin()
     assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: true })
@@ -509,17 +482,7 @@ test('中心排空期间拒绝中转的新会话和新请求', { timeout: 15000 
     // 排空期间拒绝新 start，不向上游发起会话。
     const starts = relay.sent.filter((packet) => packet.kind === 'start').length
     const deniedSid = randomUUID()
-    const fromDenied = two.out.length
-    two.send({
-      kind: 'start',
-      sid: deniedSid,
-      agent: 'pi',
-      model: relay.wire,
-      workspace: '/project',
-      nativeControls: true,
-      fullAccess: false
-    })
-    const refused = await two.event(deniedSid, fromDenied, '等待拒绝新中转会话')
+    const refused = await relayStart(two, deniedSid, relay.wire)
     assert.equal(refused.event.type, 'closed')
     assert.ok(typeof refused.event.text === 'string' && refused.event.text.length > 0)
     assert.equal(relay.sent.filter((packet) => packet.kind === 'start').length, starts)
@@ -529,24 +492,24 @@ test('中心排空期间拒绝中转的新会话和新请求', { timeout: 15000 
     const prompts = relay.sent.filter((packet) => packet.kind === 'prompt').length
     const fromPrompt = one.out.length
     one.send({ kind: 'prompt', sid, turn: randomUUID(), text: '应被拒绝' })
-    const rejected = await until(
-      () =>
-        one.out
-          .slice(fromPrompt)
-          .find(
-            (packet) =>
-              packet.sid === sid &&
-              packet.kind === 'event' &&
-              (packet.event?.type === 'failure' || packet.event?.type === 'closed')
-          ),
-      '等待拒绝新中转请求'
-    )
+    const rejected = await one.event(sid, fromPrompt, '等待拒绝新中转请求')
+    assert.equal(rejected.event.type, 'failure')
     assert.ok(typeof rejected.event.text === 'string' && rejected.event.text.length > 0)
     assert.equal(relay.sent.filter((packet) => packet.kind === 'prompt').length, prompts)
-    assert.equal(statusOf(maintenance).busy, 0)
+    assert.deepEqual(statusOf(maintenance), { sessions: 1, busy: 0, draining: true })
+    assert.equal(relay.closed, 0)
 
     maintenance.cancel()
     assert.equal(statusOf(maintenance).draining, false)
+    const fromContinued = one.out.length
+    one.send({ kind: 'prompt', sid, turn: randomUUID(), text: '继续' })
+    await until(
+      () => relay.sent.filter((packet) => packet.kind === 'prompt').length === prompts + 1,
+      '等待原会话的上游请求'
+    )
+    relay.reply({ kind: 'event', event: { type: 'complete', text: '完成' } })
+    const continued = await one.event(sid, fromContinued, '等待原中转会话继续')
+    assert.equal(continued.event.type, 'complete')
   } finally {
     one.close()
     two.close()

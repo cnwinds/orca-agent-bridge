@@ -1,18 +1,19 @@
 import { test, type TestContext } from 'node:test'
 import { strict as assert } from 'node:assert'
+import { setImmediate as settle } from 'node:timers/promises'
 import { CodexSession } from '../src/core/codex.ts'
 import { Conversation } from '../src/core/conversation.ts'
 import { retryReader } from '../src/core/response-wait.ts'
 import type { CodexEvent, StartOptions } from '../src/core/api.ts'
-import type { Code } from '../src/core/diagnostics.ts'
-import type { Meter } from '../src/core/meter.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
+import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
 
 const minute = 60_000
-const idle = 10 * minute
+// 超过以往所有静默上限。
+const silence = 31 * minute
 const threadId = 'thread-main'
 const turnId = 'turn-main'
 
-type Recorded = { event: CodexEvent; failure?: Code }
 type Internals = {
   threadId: string
   rpc: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>
@@ -21,7 +22,9 @@ type Internals = {
 
 function fixture(t: TestContext, options: Partial<StartOptions> = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const events: Recorded[] = []
+  const events: CodexEvent[] = []
+  const diagnostics = new Diagnostics(new DiagnosticStore(undefined, sanitize))
+  const trace = diagnostics.begin('center', 'stream', { agent: 'codex' })
   // 不启动真实 CLI，只通过正式对象驱动一轮会话。
   const agent = new CodexSession({
     binary: process.execPath,
@@ -32,7 +35,8 @@ function fixture(t: TestContext, options: Partial<StartOptions> = {}) {
     token: 'test-token',
     endpoint: 'ws://127.0.0.1:12345',
     model: '',
-    emit: (event, failure) => events.push({ event, failure }),
+    emit: (event) => events.push(event),
+    trace: () => trace,
     ...options
   })
   t.after(() => agent.close())
@@ -45,23 +49,22 @@ function fixture(t: TestContext, options: Partial<StartOptions> = {}) {
   }
   const notify = (method: string, params: Record<string, unknown> = {}) =>
     internals.notify(method, { threadId, turnId, ...params })
-  const sendTurn = () => agent.send('任务')
-  const closed = () => events.find((record) => record.event.type === 'closed')
-  const assertTimeout = () => {
-    const record = closed()
-    assert.ok(record, JSON.stringify(events.map((item) => item.event)))
-    assert.equal(record.failure, 'TIMEOUT')
-    const event = record.event
-    assert.equal(event.type, 'closed')
-    if (event.type !== 'closed') assert.fail(JSON.stringify(event))
-    assert.match(event.text, /无响应|超时/)
+  const finish = (status = 'completed') => notify('turn/completed', { turn: { id: turnId, status } })
+  const sendTurn = (responseWait = false) => agent.send('任务', undefined, undefined, { responseWait })
+  // 同一会话再发一条，应当正常完成。
+  async function again() {
+    await sendTurn()
+    notify('item/agentMessage/delta', { delta: '继续' })
+    finish()
+    assert.deepEqual(events.at(-1), { type: 'complete', text: '继续' })
   }
-  return { agent, events, notify, sendTurn, assertTimeout, internals }
+  const codes = async () => (await diagnostics.query({}, [])).rows.map((r) => r.code)
+  return { agent, events, notify, finish, sendTurn, again, internals, codes }
 }
 
 test('Codex 插话携带原轮次，确认先于回合结算，不能开启第二轮', async (t) => {
   let ready = 0
-  const { agent, events, notify, sendTurn, internals } = fixture(t, { onSteerReady: () => ready++ })
+  const { agent, events, finish, sendTurn, internals } = fixture(t, { onSteerReady: () => ready++ })
   await sendTurn()
   assert.equal(ready, 1)
   let confirms = 0
@@ -92,12 +95,12 @@ test('Codex 插话携带原轮次，确认先于回合结算，不能开启第�
     ),
     false
   )
-  notify('turn/completed', { turn: { id: turnId, status: 'completed' } })
+  finish()
   assert.equal(events.length, 0)
   reply({ turnId })
   await Promise.resolve()
   assert.equal(confirms, 1)
-  assert.equal(events.at(-1)?.event.type, 'complete')
+  assert.equal(events.at(-1)?.type, 'complete')
   assert.equal(
     agent.steer(
       '结束',
@@ -109,30 +112,34 @@ test('Codex 插话携带原轮次，确认先于回合结算，不能开启第�
   )
 })
 
-test('Codex 收到错轮插话回执时关闭会话，不按新消息重发', async (t) => {
-  const { agent, events, sendTurn, internals } = fixture(t)
+test('Codex 插话回执的轮次不符时只记警告，仍算已收到，不按新消息重发', async (t) => {
+  const { agent, events, notify, finish, sendTurn, again, internals, codes } = fixture(t)
+  const { rpc } = internals
   await sendTurn()
   internals.rpc = async () => ({ turnId: 'wrong' })
+  let confirms = 0
   assert.ok(
     agent.steer(
       '补充',
       [],
-      () => assert.fail(),
+      () => confirms++,
       () => assert.fail()
     )
   )
-  await Promise.resolve()
-  assert.equal(events.at(-1)?.failure, 'SESSION_MISMATCH')
+  await settle()
+  assert.equal(confirms, 1)
+  assert.deepEqual(await codes(), ['SESSION_MISMATCH'])
+  notify('item/agentMessage/delta', { delta: '完成' })
+  finish()
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '完成' })
+  internals.rpc = rpc
+  await again()
 })
 
 const compact = { type: 'contextCompaction', id: 'compact-1' }
 test('只解析 Codex 响应流重试字段，支持断行、ANSI 和超长错误，不采集原文', () => {
   const reports: unknown[] = []
-  const activity: string[] = []
-  const read = retryReader(
-    (...args) => reports.push(args),
-    (id) => activity.push(id)
-  )
+  const read = retryReader((...args) => reports.push(args))
   const prefix = '2027-01-01T03:00:01.015Z  WARN codex_core::responses_retry: retrying response stream '
   const line = prefix + 'turn_id=turn-main request=Sampling retries=1 max_retries=5 delay=220ms'
   read('invalid ' + line + '\n' + line.replace('Sampling', 'Compact') + '\n')
@@ -144,7 +151,6 @@ test('只解析 Codex 响应流重试字段，支持断行、ANSI 和超长错�
   read(line.slice(0, 40))
   read(line.slice(40).replace('retries=1', '\x1b[3mretries\x1b[0m=1') + ' error=' + 'x'.repeat(4096))
   read('\r\n' + line.replace('retries=1', 'retries=2') + '\n')
-  assert.deepEqual(activity, ['turn-main'])
   assert.deepEqual(reports, [
     ['turn-main'],
     ['turn-main', 2],
@@ -154,50 +160,50 @@ test('只解析 Codex 响应流重试字段，支持断行、ANSI 和超长错�
   ])
 })
 
-test('等待、重试与恢复仅同步给支持的工作机，重试会延长静默期限', async (t) => {
-  const { agent, events, notify, assertTimeout } = fixture(t)
+test('等待、重试与恢复仅同步给支持的工作机，长时间静默只提示一次', async (t) => {
+  const { events, notify, finish, sendTurn } = fixture(t)
   let now = 0
   t.mock.method(performance, 'now', () => now)
   const tick = (ms: number) => {
     now += ms
     t.mock.timers.tick(ms)
   }
-  await agent.send('任务', undefined, undefined, { responseWait: true })
+  await sendTurn(true)
   tick(14999)
   assert.equal(events.length, 0)
   tick(1)
-  assert.deepEqual(events[0].event, {
-    type: 'responseWait',
-    phase: 'waiting',
-    sequence: 1,
-    elapsedSeconds: 15
-  })
+  const wait = { type: 'responseWait', phase: 'waiting', sequence: 1, elapsedSeconds: 15 }
+  assert.deepEqual(events, [wait])
   notify('error', { turnId: 'outdated', willRetry: true })
+  tick(silence)
   assert.equal(events.length, 1)
-  tick(285000)
   notify('error', { willRetry: true, error: { message: 'PRIVATE_MARKER' } })
   notify('error', { willRetry: true })
-  assert.deepEqual(events[1].event, {
-    type: 'responseWait',
-    phase: 'retrying',
-    sequence: 2,
-    elapsedSeconds: 300
-  })
-  assert.equal(events.length, 2)
+  assert.deepEqual(events.slice(1), [{ ...wait, phase: 'retrying', sequence: 2, elapsedSeconds: 1875 }])
   notify('item/agentMessage/delta', { delta: 'ok' })
-  assert.deepEqual(events[2].event, { type: 'responseWait', phase: 'cleared', sequence: 3 })
-  tick(idle - 1)
-  notify('error', { willRetry: true })
-  tick(idle - 1)
-  assert.ok(!events.some(({ event }) => event.type === 'closed'))
-  tick(1)
-  assertTimeout()
+  assert.deepEqual(events[2], { type: 'responseWait', phase: 'cleared', sequence: 3 })
+  tick(15000)
+  tick(silence)
+  assert.deepEqual(events.slice(4), [{ ...wait, sequence: 4 }])
+  finish()
+  tick(silence)
+  assert.deepEqual(events.slice(5), [
+    { type: 'responseWait', phase: 'cleared', sequence: 5 },
+    { type: 'complete', text: 'ok' }
+  ])
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_MARKER/)
+
+  // 旧版工作机不认识等待提示。
+  events.length = 0
+  await sendTurn()
+  tick(silence)
+  notify('error', { willRetry: true })
+  assert.deepEqual(events, [])
 })
 
 test('Codex 同次重试的两路通知只显示一次，后续无计数时清除旧数字', async (t) => {
-  const { agent, notify, events } = fixture(t)
-  await agent.send('任务', undefined, undefined, { responseWait: true })
+  const { agent, notify, events, sendTurn } = fixture(t)
+  await sendTurn(true)
   const internals = agent as unknown as {
     turn: object
     retry(turn: object, attempt: number, max: number): void
@@ -207,24 +213,24 @@ test('Codex 同次重试的两路通知只显示一次，后续无计数时清�
   assert.equal(events.length, 1)
   notify('error', { willRetry: true, error: { message: 'Reconnecting... 3/7 PRIVATE_MARKER' } })
   assert.equal(events.length, 2)
-  const last = events.at(-1)!.event
+  const last = events.at(-1)!
   assert.ok(last.type === 'responseWait' && last.phase === 'retrying')
   assert.ok(!('attempt' in last || 'maxAttempts' in last))
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_MARKER/)
 })
 
 test('执行命令与压缩期间不显示模型等待或重试，结束后重新计时', async (t) => {
-  const { agent, events, notify } = fixture(t)
-  await agent.send('任务', undefined, undefined, { responseWait: true })
+  const { events, notify, sendTurn } = fixture(t)
+  await sendTurn(true)
   for (const item of [{ type: 'commandExecution', id: 'cmd' }, compact]) {
     notify('item/started', { item })
     notify('error', { willRetry: true })
     t.mock.timers.tick(minute)
-    assert.ok(!events.some(({ event }) => event.type === 'responseWait'))
+    assert.ok(!events.some((event) => event.type === 'responseWait'))
     notify('item/completed', { item: { ...item, status: 'completed' } })
   }
   t.mock.timers.tick(15000)
-  assert.equal(events.at(-1)?.event.type, 'responseWait')
+  assert.equal(events.at(-1)?.type, 'responseWait')
 })
 
 test('工作机核对轮次和重试参数，本地计时，恢复、压缩、取消及断线时清除', (t) => {
@@ -297,129 +303,125 @@ test('工作机核对轮次和重试参数，本地计时，恢复、压缩、�
   w.disconnected()
   assert.equal(state(), undefined)
 })
-test('压缩过程中重复事件均续时，超过旧上限仍可正常完成', async (t) => {
-  const blocked: boolean[] = []
-  const { events, notify, sendTurn, assertTimeout } = fixture(t, {
-    onResumeBlocked: (b) => blocked.push(b)
-  })
+
+test('压缩的重复通知只显示一次，静默超过半小时仍可完成，迟到通知不影响新轮', async (t) => {
+  const { events, notify, finish, sendTurn, internals } = fixture(t)
   await sendTurn()
-  t.mock.timers.tick(idle - 1)
-  notify('item/started', { item: compact })
-  for (let i = 0; i < 4; i++) {
-    t.mock.timers.tick(idle - 1)
-    notify('error', { willRetry: true })
-    t.mock.timers.tick(idle - 1)
+  for (let i = 0; i < 3; i++) {
     notify('item/started', { item: compact })
+    t.mock.timers.tick(silence)
+    notify('error', { willRetry: true })
   }
   notify('item/completed', { item: compact })
-  assert.deepEqual(
-    events.map((e) => e.event),
-    [
-      { type: 'compaction', phase: 'started', sequence: 1 },
-      { type: 'compaction', phase: 'completed', sequence: 1 }
-    ]
-  )
-  assert.deepEqual(blocked, [true, false])
-  t.mock.timers.tick(idle)
-  assertTimeout()
-})
-
-test('压缩和命令并行也只看静默时间，超时后迟到完成不会恢复线程', async (t) => {
-  const blocked: boolean[] = []
-  const { events, notify, sendTurn, assertTimeout } = fixture(t, {
-    onResumeBlocked: (b) => blocked.push(b)
-  })
-  await sendTurn()
-  notify('item/started', { item: { id: 'cmd', type: 'commandExecution' } })
-  t.mock.timers.tick(idle - 1)
-  notify('item/started', { item: compact })
-  t.mock.timers.tick(idle - 1)
-  assert.ok(!events.some((e) => e.event.type === 'closed'))
-  t.mock.timers.tick(1)
-  assertTimeout()
-  notify('item/completed', { item: compact })
-  assert.ok(blocked.length && blocked.every(Boolean))
-})
-
-test('子任务压缩只刷新会话静默时间，不改变主任务压缩状态', async (t) => {
-  const blocked: boolean[] = []
-  const { events, notify, sendTurn, assertTimeout } = fixture(t, {
-    onResumeBlocked: (b) => blocked.push(b)
-  })
-  await sendTurn()
-  notify('turn/started', {
-    threadId: 'thread-child',
-    turn: { id: 'turn-child', rootTurnId: turnId }
-  })
-  t.mock.timers.tick(idle - 1)
-  const childCompact = { type: 'contextCompaction', id: 'child-compact' }
-  notify('item/started', {
-    threadId: 'thread-child',
-    turnId: 'turn-child',
-    item: childCompact
-  })
-  notify('item/completed', {
-    threadId: 'thread-child',
-    turnId: 'turn-child',
-    item: childCompact
-  })
-  assert.ok(!events.some((record) => record.event.type === 'compaction'))
-  assert.deepEqual(blocked, [])
-  t.mock.timers.tick(idle - 1)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  t.mock.timers.tick(1)
-  assertTimeout()
-})
-
-test('压缩正常完成恢复复用，旧计时器清理，迟到通知不影响新轮', async (t) => {
-  const blocked: boolean[] = []
-  const { events, notify, sendTurn } = fixture(t, { onResumeBlocked: (b) => blocked.push(b) })
-  await sendTurn()
-  notify('item/started', { item: compact })
-  t.mock.timers.tick(2 * minute)
-  notify('item/completed', { item: compact })
   notify('item/completed', { item: compact })
   notify('item/started', { item: compact })
-  assert.deepEqual(
-    events.map((e) => e.event),
-    [
-      { type: 'compaction', phase: 'started', sequence: 1 },
-      { type: 'compaction', phase: 'completed', sequence: 1 }
-    ]
-  )
-  t.mock.timers.tick(2 * minute)
-  notify('turn/completed', { turn: { id: turnId, status: 'completed' } })
-  t.mock.timers.tick(2 * idle)
-  assert.equal(events.at(-1)?.event.type, 'complete')
-  assert.deepEqual(blocked, [true, false])
-})
+  assert.deepEqual(events, [
+    { type: 'compaction', phase: 'started', sequence: 1 },
+    { type: 'compaction', phase: 'completed', sequence: 1 }
+  ])
+  t.mock.timers.tick(silence)
+  finish()
+  assert.equal(events.at(-1)?.type, 'complete')
 
-test('失败或中断的压缩不会误报完成或解除线程保护', async (t) => {
-  const blocked: boolean[] = []
-  const { events, notify, sendTurn } = fixture(t, { onResumeBlocked: (b) => blocked.push(b) })
+  events.length = 0
+  internals.rpc = async () => ({ turn: { id: 'turn-next' } })
   await sendTurn()
   notify('item/started', { item: compact })
-  notify('item/completed', { item: { ...compact, status: 'interrupted' } })
-  notify('turn/completed', { turn: { id: turnId, status: 'failed' } })
-  assert.deepEqual(
-    events.map(({ event }) => event.type),
-    ['compaction', 'closed']
-  )
-  assert.deepEqual(blocked, [true])
+  finish()
+  assert.equal(events.length, 0)
+  notify('turn/completed', { turn: { id: 'turn-next', status: 'completed' } })
+  assert.equal(events.at(-1)?.type, 'complete')
 })
 
-test('压缩中取消时保留脱离标记，不在原连接再次发送', async (t) => {
-  const blocked: boolean[] = []
-  const { agent, events, notify, sendTurn } = fixture(t, { onResumeBlocked: (b) => blocked.push(b) })
+test('压缩和命令并行时都结束才恢复等待提示，命令静默半天仍可完成', async (t) => {
+  const { events, notify, finish, sendTurn } = fixture(t)
+  await sendTurn(true)
+  const command = { id: 'cmd', type: 'commandExecution' }
+  notify('item/started', { item: command })
+  t.mock.timers.tick(13 * 60 * minute)
+  notify('item/started', { item: compact })
+  t.mock.timers.tick(silence)
+  notify('item/completed', { item: compact })
+  t.mock.timers.tick(silence)
+  assert.deepEqual(
+    events.map((e) => e.type),
+    ['compaction', 'compaction']
+  )
+  notify('item/completed', { item: { ...command, status: 'completed', exitCode: 0 } })
+  t.mock.timers.tick(15000)
+  assert.equal(events.at(-1)?.type, 'responseWait')
+  notify('item/agentMessage/delta', { delta: '构建通过' })
+  finish()
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '构建通过' })
+})
+
+test('子任务的压缩不改变主任务状态，主任务结束后子任务静默再久也等它停下', async (t) => {
+  const { events, notify, finish, sendTurn, again } = fixture(t)
+  await sendTurn()
+  const child = { threadId: 'thread-child', turnId: 'turn-child' }
+  notify('turn/started', { ...child, turn: { id: child.turnId, rootTurnId: turnId } })
+  t.mock.timers.tick(silence)
+  notify('item/started', { ...child, item: compact })
+  notify('item/completed', { ...child, item: compact })
+  notify('item/agentMessage/delta', { delta: '主任务已答复' })
+  finish()
+  t.mock.timers.tick(silence)
+  const settled = () =>
+    events.filter((e) => e.type === 'complete' || e.type === 'failure' || e.type === 'closed')
+  assert.deepEqual(settled(), [])
+  notify('turn/completed', { ...child, turn: { id: child.turnId, status: 'completed' } })
+  assert.deepEqual(settled(), [{ type: 'complete', text: '主任务已答复' }])
+  assert.ok(!events.some((e) => e.type === 'compaction'))
+  await again()
+})
+
+test('失败或中断的压缩不会误报完成，只结束本轮，同一会话可继续', async (t) => {
+  const { events, notify, finish, sendTurn, again } = fixture(t)
+  for (const status of ['interrupted', 'failed']) {
+    events.length = 0
+    await sendTurn()
+    notify('item/started', { item: compact })
+    notify('item/completed', { item: { ...compact, status } })
+    finish('failed')
+    assert.deepEqual(
+      events.map((e) => e.type),
+      ['compaction', 'failure']
+    )
+    await again()
+  }
+})
+
+test('压缩中取消只结束本轮，迟到的压缩通知不再显示，同一会话可继续', async (t) => {
+  const { agent, events, notify, finish, sendTurn, again } = fixture(t)
   await sendTurn()
   notify('item/started', { item: compact })
   agent.cancel()
   notify('item/completed', { item: compact })
-  notify('turn/completed', { turn: { id: turnId, status: 'interrupted' } })
-  assert.deepEqual(blocked, [true])
-  assert.equal(events.at(-1)?.failure, 'CANCELLED')
-  assert.equal(events.filter((e) => e.event.type === 'compaction').length, 1)
-  await assert.rejects(sendTurn(), /建立会话/)
+  finish('interrupted')
+  assert.deepEqual(events, [
+    { type: 'compaction', phase: 'started', sequence: 1 },
+    { type: 'failure', text: '本轮已取消。' }
+  ])
+  await again()
+})
+
+test('中断请求失败时只记警告，以 Codex 之后的结果为准', async (t) => {
+  const { agent, events, notify, finish, sendTurn, again, internals, codes } = fixture(t)
+  const { rpc } = internals
+  internals.rpc = async (method, params) => {
+    if (method === 'turn/interrupt') throw Error('busy')
+    return rpc(method, params)
+  }
+  await sendTurn()
+  agent.cancel()
+  await settle()
+  t.mock.timers.tick(silence)
+  notify('item/agentMessage/delta', { delta: '迟到' })
+  assert.deepEqual(events, [])
+  assert.deepEqual(await codes(), ['REQUEST_FAILED'])
+  finish()
+  assert.deepEqual(events, [{ type: 'failure', text: '本轮已取消。' }])
+  await again()
 })
 
 test('工作机只显示本轮压缩，本地计时不发包，取消、结算及断线清理状态', (t) => {
@@ -514,167 +516,62 @@ test('工作机只显示本轮压缩，本地计时不发包，取消、结算�
   ])
 })
 
-test('静默满 10 分钟超时，关闭事件带 TIMEOUT 故障', async (t) => {
-  const { agent, events, sendTurn, assertTimeout } = fixture(t)
+test('长时间静默不结束会话，之后的正文和结算照常送达，无关通知不混入', async (t) => {
+  const { events, notify, finish, sendTurn, again } = fixture(t)
   await sendTurn()
-  t.mock.timers.tick(idle - 1)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  t.mock.timers.tick(1)
-  assertTimeout()
-  await assert.rejects(agent.send('again'), /建立会话/)
-})
-
-for (const [method, params] of [
-  ['error', { willRetry: true }],
-  ['thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 120 } } }],
-  ['turn/plan/updated', { plan: [] }],
-  ['turn/diff/updated', {}],
-  ['item/agentMessage/delta', { delta: '' }],
-  ['item/agentMessage/delta', { delta: '  ' }],
-  ['item/started', { item: { type: 'reasoning', id: 'thought' } }],
-  ['item/reasoning/textDelta', { delta: 'hidden' }],
-  ['thread/status/changed', { turnId: undefined }],
-  ['model/event', { threadId: undefined }],
-  ['new/protocol/event', {}]
-] as const) {
-  test('本轮任何活动都续时，包括重复通知 ' + method + JSON.stringify(params), async (t) => {
-    const meter: Meter = { usage() {}, beforeStep() {}, quota() {} }
-    const { notify, sendTurn, assertTimeout, events } = fixture(t, { meter })
-    await sendTurn()
-    for (let i = 0; i < 3; i++) {
-      t.mock.timers.tick(idle - 1)
-      notify(method, params)
-    }
-    t.mock.timers.tick(idle - 1)
-    assert.ok(!events.some((e) => e.event.type === 'closed'))
-    t.mock.timers.tick(1)
-    assertTimeout()
-  })
-}
-
-test('未知线程、旧轮次和后台账号通知不能续时', async (t) => {
-  const { notify, sendTurn, assertTimeout } = fixture(t)
-  await sendTurn()
-  t.mock.timers.tick(idle - 1)
-  notify('error', { turnId: 'old', willRetry: true })
-  notify('thread/tokenUsage/updated', { turnId: 'old' })
-  notify('item/agentMessage/delta', { threadId: 'other', delta: 'text' })
-  notify('account/rateLimits/updated', { threadId: undefined })
-  t.mock.timers.tick(1)
-  assertTimeout()
-})
-
-test('非空正文增量刷新静默计时', async (t) => {
-  const { events, notify, sendTurn, assertTimeout } = fixture(t)
-  await sendTurn()
-  t.mock.timers.tick(9 * minute)
-  notify('item/agentMessage/delta', { itemId: 'item-message', delta: '进展' })
-  t.mock.timers.tick(9 * minute)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  notify('item/agentMessage/delta', { itemId: 'item-message', delta: '继续' })
-  t.mock.timers.tick(9 * minute)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  t.mock.timers.tick(minute)
-  assertTimeout()
-})
-
-test('命令持续有输出时不受 12 小时限制，之后静默才超时', async (t) => {
-  const { events, notify, sendTurn, assertTimeout } = fixture(t)
-  await sendTurn()
-  notify('item/started', {
-    item: {
-      id: 'item-command',
-      type: 'commandExecution',
-      command: 'build',
-      cwd: 'D:\\company\\repo',
-      status: 'inProgress'
-    }
-  })
-  for (let i = 0; i < 82; i++) {
-    t.mock.timers.tick(9 * minute)
-    notify('item/commandExecution/outputDelta', { itemId: 'item-command', delta: 'out' })
+  for (const [method, params] of [
+    ['item/agentMessage/delta', { delta: '进展' }],
+    ['item/started', { item: { type: 'reasoning', id: 'thought' } }],
+    ['item/agentMessage/delta', { turnId: 'old', delta: '旧轮次' }],
+    ['item/agentMessage/delta', { threadId: 'other', delta: '其他线程' }],
+    ['turn/completed', { turn: { id: 'old', status: 'completed' } }],
+    ['new/protocol/event', {}],
+    ['item/agentMessage/delta', { delta: '，完成' }]
+  ] as const) {
+    t.mock.timers.tick(silence)
+    notify(method, params)
   }
-  t.mock.timers.tick(idle - 1)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  t.mock.timers.tick(1)
-  assertTimeout()
+  t.mock.timers.tick(silence)
+  finish()
+  assert.deepEqual(events, [
+    { type: 'delta', text: '进展' },
+    { type: 'delta', text: '，完成' },
+    { type: 'complete', text: '进展，完成' }
+  ])
+  t.mock.timers.tick(silence)
+  await again()
 })
 
-test('执行器回执和命令完成各自刷新同一个静默期限', async (t) => {
-  const { agent, events, notify, sendTurn, assertTimeout } = fixture(t)
-  await sendTurn()
-  const command = {
-    id: 'item-command',
-    type: 'commandExecution',
-    command: 'build',
-    cwd: 'D:\\company\\repo',
-    status: 'inProgress'
+test('两次重连相隔半小时以上，仍显示真实次数并正常完成', async (t) => {
+  const { events, notify, finish, sendTurn } = fixture(t)
+  await sendTurn(true)
+  for (const count of [1, 2]) {
+    notify('error', { willRetry: true, error: { message: 'Reconnecting... ' + count + '/5' } })
+    t.mock.timers.tick(silence)
   }
-  notify('item/started', { item: command })
-  t.mock.timers.tick(idle - 1)
-  agent.executorActivity()
-  t.mock.timers.tick(idle - 1)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  notify('item/completed', {
-    item: { ...command, status: 'completed', exitCode: 0 }
-  })
-  t.mock.timers.tick(idle - 1)
-  assert.ok(!events.some((record) => record.event.type === 'closed'))
-  t.mock.timers.tick(1)
-  assertTimeout()
-})
-
-test('复现子任务最后输出后主线程两次流重试，第二次重连超过原有期限仍可完成', async (t) => {
-  const { agent, notify, events, sendTurn, internals } = fixture(t)
-  const stderr = retryReader(
-    (
-      internals as unknown as { streamRetry(id: string, attempt?: number, max?: number): void }
-    ).streamRetry.bind(agent)
+  assert.deepEqual(
+    events.map((e) => e.type === 'responseWait' && 'attempt' in e && [e.attempt, e.maxAttempts]),
+    [
+      [1, 5],
+      [2, 5]
+    ]
   )
-  await sendTurn()
-  const child = { threadId: 'child', turnId: 'child-turn' }
-  notify('turn/started', { ...child, turn: { id: child.turnId, rootTurnId: turnId } })
-  t.mock.timers.tick(106705)
-  notify('item/agentMessage/delta', { ...child, delta: 'child output' })
-  notify('turn/completed', { ...child, turn: { id: child.turnId, status: 'completed' } })
-  t.mock.timers.tick(215197)
-  stderr(
-    '2027-01-02T00:29:07.466Z WARN codex_core::responses_retry: retrying response stream turn_id=turn-main request=Sampling retries=1 max_retries=5\n'
-  )
-  t.mock.timers.tick(4012)
-  notify('item/started', { item: { type: 'reasoning', id: 'first' } })
-  t.mock.timers.tick(300007)
-  notify('error', { willRetry: true, error: { message: 'Reconnecting... 2/5' } })
-  t.mock.timers.tick(7566)
-  notify('item/started', { item: { type: 'reasoning', id: 'second' } })
-  t.mock.timers.tick(90000)
-  assert.ok(!events.some((e) => e.event.type === 'closed'))
   notify('item/agentMessage/delta', { delta: '已恢复' })
-  notify('turn/completed', { turn: { id: turnId, status: 'completed' } })
-  assert.deepEqual(events.at(-1)?.event, { type: 'complete', text: '已恢复' })
-  t.mock.timers.tick(idle)
-  assert.equal(events.at(-1)?.event.type, 'complete')
+  finish()
+  assert.deepEqual(events.at(-1), { type: 'complete', text: '已恢复' })
 })
 
-test('只有 stderr 的重试也能续时，子任务重试延续已结束主任务的等待，旧编号无效', async (t) => {
-  const { notify, events, sendTurn, internals, assertTimeout } = fixture(t)
-  const stream = internals as unknown as { streamRetry(id: string): void }
+test('很长的正文完整送达，不因长度中断', async (t) => {
+  const { events, notify, finish, sendTurn } = fixture(t)
   await sendTurn()
-  t.mock.timers.tick(idle - 1)
-  stream.streamRetry(turnId)
-  t.mock.timers.tick(idle - 1)
-  notify('turn/started', { threadId: 'child', turn: { id: 'child-turn', rootTurnId: turnId } })
-  notify('turn/completed', { turn: { id: turnId, status: 'completed' } })
-  t.mock.timers.tick(idle - 1)
-  stream.streamRetry('child-turn')
-  t.mock.timers.tick(idle - 1)
-  stream.streamRetry('old')
-  assert.ok(!events.some((e) => e.event.type === 'closed'))
-  t.mock.timers.tick(1)
-  assertTimeout()
+  const delta = '长'.repeat(300_000)
+  for (let i = 0; i < 3; i++) notify('item/agentMessage/delta', { delta })
+  finish()
+  const last = events.at(-1)!
+  assert.ok(last.type === 'complete' && last.text === delta.repeat(3))
 })
 
-test('回合启动 RPC 等待期间有本线程活动时不受原有 30 秒时限影响', async (t) => {
+test('回合启动的应答超过半小时才到，本轮仍正常进行', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const events: CodexEvent[] = []
   const session = new CodexSession({
@@ -698,12 +595,11 @@ test('回合启动 RPC 等待期间有本线程活动时不受原有 30 秒时�
   })
   const rpc = session as unknown as { read(line: string): void }
   const send = session.send('任务')
-  t.mock.timers.tick(idle - 1)
-  rpc.read(JSON.stringify({ method: 'thread/status/changed', params: { threadId } }))
-  t.mock.timers.tick(idle - 1)
+  t.mock.timers.tick(silence)
   rpc.read(JSON.stringify({ id, result: { turn: { id: turnId } } }))
   await send
-  assert.ok(!events.some((e) => e.type === 'closed'))
-  t.mock.timers.tick(idle)
-  assert.equal(events.at(-1)?.type, 'closed')
+  t.mock.timers.tick(silence)
+  const turn = { id: turnId, status: 'completed' }
+  rpc.read(JSON.stringify({ method: 'turn/completed', params: { threadId, turn } }))
+  assert.deepEqual(events, [{ type: 'complete', text: '' }])
 })

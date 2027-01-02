@@ -110,7 +110,7 @@ export function publishRelease(link: Link, dir?: string, proofFor = gitProof) {
                 ...(error && { error: true })
               })
             } catch {
-              link.close()
+              /* 更新失败不影响会话，工作机等待超时后可以重试。 */
             }
           }
           void proofFor(version, hash).then(
@@ -318,7 +318,7 @@ export class UpdateClient {
         percent
       })
     } catch {
-      this.link.close()
+      /* 状态没有送达不影响会话，下次变化时再上报。 */
     }
   }
   offer(value: unknown, remote = false, autoUpdate?: unknown, centerPackage = false) {

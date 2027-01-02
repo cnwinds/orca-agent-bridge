@@ -12,14 +12,13 @@ type Call = (
   url: URL,
   headers: Record<string, string>,
   signal: AbortSignal,
-  body?: Json,
-  activity?: () => void
+  body?: Json
 ) => Promise<unknown>
 const object = (x: unknown): x is Json => !!x && typeof x === 'object' && !Array.isArray(x)
 const count = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0
 
 // 只接受固定厂商地址，不信任工作机提供的路径、重定向或进程级 TLS 降级设置。
-const call: Call = async (url, headers, signal, body, activity) => {
+const call: Call = async (url, headers, signal, body) => {
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
     const req = request(
@@ -31,7 +30,6 @@ const call: Call = async (url, headers, signal, body, activity) => {
         headers: { ...headers, 'Content-Type': 'application/json' }
       },
       (res) => {
-        activity?.()
         if (res.statusCode !== 200) {
           const http = res.statusCode
           res.destroy()
@@ -56,7 +54,6 @@ const call: Call = async (url, headers, signal, body, activity) => {
           bytes += chunk.length
           if (bytes > 4 * 1024 * 1024) return res.destroy(Error())
           chunks.push(chunk)
-          activity?.()
         })
         res.on('end', () => {
           try {
@@ -82,7 +79,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
       ? 'https://api.moonshot.cn/v1/'
       : 'https://api.moonshot.ai/v1/'
   const variable = gemini ? 'GEMINI_API_KEY' : 'MOONSHOT_API_KEY'
-  async function query(path: string, signal: AbortSignal, body?: Json, activity?: () => void) {
+  async function query(path: string, signal: AbortSignal, body?: Json) {
     const key = env[variable]?.trim()
     if (!key) throw new AgentError('请在中心设置 ' + variable + ' 并重启 Orca。', 'API_NOT_CONFIGURED')
     try {
@@ -91,8 +88,7 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
         new URL(path, endpoint),
         gemini ? { 'x-goog-api-key': key } : { Authorization: 'Bearer ' + key },
         signal,
-        body,
-        activity
+        body
       )
       signal.throwIfAborted()
       if (!object(result) || result.error) throw Error()
@@ -139,10 +135,10 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
     if (!safeModel(model) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(model) || effort)
       throw new AgentError('模型或推理强度不可用。', 'MODEL_MISMATCH')
   }
-  const ask = (model: string, body: Json, signal: AbortSignal, activity?: () => void) =>
+  const ask = (model: string, body: Json, signal: AbortSignal) =>
     gemini
-      ? query('models/' + model + ':generateContent', signal, body, activity)
-      : query('chat/completions', signal, { model, ...body }, activity)
+      ? query('models/' + model + ':generateContent', signal, body)
+      : query('chat/completions', signal, { model, ...body })
   const failure = () => new AgentError(name + ' 未返回完整的纯文本回复。')
   return {
     id,
@@ -204,21 +200,20 @@ export function createTextApi(id: Api, env = process.env, send: Call = call): Te
         gemini,
         usage: report,
         failure,
-        ask: (model, body, signal, activity) => {
+        ask: (model, body, signal) => {
           check(model)
-          return ask(model, body, signal, activity)
+          return ask(model, body, signal)
         }
       })
     },
-    async run({ model, prompt, effort, signal, usage, activity }: RunInput) {
+    async run({ model, prompt, effort, signal, usage }: RunInput) {
       check(model, effort)
       const response = await ask(
         model,
         gemini
           ? { contents: [{ role: 'user', parts: [{ text: prompt }] }] }
           : { messages: [{ role: 'user', content: prompt }], stream: false },
-        signal,
-        activity
+        signal
       )
       report(response, usage)
       if (gemini) {

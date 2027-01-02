@@ -297,7 +297,7 @@ function permission(s: State) {
         '开启完全访问',
         '在' +
           project +
-          '中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。中转模型仍逐次审批。正在运行的任务不会中断，新权限从下一轮开始生效。',
+          '中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。中转模型仍逐次审批。确认后立即生效，不打断正在运行的任务。',
         () => change(true)
       ) ??
         note(
@@ -330,35 +330,23 @@ function responseWaitText({
   return parts.join(' · ')
 }
 
-function sessionPermission(s: State, { id, status, access, fullAccess, centerId }: Session) {
+function sessionPermission(s: State, { id, access, fullAccess, centerId }: Session) {
   if (!access) return null
   const key = sessionAccessKey(id)
   const online = centerId
     ? s.centers.some((c) => c.id === centerId && c.status === 'online')
     : s.client.status === 'online'
   const relay = access === 'relay'
-  const granted = access === 'session'
   // 项目授权由项目开关管理，本会话开关只控制会话级授权。
   const project = access === 'project'
-  const checked = granted || project
+  const checked = access === 'session' || project
   const change = (full: boolean) => act({ type: 'setSessionAccess', id, fullAccess: full })
   let text: string
   let tone: 'warning' | undefined
   if (relay) text = '中转模型始终逐次审批，不能开启本会话完全访问。'
-  else if (granted) {
-    if (fullAccess) {
-      text = '本会话完全访问已生效，命令和文件修改不再询问。'
-      tone = 'warning'
-    } else text = status === 'busy' ? '下一轮生效，当前轮次仍按原权限执行。' : '下一轮生效。'
-  } else if (project) {
-    if (fullAccess) {
-      text = '跟随项目设置，当前为完全访问。'
-      tone = 'warning'
-    } else
-      text =
-        status === 'busy'
-          ? '跟随项目设置，下一轮生效，当前轮次仍按原权限执行。'
-          : '跟随项目设置，下一轮生效。'
+  else if (checked) {
+    text = project ? '跟随项目设置，当前为完全访问。' : '本会话完全访问已生效，命令和文件修改不再询问。'
+    tone = 'warning'
   } else if (fullAccess) {
     text = '已收回本会话完全访问，当前轮次仍为完全访问。'
     tone = 'warning'
@@ -379,7 +367,7 @@ function sessionPermission(s: State, { id, status, access, fullAccess, centerId 
       {confirming(
         key,
         '开启本会话完全访问',
-        '本会话中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。仅对本次会话有效，不打断正在运行的任务，从下一轮开始生效。中转模型仍逐次审批。',
+        '本会话中，所选中心的直连模型可以用你的身份执行命令、改动项目外的文件和联网，不再询问。确认后立即生效，不打断正在运行的任务。仅对本次会话有效，中转模型仍逐次审批。',
         () => change(true)
       ) ?? note(text, tone)}
     </Stack>
@@ -388,8 +376,9 @@ function sessionPermission(s: State, { id, status, access, fullAccess, centerId 
 
 function activity(s: State, session: Session) {
   const { id, agent, model, label, effort, project, center } = session
-  const { status, approval, waitSeconds, fullAccess, compaction, responseWait } = session
+  const { status, approval, waitSeconds, access, compaction, responseWait } = session
   const running = status === 'busy'
+  const fullAccess = session.fullAccess || access === 'session' || access === 'project'
   const place = [center, project + (fullAccess ? ' · 完全访问' : '')].filter(Boolean).join(' · ')
   const waiting = !approval && !compaction && !waitSeconds && responseWait ? responseWait : undefined
   return (

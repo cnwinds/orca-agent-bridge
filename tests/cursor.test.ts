@@ -52,11 +52,17 @@ if(args.includes('--version')){
   if(mode==='calls'||mode==='summary'){
     for(const id of ['a','a','b']) emit({type:'usage',subtype:'model_call',model_call_id:id,usage:{inputTokens:4,outputTokens:3,cacheReadTokens:2,cacheWriteTokens:1,reasoningTokens:1}})
   }
-  if(mode==='tool_call'||mode==='retry')emit({type:mode,subtype:'started'})
+  if(mode==='bad-line'){
+    console.log('{"type":"assist')
+    console.log('null')
+    emit({type:'future_event'})
+  }
+  if(mode==='retry')emit({type:'retry',subtype:'starting',attempt:2})
+  if(mode==='tool_call')emit({type:mode,subtype:'started'})
   if(mode!=='abort'&&mode!=='missing-result')
     emit({type:'result',subtype:mode==='failed'?'error':'success',is_error:mode==='failed',result:'测试成功',...(mode==='summary'&&{usage:{inputTokens:12,outputTokens:20,cacheReadTokens:8}})})
-  // 出现工具或重试后，即便后续伪造了成功帧也必须终止，不能等正常退出。
-  if(['abort','tool_call','retry'].includes(mode))setTimeout(()=>process.exit(0),12000)
+  // 出现工具后，即便后续有成功帧也必须终止，不能等正常退出。
+  if(['abort','tool_call'].includes(mode))setTimeout(()=>process.exit(0),12000)
 }
 `
 type RecordLine = {
@@ -225,39 +231,44 @@ test('Cursor 拒绝模型和推理参数注入，拒绝从真实项目目录启�
   assert.equal(f.runs().length, 0)
 })
 
-test('Cursor 仅接受完整、匹配模型和原文的成功事件流', windows, async (t) => {
+test('Cursor 模型不符、结果失败或缺少结果时本次请求失败', windows, async (t) => {
   const f = fixture(t)
   await f.agent.models()
-  for (const mode of [
-    'wrong-model',
-    'wrong-text',
-    'missing-init',
-    'missing-user',
-    'missing-result',
-    'failed'
-  ]) {
+  for (const [mode, message] of [
+    ['wrong-model', /模型与本次请求不一致/],
+    ['missing-result', /返回异常/],
+    ['failed', /返回异常/]
+  ] as const) {
     f.mode(mode)
     const count = f.runs().length
-    await assert.rejects(f.agent.run(f.input()), mode)
+    await assert.rejects(f.agent.run(f.input()), message)
     assert.equal(f.runs().length, count + 1)
   }
 })
 
-test('Cursor 文本通道出现工具或无法核验的重试即停止，后续成功帧无效', windows, async (t) => {
+test('Cursor 缺少回显、夹坏数据或上游重试时仍返回最终结果', windows, async (t) => {
   const f = fixture(t)
   await f.agent.models()
-  for (const mode of ['tool_call', 'retry']) {
+  const retries: unknown[][] = []
+  for (const mode of ['wrong-text', 'missing-init', 'missing-user', 'bad-line', 'retry']) {
     f.mode(mode)
     const count = f.runs().length
-    const started = Date.now()
-    await assert.rejects(
-      f.agent.run(f.input()),
-      (e) => e instanceof ToolRefused === (mode === 'tool_call')
-    )
-    assert.ok(Date.now() - started < 10000)
+    const text = await f.agent.run({ ...f.input(), retry: (...counts) => retries.push(counts) })
+    assert.equal(text, '测试成功', mode)
     assert.equal(f.runs().length, count + 1)
-    await stopped(f.runs()[count].pid)
   }
+  assert.deepEqual(retries, [[2]])
+})
+
+test('Cursor 文本通道出现工具调用即停止，后续成功帧无效', windows, async (t) => {
+  const f = fixture(t)
+  await f.agent.models()
+  f.mode('tool_call')
+  const started = Date.now()
+  await assert.rejects(f.agent.run(f.input()), ToolRefused)
+  assert.ok(Date.now() - started < 10000)
+  assert.equal(f.runs().length, 1)
+  await stopped(f.runs()[0].pid)
 })
 
 test('Cursor 取消会结束命令子进程，取消后不能再次发出请求', windows, async (t) => {

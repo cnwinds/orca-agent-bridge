@@ -218,8 +218,19 @@ for (const agent of ['cursor', 'pi'] as const) {
       [0]
     )
     assert.ok(!calls[0].prompt.includes(ids[1]))
-    assert.equal((await work.prompt('not-allowed', 'only-a', spoof)).type, 'closed')
+    assert.equal((await work.prompt('not-allowed', 'only-a', spoof)).type, 'failure')
     assert.equal(calls.length, 1)
+    assert.deepEqual(busy(), [1, 0])
+    assert.equal((await work.prompt('continue', 'shared', spoof)).type, 'complete')
+    assert.deepEqual(
+      calls.map((r) => [r.index, r.model]),
+      [
+        [0, 'shared'],
+        [0, 'shared']
+      ]
+    )
+    assert.ok(!calls[1].prompt.includes('not-allowed'))
+    work.stop()
     assert.deepEqual(busy(), [0, 0])
   })
 
@@ -229,9 +240,14 @@ for (const agent of ['cursor', 'pi'] as const) {
     await work.models()
     assert.equal((await work.start('only-b')).type, 'ready')
     assert.deepEqual(busy(), [0, 1])
-    assert.equal((await work.prompt('cannot-switch', 'only-a')).type, 'closed')
+    assert.equal((await work.prompt('cannot-switch', 'only-a')).type, 'failure')
     assert.equal(calls.length, 0)
+    assert.deepEqual(busy(), [0, 1])
+    assert.equal((await work.prompt('original', 'only-b')).type, 'complete')
+    assert.deepEqual([calls[0].index, calls[0].model], [1, 'only-b'])
+    work.stop()
     assert.deepEqual(busy(), [0, 0])
+    calls.length = 0
     assert.equal((await work.start('shared')).type, 'ready')
     assert.equal((await work.prompt('simulate-error')).type, 'failure')
     assert.equal(calls.length, 1)

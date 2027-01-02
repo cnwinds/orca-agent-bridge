@@ -5,7 +5,6 @@ import { connect, Hub, type Link, type SecretStore } from '../src/core/transport
 import { memory } from './pi-fixture.ts'
 
 const relay = (hex: string) => 'relay-' + hex.padEnd(64, '0')
-const closed = (link: Link) => new Promise<void>((resolve) => link.onClose(resolve))
 const refusePair = () => assert.fail('未预期的确认请求')
 const key = 'bridge-allowed'
 
@@ -82,21 +81,23 @@ test('空白组默认关闭，沿用工作机配置建组只带入模型', async
 })
 
 test(
-  '分组放宽只公告组员，收紧直连与中转分别断开全部组员，组外不受影响',
+  '分组调整只公告组员，收紧直连与中转时核对全部组员的会话但不断开，组外不受影响',
   { timeout: 30_000 },
   async (t) => {
-    const { hub, links, accept, signal } = await setup(t)
+    const { hub, links, accept } = await setup(t)
     const group = await hub.createGroup('研发组')
-    const stores = [memory(), memory()]
-    const first = [await accept(stores[0], '甲', group), await accept(stores[1], '乙', group)]
+    await accept(memory(), '甲', group)
+    await accept(memory(), '乙', group)
     await accept(memory(), '丙')
     const id = hub.devices()[2].id
     await hub.setAccess(id, 'codex', '*')
     await hub.setRelays(id, [relay('c')])
     const outsider = hub.devices()[2]
     const counts = [0, 0, 0]
+    const checks = [0, 0, 0]
     links.forEach((link, i) => {
       link.announce = () => counts[i]++
+      link.restricted = () => checks[i]++
     })
     const r1 = relay('1'),
       r2 = relay('2')
@@ -107,39 +108,27 @@ test(
       hub.setGroupRelays(group, [r1, r2])
     ])
     assert.deepEqual(counts, [4, 4, 0])
-    assert.ok(hub.devices().every((d) => d.online))
+    assert.deepEqual(checks, [0, 0, 0])
     for (const link of links.slice(0, 2)) {
       assert.deepEqual(link.access, { pi: ['a', 'b'] })
       assert.deepEqual(link.relays, [r1, r2])
     }
     await hub.setGroupAccess(group, 'pi', ['a'])
-    await Promise.all(first.map(closed))
-    assert.deepEqual(
-      hub.devices().map((d) => d.online),
-      [false, false, true]
-    )
-    assert.deepEqual(counts, [4, 4, 0])
-    for (const link of links.slice(0, 2)) assert.equal(link.revoked, true)
-    const second = await Promise.all(
-      stores.map((store) => connect(store, '续连', null, refusePair, signal))
-    )
-    for (const link of links.slice(3)) {
-      assert.deepEqual(link.access, { pi: ['a'] })
-      assert.deepEqual(link.relays, [r1, r2])
-    }
+    assert.deepEqual(checks, [1, 1, 0])
+    for (const link of links.slice(0, 2)) assert.deepEqual(link.access, { pi: ['a'] })
     await hub.setGroupRelays(group, [r2])
-    await Promise.all(second.map(closed))
-    for (const link of links.slice(3)) {
-      assert.equal(link.revoked, true)
-      assert.deepEqual(link.relays, [r2])
-    }
+    assert.deepEqual(checks, [2, 2, 0])
+    for (const link of links.slice(0, 2)) assert.deepEqual(link.relays, [r2])
     await hub.setGroupRelays(group, [])
     await hub.setGroupAccess(group, 'pi', [])
+    assert.deepEqual(checks, [4, 4, 0])
+    assert.deepEqual(counts, [8, 8, 0])
     for (const member of hub.devices().slice(0, 2)) {
       assert.deepEqual(member.access, {})
       assert.equal(member.relays, undefined)
-      assert.equal(member.online, false)
     }
+    assert.ok(hub.devices().every((d) => d.online))
+    assert.ok(links.every((link) => !link.revoked))
     assert.deepEqual(hub.devices()[2], outsider)
     assert.deepEqual(links[2].access, outsider.access)
     assert.deepEqual(links[2].relays, outsider.relays)

@@ -501,19 +501,21 @@ test('跨供应商同名、未知强度、图片、历史和工具限制均不�
 })
 
 test('Pi 取消在打开和派发期间都有效，晚到事件不得恢复发送或重复终结', async () => {
-  let opened!: (result: { model: string }) => void
+  let refuse!: (error: Error) => void
   const first = setup([], {
     open: () =>
-      new Promise((resolve) => {
-        opened = resolve
-      })
+      new Promise((_, reject) => {
+        refuse = reject
+      }),
+    stop: () => refuse(Error('Pi Chat 已关闭。'))
   })
   first.rpc('prompt', { message: 'hi' })
+  // 中心迟迟不答复时也能取消。
   first.rpc('abort')
-  opened({ model })
   await setImmediate()
   assert.deepEqual(first.calls, [])
   assert.equal(first.frames.at(-1)?.aborted, true)
+  assert.equal(first.rpc('get_state').isStreaming, false)
   first.server.close()
 
   let sent!: () => void
@@ -537,6 +539,38 @@ test('Pi 取消在打开和派发期间都有效，晚到事件不得恢复发�
   assert.equal(second.frames.filter((f) => f.type === 'agent_settled').length, 1)
   assert.equal(second.frames.at(-1)?.aborted, true)
   assert.ok(!JSON.stringify(second.frames).includes('stale'))
+})
+
+test('取消没有得到答复时，再次停止结束会话并解除等待，连续点击不算再次停止', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { server, rpc, calls, frames } = setup()
+  const settled = () => frames.filter((f) => f.type === 'agent_settled').length
+  rpc('prompt', { message: 'hi' })
+  await setImmediate()
+  rpc('abort')
+  t.mock.timers.tick(1000)
+  rpc('abort')
+  assert.equal(settled(), 0)
+  assert.equal(rpc('get_state').isStreaming, true)
+  t.mock.timers.tick(1500)
+  rpc('abort')
+  assert.equal(settled(), 1)
+  assert.equal(frames.filter((f) => f.type === 'agent_settled').at(-1)?.aborted, true)
+  assert.equal(rpc('get_state').isStreaming, false)
+  // 下一条消息接入新的会话。
+  rpc('prompt', { message: 'next' })
+  await setImmediate()
+  server.event({ type: 'complete', text: '好' })
+  assert.deepEqual(calls, [
+    ['open', model, 'pi'],
+    ['send', 'hi', 'low', model],
+    ['cancel'],
+    ['stop'],
+    ['open', model, 'pi'],
+    ['send', 'next', 'low', model]
+  ])
+  assert.equal(settled(), 2)
+  server.close()
 })
 
 test('Pi 在其他窗口忙时仍可回读空闲状态，重试必须重新认领中心会话', async () => {
@@ -584,11 +618,7 @@ test('升权重开被升级保护拒绝时释放原执行器，不重放消息',
   await setImmediate()
   assert.equal(rpc('get_state').isStreaming, false)
   server.close()
-  assert.deepEqual(calls, [
-    ['open', model, 'pi'],
-    ['send', 'first', 'low', model],
-    ['stop']
-  ])
+  assert.deepEqual(calls, [['open', model, 'pi'], ['send', 'first', 'low', model], ['stop']])
 })
 
 test('换到另一个服务时重新接入并带上最近问答，同一服务换模型沿用会话', async () => {

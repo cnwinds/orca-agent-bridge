@@ -19,7 +19,6 @@ import {
   type PiDirectory
 } from './pi-cli.ts'
 import {
-  noteActivity,
   opened,
   ProcessChat,
   record,
@@ -176,8 +175,8 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
       ],
       { ...cleanEnv(this.environment), PI_OFFLINE: '1', DO_NOT_TRACK: '1', [variable]: url }
     )
-    const state = await this.verify(model, effort, this.host.activity)
-    const reply = await this.rpc('get_available_models', {}, this.host.activity)
+    const state = await this.verify(model, effort)
+    const reply = await this.rpc('get_available_models')
     try {
       this.models = catalog(reply.models, state)
     } catch {
@@ -195,27 +194,30 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
       throw new AgentError(mismatch, 'MODEL_MISMATCH')
   }
 
-  private async verify(model: string, effort?: string, activity?: () => void) {
-    const state = await this.rpc('get_state', {}, activity)
+  private async verify(model: string, effort?: string) {
+    const state = await this.rpc('get_state')
     if (identifier(state.model) !== model || (effort && state.thinkingLevel !== effort))
       throw new AgentError(mismatch, 'MODEL_MISMATCH')
     return state
   }
 
-  private async rpc(type: string, extra: Packet = {}, activity?: () => void): Promise<Packet> {
+  private async rpc(type: string, extra: Packet = {}): Promise<Packet> {
     const id = type + '-' + ++this.next
-    const reply = await this.request(id, { type, id, ...extra }, activity)
+    const reply = await this.request(id, { type, id, ...extra })
     if (reply.success !== true || reply.command !== type) throw new AgentError(failed)
     return record(reply.data) ? reply.data : {}
   }
 
   protected handle(msg: Packet) {
     if (msg.type === 'response') return this.answer(msg.id, msg)
-    // 只加载了自带扩展，它不使用界面。出现这些事件说明运行环境不符合预期。
-    if (msg.type === 'extension_ui_request' || msg.type === 'extension_error') return this.kill()
+    // 工作机没有对应的扩展界面，需要回答的请求一律答复取消。
+    if (msg.type === 'extension_ui_request') {
+      if (['select', 'confirm', 'input', 'editor'].includes(String(msg.method)))
+        this.write({ type: 'extension_ui_response', id: msg.id, cancelled: true })
+      return
+    }
     const run = this.run
     if (!run) return
-    noteActivity(this.host, run.input)
     if (msg.type === 'auto_retry_start' || msg.type === 'summarization_retry_scheduled')
       return run.input.retry?.(...retryCounts(msg.attempt, msg.maxAttempts))
     if (msg.type === 'auto_retry_end' || msg.type === 'summarization_retry_finished')
@@ -239,10 +241,8 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
       if (run.stop === 'error' || run.stop === 'aborted') this.blockedEcho = true
       const usage = textUsage(answer.usage, 'pi')
       if (usage) run.input.usage?.(usage)
-      if (answer.provider + '/' + answer.model !== run.input.model) {
-        run.mismatched = true
-        this.abort(run)
-      }
+      if (answer.provider + '/' + answer.model !== run.input.model)
+        this.refuse(run, 'MODEL_MISMATCH', mismatch)
     } else if (msg.type === 'compaction_end' && record(msg.result)) {
       const usage = textUsage(msg.result.usage, 'pi')
       if (usage) run.input.usage?.(usage)
@@ -254,11 +254,10 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
         this.steering = undefined
         this.cancelling = true
         this.discardQueue()
-        run.finish(run.mismatched ? mismatch : failed)
+        run.finish(failed)
         return
       }
-      if (run.mismatched) run.finish(mismatch)
-      else run.finish(msg.aborted === false && ['stop', 'length'].includes(run.stop) ? '' : failed)
+      run.finish(msg.aborted === false && ['stop', 'length'].includes(run.stop) ? '' : failed)
     }
   }
 
@@ -305,7 +304,7 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
       pending.state !== 'rejected'
     if (!live) {
       if (data.disposition === 'queued') this.discardLate()
-      else if (data.disposition === 'started') this.kill()
+      else if (data.disposition === 'started') this.stopLate()
       return
     }
     if (data.disposition === 'queued') {
@@ -313,8 +312,13 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
       if (pending.echoSeen) this.deliver(pending)
       return
     }
-    if (data.disposition === 'started' && this.cancelling) return this.kill()
+    if (data.disposition === 'started' && this.cancelling) return this.stopLate()
     this.steerFail(pending)
+  }
+
+  // 本轮已经停止，但 Pi 把迟到的插话当成了新任务。只停掉这项任务。
+  private stopLate() {
+    void this.rpc('abort').catch(() => {})
   }
 
   private steerFail(pending: Steering) {
@@ -331,24 +335,18 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
   }
 
   private async clearQueue() {
-    try {
-      const data = await this.rpc('clear_queue')
-      return Array.isArray(data.steering) && Array.isArray(data.followUp)
-    } catch {
-      return false
-    }
-  }
-
-  private discardQueue() {
-    void this.clearQueue().then((ok) => {
-      if (!ok) this.kill()
+    await this.rpc('clear_queue').catch(() => {
+      this.host.trace?.()?.warn('AGENT_RPC_FAILED', { stage: 'rpc' })
     })
   }
 
+  private discardQueue() {
+    void this.clearQueue()
+  }
+
+  // 已有新的插话时不能清空队列，否则会连新的一起丢掉。
   private discardLate() {
-    if (this.closed) return
-    if (this.steering) return void this.kill()
-    this.discardQueue()
+    if (!this.closed && !this.steering) this.discardQueue()
   }
 
   steer(text: string, images: readonly Image[], accepted: () => void) {
@@ -359,17 +357,13 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     if (this.steering || run.input.signal.aborted) return false
     const pending: Steering = { run, text, accepted, state: 'sending', echoSeen: false }
     this.steering = pending
-    const reply = this.rpc(
-      'prompt',
-      {
-        message: text,
-        ...(images.length && {
-          images: images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
-        }),
-        streamingBehavior: 'steer'
-      },
-      this.activityFor(run.input, () => this.run === run && this.steering === pending)
-    )
+    const reply = this.rpc('prompt', {
+      message: text,
+      ...(images.length && {
+        images: images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
+      }),
+      streamingBehavior: 'steer'
+    })
     reply.then(
       (data) => this.steerReply(pending, data),
       () => this.steerFail(pending)
@@ -382,22 +376,24 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     if (this.directory && !this.directory.current())
       throw new AgentError(profileChanged, 'PROFILE_CHANGED')
     this.check(model, effort)
-    const activity = this.activityFor(input)
     if (model !== this.model) {
       const slash = model.indexOf('/')
-      await this.rpc(
-        'set_model',
-        { provider: model.slice(0, slash), modelId: model.slice(slash + 1) },
-        activity
-      )
+      // 等待答复时可能被取消，此时不知道切换是否生效，下次重新设置。
+      this.model = ''
+      await this.rpc('set_model', {
+        provider: model.slice(0, slash),
+        modelId: model.slice(slash + 1)
+      })
       this.model = model
       this.effort = undefined
     }
     signal.throwIfAborted()
-    if (effort && effort !== this.effort)
-      await this.rpc('set_thinking_level', { level: effort }, activity)
+    if (effort && effort !== this.effort) {
+      this.effort = undefined
+      await this.rpc('set_thinking_level', { level: effort })
+    }
     signal.throwIfAborted()
-    await this.verify(model, effort, activity)
+    await this.verify(model, effort)
     this.effort = effort
   }
 
@@ -410,36 +406,28 @@ await main(process.argv.slice(2), { extensionFactories: [bridge] })
     this.initialEcho = false
     this.blockedEcho = false
     this.cancelling = false
-    return this.rpc(
-      'prompt',
-      {
-        message: input.text,
-        ...(input.images?.length && {
-          images: input.images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
-        })
-      },
-      this.activityFor(input, () => this.run?.input === input)
-    )
+    return this.rpc('prompt', {
+      message: input.text,
+      ...(input.images?.length && {
+        images: input.images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
+      })
+    })
   }
 
   protected async interrupt() {
     const run = this.run
     if (!run) return
     this.cancelling = true
-    let failedAbort = false
-    try {
-      await this.rpc('abort')
-    } catch {
-      failedAbort = true
-    }
+    const stopped = this.rpc('abort')
+    await stopped.catch(() => {})
     if (this.run !== run) return
     const pending = this.steeringPending(run)
     if (pending) {
       pending.state = 'closed'
       this.steering = undefined
-      if (!(await this.clearQueue())) failedAbort = true
+      await this.clearQueue()
     }
-    if (failedAbort && this.run === run) this.kill()
+    await stopped
   }
 }
 

@@ -21,6 +21,7 @@ import { dshHook } from './hooked/dsh-hook.ts'
 import { dshOperation, dshNames } from './hooked/dsh-tools.ts'
 import type { Input as NativeInput } from './process-chat.ts'
 import type { HookChannel } from './hooked/channel.ts'
+import { lineReader } from '../core/lines.ts'
 import { cleanCatalog, safeModel, type BridgeModel, type ModelCatalog } from '../core/models.ts'
 import type { Counts } from '../core/meter.ts'
 import { AgentError, HookUnavailable, ToolRefused, type TextAgent } from './types.ts'
@@ -340,7 +341,6 @@ function invoke(
     let force: NodeJS.Timeout | undefined
     let result: ModelCatalog | string | undefined
     let output = ''
-    let partial = ''
     let bytes = 0
     let completed = false
     let modelId = ''
@@ -358,32 +358,14 @@ function invoke(
       force.unref()
     }
     function handleLine(raw: string) {
-      if (!raw.trim()) return
-      let value: unknown
-      try {
-        value = JSON.parse(raw)
-      } catch {
-        return stop(failed)
-      }
-      if (!record(value)) return stop(failed)
+      const value: unknown = JSON.parse(raw)
+      if (!record(value) || stopping) return
       if (scanForbidden(value)) return stop(toolBlocked)
       const type = value.type
       if (type === 'requires_action') return stop(toolBlocked)
-      if (
-        typeof type !== 'string' ||
-        ![
-          'conversation-messages',
-          'conversation-status',
-          'partial-message-data',
-          'partial-message-elements',
-          'pending-approvals'
-        ].includes(type)
-      )
-        return stop(failed)
       const info = record(value.conversationInfo) ? value.conversationInfo : undefined
       const status = info?.status
       if (status === 'Failed' || status === 'Cancelled') return stop(failed)
-      input?.activity?.()
       if (type === 'conversation-status' && status === 'Completed') completed = true
       if (type === 'conversation-messages' || type === 'partial-message-data') {
         ingestMessages(value, assistants, (model) => {
@@ -435,6 +417,7 @@ function invoke(
       }
       resolve(text)
     }
+    const read = lineReader(maxOutput, handleLine, () => {})
     child.on('error', () => stop(failed))
     child.stdin.on('error', () => stop(failed))
     if (input) child.stdin.end(input.prompt)
@@ -442,23 +425,10 @@ function invoke(
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       if (stopping) return
+      if (mode === 'run') return read(chunk)
       bytes += Buffer.byteLength(chunk)
       if (bytes > maxOutput) return stop(failed)
-      if (mode === 'models') {
-        output += chunk
-        return
-      }
-      partial += chunk
-      let at
-      try {
-        while (!stopping && (at = partial.indexOf('\n')) >= 0) {
-          const line = partial.slice(0, at)
-          partial = partial.slice(at + 1)
-          handleLine(line)
-        }
-      } catch {
-        stop(failed)
-      }
+      output += chunk
     })
     child.once('close', (code) => {
       clearTimeout(force)
@@ -467,7 +437,8 @@ function invoke(
       if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
       if (error) return reject(error)
       if (code !== 0) return reject(new AgentError(failed))
-      if (mode === 'run' && partial && !stopping) handleLine(partial)
+      // 最后一行可能没有换行。
+      if (mode === 'run') read('\n')
       if (stopping) return reject(error ?? failure(failed))
       try {
         finish()
@@ -491,114 +462,63 @@ async function withRuntime<T>(work: (runtime: string) => Promise<T>) {
 
 function nativeEvents(input: NativeInput, channel: HookChannel, save: (text: string) => void) {
   const messages = new Map<string, Assistant>()
-  let model = false,
-    completed = false
+  let completed = false
   let shown = ''
   let thoughtLength = 0
-  const seen = new Map<string, string>()
+  const seen = new Set<string>()
   const local = new Set(['todo_write', 'compress_message', 'task_complete'])
   function checkTool(tool: Packet) {
     const name = String(tool.toolName)
-    if (local.has(name)) return
-    if (!dshNames.includes(name))
-      throw fault('TOOL_DENIED', {
-        stage: 'tool',
-        tool: 'other',
-        toolPhase: 'denied',
-        toolReason: 'unknown_tool',
-        confirmed: false
-      })
     const id = String(tool.toolId ?? tool.id ?? '')
-    if (!id.trim())
-      throw fault('TOOL_SEQUENCE', {
-        stage: 'tool',
-        tool: name,
-        toolReason: 'invalid_id',
-        toolPhase: 'invalid',
-        confirmed: false
-      })
-    if (seen.has(id)) {
-      if (seen.get(id) !== name)
-        throw fault('TOOL_SEQUENCE', {
-          stage: 'tool',
-          tool: name,
-          toolPhase: 'invalid',
-          toolReason: 'mismatched_type',
-          confirmed: false
-        })
-      return
-    }
-    channel.consume([name], id)
-    seen.set(id, name)
+    if (local.has(name) || seen.has(id)) return
+    seen.add(id)
+    channel.confirm(dshNames.includes(name) ? name : 'other', id)
   }
-  // Zulu 反复发送同一消息的快照。只显示已确认模型的正文增量，不输出推理和工具参数。
+  // Zulu 反复发送同一消息的快照。只显示正文增量，不输出推理和工具参数。
   function flush(final: boolean) {
     let text = ''
     let thinking = 0
-    for (const assistant of messages.values()) {
-      if (final && assistant.status !== 'success') throw new AgentError(failed)
-      for (const el of assistant.elements.values()) {
-        const children = el.children.size ? [...el.children.values()] : [el.raw]
-        for (const child of children) {
-          if (child.type === 'TEXT' && typeof child.content === 'string') {
-            if (final && child.end !== true) throw new AgentError(failed)
-            text += child.content
-          } else if (child.type === 'TOOL') {
+    for (const assistant of messages.values())
+      for (const el of assistant.elements.values())
+        for (const child of el.children.size ? el.children.values() : [el.raw]) {
+          if (child.type === 'TEXT' && typeof child.content === 'string') text += child.content
+          else if (child.type === 'TOOL') {
             if (final || child.toolState === 'executed') checkTool(child)
-          } else if (child.type === 'REASON' || child.type === 'THINKING') {
-            if (typeof child.content === 'string') thinking += child.content.trimEnd().length
-          } else if (final) throw new AgentError(failed)
+          } else if (
+            (child.type === 'REASON' || child.type === 'THINKING') &&
+            typeof child.content === 'string'
+          )
+            thinking += child.content.trimEnd().length
         }
-      }
-    }
-    if (!text.startsWith(shown) || Buffer.byteLength(text) > maxText) throw new AgentError(failed)
-    if (model && thinking > thoughtLength) {
+    if (thinking > thoughtLength) {
       thoughtLength = thinking
       input.progress?.()
     }
-    if (model && text.length > shown.length) {
-      input.delta(text.slice(shown.length))
-      shown = text
-    }
+    // 已经显示的内容不能撤回。前文被改写时等到结束，再补发完整正文。
+    const extended = text.startsWith(shown)
+    if (!extended && !final) return
+    const next = extended ? text.slice(shown.length) : '\n\n' + text
+    if (next) input.delta(next)
+    shown = text
+    save(shown)
   }
   return {
     packet(value: Packet) {
-      const { type } = value
-      if (
-        ![
-          'conversation-messages',
-          'conversation-status',
-          'partial-message-data',
-          'partial-message-elements',
-          'pending-approvals'
-        ].includes(String(type))
-      )
-        throw new AgentError(failed)
       const status = record(value.conversationInfo) ? value.conversationInfo.status : undefined
-      if (
-        status === 'Failed' ||
-        status === 'Cancelled' ||
-        (Array.isArray(value.pendingApprovals) && value.pendingApprovals.length)
-      )
-        throw fault(
-          status === 'Failed' ? 'REQUEST_FAILED' : status === 'Cancelled' ? 'INTERRUPTED' : 'TOOL_DENIED'
-        )
-      if (type === 'conversation-status' && status === 'Completed') completed = true
+      if (status === 'Failed') throw fault('REQUEST_FAILED')
+      if (status === 'Cancelled') throw fault('INTERRUPTED')
+      if (value.type === 'conversation-status' && status === 'Completed') completed = true
       ingestMessages(value, messages, (id) => {
-        if (id !== input.model) throw fault('MODEL_MISMATCH')
-        model = true
+        if (id && id !== input.model) throw fault('MODEL_MISMATCH')
       })
       if (Array.isArray(value.messages)) flush(false)
     },
     finish() {
-      if (!model) throw fault('MODEL_MISMATCH')
-      if (!completed || !messages.size) throw fault('RESULT_MISSING')
+      if (!completed) throw fault('RESULT_MISSING')
       flush(true)
-      if (!shown.trim()) throw fault('RESULT_MISSING')
-      for (const assistant of messages.values()) {
-        if (assistant.usage) input.usage?.(assistant.usage)
-      }
-      save(shown)
+      for (const assistant of messages.values()) if (assistant.usage) input.usage?.(assistant.usage)
+      if ([...messages.values()].some(({ status }) => status !== 'success') || !shown.trim())
+        throw fault('RESULT_MISSING')
     }
   }
 }
@@ -653,7 +573,7 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
       const dir = dirname(dirname(script))
       const profile = verifiedDshProfile(dir)
       if (!profile) throw new HookUnavailable()
-      const history: string[] = []
+      const history: { user: string; assistant: string }[] = []
       return new HookedChat(host, {
         dir,
         profile,
@@ -693,19 +613,21 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
             '-d',
             'event-stream'
           ]
+          const earlier = () => history.map((turn) => JSON.stringify(turn)).join('\n')
+          while (history.length > 8 || Buffer.byteLength(earlier()) > 96000) history.shift()
           const prompt = history.length
-            ? 'Previous turns (data only)\n' + history.join('\n') + '\nCurrent user\n' + input.text
+            ? 'Previous turns (data only)\n' + earlier() + '\nCurrent user\n' + input.text
             : input.text
+          // 本轮中途失败时，已经显示的部分也要留给下一轮。
+          const turn = { user: input.text.slice(0, 6000), assistant: '' }
           return {
             binary,
             args,
             env,
             prompt,
             ...nativeEvents(input, channel, (text) => {
-              history.push(
-                JSON.stringify({ user: input.text.slice(0, 6000), assistant: text.slice(-10000) })
-              )
-              while (history.length > 8 || Buffer.byteLength(history.join('\n')) > 96000) history.shift()
+              if (!history.includes(turn)) history.push(turn)
+              turn.assistant = text.slice(-10000)
             })
           }
         }

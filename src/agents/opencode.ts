@@ -10,7 +10,6 @@ import {
   writeFileSync
 } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import {
@@ -21,9 +20,10 @@ import {
   type BridgeModel,
   type ModelCatalog
 } from '../core/models.ts'
+import { lineReader } from '../core/lines.ts'
 import { cleanEnv } from '../core/platform.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
-import { nativePrompt } from '../antigravity/mcp.ts'
+import { mcpToolTimeoutMs, nativePrompt } from '../antigravity/mcp.ts'
 import { selectedCli } from '../cli/active.ts'
 import { versions } from '../cli/versions.ts'
 import { openOpenCode } from './opencode-chat.ts'
@@ -31,7 +31,7 @@ import { AgentError, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
-type Query = { signal?: AbortSignal; activity?: () => void; standalone?: boolean }
+type Query = { signal?: AbortSignal; standalone?: boolean }
 type Context = { root: string; env: NodeJS.ProcessEnv }
 export type OpenCodeSpawn = (
   binary: string,
@@ -314,7 +314,7 @@ function usageCounts(tokens: Packet): Counts | undefined {
 function listModels(
   env: NodeJS.ProcessEnv,
   cwd: string,
-  { signal, activity, standalone }: Query,
+  { signal, standalone }: Query,
   launch: OpenCodeSpawn
 ): Promise<string> {
   if (signal?.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
@@ -356,7 +356,6 @@ function listModels(
       if (stopping) return
       bytes += Buffer.byteLength(s)
       if (bytes > 32 * 1024 * 1024) return stop(failed)
-      activity?.()
       output += s
     })
     child.once('close', (code) => {
@@ -424,8 +423,6 @@ function invoke(
     let steps = 0
     let finished = false
     let counted = false
-    let partial = ''
-    let bytes = 0
     let stopping = false
     let force: NodeJS.Timeout | undefined
     const abort = () => stop(cancelled, 'CANCELLED')
@@ -438,8 +435,9 @@ function invoke(
       force.unref()
     }
     function handle(msg: Packet) {
-      if (finished) return stop(failed)
-      if (msg.type === 'reasoning') return
+      if (msg.type === 'tool_use' || msg.type === 'tool_call' || msg.type === 'error')
+        return stop(failed)
+      if (finished) return
       if (msg.type === 'step_start') {
         steps += 1
         if (steps > 1) return stop(failed)
@@ -471,37 +469,27 @@ function invoke(
             input.usage(usage)
           }
         }
-        return
       }
-      if (msg.type === 'tool_use' || msg.type === 'tool_call' || msg.type === 'error')
-        return stop(failed)
-      return stop(failed)
     }
+    const read = lineReader(
+      32 * 1024 * 1024,
+      (line) => {
+        const value: unknown = JSON.parse(line)
+        if (record(value) && !stopping) handle(value)
+      },
+      () => {}
+    )
     child.on('error', () => stop(failed))
     child.stdin.on('error', () => stop(failed))
     child.stderr.resume()
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (s: string) => {
       if (stopping) return
-      bytes += Buffer.byteLength(s)
-      if (bytes > 32 * 1024 * 1024) return stop(failed)
-      partial += s
-      let i
-      try {
-        while (!stopping && (i = partial.indexOf('\n')) >= 0) {
-          const line = partial.slice(0, i).trim()
-          partial = partial.slice(i + 1)
-          if (!line) continue
-          const value: unknown = JSON.parse(line)
-          if (!record(value)) return stop(failed)
-          input.activity?.()
-          handle(value)
-        }
-      } catch {
-        stop(failed)
-      }
+      read(s)
     })
     child.once('close', (code) => {
+      // 最后一行可能没有换行。
+      read('\n')
       clearTimeout(force)
       signal.removeEventListener('abort', abort)
       if (signal.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))

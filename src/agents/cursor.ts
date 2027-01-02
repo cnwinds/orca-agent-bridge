@@ -20,11 +20,11 @@ import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
 import { fault } from '../core/diagnostics.ts'
 import { systemCode } from '../core/runtime-io.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
-import { AgentError, ToolRefused, type TextAgent, type SessionActivity } from './types.ts'
+import { AgentError, ToolRefused, type TextAgent, type RetryEvents } from './types.ts'
 import { HookedChat } from './hooked/chat.ts'
 import { cursorProfile, verified } from './hooked/profiles.ts'
 import { cursorHook } from './hooked/cursor-hook.ts'
-import { cursorEvents, cursorRecovery } from './hooked/cursor-events.ts'
+import { cursorEvents, cursorRetry } from './hooked/cursor-events.ts'
 
 const version = cursorProfile.version
 const missing =
@@ -180,7 +180,7 @@ function paths(env: NodeJS.ProcessEnv, selected: Command) {
     throw new AgentError(changed, 'PROFILE_CHANGED')
   }
 }
-type Query = SessionActivity & { prompt: string; row: Choice; usage?: (counts: Counts) => void }
+type Query = RetryEvents & { prompt: string; row: Choice; usage?: (counts: Counts) => void }
 type Input = Parameters<TextAgent['run']>[0]
 function prepare(env: NodeJS.ProcessEnv, selected: Command, root: string, script?: string) {
   if (
@@ -272,12 +272,8 @@ function invoke(
     })
     let partial = '',
       error: Error | undefined,
-      size = 0,
-      init = false,
-      session = '',
-      user = false,
       result = ''
-    const recovery = cursorRecovery(query ?? {})
+    const retry = cursorRetry(query ?? {})
     const timer = query ? undefined : setTimeout(() => stop('中心 Cursor 命令超时。', 'TIMEOUT'), 14500)
     const abort = () => stop(interrupted, 'CANCELLED')
     function stop(why: string, diagnostic?: AgentError['diagnostic']) {
@@ -297,63 +293,23 @@ function invoke(
       if (!raw.trim() || !query) return
       try {
         const p = JSON.parse(raw)
-        if (!p || typeof p.type !== 'string') return stop(failed)
-        if (init && session && p.session_id !== undefined && p.session_id !== session)
-          return stop(mismatch, 'SESSION_MISMATCH')
-        query.activity?.()
-        if (p.type === 'system' && p.subtype === 'init' && !init && confirmedModel(query.row, p.model)) {
-          init = true
-          if (typeof p.session_id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(p.session_id))
-            session = p.session_id
-          return
-        }
-        if (!init || result) return stop(mismatch, 'MODEL_MISMATCH')
-        // 文本协议不执行工具、不流式交付正文，可以让原进程重试。
-        if (user && recovery.notice(p, session, false)) return
-        if (user && p.type === 'thinking') return
-        if (user && p.type === 'usage' && p.subtype === 'model_call') {
-          const key = p.model_call_id
-          if (typeof key !== 'string' || !key || key.length > 256)
-            return stop(mismatch, 'MODEL_MISMATCH')
+        if (retry(p)) return
+        if (p.type === 'system' && p.subtype === 'init' && !confirmedModel(query.row, p.model))
+          return stop(mismatch, 'MODEL_MISMATCH')
+        if (p.type === 'usage' && p.subtype === 'model_call') {
           const counts = textUsage(p.usage ?? p, 'cursor')
-          if (counts) calls.set(key, counts)
-          return
+          if (counts) calls.set(p.model_call_id, counts)
         }
-        if (
-          p.type === 'user' &&
-          !user &&
-          p.message?.role === 'user' &&
-          p.message.content?.length === 1 &&
-          p.message.content[0].type === 'text' &&
-          p.message.content[0].text.trim() === query.prompt.trim()
-        ) {
-          user = true
-          return
-        }
-        if (
-          p.type === 'assistant' &&
-          user &&
-          Array.isArray(p.message?.content) &&
-          p.message.content.every((c: { type: string }) => c.type === 'text')
-        ) {
-          return
-        }
-        if (
-          p.type === 'result' &&
-          user &&
-          p.subtype === 'success' &&
-          p.is_error === false &&
-          typeof p.result === 'string' &&
-          p.result.trim()
-        ) {
+        // 文本约定不使用自带工具，让模型改用约定格式重答。
+        if (p.type === 'tool_call') return stop(toolBlocked)
+        if (p.type === 'result') {
+          if (p.subtype !== 'success' || p.is_error === true || typeof p.result !== 'string')
+            return stop(failed)
           result = p.result
           summary = textUsage(p.usage, 'cursor')
-          return
         }
-        if (p.type === 'tool_call') return stop(toolBlocked)
-        stop(mismatch, 'MODEL_MISMATCH')
       } catch {
-        stop(failed)
+        /* 只忽略无法识别的这一行。 */
       }
     }
     child.on('error', () => stop(failed))
@@ -362,15 +318,13 @@ function invoke(
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk: string) => {
       if (error) return
-      size += Buffer.byteLength(chunk)
-      if (size > 2 * 1024 * 1024) return stop(failed)
       partial += chunk
-      if (!query) return
       let i = 0
-      while (!error && (i = partial.indexOf('\n')) !== -1) {
+      while (query && !error && (i = partial.indexOf('\n')) !== -1) {
         line(partial.slice(0, i))
         partial = partial.slice(i + 1)
       }
+      if (partial.length > 2 * 1024 * 1024) stop(failed)
     })
     child.once('close', (code) => {
       if (timer) clearTimeout(timer)
@@ -424,6 +378,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
       if (!bound) throw new AgentError(mismatch, 'MODEL_MISMATCH')
       const { selected, directory } = bound
       let resume = ''
+      let established = false
       return new HookedChat(host, {
         dir: paths(env, selected).runtime,
         profile: cursorProfile,
@@ -437,21 +392,28 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
             row.id +
             (resume ? ' --resume ' + resume : '')
           const command = '""' + launcher + '" ' + flags + '"'
+          // 从未完整结束过的会话可能没有存好。这次恢复不了，下一轮就新建。
+          if (!established) resume = ''
+          const events = cursorEvents({
+            input,
+            channel,
+            trace: host.trace?.(),
+            confirm: (model) => confirmedModel(row, model),
+            opened: (id) => {
+              resume = id
+            }
+          })
           return {
             binary: join(sys, 'cmd.exe'),
             args: ['/d', '/s', '/v:off', '/c', command],
             verbatim: true,
             env: childEnv,
             prompt: input.text.trim() + '\n',
-            ...cursorEvents(
-              input,
-              channel,
-              (model) => confirmedModel(row, model),
-              (id) => {
-                resume = id
-              },
-              resume
-            )
+            packet: events.packet,
+            finish() {
+              events.finish()
+              established = true
+            }
           }
         }
       })
@@ -468,7 +430,6 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
           row,
           prompt: input.prompt,
           usage: input.usage,
-          activity: input.activity,
           retry: input.retry,
           retryEnd: input.retryEnd
         },

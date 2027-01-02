@@ -174,7 +174,6 @@ async function setup(t: TestContext) {
     agent.run({ cwd, model, prompt, signal: new AbortController().signal, ...overrides })
   return {
     catalog,
-    agent,
     run,
     requests,
     blocked,
@@ -266,7 +265,7 @@ test(
   async (t) => {
     const f = await setup(t)
     if (!f) return
-    const { agent, run, requests, root } = f
+    const { run, requests, root } = f
     const errors: string[] = []
     for (const input of [
       { model: 'bridge-fixture/text-on' },

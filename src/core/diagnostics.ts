@@ -18,14 +18,14 @@ import { reasonLabel } from '../diagnostic-reasons.ts'
 
 // 不从异常文字合成摘要。代码和模板是面板、复制及两端协议共用的白名单。
 export const messages = {
-  CURSOR_TOOL_UNSUPPORTED: 'Cursor 请求了当前版本不支持的工具，已停止本轮。',
-  CURSOR_INTERACTION_INVALID: 'Cursor 的交互请求或回执不匹配，已停止本轮。',
-  CURSOR_RETRY_BLOCKED: 'Cursor 重试可能重复执行操作，已停止本轮。请先核对工作机上的结果。',
+  CURSOR_TOOL_UNSUPPORTED: 'Cursor 请求了当前版本不支持的工具。',
+  CURSOR_INTERACTION_INVALID: 'Cursor 的交互请求或回执不匹配。',
+  CURSOR_RETRY_BLOCKED: 'Cursor 重试可能重复执行操作。请先核对工作机上的结果。',
   CURSOR_REPLAY_IGNORED: 'Cursor 重连后重复上报了已核对的完成事件，已忽略重复通知。',
   MODEL_MISMATCH: '中心未确认所选模型或推理档位，请重新读取模型。',
   SESSION_MISMATCH: '智能体返回的会话与本次请求不符。',
-  ECHO_MISMATCH: '智能体未确认本轮输入，已停止。',
-  TOOL_SEQUENCE: '工具调用顺序或标识异常，已停止本轮。',
+  ECHO_MISMATCH: '智能体未确认本轮输入。',
+  TOOL_SEQUENCE: '工具调用顺序或标识异常。',
   TOOL_RECEIPT_MISSING: '未收到工作机执行确认，请先核对实际操作结果。',
   TOOL_DENIED: '工具操作已被拒绝。',
   WEB_DENIED: 'Cursor 已拒绝网页工具，模型可以继续回答。',
@@ -94,7 +94,7 @@ export const messages = {
   CATALOG_TIMEOUT: '等待中心返回模型列表超时，请稍后重试。',
   CENTER_RUNTIME_FAILED: '中心的运行环境准备失败，请在中心查看该服务的运行环境。',
   EXECUTOR_FAILED: '工作机执行器或执行通道异常。',
-  PROTOCOL_INVALID: '设备桥协议校验失败，已停止操作。',
+  PROTOCOL_INVALID: '设备桥协议校验失败。',
   UPDATE_FAILED: '工作机报告更新失败，未提供可识别的阶段。',
   DEVICE_UPDATE_REQUEST_FAILED: '中心未能发起更新，请检查设备在线状态和更新条件。',
   UPDATE_DOWNLOAD: '更新包下载失败。',

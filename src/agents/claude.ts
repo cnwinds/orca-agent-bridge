@@ -552,7 +552,6 @@ function runClaude(
       if (finished) return
       bytes += Buffer.byteLength(chunk)
       if (bytes > 32 * 1024 * 1024) return stop(failed)
-      input.activity?.()
       out += chunk
     })
     child.once('close', (code) => {

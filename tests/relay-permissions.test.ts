@@ -316,14 +316,15 @@ test('备注和中转授权按设备持久化，重启后续连生效且不发�
   nextB.close()
 })
 
-test('收紧中转权限立即断开在线设备，放宽只刷新公告', async (t) => {
-  const { hub, center, machine, accept, links, signal } = await setup(t)
-  const store = machine('a')
-  const worker = await accept(store)
+test('调整中转权限只刷新公告，收紧时立即核对已有会话，连接保留', async (t) => {
+  const { hub, center, machine, accept, links } = await setup(t)
+  await accept(machine('a'))
   const [device] = view(hub)
   const server = links[0]
   let announces = 0
+  let checks = 0
   server.announce = () => announces++
+  server.restricted = () => checks++
 
   await hub.setRelay(device.id, true)
   assert.equal(announces, 1)
@@ -343,46 +344,25 @@ test('收紧中转权限立即断开在线设备，放宽只刷新公告', async
   await hub.setRelays(device.id, [relay2, relay1])
   assert.equal(announces, 3)
   assert.equal(await center.get('bridge-allowed'), before)
-  assert.equal(view(hub)[0].online, true)
+  assert.equal(checks, 0)
 
-  const downWorker = closed(worker)
-  const downServer = closed(server)
   await hub.setRelays(device.id, [relay2])
-  await downWorker
-  await downServer
-  assert.equal(server.revoked, true)
+  assert.deepEqual([checks, announces], [1, 4])
   assert.deepEqual(server.relays, [relay2])
-  assert.equal(view(hub)[0].online, false)
-  assert.equal(announces, 3)
   assert.deepEqual(view(hub)[0].relays, [relay2])
   assert.deepEqual((await saved(center))[0].relays, [relay2])
 
-  const worker2 = await connect(store, '我的电脑', null, refusePair, signal)
-  const server2 = links[1]
-  assert.equal(server2.canRelay, true)
-  assert.deepEqual(server2.relays, [relay2])
-  let announces2 = 0
-  server2.announce = () => announces2++
-  const downWorker2 = closed(worker2)
-  const downServer2 = closed(server2)
   await hub.setRelay(device.id, false)
-  await downWorker2
-  await downServer2
-  assert.equal(server2.canRelay, false)
-  assert.equal(server2.revoked, true)
-  assert.equal(announces2, 0)
-  assert.equal(view(hub)[0].online, false)
+  assert.deepEqual([checks, announces], [2, 5])
+  assert.equal(server.canRelay, false)
   assert.equal(view(hub)[0].canRelay, undefined)
   assert.equal((await saved(center))[0].canRelay, undefined)
-
-  const worker3 = await connect(store, '我的电脑', null, refusePair, signal)
-  const server3 = links[2]
-  assert.equal(server3.canRelay, false)
-  assert.deepEqual(server3.relays, [relay2])
-  worker3.close()
+  assert.equal(server.revoked, undefined)
+  assert.equal(view(hub)[0].online, true)
+  assert.equal(links.length, 1)
 })
 
-test('refreshRelays 只向有中转模型的在线设备重新发公告，公告失败时断开该设备', async (t) => {
+test('refreshRelays 只向有中转模型的在线设备重新发公告，公告失败不断开设备', async (t) => {
   const { hub, machine, accept, links } = await setup(t)
   const workerA = await accept(machine('a'), '甲')
   const workerB = await accept(machine('b'), '乙')
@@ -402,17 +382,11 @@ test('refreshRelays 只向有中转模型的在线设备重新发公告，公告
   hub.refreshRelays()
   assert.deepEqual(calls, [1, 0])
 
-  let closedA = false
-  links[0].onClose(() => {
-    closedA = true
-  })
   links[0].announce = () => {
     throw new Error('模拟公告失败')
   }
   hub.refreshRelays()
-  assert.equal(closedA, true)
-  assert.equal(view(hub).find((d) => d.id === a.id)!.online, false)
-  assert.equal(view(hub).find((d) => d.id === b.id)!.online, true)
+  for (const id of [a.id, b.id]) assert.equal(view(hub).find((d) => d.id === id)!.online, true)
   workerA.close()
   workerB.close()
 })
@@ -504,11 +478,13 @@ test('拒绝非法备注和中转授权，不修改存储或在线连接', async
 
 test('持久化失败时备注和授权保持原值，不改变在线连接，恢复后可继续保存', async (t) => {
   const { hub, center, machine, accept, links } = await setup(t)
-  const worker = await accept(machine('a'))
+  await accept(machine('a'))
   const [device] = view(hub)
   const server = links[0]
   let announces = 0
+  let checks = 0
   server.announce = () => announces++
+  server.restricted = () => checks++
 
   const relay1 = relay('1')
   const relay2 = relay('2')
@@ -540,11 +516,11 @@ test('持久化失败时备注和授权保持原值，不改变在线连接，�
   assert.deepEqual(server.relays, [relay1, relay2])
   assert.equal(announces, 1)
 
-  const down = closed(worker)
+  assert.equal(checks, 0)
   await hub.setRelay(device.id, false)
-  await down
+  assert.equal(checks, 1)
   assert.equal(view(hub)[0].canRelay, undefined)
-  assert.equal(server.revoked, true)
+  assert.equal(view(hub)[0].online, true)
   const stored = (await saved(center))[0]
   assert.equal(stored.alias, '原备注')
   assert.equal(stored.canRelay, undefined)

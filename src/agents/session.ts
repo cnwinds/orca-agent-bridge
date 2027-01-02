@@ -3,14 +3,14 @@ import { mkdtempSync, realpathSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { isWorkTool, validate } from '../antigravity/mcp.ts'
+import { isWorkTool, unknownResult, validate } from '../antigravity/mcp.ts'
 import type { AgentSession, CodexEvent } from '../core/api.ts'
 import { textLimit, withContext, type Extra, type Image } from '../core/input.ts'
 import type { Counts, Meter } from '../core/meter.ts'
 import { ordinaryPart } from '../core/edit.ts'
 import { outputPath } from '../core/command-output.ts'
 import { paragraphGap } from '../core/paragraph.ts'
-import { idleMessage, TurnWatch } from '../core/turn-watch.ts'
+import { TurnWait } from '../core/response-wait.ts'
 import { Fault, type Trace } from '../core/diagnostics.ts'
 import { isWorkOp } from '../core/work-ops.ts'
 import { beginTool, toolOutcome, safeTool } from '../core/tool-diagnostic.ts'
@@ -58,7 +58,6 @@ const strayLimit = 3
 const outputLimit = 48000
 const invalid = Symbol('invalid')
 const tooLarge = Symbol('tooLarge')
-const idleTimeout = Symbol('idleTimeout')
 const limited = Symbol('limited')
 const markup = Symbol('markup')
 const reasons = new Map<unknown, string>([
@@ -184,11 +183,10 @@ export class TextSession implements AgentSession {
   private ready = false
   private closed = false
   private current?: AbortController
-  private watch?: TurnWatch
+  private wait?: TurnWait
   private pending?: { id: string; turn: string; resolve: (reply: Reply) => void }
   private chat?: Promise<WorkChat>
   private textOnly = false
-  private attempted = false
   private active?: Active
   private submitSteer?: WorkChat['steer']
   private serial: Promise<unknown> = Promise.resolve()
@@ -225,25 +223,24 @@ export class TextSession implements AgentSession {
     }
   }
 
-  private events(watch: TurnWatch) {
+  private events(wait: TurnWait) {
     return {
-      activity: () => watch.activity(),
-      retry: (attempt?: number, max?: number) => watch.retry(attempt, max),
-      retryEnd: () => watch.retryEnd()
+      retry: (attempt?: number, max?: number) => wait.retry(attempt, max),
+      retryEnd: () => wait.retryEnd()
     }
   }
 
   private async run(input: Omit<Parameters<TextAgent['run']>[0], 'cwd'>) {
-    const watch = this.watch!
+    const wait = this.wait!
     const cwd = mkdtempSync(join(realpathSync.native(tmpdir()), 'device-text-'))
     try {
       input.signal.throwIfAborted()
       this.beforeStep()
       const text = await waitFor(
-        this.opts.adapter.run({ ...input, cwd, ...this.events(watch) }),
+        this.opts.adapter.run({ ...input, cwd, ...this.events(wait) }),
         input.signal
       )
-      watch.progress()
+      wait.progress()
       if (typeof text !== 'string') throw invalid
       if (Buffer.byteLength(text) > 256 * 1024) throw tooLarge
       return text
@@ -254,8 +251,8 @@ export class TextSession implements AgentSession {
 
   private async invoke(turn: string, call: Request, controller: AbortController) {
     const id = randomUUID()
-    const watch = this.watch!
-    watch.tool()
+    const wait = this.wait!
+    wait.tool()
     try {
       const trace = this.opts.trace?.()
       trace?.note({ delivered: true })
@@ -268,7 +265,7 @@ export class TextSession implements AgentSession {
       finish?.(toolOutcome(call.tool, answer.output, answer.error, answer.toolReason))
       return answer
     } finally {
-      watch.result()
+      wait.result()
       if (this.pending?.id === id) this.pending = undefined
     }
   }
@@ -276,7 +273,6 @@ export class TextSession implements AgentSession {
   // 一条回复可以带多个调用。逐个交给工作机，审批顺序与模型给出的顺序一致。
   private call(tool: string, args: Obj): Promise<string> {
     const active = this.active
-    if (active) this.watch?.activity()
     const run = this.serial.then(async () => {
       if (!active || this.active !== active || active.controller.signal.aborted)
         throw Error('This turn has ended.')
@@ -326,7 +322,6 @@ export class TextSession implements AgentSession {
       windows: this.opts.windows,
       workspace: this.opts.workspace,
       tool: (name, args) => this.call(name, args),
-      activity: () => this.watch?.activity(),
       trace: this.opts.trace,
       lost: (reason) => {
         if (this.closed) return
@@ -346,23 +341,20 @@ export class TextSession implements AgentSession {
 
   steer(text: string, images: Image[], accepted: () => void) {
     if (this.closed || !this.current || this.current.signal.aborted) return false
-    const submitted = this.submitSteer?.(text, images, accepted) ?? false
-    if (submitted) this.watch?.activity()
-    return submitted
+    return this.submitSteer?.(text, images, accepted) ?? false
   }
 
   private async converse(input: Turn, controller: AbortController) {
     const { signal } = controller
     const { text, images, turn, usage, ...selection } = input
     const chat = await waitFor(this.connect(selection, signal), signal)
-    const watch = this.watch!
+    const wait = this.wait!
     let guard = new LeakGuard()
     let gap = false
     const show = (part: string) => {
       if (!part || signal.aborted || this.active !== active) return
       const next = gap ? paragraphGap(active.shown, part) + part : part
-      if (active.shown.length + next.length > 512000) return controller.abort(tooLarge)
-      if (part.trim()) watch.progress()
+      if (part.trim()) wait.progress()
       gap = false
       active.shown += next
       this.opts.emit({ type: 'delta', text: next })
@@ -379,7 +371,6 @@ export class TextSession implements AgentSession {
       this.submitSteer = (text, images, accepted) =>
         chat.steer!(text, images, () => {
           if (this.active !== active || signal.aborted) return
-          watch.activity()
           boundary()
           beforeSteer = active.shown.length
           gap = false
@@ -399,23 +390,19 @@ export class TextSession implements AgentSession {
           signal,
           usage,
           steerReady,
-          ...this.events(watch),
-          progress: () => watch.progress(),
-          delta: (part) => {
-            watch.activity()
-            show(guard.push(part))
-          }
+          ...this.events(wait),
+          progress: () => wait.progress(),
+          delta: (part) => show(guard.push(part))
         }),
         signal
       )
       signal.throwIfAborted()
-      watch.activity()
       const { rest, leaked } = guard.end()
       show(rest)
       signal.throwIfAborted()
       if (!leaked) {
         if (!active.shown.trim()) throw invalid
-        watch.close()
+        wait.close()
         this.opts.emit({ type: 'complete', text: active.shown.slice(beforeSteer) })
         return
       }
@@ -483,7 +470,6 @@ export class TextSession implements AgentSession {
           toolReason: 'unsupported'
         })
         // 自带工具在执行前已被拦下，没有副作用，可以让模型改用约定格式重答这一步。
-        this.watch?.activity()
         if (++strays >= strayLimit) throw markup
         note =
           '\nYour previous reply was rejected and nothing ran: it called a built-in tool. Built-in tools are disabled. Write the JSON object above as your plain text reply, or answer in plain text.'
@@ -509,7 +495,7 @@ export class TextSession implements AgentSession {
       if (!call) {
         if (next) continue
         append(this.history, { user: clip(text, 5000), assistant: clip(reply, 8000) }, 48000)
-        this.watch?.close()
+        this.wait?.close()
         this.opts.emit({ type: 'delta', text: reply })
         if (!this.closed) this.opts.emit({ type: 'complete', text: reply })
         return
@@ -527,7 +513,9 @@ export class TextSession implements AgentSession {
               : { path: call.args.path },
           error,
           output: error
-            ? 'Workstation action failed or was denied.'
+            ? output === unknownResult
+              ? output
+              : 'Workstation action failed or was denied.'
             : clip(output, call.tool === 'run_command' ? 30100 : 24000)
         },
         96000
@@ -537,49 +525,22 @@ export class TextSession implements AgentSession {
 
   result(packet: Obj) {
     const pending = this.pending
-    if (
-      !pending ||
-      this.closed ||
-      this.current?.signal.aborted ||
-      packet.id !== pending.id ||
-      packet.turn !== pending.turn
-    ) {
-      if (pending && !this.closed && !this.current?.signal.aborted)
-        this.opts.trace?.()?.warn('TOOL_SEQUENCE', {
-          stage: 'tool',
-          toolPhase: 'invalid',
-          toolReason: packet.turn !== pending.turn ? 'turn_mismatch' : 'id_mismatch',
-          confirmed: false
-        })
+    if (!pending) return
+    const { id, turn, output, error, toolReason } = packet
+    if (id !== pending.id || turn !== pending.turn) {
+      this.opts.trace?.()?.warn('TOOL_SEQUENCE', {
+        stage: 'tool',
+        toolPhase: 'invalid',
+        toolReason: turn !== pending.turn ? 'turn_mismatch' : 'id_mismatch',
+        confirmed: false
+      })
       return
     }
-    if (
-      typeof packet.output !== 'string' ||
-      (packet.error !== undefined && typeof packet.error !== 'boolean')
-    ) {
-      this.opts.trace?.()?.fail('PROTOCOL_INVALID', {
-        stage: 'tool',
-        toolPhase: 'invalid',
-        toolReason: 'invalid_response',
-        confirmed: false
-      })
-      return this.current?.abort(new Fault('PROTOCOL_INVALID', { stage: 'tool' }))
-    }
-    if (packet.output.length >= (this.opts.adapter.requiresTools === 2 ? 7 * 1024 * 1024 : 2000000)) {
-      this.opts.trace?.()?.fail('STREAM_TOO_LARGE', {
-        stage: 'tool',
-        toolPhase: 'invalid',
-        toolReason: 'limit_exceeded',
-        confirmed: false
-      })
-      return this.current?.abort(tooLarge)
-    }
     this.pending = undefined
-    pending.resolve({
-      output: packet.output,
-      error: packet.error === true,
-      toolReason: packet.toolReason
-    })
+    if (typeof output === 'string' && (error === undefined || typeof error === 'boolean'))
+      return pending.resolve({ output, error: error === true, toolReason })
+    // 回执无法识别时，只把这次调用按结果未知告诉模型。
+    pending.resolve({ output: unknownResult, error: true, toolReason: 'invalid_response' })
   }
 
   async send(
@@ -593,36 +554,24 @@ export class TextSession implements AgentSession {
       throw new AgentError('请在有效会话内发送一条不为空且长度合适的消息。')
     const selection = this.select(model, effort)
     const { adapter, tools } = this.opts
-    const first = !this.attempted
-    this.attempted = true
     const native =
       !!adapter.open && !this.textOnly && (!adapter.requiresTools || tools === adapter.requiresTools)
     // 原生会话自己保存上下文，只需在首条消息里给一次。文本协议每一步都要重新带上。
-    if (!native && context) this.earlier = context
+    if (context) this.earlier = context
     const controller = (this.current = new AbortController())
     const { signal } = controller
-    const watch = (this.watch = new TurnWatch(
-      (stage) => {
-        this.opts.trace?.()?.fail('TIMEOUT', { stoppedBy: 'timeout', stage })
-        controller.abort(idleTimeout)
-      },
-      responseWait ? this.opts.emit : undefined
-    ))
-    signal.addEventListener('abort', () => watch.close(), { once: true })
+    const wait = (this.wait = new TurnWait(responseWait ? this.opts.emit : undefined))
+    signal.addEventListener('abort', () => wait.close(), { once: true })
     try {
       // 迟到的回报只能交给发出时绑定的轮次。没有绑定能力的旧计量器忽略过期回包。
       const meter = this.opts.meter
-      const report =
+      const usage =
         meter?.bindUsage?.() ??
         (meter
           ? (counts: Counts) => {
               if (this.current === controller && !signal.aborted) meter.usage(counts)
             }
           : undefined)
-      const usage = (counts: Counts) => {
-        watch.activity()
-        report?.(counts)
-      }
       const input = { ...selection, text, turn, usage }
       this.opts.trace?.()?.note({
         mode: native ? 'native' : 'text',
@@ -634,7 +583,6 @@ export class TextSession implements AgentSession {
           return await this.converse({ ...input, text: withContext(text, context), images }, controller)
         } catch (error) {
           if (
-            !first ||
             !adapter.requiresTools ||
             !(error instanceof HookUnavailable) ||
             this.active?.toolStarted ||
@@ -646,7 +594,6 @@ export class TextSession implements AgentSession {
           this.opts.trace?.()?.note({ mode: 'text', stage: 'model' })
           this.textOnly = true
           this.active = undefined
-          this.earlier = context
           void this.chat?.then(
             (chat) => chat.close(),
             () => {}
@@ -657,14 +604,9 @@ export class TextSession implements AgentSession {
       }
       await this.exchange(input, controller)
     } catch (e) {
-      watch.close()
+      wait.close()
       if (this.closed) return
       const reason = signal.aborted ? signal.reason : e
-      if (reason === idleTimeout) {
-        this.close()
-        this.opts.fatal(idleMessage)
-        return
-      }
       const trace = this.opts.trace?.()
       if (reason instanceof Fault) trace?.fail(reason.code, reason.details)
       else if (reason === invalid || reason === tooLarge || reason === markup)
@@ -688,10 +630,7 @@ export class TextSession implements AgentSession {
       else if (reason === limited) trace?.fail('POLICY_LIMIT', { stoppedBy: 'policy' })
       else if (signal.aborted) trace?.fail('CANCELLED', { stoppedBy: 'user' })
       else trace?.fail('REQUEST_FAILED')
-      if (signal.aborted && reason instanceof Fault) {
-        this.close()
-        this.opts.fatal(reason.message)
-      } else if (signal.aborted && !reasons.has(reason)) {
+      if (signal.aborted && !reasons.has(reason)) {
         this.opts.emit({ type: 'complete', text: this.active?.shown ?? '' })
       } else {
         this.opts.emit({
@@ -705,10 +644,10 @@ export class TextSession implements AgentSession {
         })
       }
     } finally {
-      watch.close()
+      wait.close()
       // 上游可能先于工作机回执报错退出。解除串行队列中的等待，避免卡住下一轮。
       if (this.pending?.turn === turn) controller.abort()
-      this.watch = undefined
+      this.wait = undefined
       this.submitSteer = undefined
       this.active = undefined
       this.current = undefined

@@ -1,4 +1,4 @@
-import { fault, type Fault } from '../core/diagnostics.ts'
+import { fault, type Code, type Fault } from '../core/diagnostics.ts'
 import { systemCode } from '../core/runtime-io.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs'
@@ -12,14 +12,11 @@ import { AgentError, type TextAgent, type WorkChat } from './types.ts'
 export type Host = Parameters<NonNullable<TextAgent['open']>>[0]
 export type Input = Parameters<WorkChat['send']>[0]
 export type Packet = Record<string, unknown>
-export const noteActivity = (host: Host, input?: Input) => {
-  const notify = input?.activity ?? host.activity
-  notify?.()
-}
 export type Run = {
   input: Input
   stop: string
-  mismatched: boolean
+  // 由桥结束本轮的原因。会话仍可继续。
+  refused?: { code: Code; message: string }
   aborting: boolean
   cancelInterrupt?: () => void
   finish: (error?: string) => void
@@ -51,7 +48,12 @@ export abstract class ProcessChat implements WorkChat {
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), `bridge-${name}-chat-`)))
     this.cwd = join(this.root, 'work')
     mkdirSync(this.cwd, { mode: 0o700 })
-    this.server = new WorkMcp(host.tool, host.trace, host.activity)
+    // 进程跨轮存活。已取消或被拒绝的那一轮不能再操作工作机，也不能借用下一轮的编号。
+    this.server = new WorkMcp(async (tool, args) => {
+      const run = this.run
+      if (!run || run.refused || run.input.signal.aborted) throw Error('This turn has ended.')
+      return host.tool(tool, args)
+    }, host.trace)
   }
 
   protected abstract handle(message: Packet): void
@@ -72,33 +74,23 @@ export abstract class ProcessChat implements WorkChat {
     }))
     child.once('close', (code, signal) => this.exited(code, signal))
     child.on('error', (e) => this.kill(fault('PROCESS_START', { systemCode: systemCode(e) })))
+    // 输入或输出管道断开后无法再与进程通信。日志管道不影响对话。
     child.stdout.on('error', () => this.kill(fault('PROCESS_OUTPUT')))
-    child.stderr.on('error', () => this.kill(fault('PROCESS_OUTPUT')))
     child.stdin.on('error', () => this.kill(fault('PROCESS_INPUT')))
+    child.stderr.on('error', () => {})
     child.stderr.resume()
-    const read = lineReader(maxLine, (line) => {
-      if (!line.trim()) return
-      const value: unknown = JSON.parse(line)
-      if (!record(value)) throw Error()
-      this.handle(value)
-      this.host.trace?.()?.note({ last: 'rpc' })
-    })
+    const read = lineReader(
+      maxLine,
+      (line) => {
+        const value: unknown = JSON.parse(line)
+        if (!record(value)) throw Error()
+        this.handle(value)
+        this.host.trace?.()?.note({ last: 'rpc' })
+      },
+      (code) => this.host.trace?.()?.warn(code)
+    )
     child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk: string) => {
-      try {
-        read(chunk)
-      } catch (e) {
-        this.kill(
-          fault(
-            e instanceof SyntaxError
-              ? 'STREAM_INVALID_JSON'
-              : e instanceof Error && e.message === '单行数据过长。'
-                ? 'STREAM_TOO_LARGE'
-                : 'STREAM_INVALID_EVENT'
-          )
-        )
-      }
-    })
+    child.stdout.on('data', read)
   }
 
   protected write(data: Packet) {
@@ -106,14 +98,12 @@ export abstract class ProcessChat implements WorkChat {
     this.child.stdin.write(JSON.stringify(data) + '\n')
   }
 
-  // RPC 和握手共用本轮的看门狗。只有匹配的回包才能续时。
-  protected request(id: string, data: Packet, activity?: () => void): Promise<Packet> {
+  protected request(id: string, data: Packet): Promise<Packet> {
     return new Promise((resolve, reject) => {
       const finish = (reply?: Packet, error?: Error) => {
         if (!this.pending.delete(id)) return
-        if (!reply) return reject(error ?? this.cause ?? new AgentError(this.failed))
-        activity?.()
-        resolve(reply)
+        if (reply) resolve(reply)
+        else reject(error ?? this.cause ?? new AgentError(this.failed))
       }
       this.pending.set(id, finish)
       // 有些 CLI 先通知本轮结束，不再答复中断命令。
@@ -132,30 +122,40 @@ export abstract class ProcessChat implements WorkChat {
   protected answer(id: unknown, reply?: Packet) {
     this.pending.get(String(id))?.(reply)
   }
-  // 优先本轮回调；回退主机会话回调时用 live 阻止过期回包刷新下一轮。
-  protected activityFor(input: Input, live: () => boolean = () => true) {
-    const callback = input.activity ?? this.host.activity
-    return callback ? () => (live() ? callback() : undefined) : undefined
-  }
 
   // 应答可能晚于结算到达，只能结束发起中止的那一轮。
+  // 智能体没有接受中止时等它自己结束本轮，下一条消息排在其后，避免两轮的输出混在一起。
   protected abort(run: Run) {
     if (this.run !== run || run.aborting) return
     run.aborting = true
     this.interrupt().then(
       () => run.finish(this.cancelled),
       () => {
-        if (this.run === run) this.kill(fault('CANCELLED', { stoppedBy: 'user' }))
-        run.finish(this.cancelled)
+        if (this.run !== run) return
+        // 隔离或模型已不符合要求，又无法中断，只能结束进程。
+        if (run.refused) return this.kill(fault(run.refused.code))
+        run.aborting = false
+        this.host.trace?.()?.warn('AGENT_RPC_FAILED', { stage: 'rpc' })
       }
     )
   }
 
+  // 结束本轮并说明原因，不影响会话。
+  protected refuse(run: Run, code: Code, message: string) {
+    run.refused ??= { code, message }
+    this.abort(run)
+  }
+
   async send(input: Input) {
+    input.signal.throwIfAborted()
+    // 上一轮取消后智能体一直没有停下，用户又取消了排在后面的这条消息，只能结束进程。
+    const stuck = () => this.kill(fault('CANCELLED', { stoppedBy: 'user' }))
+    input.signal.addEventListener('abort', stuck, { once: true })
     await this.settled
+    input.signal.removeEventListener('abort', stuck)
     input.signal.throwIfAborted()
     if (this.closed) throw new AgentError(this.failed)
-    // 会话内设置属于本轮，活动中断时解除悬挂等待，不按固定时限结束进程。
+    // 会话内设置属于本轮，用户中止时解除等待。
     const prepareAbort = () => this.cancelPending()
     input.signal.addEventListener('abort', prepareAbort, { once: true })
     try {
@@ -169,15 +169,15 @@ export abstract class ProcessChat implements WorkChat {
       run = {
         input,
         stop: '',
-        mismatched: false,
         aborting: false,
         finish: (error) => {
           if (this.run !== run) return
           this.run = undefined
           run.cancelInterrupt?.()
-          if (error && run.mismatched)
-            this.host.trace?.()?.fail('MODEL_MISMATCH', { stoppedBy: 'plugin' })
-          if (error) reject(new AgentError(error))
+          if (run.refused) {
+            this.host.trace?.()?.fail(run.refused.code, { stoppedBy: 'plugin' })
+            reject(new AgentError(run.refused.message))
+          } else if (error) reject(new AgentError(error))
           else resolve()
         }
       }
@@ -191,17 +191,14 @@ export abstract class ProcessChat implements WorkChat {
       () => {
         accepted = true
         trace?.note({ delivered: true, stage: 'stream' })
-        if (this.run === run && !input.signal.aborted) input.steerReady?.()
+        if (input.signal.aborted) this.abort(run)
+        else if (this.run === run) input.steerReady?.()
       },
       () => run.finish(this.failed)
     )
+    // 提交得到确认前中止不会生效，等确认后立即中止。
     const abort = () => {
-      if (this.run !== run) return
-      if (accepted) return this.abort(run)
-      // 提交尚未被确认时中止，解除等待并结束进程，避免悬挂的提交一直占用本轮。
-      this.cancelPending()
-      run.finish(this.cancelled)
-      this.kill(fault('CANCELLED', { stoppedBy: 'user' }))
+      if (accepted) this.abort(run)
     }
     input.signal.addEventListener('abort', abort, { once: true })
     try {
@@ -211,7 +208,7 @@ export abstract class ProcessChat implements WorkChat {
     }
   }
 
-  protected kill(reason: Fault = fault('STREAM_INVALID_EVENT')) {
+  private kill(reason: Fault) {
     this.cause ??= reason
     this.child?.kill('SIGKILL')
   }
@@ -254,7 +251,7 @@ export abstract class ProcessChat implements WorkChat {
     this.closed = true
     this.server.close()
     child.stdin.end()
-    const timer = setTimeout(() => this.kill(), 1200)
+    const timer = setTimeout(() => child.kill('SIGKILL'), 1200)
     timer.unref()
     child.once('close', () => clearTimeout(timer))
   }

@@ -8,9 +8,8 @@ export type Profile = { id: string; label: string; adapter: TextAgent }
 
 export type WorkCall = (name: string, args: Record<string, unknown>) => Promise<string>
 
-export type SessionActivity = {
-  // 活动不携带正文。展示重试仅使用上游明确报告的次数。
-  activity?: () => void
+export type RetryEvents = {
+  // 展示重试仅使用上游明确报告的次数。
   retry?: (attempt?: number, maxAttempts?: number) => void
   retryEnd?: () => void
 }
@@ -20,7 +19,7 @@ export type WorkChat = {
   // false 仅表示尚未交付，可以排队。交给上游后只凭实际接收信号确认，禁止自动重发。
   steer?: (text: string, images: readonly Image[], accepted: () => void) => boolean
   send: (
-    input: SessionActivity & {
+    input: RetryEvents & {
       model: string
       effort?: string
       text: string
@@ -59,7 +58,7 @@ export type TextAgent = {
   requiresTools?: 2
   models: (signal?: AbortSignal) => Promise<ModelCatalog>
   run: (
-    input: SessionActivity & {
+    input: RetryEvents & {
       model: string
       effort?: string
       prompt: string
@@ -76,8 +75,7 @@ export type TextAgent = {
     windows: boolean
     tool: WorkCall
     openingSignal?: AbortSignal
-    activity?: () => void
-    // 会话已无法继续，例如进程退出。上下文随之丢失，不能悄悄重建。
+    // 仅在智能体进程退出时调用。上下文随之丢失，不能悄悄重建。
     lost: (reason?: Fault) => void
     trace?: () => Trace | undefined
   }) => Promise<WorkChat>

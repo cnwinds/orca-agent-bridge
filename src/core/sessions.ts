@@ -8,6 +8,7 @@ import { isRelay } from './models.ts'
 
 export type Workspace = NonNullable<State['workspace']>
 export const accessChanged = '执行权限已切换，请重新发送这条消息。'
+const stale = '授权已变化，请核对后重试。'
 
 type Host = {
   client: CenterClient
@@ -16,6 +17,8 @@ type Host = {
   offers: (agent: Provider, model: string) => boolean
   label: (agent: Provider, model: string) => string | undefined
   fullAccess: (project: Workspace) => boolean
+  // 保存或收回项目的长期授权。current 在保存前后核对，不再成立时不留下授权。
+  trust?: (project: Workspace, enabled: boolean, current: () => boolean) => Promise<void>
   title?: () => string
   changed?: () => void
   // 等正在进行的目录读取结束。
@@ -35,14 +38,12 @@ type Slot = {
   revision: number
   // 发送前的核对或传图期间，用户已经点了停止。
   cancelled?: boolean
-  used: number
 }
 
 // 每个 Pi Chat 窗口一个会话，按窗口启动时的目录绑定项目，切换侧栏项目不影响它们。
 export class Sessions {
   private readonly host: Host
   private readonly slots = new Set<Slot>()
-  private clock = 0
 
   constructor(host: Host) {
     this.host = host
@@ -60,11 +61,12 @@ export class Sessions {
       },
       open: async (model, agent, thread) => {
         this.checkAdmission()
-        // 同一窗口换用另一个服务时先结束原来的会话。
+        if (!this.host.offers(agent, model)) throw Error('中心未授权使用该模型。')
+        // 同一窗口换用另一个服务时结束原来的会话。
         this.end(slot)
         slot = undefined
-        if (!this.host.offers(agent, model)) throw Error('中心未授权使用该模型。')
-        const next = (slot = this.reserve(emit))
+        const next: Slot = (slot = { emit, sending: false, revision: 0 })
+        this.slots.add(next)
         return this.start(next, cwd, model, agent, thread)
       },
       access: () => this.info(slot),
@@ -86,20 +88,22 @@ export class Sessions {
         s.sending = true
         return this.start(s, cwd, model, view.agent, thread)
       },
-      decide: (id, accept, grant) => this.answer(slot, id, accept, grant),
+      decide: (id, accept, grant, scope) => this.answer(slot, id, accept, grant, 'chat', scope),
       sessionAccess: (expected, enabled, current) => this.change(slot, expected, enabled, current),
+      projectAccess: (expected, enabled, current) =>
+        this.changeProject(slot, expected, enabled, current),
       send: (text, effort, model, extra) => this.send(slot, text, effort, model, extra),
       steer: async (turn, id, text, images) => {
         const current = slot
         if (!current?.project || !current.conversation) return false
         const { project, conversation } = current
         await this.verify(current, project)
-        const { agent, model, fullAccess } = conversation.view
+        const { agent, model } = conversation.view
         if (
           current !== slot ||
           current.cancelled ||
           !this.host.offers(agent, model) ||
-          (fullAccess && !this.canRun(current))
+          (conversation.unrestricted && !this.canRun(current))
         )
           return false
         return conversation.steer(turn, id, text, images)
@@ -112,26 +116,6 @@ export class Sessions {
     }
   }
 
-  // 达到上限时让最久没有使用的空闲会话退出。它的窗口保留，再次发送时重新接入。
-  private reserve(emit: Slot['emit']): Slot {
-    const { limit } = this.host.client
-    while (this.slots.size >= limit) {
-      const [idle] = [...this.slots]
-        .filter(({ sending, conversation }) => !sending && conversation?.view.status === 'ready')
-        .sort((a, b) => a.used - b.used)
-      if (!idle)
-        throw Error(
-          limit === 1
-            ? '另一个 Pi Chat 正在启动、执行任务或等待审批，请等它结束后再试。'
-            : '同时进行的会话已达 ' + limit + ' 个，请等其中一个完成后再试。'
-        )
-      this.lost(idle, '')
-    }
-    const slot: Slot = { emit, sending: false, used: ++this.clock, revision: 0 }
-    this.slots.add(slot)
-    return slot
-  }
-
   private async start(
     slot: Slot,
     cwd: string,
@@ -140,6 +124,7 @@ export class Sessions {
     thread?: string
   ): Promise<Opened> {
     const { client, offers, label, fullAccess, settled, started } = this.host
+    let replaced = !slot.conversation
     try {
       if (!client.concurrent) await settled()
       const project = await this.locate(cwd)
@@ -149,6 +134,7 @@ export class Sessions {
       if (!offers(agent, model)) throw Error('中心已不再提供该模型，请重新选择。')
       slot.project = project
       // 一直保留原会话供撤权，直到核对完成且能同步替换执行器。
+      replaced = true
       slot.conversation?.stop()
       started()
       slot.conversation = client.open({
@@ -159,11 +145,13 @@ export class Sessions {
         fullAccess: !isRelay(model) && (slot.granted === true || fullAccess(project)),
         thread,
         event: slot.emit,
+        elevated: () => this.canRun(slot),
         ended: (reason) => this.lost(slot, reason)
       })
       return await slot.conversation.ready
     } catch (e) {
-      this.end(slot)
+      // 还没有替换时，原会话继续可用。
+      if (replaced) this.end(slot)
       throw e
     } finally {
       slot.sending = false
@@ -184,15 +172,14 @@ export class Sessions {
     // 核对项目期间状态仍是空闲，此时不能把会话让给新窗口。
     slot.sending = true
     slot.cancelled = false
-    slot.used = ++this.clock
     try {
       const { agent } = conversation.view
       await this.verify(slot, project)
       if (model && !this.host.offers(agent, model)) throw Error('中心已不再提供该模型，请重新选择。')
-      // 用户在传输中升权时，本轮仍使用原有受限执行器。降权禁止沿用旧执行器。
+      // 授权失效后不能沿用已经放开限制的执行器。
       if (
         (model && isRelay(model) !== isRelay(conversation.view.model)) ||
-        (conversation.view.fullAccess && !this.canRun(slot))
+        (conversation.unrestricted && !this.canRun(slot))
       ) {
         this.lost(slot, accessChanged)
         throw Error(accessChanged)
@@ -208,7 +195,9 @@ export class Sessions {
   private canRun(slot: Slot) {
     return (
       !!slot.project &&
-      !isRelay(slot.conversation!.view.model) &&
+      !!slot.conversation &&
+      this.slots.has(slot) &&
+      !isRelay(slot.conversation.view.model) &&
       (slot.granted === true || this.host.fullAccess(slot.project))
     )
   }
@@ -238,17 +227,17 @@ export class Sessions {
   access(id: string) {
     return this.info(this.find(id))
   }
-  private checkAccess(slot: Slot, expected: WindowAccess) {
+  private unchanged(slot: Slot, expected: WindowAccess) {
     const current = this.info(slot)
-    if (
-      !current ||
-      current.id !== expected.id ||
-      current.scope !== expected.scope ||
-      current.revision !== expected.revision ||
-      current.scope === 'relay' ||
-      current.scope === 'project'
+    return (
+      current?.id === expected.id &&
+      current.scope === expected.scope &&
+      current.revision === expected.revision &&
+      current.scope !== 'relay'
     )
-      throw Error('授权已变化，请核对后重试。')
+  }
+  private checkAccess(slot: Slot, expected: WindowAccess) {
+    if (!this.unchanged(slot, expected) || expected.scope === 'project') throw Error(stale)
   }
   private async change(
     slot: Slot | undefined,
@@ -262,12 +251,27 @@ export class Sessions {
       await this.verify(slot, slot.project)
       this.checkAccess(slot, expected)
       const { agent, model } = slot.conversation.view
-      if (!current() || !this.host.offers(agent, model) || slot.cancelled) throw Error(accessChanged)
+      if (!current() || !this.host.offers(agent, model)) throw Error(accessChanged)
     }
     slot.revision++
     slot.granted = enabled
-    if (!enabled && slot.conversation.view.fullAccess) this.lost(slot, accessChanged)
+    if (!enabled && slot.conversation.unrestricted) this.lost(slot, accessChanged)
     else this.host.changed?.()
+  }
+  private async changeProject(
+    slot: Slot | undefined,
+    expected: WindowAccess,
+    enabled: boolean,
+    current: () => boolean
+  ) {
+    const { project, conversation } = slot ?? {}
+    if (!slot || !project || !conversation || !this.host.trust) throw Error('会话已结束。')
+    const { agent, model } = conversation.view
+    const valid = () =>
+      current() && this.unchanged(slot, expected) && (!enabled || this.host.offers(agent, model))
+    if (enabled) await this.verify(slot, project)
+    if ((expected.scope === 'project') === enabled || !valid()) throw Error(stale)
+    await this.host.trust(project, enabled, valid)
   }
   async setAccess(id: string, enabled: boolean) {
     const expected = this.access(id)
@@ -279,22 +283,26 @@ export class Sessions {
     id: string,
     accept: boolean,
     grant?: WindowAccess,
-    via: 'chat' | 'control' | 'panel' = 'chat'
+    via: 'chat' | 'control' | 'panel' = 'chat',
+    scope: 'session' | 'project' = 'session'
   ) {
     const conversation = slot?.conversation
-    if (!slot?.project || !conversation || conversation.view.approval?.id !== id)
-      throw Error('该审批已经失效。')
-    if (accept) await this.verify(slot, slot.project)
-    if (conversation !== slot.conversation || conversation.view.approval?.id !== id)
-      throw Error('该审批已经失效。')
-    if (grant) {
+    const pending = () => conversation === slot?.conversation && conversation?.view.approval?.id === id
+    if (!slot?.project || !conversation || !pending()) throw Error('该审批已经失效。')
+    if (grant && (!accept || grant.scope !== 'ask')) throw Error(stale)
+    // 同项目的另一个窗口已经授权时，只需批准这一项。
+    if (this.canRun(slot)) grant = undefined
+    if (grant && scope === 'project') await this.changeProject(slot, grant, true, pending)
+    else if (accept) await this.verify(slot, slot.project)
+    if (!pending()) throw Error('该审批已经失效。')
+    if (grant && scope === 'session') {
       this.checkAccess(slot, grant)
       const { agent, model } = conversation.view
-      if (!accept || grant.scope !== 'ask' || !this.host.offers(agent, model)) throw Error(accessChanged)
+      if (!this.host.offers(agent, model)) throw Error(accessChanged)
       slot.granted = true
       slot.revision++
     }
-    conversation.approve(id, accept, false, via, !!grant)
+    conversation.approve(id, accept, false, via, grant && scope)
   }
   async approve(id: string, accept: boolean, scope?: 'session', via: 'control' | 'panel' = 'panel') {
     const slot = [...this.slots].find((s) => s.conversation?.view.approval?.id === id)
@@ -310,7 +318,7 @@ export class Sessions {
       if (slot.conversation && isRelay(slot.conversation.view.model)) continue
       slot.revision++
       slot.granted = false
-      if (!enabled && slot.conversation?.view.fullAccess) this.lost(slot, accessChanged)
+      if (!enabled && slot.conversation?.unrestricted) this.lost(slot, accessChanged)
     }
   }
   close() {
@@ -350,10 +358,8 @@ export class Sessions {
   private async verify(slot: Slot, { id, path }: Workspace) {
     const project = (await this.projects()).find((p) => p.id === id)
     this.check(slot)
-    if (project && rootOf(project.path) === path) return
-    const reason = '项目已从 Orca 移除或目录已变化，请重新打开项目后新建 Pi Chat。'
-    this.lost(slot, reason)
-    throw Error(reason)
+    if (!project || rootOf(project.path) !== path)
+      throw Error('项目已从 Orca 移除或目录已变化，本次没有执行。请重新打开原项目，或新建 Pi Chat。')
   }
 
   // 会话不是由窗口结束的。窗口仍可使用，再次发送会启动新会话。

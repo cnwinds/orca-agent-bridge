@@ -14,6 +14,7 @@ PLUGIN = DIST / "device-bridge"
 DOCS = (
     "README.md", "docs/架构.md", "docs/联调与验收.md", "docs/工具接管方案.md",
     "docs/status/board.md", "docs/CLI运行环境.md", "docs/无头Orca.md", "docs/agents/dispatch.md",
+    "docs/reviews/断开逻辑处理结果.md",
 )
 SIGNED = (
     "orca-plugin.json", "worker.mjs", "THIRD-PARTY-NOTICES.txt",

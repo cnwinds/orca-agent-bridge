@@ -11,23 +11,45 @@ type Dialog = {
 const once = '允许本次'
 const session = '本会话完全访问'
 const project = '本项目完全访问'
-const revoke = '撤销本会话完全访问'
+const revokeSession = '撤销本会话完全访问'
 const revokeProject = '撤销本项目完全访问'
 const deny = '拒绝'
 const done = '关闭'
 const inspectElsewhere = '在工作机核对'
 const hiddenDetails = '内容过长或可能含敏感信息，请在工作机侧栏或用 work approval 查看完整操作并决定。'
-const risk = '允许以你的身份执行命令、联网和修改项目外的文件。'
-const manager =
-  '项目权限需要工作机管理端确认。请在「个人设备桥」工作机页核对中心和项目，或使用 work select、work project 和 work full-access。'
+const risk = '允许以你的身份执行命令、联网和修改项目外的文件，立即生效，不再询问。'
+const leftover = '\n命令已启动的后台程序不会停止，需要时请自行结束。'
+// 每个选项的确认说明和完成提示。
+const changes: Record<string, { enable: boolean; lasting: boolean; text: string; result: string }> = {
+  [session]: {
+    enable: true,
+    lasting: false,
+    text: risk + '\n只限当前会话，关闭或断开后失效。',
+    result: '已开启本会话完全访问，立即生效。'
+  },
+  [project]: {
+    enable: true,
+    lasting: true,
+    text:
+      risk +
+      '\n对此中心的直连模型在本项目的全部会话有效，包括以后新建的，重启后保留。可用 /bridge-permissions 撤销。',
+    result: '已开启本项目完全访问，立即生效，重启后保留。'
+  },
+  [revokeSession]: {
+    enable: false,
+    lasting: false,
+    text: '立即关闭当前会话的完全访问，正在以完全访问运行的任务会停止。' + leftover,
+    result: '已撤销本会话完全访问。'
+  },
+  [revokeProject]: {
+    enable: false,
+    lasting: true,
+    text: '立即关闭本项目全部会话的完全访问，正在以完全访问运行的任务会停止。' + leftover,
+    result: '已撤销本项目完全访问。'
+  }
+}
 const scopeText = { ask: '逐次审批', session, project, relay: '中转 · 始终逐次审批' }
 const expiry = '从首次请求起 ' + approvalTimeoutSeconds + ' 秒内未处理自动拒绝。'
-
-function status(info: WindowAccess) {
-  const { scope, fullAccess } = info
-  const pending = !fullAccess && (scope === 'session' || scope === 'project')
-  return scopeText[scope] + (pending ? '（下一轮生效）' : '')
-}
 
 // Orca 的问题正文可由 agent read 读取。只发完整、可核对的短预览，不能在截断或遮盖后批准。
 const hidden = /[\x00-\x09\x0b-\x1f\x7f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/
@@ -118,9 +140,9 @@ export function permissionDialogs(
     }
     const failed = () =>
       end(ask ? '未能确认操作，请核对工作机的待审批记录。' : '权限已变化或操作失败，请重新查看。')
-    const answer = (allow: boolean, grant?: WindowAccess) => {
+    const answer = (allow: boolean, grant?: WindowAccess, scope?: 'session' | 'project') => {
       if (!ask || !target.decide) return failed()
-      void target.decide(ask.id, allow, grant).catch(failed)
+      void target.decide(ask.id, allow, grant, scope).catch(failed)
     }
     const title = ask
       ? ask.kind === 'edit'
@@ -131,15 +153,16 @@ export function permissionDialogs(
       const value = target.access?.()
       return value?.id === info.id ? value : undefined
     }
-    const show = (warning = '') => {
+    const show = () => {
       const offered = latest()
       if (!offered) return failed()
       const { scope } = offered
       const options: string[] = ask ? [once] : []
       if (scope === 'ask' && target.sessionAccess) options.push(session)
-      if (!ask && scope === 'session') options.push(revoke)
-      if (scope !== 'relay' && scope !== 'project') options.push(project)
-      if (!ask && scope === 'project') options.push(revokeProject)
+      if (!ask && scope === 'session') options.push(revokeSession)
+      if ((scope === 'ask' || (!ask && scope === 'session')) && target.projectAccess)
+        options.push(project)
+      if (!ask && scope === 'project' && target.projectAccess) options.push(revokeProject)
       options.push(ask ? deny : done)
       if (ask && !detail) options.splice(0, options.length, inspectElsewhere, deny)
       send(
@@ -147,13 +170,7 @@ export function permissionDialogs(
           method: 'select',
           title,
           options,
-          message: [
-            where(offered),
-            status(offered),
-            warning,
-            ask && (detail || hiddenDetails),
-            ask && expiry
-          ]
+          message: [where(offered), scopeText[scope], ask && (detail || hiddenDetails), ask && expiry]
             .filter(Boolean)
             .join('\n\n')
         },
@@ -167,32 +184,13 @@ export function permissionDialogs(
             return end(ask ? '请在工作机侧栏或用 work approval 处理待审批操作。' : '已关闭权限管理。')
           if (p.value === done) {
             const now = latest()
-            return now ? end('当前权限为' + status(now) + '。') : failed()
+            return now ? end('当前权限为' + scopeText[now.scope] + '。') : failed()
           }
           if (p.value === inspectElsewhere) return end(hiddenDetails)
           if (p.value === deny || p.value === once) return answer(p.value === once)
-          const choice = p.value
-          const persistent = choice === project || choice === revokeProject
-          const enable = choice === session || choice === project
-          const explain = persistent
-            ? manager +
-              (enable
-                ? ' 开启后对该中心已授权的直连服务长期有效。' + risk
-                : ' 关闭后该项目的完全访问立即失效。') +
-              '\n请在管理端完成后再确认。'
-            : enable
-              ? risk + ' 只限当前会话，关闭或断开后失效。'
-              : '立即关闭当前会话的完全访问。'
+          const { enable, lasting, text, result } = changes[p.value]
           send(
-            {
-              method: 'confirm',
-              title: choice + '？',
-              message:
-                where(offered) +
-                '\n' +
-                explain +
-                (ask ? '\n确认后仅本次操作按原有权限执行，完全访问从下一轮生效。' : '')
-            },
+            { method: 'confirm', title: p.value + '？', message: where(offered) + '\n' + text },
             (p) => {
               if (
                 (p.cancelled !== undefined && p.cancelled !== false) ||
@@ -201,25 +199,10 @@ export function permissionDialogs(
               )
                 return failed()
               if (!p.confirmed) return show()
-              if (persistent) {
-                // 原生回执没有管理员身份，不能据此写入长期信任。只认管理端已经生效的实际状态。
-                const now = latest()
-                if (!now) return failed()
-                if ((now.scope === 'project') !== enable) {
-                  if (ask) return show('管理端尚未确认项目授权，请选择本次操作的处理方式。')
-                  return end('尚未核实项目权限变更。' + manager)
-                }
-                if (ask) return answer(true)
-                return end('当前权限为' + status(now) + '。')
-              }
-              if (ask) return answer(true, offered)
-              if (!target.sessionAccess) return failed()
-              void target
-                .sessionAccess(offered, enable, () => active === current)
-                .then(
-                  () => end(enable ? '已授权本会话，下一轮启用完全访问。' : '已撤销本会话完全访问。'),
-                  failed
-                )
+              if (ask) return answer(true, offered, lasting ? 'project' : 'session')
+              const change = lasting ? target.projectAccess : target.sessionAccess
+              if (!change) return failed()
+              void change(offered, enable, () => active === current).then(() => end(result), failed)
             }
           )
         }

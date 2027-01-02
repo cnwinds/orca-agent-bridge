@@ -10,7 +10,6 @@ export type SavedThread = {
   home: string
   // 上轮因额度中断时仅保留中心侧的身份摘要。下次接入优先选其他可用登录。
   limitedAccount?: string
-  resumeBlocked?: true
   full: boolean
   at: number
 }
@@ -92,12 +91,7 @@ export class Threads {
   // 异步等待账号与执行器期间，其他窗口可能已经占用、替换或删除原记录。
   // 最后一次检查与 hold 之间不能让出事件循环。
   canResume(row: SavedThread) {
-    return (
-      this.load().get(row.id) === row &&
-      !this.held.has(row.id) &&
-      !row.resumeBlocked &&
-      !row.limitedAccount
-    )
+    return this.load().get(row.id) === row && !this.held.has(row.id) && !row.limitedAccount
   }
 
   // 同一个会话只能由一个进程打开。窗口重开时，上一个进程可能还没有退出，稍等片刻。

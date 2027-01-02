@@ -395,7 +395,7 @@ test('开启完全访问需要确认，授权变化后旧确认失效，关闭�
   s.sessions = active().sessions
   await post()
   await view.toggle(full)
-  assert.ok(view.find({ text: /正在运行的任务不会中断，新权限从下一轮开始生效/ }))
+  assert.ok(view.find({ text: /确认后立即生效，不打断正在运行的任务/ }))
   assert.ok(!view.find({ text: /任务会停止/ }))
   s.native.fullAccess = true
   s.native.grantId = 'third'
@@ -409,7 +409,7 @@ test('开启完全访问需要确认，授权变化后旧确认失效，关闭�
   await clean(view)
 })
 
-test('会话权限开关授予需确认，撤权立即，下一轮生效时不误报当前完全访问', async () => {
+test('会话权限开关授予需确认，撤权立即，授权后立即显示为完全访问', async () => {
   const s = active(false)
   const [session] = s.sessions
   session.status = 'busy'
@@ -421,7 +421,7 @@ test('会话权限开关授予需确认，撤权立即，下一轮生效时不�
   await view.toggle(sessionFull)
   assert.deepEqual(actions, [])
   assert.ok(view.find({ text: /改动项目外的文件和联网/ }))
-  assert.ok(view.find({ text: /不打断正在运行的任务.*下一轮开始生效/ }))
+  assert.ok(view.find({ text: /确认后立即生效，不打断正在运行的任务/ }))
   await view.press({ text: '取消' })
   assert.equal(view.valueOf(sessionFull), false)
   await view.toggle(sessionFull)
@@ -436,8 +436,8 @@ test('会话权限开关授予需确认，撤权立即，下一轮生效时不�
   await view.press({ text: '确认开启本会话完全访问' })
   assert.deepEqual(actions, [{ type: 'setSessionAccess', id: 's1', fullAccess: true }])
   assert.equal(view.valueOf(sessionFull), true)
-  assert.ok(!view.find({ text: '项目一 · 完全访问' }))
-  assert.ok(view.find({ text: '下一轮生效，当前轮次仍按原权限执行。' }))
+  assert.ok(view.find({ text: '项目一 · 完全访问' }))
+  assert.ok(view.find({ text: '本会话完全访问已生效，命令和文件修改不再询问。' }))
   // 撤权立即发送，无需确认。
   session.access = 'session'
   await post()
@@ -447,7 +447,7 @@ test('会话权限开关授予需确认，撤权立即，下一轮生效时不�
   assert.ok(!view.find({ text: '确认开启本会话完全访问' }))
   session.access = 'project'
   await post()
-  assert.ok(view.find({ text: '跟随项目设置，下一轮生效，当前轮次仍按原权限执行。' }))
+  assert.ok(view.find({ text: '跟随项目设置，当前为完全访问。' }))
   assert.equal(view.find(sessionFull)?.disabled, true)
   await clean(view)
 })
@@ -696,7 +696,7 @@ test('各会话的审批在任意页签和项目都可处理，旧状态和不�
   await clean(view)
 })
 
-test('审批卡可为直连 ask 会话确认完全访问，仅本次按旧权限执行，多张卡确认互不共用', async () => {
+test('审批卡可为直连 ask 会话确认完全访问，本轮后续不再询问，多张卡确认互不共用', async () => {
   const s = active(false, { id: 's2', project: '项目二', path: 'D:\\next' })
   const [first, second] = s.sessions
   for (const session of s.sessions) {
@@ -720,7 +720,7 @@ test('审批卡可为直连 ask 会话确认完全访问，仅本次按旧权限
   assert.equal(view.findAll(escalate).length, 2)
   await view.press(view.findAll(escalate)[0])
   assert.deepEqual(actions, [])
-  assert.ok(view.find({ text: /仅本次按旧权限执行，后续轮次生效/ }))
+  assert.ok(view.find({ text: /批准本次操作，并立即允许/ }))
   assert.ok(view.find({ text: /改动项目外的文件和联网/ }))
   assert.equal(view.findAll(confirmText).length, 1)
   await view.press(view.findAll(escalate)[0])

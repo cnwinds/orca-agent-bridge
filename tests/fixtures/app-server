@@ -152,8 +152,13 @@ for await (const data of createInterface({ input: process.stdin })) {
         send({ method: 'environment/disconnected', params: { environmentId } })
         break
       }
-      if (message === 'bad-frame') {
-        process.stdout.write('invalid\n')
+      // 坏行之后仍按正常回合继续输出。
+      if (message === 'bad-frame') process.stdout.write('invalid\n')
+      if (message === 'retry-log') {
+        process.stderr.write(
+          '2026-12-04T00:00:00.000Z  WARN codex_core::responses_retry: retrying response stream' +
+            ' turn_id=' + turnId + ' request=Sampling retries=1 max_retries=5 error=' + credential + '\n'
+        )
         break
       }
       if (message === 'failure') {

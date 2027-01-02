@@ -180,39 +180,51 @@ test('清除只删除这台设备的会话，正在使用的保留到下次', { 
   assert.ok(existsSync(file))
 })
 
-test('图片逐张接收并核对数量，取消后不会带到下一条消息', { timeout: 60000 }, async (t) => {
-  const { runtime, device } = setup(t)
-  const center = runtime()
-  const work = device(center)
-  await work.ask('nativeModels', { sid: randomUUID() })
-  await work.start()
-  const image = { mimeType: 'image/png', data: 'iVBORw0KGgo=' }
-  work.send('image', image)
-  work.send('image', { ...image, mimeType: 'image/webp' })
-  const reply = await work.ask('prompt', { text: '看图', images: 2, context: '早先' })
-  assert.deepEqual(JSON.parse(reply.text), [
-    '早先\n\nCurrent message:\n看图',
-    'data:image/png;base64,iVBORw0KGgo=',
-    'data:image/webp;base64,iVBORw0KGgo='
-  ])
-  work.send('image', image)
-  work.send('cancel')
-  assert.equal((await work.ask('prompt', { text: '不带图' })).text, '["不带图"]')
-  work.send('image', image)
-  const refused = await work.ask('prompt', { text: '看图', images: 1, model: 'plain' })
-  assert.equal(refused.type, 'failure')
-  assert.match(refused.text, /不支持图片/)
-  assert.equal((await work.ask('prompt', { text: '再来' })).type, 'complete')
+test(
+  '图片逐张接收并核对数量，取消或核对失败后不会带到下一条消息，会话可继续',
+  { timeout: 60000 },
+  async (t) => {
+    const { runtime, device } = setup(t)
+    const center = runtime()
+    const work = device(center)
+    await work.ask('nativeModels', { sid: randomUUID() })
+    await work.start()
+    const image = { mimeType: 'image/png', data: 'iVBORw0KGgo=' }
+    work.send('image', image)
+    work.send('image', { ...image, mimeType: 'image/webp' })
+    const reply = await work.ask('prompt', { text: '看图', images: 2, context: '早先' })
+    assert.deepEqual(JSON.parse(reply.text), [
+      '早先\n\nCurrent message:\n看图',
+      'data:image/png;base64,iVBORw0KGgo=',
+      'data:image/webp;base64,iVBORw0KGgo='
+    ])
+    work.send('image', image)
+    work.send('cancel')
+    assert.equal((await work.ask('prompt', { text: '不带图' })).text, '["不带图"]')
+    work.send('image', image)
+    const refused = await work.ask('prompt', { text: '看图', images: 1, model: 'plain' })
+    assert.equal(refused.type, 'failure')
+    assert.match(refused.text, /不支持图片/)
+    assert.equal((await work.ask('prompt', { text: '再来' })).type, 'complete')
 
-  for (const packets of [
-    [['prompt', { text: '少一张', images: 1 }]],
-    [['image', { ...image, mimeType: 'image/svg+xml' }]],
-    [['image', { ...image, data: 'A'.repeat(4.5 * 1024 * 1024 + 4) }]],
-    [['prompt', { text: '过长', context: '字'.repeat(40000) }]]
-  ] as [string, object][][]) {
-    const bad = device(center)
-    await bad.start()
-    for (const [kind, fields] of packets)
-      assert.equal((await bad.ask(kind, fields)).type, 'closed', JSON.stringify(packets).slice(0, 80))
+    // 内容不符的消息只结束这一条，留下的图片作废，同一会话继续可用。
+    const cases: { name: string; images: object[]; prompt: object }[] = [
+      { name: '少一张', images: [], prompt: { images: 1 } },
+      { name: '格式不支持', images: [{ ...image, mimeType: 'image/svg+xml' }], prompt: { images: 1 } },
+      {
+        name: '图片过大',
+        images: [{ ...image, data: 'A'.repeat(4.5 * 1024 * 1024 + 4) }],
+        prompt: { images: 1 }
+      },
+      { name: '一好一坏', images: [image, { ...image, data: '' }], prompt: { images: 2 } },
+      { name: '附带内容过长', images: [], prompt: { context: '字'.repeat(40000) } }
+    ]
+    for (const { name, images, prompt } of cases) {
+      for (const item of images) work.send('image', item)
+      const bad = await work.ask('prompt', { text: name, ...prompt })
+      assert.equal(bad.type, 'failure', name)
+      assert.match(bad.text, /没有发送/, name)
+      assert.equal((await work.ask('prompt', { text: '继续' })).text, '["继续"]', name)
+    }
   }
-})
+)

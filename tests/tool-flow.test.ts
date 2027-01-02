@@ -5,7 +5,7 @@ import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
 import { diagnosticSummary } from '../src/core/diagnostic-copy.ts'
 import { beginTool, toolOutcome, executorPacket, recordCommand } from '../src/core/tool-diagnostic.ts'
 import { dshNames } from '../src/agents/hooked/dsh-tools.ts'
-import { WorkMcp, workTools } from '../src/antigravity/mcp.ts'
+import { unknownResult, WorkMcp, workTools } from '../src/antigravity/mcp.ts'
 import { AntigravitySession } from '../src/antigravity/session.ts'
 import { ProcessChat } from '../src/agents/process-chat.ts'
 import { Conversation } from '../src/core/conversation.ts'
@@ -51,7 +51,7 @@ test('启动握手前子进程退出仍可追溯首因', { timeout: 8000 }, asyn
   assert.equal(row.stage, 'handshake')
   assert.equal(row.systemCode, 'ENOENT')
 })
-test('Antigravity 不接受过期回执，匹配的超大回执立即报错', async (t) => {
+test('Antigravity 忽略过期回执，超大回执照常交付，无法识别的回执作为错误告诉模型', async (t) => {
   const d = local()
   t.after(() => d.close())
   const trace = d.begin('center', 'model', { agent: 'antigravity' })
@@ -67,18 +67,30 @@ test('Antigravity 不接受过期回执，匹配的超大回执立即报错', as
     },
     trace: () => trace
   })
-  Object.assign(session, { turn: 't', call: { id: 'i', finish() {} } })
+  const received: unknown[][] = []
+  Object.assign(session, {
+    turn: 't',
+    call: { id: 'i', finish: (...result: unknown[]) => received.push(result) }
+  })
   session.result({ turn: 'stale', id: 'i', output: 'late' })
+  session.result({ turn: 't', id: 'other', output: 'late' })
+  assert.deepEqual(received, [])
+  const large = 'x'.repeat(2000000)
+  session.result({ turn: 't', id: 'i', output: large })
+  session.result({ turn: 't', id: 'i', output: { text: 'late' } })
+  assert.equal(received.length, 2)
+  assert.ok(received[0][0] === large)
+  assert.equal(received[0][1], false)
+  assert.deepEqual(received[1], [unknownResult, true, 'invalid_response'])
   assert.equal(failures, 0)
-  session.result({ turn: 't', id: 'i', output: 'x'.repeat(2000000) })
-  assert.equal(failures, 1)
   const rows = (await d.query({}, [])).rows
   assert.deepEqual(
-    rows.map((r) => r.code),
-    ['STREAM_TOO_LARGE', 'TOOL_SEQUENCE']
+    rows.map((r) => [r.code, r.toolReason]),
+    [
+      ['TOOL_SEQUENCE', 'id_mismatch'],
+      ['TOOL_SEQUENCE', 'turn_mismatch']
+    ]
   )
-  assert.equal(rows[0].toolReason, 'limit_exceeded')
-  assert.equal(rows[1].toolReason, 'turn_mismatch')
 })
 test('工作机审批超时只回传过期标记，手动拒绝不带该标记', async (t) => {
   const d = local()

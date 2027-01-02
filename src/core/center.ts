@@ -14,7 +14,6 @@ import { AntigravitySession } from '../antigravity/session.ts'
 import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
 import { CodexError, CodexLoginRequired, CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
-import { codexIdleMs, TurnWatch } from './turn-watch.ts'
 import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
 import { newer } from '../update/release.ts'
@@ -283,6 +282,10 @@ export function serveConnection(link: Link, runtime: Runtime) {
     })
   }
   link.announce = announce
+  // 授权收紧立即生效，只结束失去授权的会话。
+  link.restricted = () => {
+    for (const session of [...sessions.values()]) session.check()
+  }
   const updates = deviceUpdates(
     link,
     publisher.version,
@@ -370,188 +373,184 @@ export function serveConnection(link: Link, runtime: Runtime) {
     lookup?.controller.abort()
     stopAll()
   })
+  // 每个包各自成败，不影响同一连接上的其他会话。
   link.onMessage((packet) => {
     try {
-      if (!record(packet) || !safeId(packet.sid)) throw Error()
-      const sid = packet.sid
-      if (packet.kind === 'getUsage') {
-        if (!refreshUsage) refreshUsage = watchUsage(link, config.usage)
-        else refreshUsage()
-        return
-      }
-      if (packet.kind === 'deviceStatus') {
-        const status = updates.report(packet)
-        if (checkVersion && !reported && status) {
-          reported = status
-          if (link.autoUpdate !== false || status.canSwitchSource) announce(true)
-        }
-        return
-      }
-      if (publisher.serve(packet)) return
-      if (packet.kind === 'nativeModels') {
-        void list(sid, service(packet), packet.ref).catch(() => link.close())
-        return
-      }
-      if (packet.kind === 'forget') {
-        // 正在使用的会话不会被删除，工作机稍后会再次请求。
-        void forgetThreads(config, link.id).then(
-          (done) => {
-            if (!closed) link.send({ kind: 'forgotten', sid, done })
-          },
-          () => link.close()
-        )
-        return
-      }
-      if (packet.kind === 'start') {
-        if (sessions.has(sid) || !validPath(packet.workspace) || !safeModel(packet.model)) throw Error()
-        const id = service(packet)
-        const rule = link.access?.[id]
-        const trace = config.diagnostics?.begin(
-          'center',
-          'start',
-          { agent: id, model: packet.model, fullAccess: packet.fullAccess === true },
-          link.id,
-          packet.ref
-        )
-        const refuse = (text = denied, code: Code = 'ACCESS_DENIED') => {
-          const diagnostic = trace?.fail(code)
-          link.send({
-            kind: 'event',
-            sid,
-            event: { type: 'closed', text },
-            ...(validRef(packet.ref) && diagnostic && { diagnostic })
-          })
-        }
-        if (
-          packet.relayed !== undefined &&
-          (packet.relayed !== true ||
-            !link.canRelay ||
-            !packet.model ||
-            packet.fullAccess !== false ||
-            packet.nativeControls !== true ||
-            packet.thread !== undefined)
-        )
-          return refuse()
-        if (config.maintenance?.draining) return refuse(messages.CENTER_UPDATING, 'CENTER_UPDATING')
-        if (sessions.size >= sessionLimit)
-          return refuse(
-            '这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。',
-            'SESSION_LIMIT'
-          )
-        if (isRelay(packet.model)) {
-          if (
-            !config.relay ||
-            packet.relayed ||
-            !forwarded(id).some((row) => row.model === packet.model)
-          )
-            return refuse()
-          try {
-            const route = config.relay.start(
-              link,
-              id,
-              packet.model,
-              sid,
-              packet,
-              config.usage,
-              () => sessions.delete(sid),
-              config.diagnostics,
-              trace
-            )
-            sessions.set(sid, route)
-          } catch (e) {
-            if (e instanceof Fault && e.code === 'SESSION_LIMIT')
-              return refuse('上游中心不支持并发或会话数已达上限。', e.code)
-            if (
-              (e instanceof Fault && e.code === 'ACCESS_DENIED') ||
-              (e instanceof Error && e.message === denied)
-            )
-              return refuse()
-            return refuse('无法向上游中心发起会话，请检查中转连接。', 'CONNECTION_LOST')
-          }
-          return
-        }
-        if (!rule || !direct(id)) return refuse()
-        const entry = cached(id)
-        if (id !== 'codex' && (!entry || packet.nativeControls !== true)) return refuse()
-        let catalog: ModelCatalog | undefined
-        if (entry) {
-          try {
-            catalog = restrict(entry.value, rule)
-          } catch {
-            return refuse()
-          }
-        }
-        // 旧客户端的空模型也必须固定在授权范围内，不能交给中心的任意默认项。
-        const model =
-          packet.model ||
-          (id === 'codex' && rule === '*' ? '' : catalog?.model || (rule === '*' ? '' : rule[0]))
-        if (!allows(rule, model) || (id !== 'codex' && !catalog?.data.some((r) => r.model === model)))
-          return refuse()
-        const central = new Central(
-          link,
-          sid,
-          id,
-          () => stop(sid),
-          config.diagnostics,
-          trace,
-          validRef(packet.ref),
-          packet.relayed === true
-        )
-        sessions.set(sid, central)
-        config.cliSessions?.add(link.id + '/' + sid)
-        central
-          .start(config, {
-            workspace: packet.workspace,
-            model,
-            fullAccess: packet.fullAccess === true,
-            nativeControls: packet.nativeControls === true,
-            steering: packet.steer === 1,
-            tools: packet.tools === 2 ? 2 : undefined,
-            chat: !packet.relayed && packet.chat === 1,
-            thread: typeof packet.thread === 'string' ? packet.thread : undefined,
-            catalog
-          })
-          .catch((e) => {
-            if (e instanceof Fault) trace?.fail(e.code, { canContinue: false, ...e.details })
-            if (e instanceof CodexLoginRequired)
-              trace?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
-            central.fail(...sessionFailure(e, 'SESSION_FAILED'))
-          })
-        return
-      }
-      const session = sessions.get(sid)
-      if (!session) return
-      if (packet.kind === 'stop') return stop(sid)
-      if (
-        config.maintenance?.draining &&
-        !session.busy &&
-        (packet.kind === 'prompt' || packet.kind === 'image')
-      ) {
-        // 已就绪会话的上一个诊断编号已经结算。新请求单独记账，不能沿用旧编号。
-        const code = 'CENTER_UPDATING'
-        config.diagnostics
-          ?.begin('center', 'model', { delivered: false }, link.id, packet.ref)
-          .fail(code)
-        stop(sid)
-        return link.send({
-          kind: 'event',
-          sid,
-          event: { type: 'closed', text: messages[code] },
-          ...(validRef(packet.ref) && { diagnostic: { code, ref: packet.ref } })
-        })
-      }
-      try {
-        session.receive(packet)
-      } catch {
-        // 只停止出错的会话，不影响同一连接上的其他会话。
-        session.fail('收到无法核对的会话信息，已停止本次会话。', 'PROTOCOL_INVALID')
-      }
+      receive(packet)
     } catch {
       config.diagnostics?.begin('center', 'connect', {}, link.id).fail('PROTOCOL_INVALID')
-      stopAll()
-      link.close()
     }
   })
+  function receive(packet: unknown) {
+    if (!record(packet) || !safeId(packet.sid)) throw Error()
+    const sid = packet.sid
+    if (packet.kind === 'getUsage') {
+      if (!refreshUsage) refreshUsage = watchUsage(link, config.usage)
+      else refreshUsage()
+      return
+    }
+    if (packet.kind === 'deviceStatus') {
+      const status = updates.report(packet)
+      if (checkVersion && !reported && status) {
+        reported = status
+        if (link.autoUpdate !== false || status.canSwitchSource) announce(true)
+      }
+      return
+    }
+    if (publisher.serve(packet)) return
+    if (packet.kind === 'nativeModels') {
+      void list(sid, service(packet), packet.ref).catch(() => {})
+      return
+    }
+    if (packet.kind === 'forget') {
+      // 正在使用的会话不会被删除，工作机稍后会再次请求。
+      void forgetThreads(config, link.id)
+        .catch(() => false)
+        .then((done) => link.send({ kind: 'forgotten', sid, done }))
+        .catch(() => {})
+      return
+    }
+    if (packet.kind === 'start') {
+      if (sessions.has(sid)) throw Error()
+      const { workspace, model: requested } = packet
+      const trace = config.diagnostics?.begin(
+        'center',
+        'start',
+        { fullAccess: packet.fullAccess === true },
+        link.id,
+        packet.ref
+      )
+      const refuse = (text = denied, code: Code = 'ACCESS_DENIED') => {
+        const diagnostic = trace?.fail(code)
+        link.send({
+          kind: 'event',
+          sid,
+          event: { type: 'closed', text },
+          ...(validRef(packet.ref) && diagnostic && { diagnostic })
+        })
+      }
+      let id: Provider
+      try {
+        id = service(packet)
+        if (!validPath(workspace) || !safeModel(requested)) throw Error()
+      } catch {
+        return refuse(messages.PROTOCOL_INVALID, 'PROTOCOL_INVALID')
+      }
+      trace?.note({ agent: id, model: requested })
+      const rule = link.access?.[id]
+      if (
+        packet.relayed !== undefined &&
+        (packet.relayed !== true ||
+          !link.canRelay ||
+          !requested ||
+          packet.fullAccess !== false ||
+          packet.nativeControls !== true ||
+          packet.thread !== undefined)
+      )
+        return refuse()
+      if (config.maintenance?.draining) return refuse(messages.CENTER_UPDATING, 'CENTER_UPDATING')
+      if (sessions.size >= sessionLimit)
+        return refuse(
+          '这台工作机同时进行的会话已达 ' + sessionLimit + ' 个，请先结束其中一个。',
+          'SESSION_LIMIT'
+        )
+      if (isRelay(requested)) {
+        if (!config.relay || packet.relayed || !forwarded(id).some((row) => row.model === requested))
+          return refuse()
+        try {
+          const route = config.relay.start(
+            link,
+            id,
+            requested,
+            sid,
+            packet,
+            config.usage,
+            () => sessions.delete(sid),
+            config.diagnostics,
+            trace
+          )
+          sessions.set(sid, route)
+        } catch (e) {
+          if (e instanceof Fault && e.code === 'SESSION_LIMIT')
+            return refuse('上游中心不支持并发或会话数已达上限。', e.code)
+          if (
+            (e instanceof Fault && e.code === 'ACCESS_DENIED') ||
+            (e instanceof Error && e.message === denied)
+          )
+            return refuse()
+          return refuse('无法向上游中心发起会话，请检查中转连接。', 'CONNECTION_LOST')
+        }
+        return
+      }
+      if (!rule || !direct(id)) return refuse()
+      const entry = cached(id)
+      if (id !== 'codex' && (!entry || packet.nativeControls !== true)) return refuse()
+      let catalog: ModelCatalog | undefined
+      if (entry) {
+        try {
+          catalog = restrict(entry.value, rule)
+        } catch {
+          return refuse()
+        }
+      }
+      // 旧客户端的空模型也必须固定在授权范围内，不能交给中心的任意默认项。
+      const model =
+        requested ||
+        (id === 'codex' && rule === '*' ? '' : catalog?.model || (rule === '*' ? '' : rule[0]))
+      if (!allows(rule, model) || (id !== 'codex' && !catalog?.data.some((r) => r.model === model)))
+        return refuse()
+      const central = new Central(
+        link,
+        sid,
+        id,
+        () => stop(sid),
+        config.diagnostics,
+        trace,
+        validRef(packet.ref),
+        packet.relayed === true
+      )
+      sessions.set(sid, central)
+      config.cliSessions?.add(link.id + '/' + sid)
+      central
+        .start(config, {
+          workspace,
+          model,
+          fullAccess: packet.fullAccess === true,
+          nativeControls: packet.nativeControls === true,
+          steering: packet.steer === 1,
+          tools: packet.tools === 2 ? 2 : undefined,
+          chat: !packet.relayed && packet.chat === 1,
+          thread: typeof packet.thread === 'string' ? packet.thread : undefined,
+          catalog
+        })
+        .catch((e) => {
+          if (e instanceof Fault) trace?.fail(e.code, { canContinue: false, ...e.details })
+          if (e instanceof CodexLoginRequired)
+            trace?.fail('AUTH_FAILED', { mode: 'codex', stage: 'auth', canContinue: false })
+          central.fail(...sessionFailure(e, 'SESSION_FAILED'))
+        })
+      return
+    }
+    const session = sessions.get(sid)
+    if (!session) return
+    if (packet.kind === 'stop') return stop(sid)
+    if (config.maintenance?.draining && !session.busy && packet.kind === 'prompt') {
+      // 只拒绝这条新消息，会话留到中心实际停机。先前传来的图片一并作废。
+      session.receive({ kind: 'cancel' })
+      // 已就绪会话的上一个诊断编号已经结算。新请求单独记账，不能沿用旧编号。
+      const code = 'CENTER_UPDATING'
+      config.diagnostics
+        ?.begin('center', 'model', { delivered: false }, link.id, packet.ref)
+        .fail(code, { canContinue: true })
+      return link.send({
+        kind: 'event',
+        sid,
+        event: { type: 'failure', text: messages[code] },
+        ...(validRef(packet.ref) && { diagnostic: { code, ref: packet.ref } })
+      })
+    }
+    session.receive(packet)
+  }
 }
 
 type CentralOptions = {
@@ -687,7 +686,7 @@ class Central {
         })
         if (checking.signal.aborted || this.ended || !allowed()) {
           result.releaseUnsent?.()
-          if (!checking.signal.aborted && !this.ended) this.fail(denied, 'ACCESS_DENIED')
+          if (!checking.signal.aborted) this.emit({ type: 'failure', text: denied }, 'ACCESS_DENIED')
           return
         }
         if (result.error) {
@@ -696,20 +695,21 @@ class Central {
         }
         this.ticket = result.id
       }
-      if (!allowed()) return this.fail(denied, 'ACCESS_DENIED')
+      if (!allowed()) return this.emit({ type: 'failure', text: denied }, 'ACCESS_DENIED')
       this.checking = undefined
       if (this.work) await this.work.send(text, effort, model, extra, turn)
       else await agent.send(text, effort, model, extra)
     } catch (e) {
       if (e instanceof Fault) this.trace?.fail(e.code, e.details)
-      if (!checking.signal.aborted && !this.ended) this.fail(...sessionFailure(e, 'REQUEST_FAILED'))
+      if (checking.signal.aborted) return
+      const [text, code] = sessionFailure(e, 'REQUEST_FAILED')
+      this.emit({ type: 'failure', text }, code)
     } finally {
       if (this.checking === checking) this.checking = undefined
     }
   }
   private approval = ''
   private approvalTool = ''
-  private preparing?: TurnWatch
   constructor(
     link: Link,
     sid: string,
@@ -733,23 +733,25 @@ class Central {
   private signal(state: 'ready' | 'accepted' | 'deferred', id?: string) {
     if (!this.clientTurn || this.ended || this.state !== 'busy') return
     if (state === 'ready') this.steerReady = true
+    this.send({
+      kind: 'event',
+      turn: this.clientTurn,
+      event: { type: 'steering', state, id }
+    })
+  }
+  // 连接已断开时由断开事件收尾。
+  private send(packet: Record<string, unknown>) {
     try {
-      this.link.send({
-        kind: 'event',
-        sid: this.sid,
-        turn: this.clientTurn,
-        event: { type: 'steering', state, id }
-      })
+      this.link.send({ ...packet, sid: this.sid })
     } catch {
-      this.link.close()
+      this.trace?.warn('CONNECTION_LOST', { stage: 'transmit' })
     }
   }
   private steer(packet: Record<string, unknown>) {
     const { turn, id, text, images } = packet
     if (this.state !== 'busy' || !this.clientTurn || turn !== this.clientTurn) return
     if (!this.steerReady || !safeId(id) || this.steers.has(id) || this.steering) return
-    if (!allows(this.link.access?.[this.provider], this.selected))
-      return this.fail(denied, 'ACCESS_DENIED')
+    // 插话没有交给模型时退回，由工作机改为排队。
     if (
       typeof text !== 'string' ||
       !text.trim() ||
@@ -758,7 +760,7 @@ class Central {
       !fits(images) ||
       !fitsSteer(text, images)
     )
-      throw Error()
+      return this.signal('deferred', id)
     const row = this.catalog?.data.find((r) => r.model === this.selected)
     if ((images.length && row && !row.images) || this.steers.size >= 128)
       return this.signal('deferred', id)
@@ -818,8 +820,6 @@ class Central {
     }
     if (event.type === 'complete' || event.type === 'failure') this.settle(event.type)
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure') {
-      this.preparing?.close()
-      this.preparing = undefined
       this.state = 'ready'
       this.steerReady = false
       this.steering = ''
@@ -834,18 +834,20 @@ class Central {
     }
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure')
       this.trace = undefined
-    try {
-      this.link.send({
-        kind: 'event',
-        sid: this.sid,
-        event,
-        ...((event.type === 'compaction' || event.type === 'responseWait') && { turn: this.clientTurn }),
-        ...(this.shared && diagnostic && { diagnostic })
-      })
-    } catch {
-      this.link.close()
-    }
+    this.send({
+      kind: 'event',
+      event,
+      ...((event.type === 'compaction' || event.type === 'responseWait') && { turn: this.clientTurn }),
+      ...(this.shared && diagnostic && { diagnostic })
+    })
     if (event.type === 'closed') this.discard()
+  }
+  check() {
+    const rule = this.link.access?.[this.provider]
+    // 模型在就绪时才确定并核对，此前只看是否仍可使用该智能体。
+    const allowed =
+      (this.selected ? allows(rule, this.selected) : !!rule) && (!this.relayed || this.link.canRelay)
+    if (!allowed) this.fail(denied, 'ACCESS_REVOKED')
   }
   disconnected() {
     if (this.state !== 'ready')
@@ -857,18 +859,8 @@ class Central {
     this.emit({ type: 'closed', text: reason }, code)
   }
   async start(config: Runtime, options: CentralOptions) {
-    const startupActivity = () => this.preparing?.activity()
-    this.preparing = new TurnWatch(
-      () => {
-        this.trace?.fail('TIMEOUT', { stoppedBy: 'timeout', canContinue: false })
-        this.fail('准备会话期间长时间未收到智能体活动。', 'TIMEOUT')
-      },
-      undefined,
-      this.provider === 'codex' ? codexIdleMs : undefined
-    )
     if (config.ensureCli) {
       await config.ensureCli(this.provider)
-      startupActivity()
       if (this.ended) return
     }
     const { workspace, fullAccess, nativeControls, chat, thread, tools } = options
@@ -896,7 +888,6 @@ class Central {
         catalog = this.catalog = restrict(lease.catalog, this.link.access?.[id])
       }
       const options = {
-        startupActivity,
         fullAccess,
         model,
         windows: win32.isAbsolute(workspace) && !posix.isAbsolute(workspace),
@@ -964,7 +955,7 @@ class Central {
     const server = new WebSocketServer({
       port: 0,
       host: '127.0.0.1',
-      maxPayload: 4 * 1024 * 1024,
+      maxPayload: 32 * 1024 * 1024,
       perMessageDeflate: false,
       verifyClient: ({ req }: { req: import('node:http').IncomingMessage }) =>
         !this.ended && !this.peer && req.headers.authorization === 'Bearer ' + token
@@ -978,18 +969,20 @@ class Central {
       this.peer = peer
       peer.on('error', () => this.fail('中心执行通道出错。', 'EXECUTOR_FAILED'))
       peer.on('close', () => this.fail('中心执行通道已断开。', 'EXECUTOR_FAILED'))
-      peer.on('message', (data, binary) => {
+      peer.on('message', (data) => {
+        if (this.ended) return
+        let request: unknown
         try {
-          if (binary) throw Error()
-          const request = JSON.parse(data.toString())
+          request = JSON.parse(data.toString())
           if (!record(request) || typeof request.method !== 'string') throw Error()
-          if (!this.ended) {
-            if (this.agent instanceof CodexSession) this.agent.executorActivity()
-            executorPacket(this.trace, request, true)
-            this.link.send({ kind: 'exec', sid: this.sid, request })
-          }
+          executorPacket(this.trace, request, true)
+          this.link.send({ kind: 'exec', sid: this.sid, request })
         } catch {
-          this.fail('执行器协议不兼容，已停止会话。', 'PROTOCOL_INVALID')
+          // 无法转发的请求单独答复错误，执行通道继续使用。
+          this.trace?.warn('PROTOCOL_INVALID', { stage: 'exec' })
+          if (!record(request) || request.id === undefined) return
+          const error = { code: -32600, message: 'The request could not be forwarded.' }
+          peer.send(JSON.stringify({ id: request.id, error }))
         }
       })
     })
@@ -1008,7 +1001,6 @@ class Central {
     if (saved && !threads?.canResume(saved)) saved = undefined
     let activeThread: SavedThread | undefined
     const codex = (this.agent = new CodexSession({
-      startupActivity,
       binary: config.binary,
       endpoint: 'ws://127.0.0.1:' + address.port,
       token,
@@ -1024,12 +1016,6 @@ class Central {
       model,
       ...login(config, this.codexLogin),
       meter: this.meter(),
-      onResumeBlocked: (blocked) => {
-        if (!activeThread || !threads) return
-        if (blocked) activeThread.resumeBlocked = true
-        else delete activeThread.resumeBlocked
-        threads.put(activeThread)
-      },
       onLimited: () => {
         this.account?.limited()
         if (this.quotaSnapshot) this.gotQuota({ ...this.quotaSnapshot, at: Date.now(), denied: true })
@@ -1059,6 +1045,16 @@ class Central {
   }
   receive(packet: Record<string, unknown>) {
     if (this.ended) return
+    try {
+      this.accept(packet)
+    } catch {
+      // 只影响这一个包。未交给模型的消息按本轮失败答复，会话继续使用。
+      if (packet.kind !== 'prompt' || this.state !== 'ready') return this.trace?.warn('PROTOCOL_INVALID')
+      this.images = []
+      this.emit({ type: 'failure', text: '消息未能通过核对，没有发送。' }, 'PROTOCOL_INVALID')
+    }
+  }
+  private accept(packet: Record<string, unknown>) {
     if (packet.kind === 'steer') return this.steer(packet)
     if (packet.kind === 'agyResult' && this.work) {
       this.work.result(packet)
@@ -1067,13 +1063,7 @@ class Central {
     if (packet.kind === 'result') {
       const msg = packet.data
       // 整个执行器链路不允许被当作 app-server 的 RPC 入口。
-      if (
-        !this.peer ||
-        this.peer.readyState !== WebSocket.OPEN ||
-        !record(msg) ||
-        this.peer.bufferedAmount > 8 * 1024 * 1024
-      )
-        throw Error()
+      if (!this.peer || !record(msg)) throw Error()
       if (
         'method' in msg &&
         (typeof msg.method !== 'string' ||
@@ -1082,7 +1072,6 @@ class Central {
           ))
       )
         throw Error()
-      if (this.agent instanceof CodexSession) this.agent.executorActivity()
       executorPacket(this.trace, msg, false)
       this.peer.send(JSON.stringify(msg))
       return
@@ -1091,8 +1080,9 @@ class Central {
     if (!a) throw Error()
     if (packet.kind === 'image' && this.state === 'ready') {
       if (!isImage(packet)) throw Error('图片无效。')
-      this.images.push({ mimeType: packet.mimeType, data: packet.data })
-      if (!fits(this.images)) throw Error('图片过大。')
+      const images = [...this.images, { mimeType: packet.mimeType, data: packet.data }]
+      if (!fits(images)) throw Error('图片过大。')
+      this.images = images
     } else if (
       packet.kind === 'prompt' &&
       this.state === 'ready' &&
@@ -1126,10 +1116,11 @@ class Central {
         throw Error('模型名无效。')
       if (packet.effort !== undefined && !safeEffort(packet.effort)) throw Error('推理强度无效。')
       const selected = packet.model ?? this.selected
-      if (isRelay(selected)) return this.fail(denied, 'ACCESS_DENIED')
+      const refuse = (text: string, code: Code) => this.emit({ type: 'failure', text }, code)
+      if (isRelay(selected)) return refuse(denied, 'ACCESS_DENIED')
       if (this.relayed) {
         if (!this.link.canRelay || selected !== this.selected || !safeId(packet.round))
-          return this.fail(denied, 'ACCESS_DENIED')
+          return refuse(denied, 'ACCESS_DENIED')
         this.round = packet.round
         this.relaySteps =
           typeof packet.relaySteps === 'number' &&
@@ -1139,17 +1130,17 @@ class Central {
             : undefined
       }
       const rule = this.link.access?.[this.provider]
-      if (!allows(rule, selected)) return this.fail(denied, 'ACCESS_DENIED')
+      if (!allows(rule, selected)) return refuse(denied, 'ACCESS_DENIED')
       if (this.account && !this.account.catalog.data.some((r) => r.model === selected))
-        return this.fail('本次会话的账号不支持该模型，请新建会话。', 'MODEL_UNAVAILABLE')
+        return refuse('本次会话的账号不支持该模型，请换用原模型或新建会话。', 'MODEL_UNAVAILABLE')
       const row = this.catalog?.data.find((r) => r.model === selected)
       if (images.length && row && !row.images)
-        return this.emit({ type: 'failure', text: '所选模型不支持图片，请换一个模型。' })
+        return refuse('所选模型不支持图片，请换一个模型。', 'REQUEST_FAILED')
+      if (this.work && !safeId(packet.turn)) throw Error()
       this.selected = selected
       this.state = 'busy'
       this.clientTurn = safeId(packet.turn) ? packet.turn : undefined
       const model = this.work || rule !== '*' ? selected : packet.model
-      if (this.work && !safeId(packet.turn)) throw Error()
       void this.dispatch(
         a,
         packet.text,
@@ -1206,8 +1197,6 @@ class Central {
     this.settle('interrupted')
     this.abort.abort()
     this.account?.release()
-    this.preparing?.close()
-    this.preparing = undefined
     this.peer?.terminate()
     this.server?.close()
     this.agent?.close()

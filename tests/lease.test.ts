@@ -28,7 +28,7 @@ async function fixture(t: TestContext) {
   const route = () => JSON.parse(readFileSync(path, 'utf8'))
   const sockets: { destroy(): void }[] = []
   const windows: Window[] = []
-  const closed: string[] = []
+  let closed = 0
   const saved: string[] = []
   const lease: NativeLease = new NativeLease(dir, {
     windows: { pi: catalog('team/one', 'team/two'), codex: catalog('gpt') },
@@ -50,7 +50,7 @@ async function fixture(t: TestContext) {
         stop: () => calls.push('stop')
       }
     },
-    closed: (reason) => closed.push(reason),
+    closed: () => closed++,
     saved: (path) => saved.push(path)
   })
   t.after(() => {
@@ -77,7 +77,7 @@ async function fixture(t: TestContext) {
     await end
     assert.equal(reply, '', '未授权的连接不能收到握手确认')
   }
-  return { windows, closed, saved, lease, path, route, open, refused }
+  return { windows, closed: () => closed, saved, lease, path, route, open, refused }
 }
 
 test(
@@ -99,10 +99,10 @@ test(
     assert.deepEqual(windows[1].calls, [])
     await first.prompt('二')
     assert.deepEqual(windows[0].calls, ['open pi team/one', 'send 一', 'send 二'])
-    assert.deepEqual(closed, [])
+    assert.equal(closed(), 0)
     lease.close()
     t.mock.timers.tick(fiveMinutes)
-    assert.deepEqual(closed, [''])
+    assert.equal(closed(), 1)
     assert.equal(existsSync(path), false)
   }
 )
@@ -125,10 +125,10 @@ test('多个窗口各自带启动目录并互相独立，关闭一个不影响�
   await chats[2].prompt('继续')
   assert.deepEqual(second.calls.slice(2), ['open pi team/one', second.calls.at(-1)])
   assert.deepEqual(third.calls, ['open pi team/one', 'send 测试', 'send 继续'])
-  lease.close('中心已断开。')
+  lease.close()
   await until(() => chats[1].socket.destroyed && chats[2].socket.destroyed)
   assert.ok([second, third].every((w) => w.calls.at(-1) === 'stop'))
-  assert.deepEqual(closed, ['中心已断开。'])
+  assert.equal(closed(), 1)
 })
 
 test('命令行可用服务和模型 ID 指定模型，未开放的模型给出查询方法', { timeout: 10000 }, async (t) => {
@@ -168,14 +168,44 @@ test('更换目录不影响打开的窗口，已撤回的模型不能再使用',
   assert.equal(lease.offers('pi', 'team/two'), false)
 })
 
-test('旧实例续期时不覆盖新的路由，不删除新令牌', async (t) => {
+test('新实例接管后，旧实例只停止续期，已打开的窗口继续使用', { timeout: 10000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
   const next = { token: '新的实例' }
-  const { path, route, closed } = await fixture(t)
+  const { path, route, closed, lease, open } = await fixture(t)
+  const chat = await open()
+  await chat.prompt('一')
   writeFileSync(path, JSON.stringify(next))
   t.mock.timers.tick(fiveMinutes)
-  assert.equal(closed.length, 1)
+  assert.equal(closed(), 0)
+  assert.equal((await chat.prompt('二')).stopReason, 'stop')
+  lease.close()
   assert.deepEqual(route(), next)
+})
+
+test('中心都不可用时只拒绝新窗口，已打开的窗口等中心恢复后继续', { timeout: 10000 }, async (t) => {
+  const { lease, open, route, windows } = await fixture(t)
+  const center = (windows: Record<string, ReturnType<typeof catalog>>) => [
+    { source: 'a'.repeat(24), windows, name: '中心', chat: true }
+  ]
+  lease.updateCenters(center({ pi: catalog('team/one') }))
+  const { token } = route()
+  const chat = await open()
+  await chat.prompt('一')
+  lease.updateCenters([])
+  assert.deepEqual(route().windows, [])
+  assert.equal(chat.socket.destroyed, false)
+  lease.updateCenters(center({ pi: catalog('team/one') }))
+  assert.deepEqual(route().windows, ['pi'])
+  assert.equal(route().token, token)
+  await chat.prompt('二')
+  assert.deepEqual(windows[0].calls, ['open pi team/one', 'send 一', 'send 二'])
+})
+
+test('已打开的窗口收到无法识别的数据时只忽略这一条', { timeout: 10000 }, async (t) => {
+  const { open } = await fixture(t)
+  const chat = await open()
+  chat.socket.write('{坏数据\n[]\n')
+  assert.equal((await chat.prompt('继续')).stopReason, 'stop')
 })
 
 test('只在启动器给出的本机目录保存记录，相对路径和网络路径不保存', { timeout: 10000 }, async (t) => {

@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { CodexSession } from '../src/core/codex.ts'
 import type { CodexEvent, StartOptions } from '../src/core/api.ts'
+import { DiagnosticStore } from '../src/core/diagnostic-store.ts'
+import { Diagnostics, sanitize } from '../src/core/diagnostics.ts'
 
 function fixture(t: TestContext, scenario = 'test', overrides: Partial<StartOptions> = {}) {
   const events: CodexEvent[] = []
@@ -202,8 +204,39 @@ test('跨系统 Codex 拒绝缺失、冲突或越界的环境，以及错误的�
   }
 })
 
-test('关闭和格式错误都应停止当前会话', async (t) => {
-  for (const message of ['exit', 'bad-frame', 'disconnect']) {
+test('格式错误的一行只记警告，本轮照常完成，同一会话可继续', async (t) => {
+  const diagnostics = new Diagnostics(new DiagnosticStore(undefined, sanitize))
+  const trace = diagnostics.begin('center', 'stream', { agent: 'codex' })
+  const { agent, events, next } = fixture(t, 'test', { trace: () => trace })
+  await agent.start()
+  await agent.send('bad-frame')
+  assert.equal((await next('complete')).text, '状态正常 1')
+  const { rows } = await diagnostics.query({}, [])
+  assert.deepEqual(
+    rows.map((r) => [r.code, r.level]),
+    [['STREAM_INVALID_JSON', 'warning']]
+  )
+  events.length = 0
+  await agent.send('again')
+  assert.equal((await next('complete')).text, '状态正常 2')
+})
+
+test('进程日志中的重试显示真实次数，取消后同一会话可继续', async (t) => {
+  const { agent, events, next } = fixture(t)
+  await agent.start()
+  await agent.send('retry-log', undefined, undefined, { responseWait: true })
+  const { phase, attempt, maxAttempts } = (await next('responseWait')) as Record<string, unknown>
+  assert.deepEqual([phase, attempt, maxAttempts], ['retrying', 1, 5])
+  agent.cancel()
+  assert.match((await next('failure')).text, /取消/)
+  assert.doesNotMatch(JSON.stringify(events), /token-must-not-go-to-ui/)
+  events.length = 0
+  await agent.send('later')
+  assert.equal((await next('complete')).text, '状态正常 2')
+})
+
+test('进程退出或执行器断开时结束当前会话', async (t) => {
+  for (const message of ['exit', 'disconnect']) {
     const { agent, next } = fixture(t)
     await agent.start()
     await agent.send(message)
@@ -265,13 +298,13 @@ test('仅在明确指定且与配置一致时使用本地模拟模型', async (t
   await assert.rejects(fixture(t, 'test', { testEndpoint }).agent.start(), /模拟服务/)
 })
 
-test('中心不再因审批等待三分钟取消会话，用户取消后拒绝迟到的写入答复', async (t) => {
+test('审批等待超过半小时仍然有效，用户取消后拒绝迟到的写入答复', async (t) => {
   const { agent, next } = fixture(t)
   await agent.start()
   t.mock.timers.enable({ apis: ['setTimeout'] })
   await agent.send('edit-cancel')
   const edit = await next('edit')
-  t.mock.timers.tick(180_001)
+  t.mock.timers.tick(31 * 60_000)
   agent.approve(edit.id, false)
   agent.cancel()
   assert.throws(() => agent.approve(edit.id, true), /失效/)

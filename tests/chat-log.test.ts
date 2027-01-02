@@ -265,7 +265,7 @@ test('线程归属按设备、项目和权限核对，损坏的文件视为没�
   assert.equal(new Threads(file).ofDevice('two').length, 0)
 })
 
-test('并发恢复时最后一刻复核占用、替换和跨重载保留的压缩标记', async (t) => {
+test('并发恢复时最后一刻复核占用、替换和跨重载保留的额度标记', async (t) => {
   const file = join(folder(t), 'threads.json')
   const threads = new Threads(file)
   const row = { id: 'a', device: 'one', workspace: '/p', home: '', full: false, at: 1 }
@@ -283,18 +283,40 @@ test('并发恢复时最后一刻复核占用、替换和跨重载保留的压�
   release()
   await threads.claim('a')
   assert.ok(threads.canResume(row))
-  threads.put({ ...row, resumeBlocked: true })
+  const replaced = { ...row, at: 2 }
+  threads.put(replaced)
   assert.equal(threads.canResume(row), false)
+  assert.ok(threads.canResume(replaced))
+  threads.put({ ...row, limitedAccount: 'account' })
   const next = new Threads(file)
-  assert.equal(next.canResume(next.find(row.id, row)!), false)
+  const limited = next.find(row.id, row)!
+  assert.equal(limited.limitedAccount, 'account')
+  assert.equal(next.canResume(limited), false)
   assert.equal(next.ofDevice(row.device).length, 1)
+  // 旧版本写下的停用标记不再阻止恢复。
+  writeFileSync(file, JSON.stringify([{ ...row, resumeBlocked: true }]))
+  const old = new Threads(file)
+  assert.ok(old.canResume(old.find(row.id, row)!))
 })
 
-test('分块到达的长行完整拼接，超出上限时停止', () => {
+test('分块到达的长行完整拼接，超长、损坏和处理失败的行只跳过自身', () => {
   const lines: string[] = []
-  const read = lineReader(20, (line) => lines.push(line))
+  const skipped: string[] = []
+  const skip = (code: string) => void skipped.push(code)
+  const read = lineReader(20, (line) => lines.push(line), skip)
   for (const chunk of ['a', 'b\nc', '', 'd\n\ne\nf']) read(chunk)
-  assert.deepEqual(lines, ['ab', 'cd', '', 'e'])
-  assert.throws(() => read('x'.repeat(20)))
-  assert.throws(() => lineReader(3, () => {})('abcd\n'))
+  assert.deepEqual(lines, ['ab', 'cd', 'e'])
+  for (const chunk of ['x'.repeat(20), 'x'.repeat(50), '\ng', '\n']) read(chunk)
+  assert.deepEqual(lines, ['ab', 'cd', 'e', 'g'])
+  assert.deepEqual(skipped.splice(0), ['STREAM_TOO_LARGE'])
+
+  const values: unknown[] = []
+  const parse = (line: string) => {
+    const value = JSON.parse(line)
+    if (value === 0) throw Error('无法处理')
+    values.push(value)
+  }
+  lineReader(20, parse, skip)('1\n{"a\n0\n2\n')
+  assert.deepEqual(values, [1, 2])
+  assert.deepEqual(skipped, ['STREAM_INVALID_JSON', 'STREAM_INVALID_EVENT'])
 })

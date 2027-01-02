@@ -5,12 +5,11 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeF
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { nativePrompt, WorkMcp, workTools } from '../antigravity/mcp.ts'
+import { mcpToolTimeoutMs, nativePrompt, WorkMcp, workTools } from '../antigravity/mcp.ts'
 import { lineReader } from '../core/lines.ts'
-import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { safeModel } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
-import { noteActivity, record, type Host, type Input, type Packet } from './process-chat.ts'
+import { record, type Host, type Input, type Packet } from './process-chat.ts'
 import { AgentError, type WorkChat } from './types.ts'
 
 export type KiroSpawn = (
@@ -40,9 +39,7 @@ const mismatch = '中心 Kiro 的模型或请求方式与所选值不一致，�
 const toolBlocked = '中心 Kiro 返回了不允许的工具调用，已停止请求。'
 const mcpFailed = '中心 Kiro 无法启动工作机工具，请检查连接。'
 const invalid = 'Kiro 模型或强度无效。'
-const maxOutput = 32 * 1024 * 1024
 const maxLine = 32 * 1024 * 1024
-const maxText = 1024 * 1024
 const sessionPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const workNames = new Set(workTools.map((tool) => tool.name))
 const spawnProcess: KiroSpawn = (binary, args, options) => spawn(binary, [...args], options)
@@ -145,7 +142,7 @@ class KiroChat implements WorkChat {
   constructor(host: Host, options: KiroChatOptions) {
     this.host = host
     this.options = options
-    this.server = new WorkMcp(host.tool, host.trace, host.activity)
+    this.server = new WorkMcp(host.tool, host.trace)
   }
 
   async start() {
@@ -260,9 +257,9 @@ class KiroChat implements WorkChat {
       let finished = false
       let finalText = ''
       let streamed = ''
-      let bytes = 0
       let observedSession = ''
       let selectedModel = ''
+      const blocked = new Set<unknown>()
       const stop = (why: string, code?: Code) => {
         if (error) return
         cause =
@@ -286,25 +283,15 @@ class KiroChat implements WorkChat {
       const emit = (text: string) => {
         if (!text || error) return
         streamed += text
-        if (Buffer.byteLength(streamed) > maxText) return stop(failed)
-        try {
-          input.delta(text)
-        } catch {
-          stop(failed)
-        }
+        input.delta(text)
       }
       const checkModel = (values: string[]) => {
         for (const value of values) if (value && value !== input.model) return stop(mismatch)
       }
       const capture = (source: Packet) => {
         const value = sessionValue(source)
-        if (!value) return
-        if (!sessionPattern.test(value)) return stop(mismatch)
-        if (this.sessionId && value !== this.sessionId) return stop(mismatch)
-        if (observedSession && value !== observedSession) return stop(mismatch)
-        observedSession = value
+        if (sessionPattern.test(value)) observedSession = value
       }
-      const active = () => noteActivity(this.host, input)
       const handleUpdate = (source: Packet, update: Packet) => {
         capture(source)
         capture(update)
@@ -313,28 +300,29 @@ class KiroChat implements WorkChat {
         // 初始化时先发默认模型，加载完 agent 后才发 --model 指定的值。
         if (kind === 'config_option_update' && Array.isArray(update.configOptions)) {
           for (const row of update.configOptions) {
-            if (record(row) && row.id === 'model') {
-              if (typeof row.currentValue !== 'string' || !row.currentValue) return stop(mismatch)
+            if (record(row) && row.id === 'model' && typeof row.currentValue === 'string')
               selectedModel = row.currentValue
-            }
           }
-          if (!error) active()
           return
         }
         if (kind === 'agent_message_chunk' || kind === 'tool_call' || kind === 'tool_call_update')
           checkModel([selectedModel])
         if (error) return
         if (kind === 'tool_call' || kind === 'tool_call_update') {
+          // 误用其他工具时 Kiro 会自行拒绝。确实执行了才说明配置没有生效。
           const name = toolName(update, kind === 'tool_call')
-          if (kind === 'tool_call') {
-            if (!name || !allowedTool(name)) return stop(toolBlocked)
-          } else if (name && !allowedTool(name)) {
-            return stop(toolBlocked)
+          if (name && !allowedTool(name)) {
+            blocked.add(update.toolCallId)
+            trace?.warn('TOOL_DENIED', {
+              stage: 'tool',
+              tool: 'other',
+              toolPhase: 'denied',
+              toolReason: 'unknown_tool'
+            })
           }
-          active()
+          if (blocked.has(update.toolCallId) && lower(update.status) === 'completed') stop(toolBlocked)
           return
         }
-        active()
         if (kind === 'agent_message_chunk') {
           if (typeof update.text === 'string') emit(update.text)
           for (const text of textBlocks(update.content)) emit(text)
@@ -346,47 +334,24 @@ class KiroChat implements WorkChat {
             textBlocks(update.content).some((s) => s.trim())
           )
             input.progress?.()
-          return
         }
-        if (kind === 'user_message_chunk' || kind === 'plan') return
       }
       const handleEvent = (value: Packet) => {
-        if (error) return
-        if (finished) return stop(failed)
         if (value.jsonrpc === '2.0' && typeof value.method === 'string') {
+          // 非交互模式没有答复权限请求的通道，不停止就会一直等待。
           if (value.method === 'session/request_permission') return stop(toolBlocked)
           if (value.method === 'session/update' && record(value.params)) {
             const params = value.params
             const update = record(params.update) ? params.update : params
             handleUpdate(params, update)
-            return
           }
-          if (value.method.startsWith('_kiro.') || value.method.startsWith('_session/')) {
-            active()
-            return
-          }
-          return stop(failed)
+          return
         }
         const type = typeof value.type === 'string' ? value.type : ''
         const data = record(value.data) ? value.data : {}
-        if (type === 'runStarted') {
+        if (type === 'runStarted' || type === 'sandboxStatus' || type === 'metadata') {
           capture(data)
           checkModel(modelValues(data))
-          if (error) return
-          const engine = lower(data.engine)
-          if (engine && !/^v?3$/.test(engine)) return stop(mismatch)
-          const trust = data.workspaceTrust
-          if (record(trust)) {
-            if (trust.trust !== 'trusted' || trust.source !== 'flag') return stop(mismatch)
-          } else if (trust !== 'trusted') return stop(mismatch)
-          active()
-          return
-        }
-        if (type === 'sandboxStatus' || type === 'metadata') {
-          capture(data)
-          checkModel(modelValues(data))
-          if (error) return
-          active()
           return
         }
         if (type === 'sessionUpdate') {
@@ -414,20 +379,7 @@ class KiroChat implements WorkChat {
             ['error', 'failed'].includes(stopReason)
           )
             return stop(failed)
-          if (
-            status &&
-            !['completed', 'complete', 'success', 'succeeded', 'ok', 'finished'].includes(status)
-          )
-            return stop(failed)
-          if (
-            stopReason &&
-            !['endturn', 'stop', 'length', 'maxtokens', 'completed', 'success', 'end'].includes(
-              stopReason
-            )
-          )
-            return stop(failed)
           if (typeof data.finalText === 'string') finalText = data.finalText
-          if (!error) active()
           finished = true
           return
         }
@@ -437,52 +389,30 @@ class KiroChat implements WorkChat {
           if (/cancel|interrupt/.test(lower(data.stage))) return stop(cancelled)
           return stop(failed)
         }
-        if (type === 'workflowEvent' || type === 'cloudSession' || type === 'vpcConnection') {
-          active()
-          return
-        }
         if (/^(?:runInterrupted|runCancelled|runCanceled|interrupted|cancelled|canceled)$/i.test(type))
-          return stop(cancelled)
-        return stop(failed)
+          stop(cancelled)
       }
-      const handleLine = (raw: string) => {
-        if (!raw.trim() || error) return
-        let value: unknown
-        try {
-          value = JSON.parse(raw)
-        } catch {
-          return stop(failed, 'STREAM_INVALID_JSON')
-        }
-        if (!record(value)) return stop(failed)
-        handleEvent(value)
-        if (!error) trace?.note({ last: 'rpc' })
-      }
-      const read = lineReader(maxLine, handleLine)
+      const read = lineReader(
+        maxLine,
+        (line) => {
+          if (error) return
+          const value: unknown = JSON.parse(line)
+          if (!record(value)) throw Error()
+          handleEvent(value)
+          trace?.note({ last: 'rpc' })
+        },
+        (code) => trace?.warn(code)
+      )
       child.on('error', () => stop(failed, 'PROCESS_START'))
       child.stdin.on('error', () => stop(failed, 'PROCESS_INPUT'))
       child.stderr.resume()
       child.stdout.setEncoding('utf8')
-      child.stdout.on('data', (chunk: string) => {
-        if (error) return
-        bytes += Buffer.byteLength(chunk)
-        if (bytes > maxOutput) return stop(failed, 'STREAM_TOO_LARGE')
-        try {
-          read(chunk)
-        } catch {
-          stop(failed)
-        }
-      })
+      child.stdout.on('data', read)
       child.once('close', (code, signal) => {
         this.stopActive = undefined
         if (this.child === child) this.child = undefined
         input.signal.removeEventListener('abort', abort)
-        if (!error) {
-          try {
-            read('\n')
-          } catch {
-            stop(failed)
-          }
-        }
+        read('\n')
         if (input.signal.aborted) return reject(new AgentError(cancelled))
         if (error || code !== 0 || !finished)
           trace?.fail(
@@ -500,14 +430,7 @@ class KiroChat implements WorkChat {
         if (finalText && finalText.length > streamed.length && finalText.startsWith(streamed))
           rest = finalText.slice(streamed.length)
         else if (!streamed && finalText) rest = finalText
-        if (rest) {
-          streamed += rest
-          try {
-            input.delta(rest)
-          } catch {
-            return reject(new AgentError(failed))
-          }
-        }
+        emit(rest)
         if (observedSession) this.sessionId = observedSession
         this.hasContext = true
         resolve()

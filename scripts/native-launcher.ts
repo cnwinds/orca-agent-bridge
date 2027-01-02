@@ -65,11 +65,10 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
   }
   return {
     rpc,
-    async sessionAccess(enable: boolean) {
+    async access(value: string) {
       const from = frames.length
       const pending = prompt('/bridge-permissions')
       const card = await wait((p) => p.type === 'extension_ui_request' && p.method === 'select', from)
-      const value = enable ? '本会话完全访问' : '撤销本会话完全访问'
       assert.ok(card.options.includes(value))
       child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: card.id, value }) + '\n')
       const confirm = await wait(
@@ -80,9 +79,9 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
       child.stdin.write(
         JSON.stringify({ type: 'extension_ui_response', id: confirm.id, confirmed: true }) + '\n'
       )
-      assert.match((await pending).text, enable ? /下一轮/ : /撤销/)
+      assert.match((await pending).text, value.startsWith('撤销') ? /已撤销/ : /立即生效/)
     },
-    async answerApproval(relay = false) {
+    async answerApproval(relay = false, value = '允许本次') {
       const card = await wait(
         (p) => p.type === 'extension_ui_request' && p.method === 'select' && !p.answered
       )
@@ -92,9 +91,11 @@ export function piChat(exe: string, cwd: string, env: NodeJS.ProcessEnv, extra: 
         card.options,
         relay ? ['允许本次', '拒绝'] : ['允许本次', '本会话完全访问', '本项目完全访问', '拒绝']
       )
-      child.stdin.write(
-        JSON.stringify({ type: 'extension_ui_response', id: card.id, value: '允许本次' }) + '\n'
-      )
+      const from = frames.length
+      child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id: card.id, value }) + '\n')
+      if (value === '允许本次') return
+      const { id } = await wait((p) => p.type === 'extension_ui_request' && p.method === 'confirm', from)
+      child.stdin.write(JSON.stringify({ type: 'extension_ui_response', id, confirmed: true }) + '\n')
     },
     prompt,
     async models(): Promise<{ provider: string; id: string; name: string }[]> {

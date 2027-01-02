@@ -602,9 +602,9 @@ export class Controller {
         if (Object.keys(errors).length) view.catalogErrors = errors
         else delete view.catalogErrors
         const complete = Object.keys(windows).length === offered.length
-        if (p.sessions?.size)
-          for (const agent of offered)
-            if (!windows[agent] && p.windows[agent]) windows[agent] = p.windows[agent]
+        // 这次没有读到的服务沿用旧目录，正在使用它的本机会话和中转会话不受影响。
+        for (const agent of offered)
+          if (!windows[agent] && p.windows[agent]) windows[agent] = p.windows[agent]
         p.catalog(windows)
         p.synced = Date.now()
         this.refreshRoutes()
@@ -654,9 +654,8 @@ export class Controller {
       this.s.host.relayModels = this.relay.models()
       this.hub.refreshRelays()
     }
-    const catalogs = this.catalogs()
-    if (!catalogs.length) this.lease?.close()
-    else this.lease?.updateCenters(catalogs)
+    // 中心暂时都不可用时窗口仍保留，恢复后可以继续发送。
+    this.lease?.updateCenters(this.catalogs())
     this.regrant()
   }
   private publish() {
@@ -680,26 +679,18 @@ export class Controller {
             this.update()
           },
           window: (cwd, event) => this.window(cwd, event),
-          closed: (reason) => {
+          closed: () => {
             if (this.lease !== lease) return
             this.lease = undefined
-            for (const peer of this.peers) {
-              peer.sessions?.close()
-              if (reason) this.retrySync(peer)
-            }
+            for (const peer of this.peers) peer.sessions?.close()
             this.regrant()
-            if (reason) this.s.error = reason
             this.update()
           }
         })
         try {
           await lease.listen()
-          const latest = this.catalogs()
-          if (this.closed || !latest.length) {
-            lease.close()
-            return
-          }
-          lease.updateCenters(latest)
+          if (this.closed) return lease.close()
+          lease.updateCenters(this.catalogs())
           this.lease = lease
           this.regrant()
         } catch (e) {
@@ -731,9 +722,9 @@ export class Controller {
     return {
       extended: true,
       open: (model, agent, thread, source) => {
-        active?.stop()
         const peer = this.peers.find((p) => p.source === source)
         if (!peer?.sessions || !peer.offers(agent, model)) throw Error('原中心不可用，请重新选择模型。')
+        active?.stop()
         active = peer.sessions.window(cwd, event)
         return active.open(model, agent, thread)
       },
@@ -747,6 +738,8 @@ export class Controller {
       decide: (...args) => active?.decide?.(...args) ?? Promise.reject(Error('审批已失效。')),
       sessionAccess: (...args) =>
         active?.sessionAccess?.(...args) ?? Promise.reject(Error('会话已结束。')),
+      projectAccess: (...args) =>
+        active?.projectAccess?.(...args) ?? Promise.reject(Error('会话已结束。')),
       cancel: () => active?.cancel(),
       stop: () => active?.stop()
     }
@@ -896,6 +889,8 @@ export class Controller {
           offers: (agent, model) => p.offers(agent, model),
           label: (agent, model) => p.label(agent, model),
           fullAccess: (project) => this.fullAccess(p, project),
+          trust: (project, enabled, current) =>
+            enabled ? this.grantProject(p, project, current) : this.revokeProject(p, project),
           title: () => this.title(p),
           changed: () => this.update(),
           settled: () => p.syncing,
@@ -941,11 +936,13 @@ export class Controller {
       this.remove(p)
       this.refreshRoutes()
     }
+    const inUse = this.peers.some((other) => other.auto || other.link || other.attempt)
+    if (!inUse) this.lease?.close()
     try {
       await this.save()
     } finally {
       const open = this.svc.commandSettings
-      if (this.peers.some((other) => other.auto || other.link || other.attempt)) {
+      if (inUse) {
         await this.publish()
       } else if (open && this.commands.pending && !this.closed) {
         const restored = await this.commands.onDisconnect(open)
@@ -1024,8 +1021,8 @@ export class Controller {
       ...(w && direct && { grantId: keep || randomUUID() })
     }
   }
-  private applyAccess(w: Workspace, enabled: boolean) {
-    this.chosen?.sessions?.projectAccess(w, enabled)
+  private applyAccess(p: Peer, w: Workspace, enabled: boolean) {
+    p.sessions?.projectAccess(w, enabled)
     this.regrant(true)
     this.update()
   }
@@ -1045,42 +1042,62 @@ export class Controller {
       if (this.changing.size) return
       throw Error('授权已变化，请核对后重试。')
     }
+    await this.revokeProject(p, w)
+  }
+  private async revokeProject(p: Peer, w: Workspace) {
+    this.accessTicket++
     p.trust = withTrust(p.trust, w)
-    this.applyAccess(w, false)
+    this.applyAccess(p, w, false)
+    await this.saveRevoked()
+  }
+  // 磁盘上仍是旧授权，重启后会恢复，必须在侧栏留下提示。
+  private async saveRevoked() {
     try {
       await this.save()
     } catch {
-      throw Error('本次已关闭完全访问，但保存失败。重启前请重新切换一次。')
+      this.s.error = '本次已关闭完全访问，但保存失败。重启前请重新切换一次。'
+      this.update()
+      throw Error(this.s.error)
     }
   }
   private async grantAccess(grantId?: string) {
     const p = this.active()
-    const { lease } = this
     const w = this.s.workspace
-    const ticket = ++this.accessTicket
-    const current = () => {
+    if (!w) throw Error('授权已变化，请核对后重试。')
+    const valid = () => {
       const { native, workspace } = this.s
       return (
-        ticket === this.accessTicket &&
         p === this.chosen &&
-        !!p.link &&
         !!grantId &&
         native.grantId === grantId &&
         !native.fullAccess &&
-        lease === this.lease &&
-        !this.closed &&
-        workspace?.id === w?.id &&
-        workspace?.path === w?.path
+        workspace?.id === w.id &&
+        workspace.path === w.path
       )
     }
-    if (!lease || !w || !current() || this.changing.size || this.s.updates.status === 'installing')
+    await this.grantProject(p, w, valid, () => this.focus(true))
+  }
+  // 聊天窗口和侧栏共用。窗口授权的是它自己所在的项目，与侧栏当前项目无关。
+  private async grantProject(
+    p: Peer,
+    w: Workspace,
+    valid: () => boolean,
+    prepare?: () => Promise<void>
+  ) {
+    const { lease } = this
+    // 另一项授权正在保存时不受理，也不影响它。
+    if (!lease || this.changing.size || this.s.updates.status === 'installing')
       throw Error('授权已变化，请核对后重试。')
+    const ticket = ++this.accessTicket
+    const current = () =>
+      ticket === this.accessTicket && !!p.link && lease === this.lease && !this.closed && valid()
+    if (!current()) throw Error('授权已变化，请核对后重试。')
     this.changing.set(p.id, w.id)
     this.updateQueue.idleChanged()
     try {
-      await this.focus(true)
+      await prepare?.()
       if (!current()) throw Error('授权或项目已变化，请核对后重试。')
-      p.trust = withTrust(p.trust, w, this.s.client.agents)
+      p.trust = withTrust(p.trust, w, p.view.agents)
       const { pin } = p.trust
       try {
         await this.save()
@@ -1089,12 +1106,12 @@ export class Controller {
         // 保存期间切换项目、重新配对或撤销时，不能让迟到的操作留下授权。
         if (p.trust.pin === pin) {
           p.trust = withTrust(p.trust, w)
-          await this.save()
+          await this.saveRevoked()
         }
         throw error
       }
       this.changing.delete(p.id)
-      this.applyAccess(w, true)
+      this.applyAccess(p, w, true)
     } finally {
       this.changing.delete(p.id)
       this.updateQueue.idleChanged()

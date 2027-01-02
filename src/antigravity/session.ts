@@ -1,5 +1,5 @@
 import { pluginVersion } from '../core/version.ts'
-import { Fault, fault, messages } from '../core/diagnostics.ts'
+import { Fault, fault, messages, type Code, type Details, type Trace } from '../core/diagnostics.ts'
 import { systemCode } from '../core/runtime-io.ts'
 import { randomUUID } from 'node:crypto'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import type { AgentSession, CodexEvent } from '../core/api.ts'
 import { withContext, type Extra } from '../core/input.ts'
 import { lineReader } from '../core/lines.ts'
-import { idleMessage, TurnWatch } from '../core/turn-watch.ts'
+import { TurnWait } from '../core/response-wait.ts'
 import type { ModelCatalog } from '../core/models.ts'
 import {
   agyBinary,
@@ -19,14 +19,13 @@ import {
   scratch,
   removeScratch
 } from './catalog.ts'
-import { WorkMcp, isWorkTool, workPrompt } from './mcp.ts'
+import { WorkMcp, isWorkTool, unknownResult, workPrompt } from './mcp.ts'
 import { beginTool, toolOutcome, safeTool } from '../core/tool-diagnostic.ts'
 
 type Obj = Record<string, unknown>
 const obj = (o: unknown): o is Obj => !!o && typeof o === 'object' && !Array.isArray(o)
 type Options = {
-  startupActivity?: () => void
-  trace?: () => import('../core/diagnostics.ts').Trace | undefined
+  trace?: () => Trace | undefined
   model: string
   fullAccess: boolean
   windows: boolean
@@ -53,8 +52,11 @@ export class AntigravitySession implements AgentSession {
   private session = ''
   private closed = false
   private turn = ''
-  private watch?: TurnWatch
+  private wait?: TurnWait
   private cancelled = false
+  // 本轮已确认不能继续的原因，等 CLI 停下后上报。
+  private refused?: Fault
+  private blocked = new Set<unknown>()
   private n = 0
   private rpcs = new Map<number, { finish: (v?: unknown) => void }>()
   private call?: { id: string; finish: (v?: string, error?: boolean, detail?: unknown) => void }
@@ -65,25 +67,20 @@ export class AntigravitySession implements AgentSession {
   private text = ''
   private server = new WorkMcp(
     (tool, args) => this.invoke(tool, args),
-    () => this.opts.trace?.(),
-    () => this.watch?.activity()
+    () => this.opts.trace?.()
   )
   constructor(opts: Options) {
     this.opts = opts
   }
-  private fatal(
-    code: import('../core/diagnostics.ts').Code = 'EXECUTOR_FAILED',
-    details: import('../core/diagnostics.ts').Details = {}
-  ) {
-    if (!this.closed) this.opts.trace?.()?.fail(code, { mode: 'mcp', canContinue: false, ...details })
-    if (!this.closed)
-      this.opts.fatal(code === 'TIMEOUT' ? idleMessage : 'Antigravity 已断开。' + messages[code])
+  private fatal(code: Code, details: Details = {}) {
+    if (this.closed) return
+    this.opts.trace?.()?.fail(code, { mode: 'mcp', canContinue: false, ...details })
+    this.opts.fatal('Antigravity 已断开。' + messages[code])
     this.close()
   }
   private write(data: Obj) {
     const p = this.proc
-    if (!p || this.closed || !p.stdin.writable || p.stdin.writableLength > 32 * 1024 * 1024)
-      throw Error()
+    if (!p || this.closed || !p.stdin.writable) throw Error()
     p.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...data }) + '\n')
   }
   private rpc(method: string, params: Obj) {
@@ -105,18 +102,8 @@ export class AntigravitySession implements AgentSession {
   }
   private packet(frame: unknown) {
     if (!obj(frame) || this.closed) return
-    if (!this.turn) this.opts.startupActivity?.()
     const { id, method, params } = frame
-    if (!method && typeof id === 'number') {
-      const request = this.rpcs.get(id)
-      if (request) {
-        this.watch?.activity()
-        request.finish(frame.result)
-      }
-      return
-    }
-    if (typeof method === 'string' && obj(params) && params.sessionId === this.session && this.turn)
-      this.watch?.activity()
+    if (!method && typeof id === 'number') return this.rpcs.get(id)?.finish(frame.result)
     if (typeof id === 'number' || typeof id === 'string') {
       if (method === 'session/request_permission') {
         const optionId = this.turn && !this.cancelled ? permission(params, this.session) : undefined
@@ -159,17 +146,30 @@ export class AntigravitySession implements AgentSession {
       u.content.type === 'text' &&
       typeof u.content.text === 'string'
     ) {
-      if (u.content.text.trim()) this.watch?.progress()
+      if (u.content.text.trim()) this.wait?.progress()
       if (u.sessionUpdate === 'agent_thought_chunk') return
-      if (this.text.length + u.content.text.length > 512000) throw Error()
       this.text += u.content.text
       this.opts.emit({ type: 'delta', text: u.content.text })
-    } else if (
-      u.sessionUpdate === 'tool_call' &&
-      u.name !== undefined &&
-      !['call_mcp_tool', 'manage_task', 'list_resources', 'read_resource'].includes(String(u.name))
-    ) {
-      throw Error()
+    } else if (u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update') {
+      // 误用其他工具时授权请求会被拒绝。确实执行了才说明配置没有生效。
+      if (
+        u.name !== undefined &&
+        !['call_mcp_tool', 'manage_task', 'list_resources', 'read_resource'].includes(String(u.name)) &&
+        !this.blocked.has(u.toolCallId)
+      ) {
+        this.blocked.add(u.toolCallId)
+        this.opts.trace?.()?.warn('TOOL_DENIED', {
+          stage: 'tool',
+          tool: 'other',
+          toolPhase: 'denied',
+          toolReason: 'unknown_tool',
+          confirmed: false
+        })
+      }
+      if (this.blocked.has(u.toolCallId) && u.status === 'completed' && !this.refused) {
+        this.refused = fault('TOOL_DENIED', { stage: 'tool', stoppedBy: 'policy' })
+        this.interrupt()
+      }
     }
   }
   async start() {
@@ -216,9 +216,9 @@ export class AntigravitySession implements AgentSession {
     ))
     p.stderr.resume()
     p.on('error', (e) => this.fatal('PROCESS_START', { stage: 'start', systemCode: systemCode(e) }))
+    p.stderr.on('error', () => {})
     p.stdin.on('error', () => this.fatal('PROCESS_INPUT', { stage: 'rpc' }))
-    for (const part of [p.stdout, p.stderr])
-      part.on('error', () => this.fatal('PROCESS_OUTPUT', { stage: 'rpc' }))
+    p.stdout.on('error', () => this.fatal('PROCESS_OUTPUT', { stage: 'rpc' }))
     p.once('close', (exit, signal) => {
       this.fatal('PROCESS_EXITED', {
         exit: exit ?? undefined,
@@ -228,20 +228,13 @@ export class AntigravitySession implements AgentSession {
       void removeScratch(this.dir)
     })
     // 发出的图片可能在历史消息里原样回传。
-    const read = lineReader(32 * 1024 * 1024, (line) => {
-      if (line.trim()) this.packet(JSON.parse(line))
-    })
+    const read = lineReader(
+      32 * 1024 * 1024,
+      (line) => this.packet(JSON.parse(line)),
+      (code) => this.opts.trace?.()?.warn(code)
+    )
     p.stdout.setEncoding('utf8')
-    p.stdout.on('data', (chunk: string) => {
-      if (this.closed) return
-      try {
-        read(chunk)
-      } catch (e) {
-        this.fatal(e instanceof SyntaxError ? 'STREAM_INVALID_JSON' : 'STREAM_INVALID_EVENT', {
-          stoppedBy: 'plugin'
-        })
-      }
-    })
+    p.stdout.on('data', read)
     const init = await this.rpc('initialize', {
       protocolVersion: 1,
       clientInfo: { name: 'orca-device-bridge', version: pluginVersion },
@@ -297,7 +290,6 @@ export class AntigravitySession implements AgentSession {
         })
       return Promise.reject(Error('本轮工具请求无效。'))
     }
-    this.watch?.activity()
     this.pending++
     const run = this.serial.then(
       () =>
@@ -308,14 +300,14 @@ export class AntigravitySession implements AgentSession {
           const end = beginTool(this.opts.trace?.(), tool, 'sent')
           const finish = (v?: string, error?: boolean, detail?: unknown) => {
             if (this.call?.id !== id) return
-            if (!this.cancelled) this.watch?.result()
+            if (!this.cancelled) this.wait?.result()
             this.call = undefined
             if (typeof v === 'string') end?.(toolOutcome(tool, v, !!error, detail))
             else if (!this.cancelled && !this.closed) end?.({ reason: 'connection_lost' }, false)
             if (typeof v === 'string' && !error) resolve(v)
             else reject(Error(v || '工作机未完成请求。'))
           }
-          this.watch?.tool()
+          this.wait?.tool()
           this.call = { id, finish }
           try {
             this.opts.tool({ id, turn, tool, args })
@@ -345,21 +337,8 @@ export class AntigravitySession implements AgentSession {
       })
       return
     }
-    if (
-      typeof data.output !== 'string' ||
-      data.output.length >= 2000000 ||
-      (data.error !== undefined && typeof data.error !== 'boolean')
-    ) {
-      const oversized = typeof data.output === 'string' && data.output.length >= 2000000
-      this.fatal(oversized ? 'STREAM_TOO_LARGE' : 'PROTOCOL_INVALID', {
-        stage: 'tool',
-        toolPhase: 'invalid',
-        toolReason: oversized ? 'limit_exceeded' : 'invalid_response',
-        confirmed: false,
-        stoppedBy: 'plugin'
-      })
-      return
-    }
+    if (typeof data.output !== 'string' || (data.error !== undefined && typeof data.error !== 'boolean'))
+      return this.call.finish(unknownResult, true, 'invalid_response')
     this.call.finish(data.output, data.error === true, data.toolReason)
   }
   async send(
@@ -372,12 +351,11 @@ export class AntigravitySession implements AgentSession {
     if (!this.catalog || !turn || this.turn || this.closed) throw Error()
     const prev = chooseModel(this.catalog, model || this.opts.model, effort)
     this.cancelled = false
+    this.refused = undefined
+    this.blocked.clear()
     this.text = ''
     this.turn = turn
-    this.watch = new TurnWatch(
-      (stage) => this.fatal('TIMEOUT', { stage, stoppedBy: 'timeout' }),
-      responseWait ? this.opts.emit : undefined
-    )
+    this.wait = new TurnWait(responseWait ? this.opts.emit : undefined)
     try {
       if ((model || effort) && this.selected !== prev.id) await this.select(prev.id)
       if (!this.cancelled) {
@@ -391,13 +369,14 @@ export class AntigravitySession implements AgentSession {
             ...images.map(({ mimeType, data }) => ({ type: 'image', mimeType, data }))
           ]
         })
+        if (this.refused && !this.cancelled) throw this.refused
         if (!this.cancelled && !['end_turn', 'cancelled', 'max_tokens'].includes(String(r.stopReason)))
           throw fault('STREAM_INVALID_EVENT', { stage: 'rpc', last: 'result' })
       }
-      this.watch.close()
+      this.wait.close()
       if (!this.closed) this.opts.emit({ type: 'complete', text: this.text })
     } catch (e) {
-      this.watch.close()
+      this.wait.close()
       if (!this.closed) {
         if (this.cancelled) this.opts.emit({ type: 'complete', text: this.text })
         else {
@@ -411,8 +390,8 @@ export class AntigravitySession implements AgentSession {
         }
       }
     } finally {
-      this.watch?.close()
-      this.watch = undefined
+      this.wait?.close()
+      this.wait = undefined
       this.turn = ''
       this.call?.finish()
     }
@@ -423,18 +402,21 @@ export class AntigravitySession implements AgentSession {
   cancel() {
     if (!this.turn || this.closed) return
     this.cancelled = true
-    this.watch?.tool()
+    this.wait?.tool()
+    this.interrupt()
+  }
+  private interrupt() {
     this.call?.finish()
     try {
       this.write({ method: 'session/cancel', params: { sessionId: this.session } })
     } catch {
-      this.fatal('PROCESS_INPUT', { stage: 'rpc' })
+      /* 输入通道已断开，由进程退出事件收尾。 */
     }
   }
   close() {
     if (this.closed) return
     this.closed = true
-    this.watch?.close()
+    this.wait?.close()
     this.turn = ''
     this.call?.finish()
     this.server.close()
