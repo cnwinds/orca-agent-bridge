@@ -200,9 +200,11 @@ test('Codex 选择本项目完全访问后，等待确认的命令和后续命�
   const next = await f.begin(chat, '继续')
   assert.equal(f.of('start').at(-1)!.fullAccess, true)
   assert.match(next.p.context, /运行[^]*正常结束/)
-  const frames = JSON.stringify(chat.frames)
-  assert.match(frames, /已按新权限重新启动会话，将从本机记录补充可用的上下文/)
-  assert.doesNotMatch(frames, /未能恢复原会话/)
+  // 提示写在窗口一侧，中心先收到消息时窗口可能还没读到。
+  const seen = () => JSON.stringify(chat.frames)
+  await chat.until(() => seen().includes('已按新权限重新启动会话'))
+  assert.match(seen(), /已按新权限重新启动会话，将从本机记录补充可用的上下文/)
+  assert.doesNotMatch(seen(), /未能恢复原会话/)
   await next.finish()
 })
 
