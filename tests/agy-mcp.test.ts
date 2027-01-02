@@ -17,10 +17,15 @@ function post(url: string, data: unknown, headers: Record<string, string> = {}) 
 
 test('工作机 MCP 只公开四个工具，按原样转交有效参数并返回文本', async (t) => {
   const calls: unknown[] = []
-  const mcp = new WorkMcp(async (name, args) => {
-    calls.push([name, args])
-    return '结果'
-  })
+  let activity = 0
+  const mcp = new WorkMcp(
+    async (name, args) => {
+      calls.push([name, args])
+      return '结果'
+    },
+    undefined,
+    () => activity++
+  )
   t.after(() => mcp.close())
   const url = await mcp.listen()
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]{64}$/)
@@ -52,6 +57,8 @@ test('工作机 MCP 只公开四个工具，按原样转交有效参数并返回
     assert.deepEqual(json.result.content, [{ type: 'text', text: '结果' }])
   }
   assert.deepEqual(calls, cases)
+  await rpc('ping')
+  assert.equal(activity, 2 + cases.length)
 })
 
 test('错误工具、通知、越界路径和异常参数均不触发工作机操作', async (t) => {

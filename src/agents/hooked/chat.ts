@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path'
 import { lineReader } from '../../core/lines.ts'
 import { Fault, fault, type Code, type Details } from '../../core/diagnostics.ts'
 import { AgentError, HookUnavailable, type WorkChat } from '../types.ts'
-import { record, type Host, type Input, type Packet } from '../process-chat.ts'
+import { noteActivity, record, type Host, type Input, type Packet } from '../process-chat.ts'
 import { HookChannel, WorkFiles, type Dispatch } from './channel.ts'
 import { preload } from './preload.ts'
 import { verified, type Profile } from './profiles.ts'
@@ -89,7 +89,8 @@ export class HookedChat implements WorkChat {
       this.files,
       profile,
       (reason) => this.cancel?.(reason),
-      this.config.dispatch
+      this.config.dispatch,
+      () => noteActivity(this.host, input)
     )
     try {
       const address = await channel.listen().catch(() => {
@@ -145,7 +146,6 @@ export class HookedChat implements WorkChat {
       }
       this.cancel = (reason) => stop(reason ?? fault('INTERRUPTED', { stoppedBy: 'plugin' }))
       const abort = () => stop(fault('CANCELLED', { stoppedBy: 'user' }))
-      const timer = setTimeout(() => stop(fault('HANDSHAKE_TIMEOUT', { stoppedBy: 'timeout' })), 15000)
       const parseFailure = (e: unknown, fallback: Code = 'STREAM_INVALID_EVENT') =>
         e instanceof Fault
           ? e
@@ -161,6 +161,7 @@ export class HookedChat implements WorkChat {
         const packet: unknown = JSON.parse(line)
         if (!delivered || !record(packet)) throw Error()
         spec.packet(packet)
+        noteActivity(this.host, input)
         if (packet.type === 'connection' || packet.type === 'retry') {
           const connection =
             packet.type === 'connection'
@@ -213,15 +214,14 @@ export class HookedChat implements WorkChat {
       })
       channel.onReady(() => {
         if (delivered || failed || this.closed || input.signal.aborted) throw Error()
-        clearTimeout(timer)
         this.submitted = delivered = true
         trace?.note({ delivered: true, last: 'handshake', stage: 'stream' })
+        noteActivity(this.host, input)
         child.stdin.end(spec.prompt)
       })
       input.signal.addEventListener('abort', abort, { once: true })
       if (input.signal.aborted) abort()
       child.once('close', (code, signal) => {
-        clearTimeout(timer)
         input.signal.removeEventListener('abort', abort)
         const end: Details = {
           exit: code ?? undefined,

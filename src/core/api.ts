@@ -25,11 +25,11 @@ export type CompactionEvent = {
   type: 'compaction'
   phase: 'started' | 'completed'
   sequence: number
-  timeoutSeconds: number
+  // 仅旧中心报告压缩的独立上限。
+  timeoutSeconds?: number
 }
 export type ResponseWaitEvent = { type: 'responseWait'; sequence: number } & (
-  | ResponseWait
-  | { phase: 'cleared' }
+  ResponseWait | { phase: 'cleared' }
 )
 export type CodexEvent =
   | CommandEvent
@@ -55,6 +55,7 @@ export type CodexEvent =
   | { type: 'closed'; text: string }
 
 export type StartOptions = {
+  startupActivity?: () => void
   onSteerReady?: () => void
   trace?: () => Trace | undefined
   meter?: Meter

@@ -20,11 +20,11 @@ import { cleanCatalog, type ModelCatalog } from '../core/models.ts'
 import { fault } from '../core/diagnostics.ts'
 import { systemCode } from '../core/runtime-io.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
-import { AgentError, ToolRefused, type TextAgent } from './types.ts'
+import { AgentError, ToolRefused, type TextAgent, type SessionActivity } from './types.ts'
 import { HookedChat } from './hooked/chat.ts'
 import { cursorProfile, verified } from './hooked/profiles.ts'
 import { cursorHook } from './hooked/cursor-hook.ts'
-import { cursorEvents } from './hooked/cursor-events.ts'
+import { cursorEvents, cursorRecovery } from './hooked/cursor-events.ts'
 
 const version = cursorProfile.version
 const missing =
@@ -180,7 +180,8 @@ function paths(env: NodeJS.ProcessEnv, selected: Command) {
     throw new AgentError(changed, 'PROFILE_CHANGED')
   }
 }
-type Query = { prompt: string; row: Choice; usage?: (counts: Counts) => void }
+type Query = SessionActivity & { prompt: string; row: Choice; usage?: (counts: Counts) => void }
+type Input = Parameters<TextAgent['run']>[0]
 function prepare(env: NodeJS.ProcessEnv, selected: Command, root: string, script?: string) {
   if (
     !isAbsolute(root) ||
@@ -273,9 +274,11 @@ function invoke(
       error: Error | undefined,
       size = 0,
       init = false,
+      session = '',
       user = false,
       result = ''
-    const timer = setTimeout(() => stop('中心 Cursor 命令超时。', 'TIMEOUT'), query ? 180000 : 14500)
+    const recovery = cursorRecovery(query ?? {})
+    const timer = query ? undefined : setTimeout(() => stop('中心 Cursor 命令超时。', 'TIMEOUT'), 14500)
     const abort = () => stop(interrupted, 'CANCELLED')
     function stop(why: string, diagnostic?: AgentError['diagnostic']) {
       if (error) return
@@ -294,12 +297,19 @@ function invoke(
       if (!raw.trim() || !query) return
       try {
         const p = JSON.parse(raw)
+        if (!p || typeof p.type !== 'string') return stop(failed)
+        if (init && session && p.session_id !== undefined && p.session_id !== session)
+          return stop(mismatch, 'SESSION_MISMATCH')
+        query.activity?.()
         if (p.type === 'system' && p.subtype === 'init' && !init && confirmedModel(query.row, p.model)) {
           init = true
+          if (typeof p.session_id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(p.session_id))
+            session = p.session_id
           return
         }
         if (!init || result) return stop(mismatch, 'MODEL_MISMATCH')
-        // 不采集、存储或转发推理过程。
+        // 文本协议不执行工具、不流式交付正文，可以让原进程重试。
+        if (user && recovery.notice(p, session, false)) return
         if (user && p.type === 'thinking') return
         if (user && p.type === 'usage' && p.subtype === 'model_call') {
           const key = p.model_call_id
@@ -325,8 +335,9 @@ function invoke(
           user &&
           Array.isArray(p.message?.content) &&
           p.message.content.every((c: { type: string }) => c.type === 'text')
-        )
+        ) {
           return
+        }
         if (
           p.type === 'result' &&
           user &&
@@ -340,7 +351,6 @@ function invoke(
           return
         }
         if (p.type === 'tool_call') return stop(toolBlocked)
-        if (p.type === 'retry' || p.type === 'connection') return stop('Cursor 连接中断，已停止重试。')
         stop(mismatch, 'MODEL_MISMATCH')
       } catch {
         stop(failed)
@@ -363,7 +373,7 @@ function invoke(
       }
     })
     child.once('close', (code) => {
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
       if (query && !error) line(partial)
       // 同一命令可能同时回报每次调用和总计。仅在缺总计时使用已去重的明细。
@@ -446,7 +456,7 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
         }
       })
     },
-    async run(input) {
+    async run(input: Input) {
       const row = current?.directory.variants.get(key(input.model, input.effort))
       if (!current || !row || !safeID(input.model) || !input.prompt.trim())
         throw new AgentError(mismatch, 'MODEL_MISMATCH')
@@ -454,7 +464,14 @@ export function createCursor(env: NodeJS.ProcessEnv, command?: Command): TextAge
         env,
         current.selected,
         input.cwd,
-        { row, prompt: input.prompt, usage: input.usage },
+        {
+          row,
+          prompt: input.prompt,
+          usage: input.usage,
+          activity: input.activity,
+          retry: input.retry,
+          retryEnd: input.retryEnd
+        },
         input.signal
       )
     }

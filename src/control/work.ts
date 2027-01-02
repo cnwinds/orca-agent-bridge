@@ -196,7 +196,9 @@ export async function workCommand(ctx: Context, args: string[], input?: string):
             ? {
                 compaction: {
                   elapsedSeconds: s.compaction.elapsedSeconds,
-                  timeoutSeconds: s.compaction.timeoutSeconds
+                  ...(s.compaction.timeoutSeconds !== undefined && {
+                    timeoutSeconds: s.compaction.timeoutSeconds
+                  })
                 }
               }
             : {}),

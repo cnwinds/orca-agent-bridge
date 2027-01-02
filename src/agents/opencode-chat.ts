@@ -6,50 +6,61 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WorkMcp } from '../antigravity/mcp.ts'
 import type { Counts } from '../core/meter.ts'
-import { record, type Host, type Input, type Packet } from './process-chat.ts'
+import { noteActivity, record, type Host, type Input, type Packet } from './process-chat.ts'
 import { AgentError, type WorkChat } from './types.ts'
 
-type Options = {
+export type OpenCodeChatOptions = {
   binary: string
   // 按 MCP 地址生成受控配置，只放行设备桥的工具。
   context: (url: string) => { root: string; env: NodeJS.ProcessEnv }
-  check: (env: NodeJS.ProcessEnv, model: string, effort?: string) => Promise<void>
+  check: (
+    env: NodeJS.ProcessEnv,
+    model: string,
+    effort: string | undefined,
+    query: Pick<Input, 'signal' | 'activity'>
+  ) => Promise<void>
   usage: (tokens: Packet) => Counts | undefined
   messages: { failed: string; cancelled: string }
+  spawn?: typeof spawn
 }
 
 // OpenCode 每轮启动一次命令，对话保存在它自己的会话记录里，结束时删除这条记录。
-class OpenCodeChat implements WorkChat {
+export class OpenCodeChat implements WorkChat {
   private readonly host: Host
-  private readonly options: Options
+  private readonly options: OpenCodeChatOptions
+  private readonly spawnProcess: typeof spawn
   private readonly server: WorkMcp
   private readonly root: string
   private readonly cwd: string
-  private context?: ReturnType<Options['context']>
+  private context?: ReturnType<OpenCodeChatOptions['context']>
   private session = ''
   private readonly checked = new Set<string>()
   private closed = false
+  private readonly closing = new AbortController()
   private stop?: () => void
   private settled: Promise<unknown> = Promise.resolve()
 
-  constructor(host: Host, options: Options) {
+  constructor(host: Host, options: OpenCodeChatOptions) {
     this.host = host
     this.options = options
+    this.spawnProcess = options.spawn ?? spawn
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-chat-')))
     this.cwd = join(this.root, 'work')
     mkdirSync(this.cwd, { mode: 0o700 })
-    this.server = new WorkMcp(host.tool, host.trace)
+    this.server = new WorkMcp(host.tool, host.trace, host.activity)
   }
 
-  async start({ model, effort }: Host) {
+  async start({ model, effort, openingSignal, activity }: Host) {
     this.context = this.options.context(await this.server.listen())
-    await this.check(model, effort)
+    await this.check(model, effort, openingSignal, activity)
   }
 
-  private async check(model: string, effort?: string) {
+  private async check(model: string, effort?: string, parent?: AbortSignal, activity?: () => void) {
     const key = model + '\n' + (effort ?? '')
     if (!this.context || this.checked.has(key)) return
-    await this.options.check(this.context.env, model, effort)
+    const signal = parent ? AbortSignal.any([parent, this.closing.signal]) : this.closing.signal
+    await this.options.check(this.context.env, model, effort, { signal, activity })
+    signal.throwIfAborted()
     this.checked.add(key)
   }
 
@@ -57,7 +68,8 @@ class OpenCodeChat implements WorkChat {
     await this.settled
     input.signal.throwIfAborted()
     if (this.closed || !this.context) throw new AgentError(this.options.messages.failed)
-    await this.check(input.model, input.effort)
+    await this.check(input.model, input.effort, input.signal, input.activity)
+    if (this.closed) throw new AgentError(this.options.messages.cancelled)
     input.signal.throwIfAborted()
     const done = this.turn(input, this.context.env)
     this.settled = done.catch(() => {})
@@ -70,7 +82,7 @@ class OpenCodeChat implements WorkChat {
     if (input.effort) args.push('--variant', input.effort)
     if (this.session) args.push('--session', this.session)
     return new Promise((resolve, reject) => {
-      const child = spawn(this.options.binary, args, {
+      const child = this.spawnProcess(this.options.binary, args, {
         cwd: this.cwd,
         env,
         windowsHide: true,
@@ -92,16 +104,19 @@ class OpenCodeChat implements WorkChat {
       const abort = () => stop(cancelled)
       this.stop = abort
       const handle = (msg: Packet) => {
-        if (typeof msg.sessionID === 'string' && /^ses_[a-zA-Z0-9]+$/.test(msg.sessionID))
-          this.session ||= msg.sessionID
+        const rawSession = typeof msg.sessionID === 'string' ? msg.sessionID : ''
+        const sessionID = /^ses_[a-zA-Z0-9]+$/.test(rawSession) ? rawSession : ''
+        if (rawSession && (!sessionID || (this.session && sessionID !== this.session))) return
+        if (sessionID) this.session ||= sessionID
         const part = record(msg.part) ? msg.part : {}
         if (msg.type === 'error') return stop(failed)
+        // 其他工具均已关闭，出现时说明配置没有生效。
+        if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_'))
+          return stop(failed, 'TOOL_DENIED')
+        noteActivity(this.host, input)
         if (msg.type === 'text' && typeof part.text === 'string') input.delta(part.text)
         else if (msg.type === 'reasoning' && typeof part.text === 'string' && part.text.trim())
           input.progress?.()
-        // 其他工具均已关闭，出现时说明配置没有生效。
-        else if (msg.type === 'tool_use' && !String(part.tool).startsWith('bridge_'))
-          stop(failed, 'TOOL_DENIED')
         else if (msg.type === 'step_finish') {
           const usage = record(part.tokens) && this.options.usage(part.tokens)
           if (usage) input.usage?.(usage)
@@ -151,6 +166,7 @@ class OpenCodeChat implements WorkChat {
   close() {
     if (this.closed) return
     this.closed = true
+    this.closing.abort()
     this.stop?.()
     this.server.close()
     void this.settled.then(async () => {
@@ -165,7 +181,7 @@ class OpenCodeChat implements WorkChat {
     const { session, context } = this
     if (!session || !context) return
     return new Promise<void>((resolve) => {
-      const child = spawn(this.options.binary, ['session', 'delete', session, '--pure'], {
+      const child = this.spawnProcess(this.options.binary, ['session', 'delete', session, '--pure'], {
         cwd: this.cwd,
         env: context.env,
         windowsHide: true,
@@ -179,7 +195,7 @@ class OpenCodeChat implements WorkChat {
   }
 }
 
-export async function openOpenCode(host: Host, options: Options) {
+export async function openOpenCode(host: Host, options: OpenCodeChatOptions) {
   const chat = new OpenCodeChat(host, options)
   try {
     await chat.start(host)

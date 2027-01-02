@@ -14,6 +14,7 @@ import { AntigravitySession } from '../antigravity/session.ts'
 import { agyCatalog, verifiedAgy } from '../antigravity/catalog.ts'
 import { CodexError, CodexLoginRequired, CodexSession } from './codex.ts'
 import type { CodexEvent, AgentSession } from './api.ts'
+import { codexIdleMs, TurnWatch } from './turn-watch.ts'
 import { deviceUpdates } from '../update/device.ts'
 import { publishRelease } from '../update/channel.ts'
 import { newer } from '../update/release.ts'
@@ -708,7 +709,7 @@ class Central {
   }
   private approval = ''
   private approvalTool = ''
-  private timer?: NodeJS.Timeout
+  private preparing?: TurnWatch
   constructor(
     link: Link,
     sid: string,
@@ -783,7 +784,7 @@ class Central {
       event = {
         type: 'tool',
         notice: true,
-        text: 'Codex 正在压缩上下文，最长等待 ' + event.timeoutSeconds / 60 + ' 分钟。'
+        text: 'Codex 正在压缩上下文。'
       }
     }
     if (event.type === 'closed' && !this.trace) {
@@ -817,7 +818,8 @@ class Central {
     }
     if (event.type === 'complete' || event.type === 'failure') this.settle(event.type)
     if (event.type === 'ready' || event.type === 'complete' || event.type === 'failure') {
-      clearTimeout(this.timer)
+      this.preparing?.close()
+      this.preparing = undefined
       this.state = 'ready'
       this.steerReady = false
       this.steering = ''
@@ -855,8 +857,18 @@ class Central {
     this.emit({ type: 'closed', text: reason }, code)
   }
   async start(config: Runtime, options: CentralOptions) {
+    const startupActivity = () => this.preparing?.activity()
+    this.preparing = new TurnWatch(
+      () => {
+        this.trace?.fail('TIMEOUT', { stoppedBy: 'timeout', canContinue: false })
+        this.fail('准备会话期间长时间未收到智能体活动。', 'TIMEOUT')
+      },
+      undefined,
+      this.provider === 'codex' ? codexIdleMs : undefined
+    )
     if (config.ensureCli) {
       await config.ensureCli(this.provider)
+      startupActivity()
       if (this.ended) return
     }
     const { workspace, fullAccess, nativeControls, chat, thread, tools } = options
@@ -869,7 +881,6 @@ class Central {
     const id = this.provider
     if (id !== 'codex') {
       if (!nativeControls || !catalog) throw Error(denied)
-      this.timer = setTimeout(() => this.fail('中心智能体准备超时。', 'TIMEOUT'), 45000)
       const pool = id === 'pi' || id === 'cursor' ? config.profilePools?.[id] : undefined
       let selected: TextAgent | undefined
       if (pool?.enabled) {
@@ -885,6 +896,7 @@ class Central {
         catalog = this.catalog = restrict(lease.catalog, this.link.access?.[id])
       }
       const options = {
+        startupActivity,
         fullAccess,
         model,
         windows: win32.isAbsolute(workspace) && !posix.isAbsolute(workspace),
@@ -911,11 +923,6 @@ class Central {
       await this.agent.start()
       return
     }
-    // 先查询账号（最多 16 秒）和模型，再进行 Codex 初始化 RPC（单次最多 30 秒）。
-    this.timer = setTimeout(() => {
-      this.trace?.fail('TIMEOUT', { stoppedBy: 'timeout', canContinue: false })
-      this.fail('中心准备 Codex 会话超时。', 'TIMEOUT')
-    }, 60000)
     const { threads } = config
     const owner = { device: this.link.id, workspace, full: fullAccess }
     let saved = chat && thread ? threads?.find(thread, owner) : undefined
@@ -977,6 +984,7 @@ class Central {
           const request = JSON.parse(data.toString())
           if (!record(request) || typeof request.method !== 'string') throw Error()
           if (!this.ended) {
+            if (this.agent instanceof CodexSession) this.agent.executorActivity()
             executorPacket(this.trace, request, true)
             this.link.send({ kind: 'exec', sid: this.sid, request })
           }
@@ -1000,6 +1008,7 @@ class Central {
     if (saved && !threads?.canResume(saved)) saved = undefined
     let activeThread: SavedThread | undefined
     const codex = (this.agent = new CodexSession({
+      startupActivity,
       binary: config.binary,
       endpoint: 'ws://127.0.0.1:' + address.port,
       token,
@@ -1073,6 +1082,7 @@ class Central {
           ))
       )
         throw Error()
+      if (this.agent instanceof CodexSession) this.agent.executorActivity()
       executorPacket(this.trace, msg, false)
       this.peer.send(JSON.stringify(msg))
       return
@@ -1177,14 +1187,12 @@ class Central {
     } else if (packet.kind === 'cancel' && this.state === 'busy') {
       this.trace?.fail('CANCELLED', { stoppedBy: 'user', canContinue: true })
       this.approval = ''
-      clearTimeout(this.timer)
       if (this.checking) {
         this.checking.abort()
         this.checking = undefined
         this.emit({ type: 'complete', text: '' })
         return
       }
-      this.timer = setTimeout(() => this.fail('取消超时，已关闭会话。', 'TIMEOUT'), 12000)
       a.cancel()
     } else if (packet.kind === 'cancel') this.images = []
     else if (packet.kind !== 'approve') throw Error()
@@ -1198,7 +1206,8 @@ class Central {
     this.settle('interrupted')
     this.abort.abort()
     this.account?.release()
-    clearTimeout(this.timer)
+    this.preparing?.close()
+    this.preparing = undefined
     this.peer?.terminate()
     this.server?.close()
     this.agent?.close()

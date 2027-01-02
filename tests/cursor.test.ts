@@ -243,7 +243,7 @@ test('Cursor 仅接受完整、匹配模型和原文的成功事件流', windows
   }
 })
 
-test('Cursor 出现工具或重试即停止，后续成功帧无效', windows, async (t) => {
+test('Cursor 文本通道出现工具或无法核验的重试即停止，后续成功帧无效', windows, async (t) => {
   const f = fixture(t)
   await f.agent.models()
   for (const mode of ['tool_call', 'retry']) {

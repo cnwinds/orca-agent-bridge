@@ -12,10 +12,16 @@ import { AgentError, type TextAgent, type WorkChat } from './types.ts'
 export type Host = Parameters<NonNullable<TextAgent['open']>>[0]
 export type Input = Parameters<WorkChat['send']>[0]
 export type Packet = Record<string, unknown>
+export const noteActivity = (host: Host, input?: Input) => {
+  const notify = input?.activity ?? host.activity
+  notify?.()
+}
 export type Run = {
   input: Input
   stop: string
   mismatched: boolean
+  aborting: boolean
+  cancelInterrupt?: () => void
   finish: (error?: string) => void
 }
 export const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
@@ -35,7 +41,7 @@ export abstract class ProcessChat implements WorkChat {
   private readonly failed: string
   private readonly cancelled: string
   private child?: ChildProcessWithoutNullStreams
-  private pending = new Map<string, (reply?: Packet) => void>()
+  private pending = new Map<string, (reply?: Packet, error?: Error) => void>()
   private settled: Promise<unknown> = Promise.resolve()
 
   constructor(host: Host, name: string, messages: { failed: string; cancelled: string }) {
@@ -45,7 +51,7 @@ export abstract class ProcessChat implements WorkChat {
     this.root = realpathSync.native(mkdtempSync(join(tmpdir(), `bridge-${name}-chat-`)))
     this.cwd = join(this.root, 'work')
     mkdirSync(this.cwd, { mode: 0o700 })
-    this.server = new WorkMcp(host.tool, host.trace)
+    this.server = new WorkMcp(host.tool, host.trace, host.activity)
   }
 
   protected abstract handle(message: Packet): void
@@ -100,34 +106,48 @@ export abstract class ProcessChat implements WorkChat {
     this.child.stdin.write(JSON.stringify(data) + '\n')
   }
 
-  protected request(id: string, data: Packet, timeout = 15000): Promise<Packet> {
+  // RPC 和握手共用本轮的看门狗。只有匹配的回包才能续时。
+  protected request(id: string, data: Packet, activity?: () => void): Promise<Packet> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.kill(fault('TIMEOUT', { stoppedBy: 'timeout' })), timeout)
-      const finish = (reply?: Packet) => {
-        clearTimeout(timer)
-        this.pending.delete(id)
-        if (reply) resolve(reply)
-        else reject(this.cause ?? new AgentError(this.failed))
+      const finish = (reply?: Packet, error?: Error) => {
+        if (!this.pending.delete(id)) return
+        if (!reply) return reject(error ?? this.cause ?? new AgentError(this.failed))
+        activity?.()
+        resolve(reply)
       }
       this.pending.set(id, finish)
+      // 有些 CLI 先通知本轮结束，不再答复中断命令。
+      if (this.run?.aborting) this.run.cancelInterrupt = () => finish()
       try {
         this.write(data)
-      } catch {
-        finish()
+      } catch (e) {
+        finish(undefined, e instanceof Error ? e : undefined)
       }
     })
+  }
+  private cancelPending() {
+    const error = new AgentError(this.cancelled)
+    for (const finish of this.pending.values()) finish(undefined, error)
   }
   protected answer(id: unknown, reply?: Packet) {
     this.pending.get(String(id))?.(reply)
   }
+  // 优先本轮回调；回退主机会话回调时用 live 阻止过期回包刷新下一轮。
+  protected activityFor(input: Input, live: () => boolean = () => true) {
+    const callback = input.activity ?? this.host.activity
+    return callback ? () => (live() ? callback() : undefined) : undefined
+  }
 
-  // 中止后上下文仍可继续使用，迟迟不停止时只能结束进程。
   // 应答可能晚于结算到达，只能结束发起中止的那一轮。
   protected abort(run: Run) {
-    if (this.run !== run) return
+    if (this.run !== run || run.aborting) return
+    run.aborting = true
     this.interrupt().then(
       () => run.finish(this.cancelled),
-      () => {}
+      () => {
+        if (this.run === run) this.kill(fault('CANCELLED', { stoppedBy: 'user' }))
+        run.finish(this.cancelled)
+      }
     )
   }
 
@@ -135,7 +155,14 @@ export abstract class ProcessChat implements WorkChat {
     await this.settled
     input.signal.throwIfAborted()
     if (this.closed) throw new AgentError(this.failed)
-    await this.prepare(input)
+    // 会话内设置属于本轮，活动中断时解除悬挂等待，不按固定时限结束进程。
+    const prepareAbort = () => this.cancelPending()
+    input.signal.addEventListener('abort', prepareAbort, { once: true })
+    try {
+      await this.prepare(input)
+    } finally {
+      input.signal.removeEventListener('abort', prepareAbort)
+    }
     input.signal.throwIfAborted()
     let run!: Run
     const done = new Promise<void>((resolve, reject) => {
@@ -143,9 +170,11 @@ export abstract class ProcessChat implements WorkChat {
         input,
         stop: '',
         mismatched: false,
+        aborting: false,
         finish: (error) => {
           if (this.run !== run) return
           this.run = undefined
+          run.cancelInterrupt?.()
           if (error && run.mismatched)
             this.host.trace?.()?.fail('MODEL_MISMATCH', { stoppedBy: 'plugin' })
           if (error) reject(new AgentError(error))
@@ -157,21 +186,24 @@ export abstract class ProcessChat implements WorkChat {
     this.settled = done.catch(() => {})
     const trace = this.host.trace?.()
     trace?.note({ mode: 'mcp', stage: 'rpc' })
-    const accepted = this.submit(input)
-    accepted.then(
+    let accepted = false
+    this.submit(input).then(
       () => {
+        accepted = true
         trace?.note({ delivered: true, stage: 'stream' })
         if (this.run === run && !input.signal.aborted) input.steerReady?.()
       },
-      () => {}
+      () => run.finish(this.failed)
     )
-    const abort = () =>
-      void accepted.then(
-        () => this.abort(run),
-        () => {}
-      )
+    const abort = () => {
+      if (this.run !== run) return
+      if (accepted) return this.abort(run)
+      // 提交尚未被确认时中止，解除等待并结束进程，避免悬挂的提交一直占用本轮。
+      this.cancelPending()
+      run.finish(this.cancelled)
+      this.kill(fault('CANCELLED', { stoppedBy: 'user' }))
+    }
     input.signal.addEventListener('abort', abort, { once: true })
-    accepted.catch(() => run.finish(this.failed))
     try {
       await done
     } finally {
@@ -200,7 +232,7 @@ export abstract class ProcessChat implements WorkChat {
     }
     this.closed = true
     this.server.close()
-    for (const finish of [...this.pending.values()]) finish()
+    for (const finish of this.pending.values()) finish()
     this.run?.finish(this.failed)
     void rm(this.root, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 }).catch(() => {})
     if (lost)
@@ -228,12 +260,21 @@ export abstract class ProcessChat implements WorkChat {
   }
 }
 
-export async function opened<T extends WorkChat & { start: () => Promise<void> }>(chat: T): Promise<T> {
+export async function opened<T extends WorkChat & { start: () => Promise<void> }>(
+  chat: T,
+  signal?: AbortSignal
+): Promise<T> {
+  const close = () => chat.close()
   try {
+    signal?.throwIfAborted()
+    signal?.addEventListener('abort', close, { once: true })
     await chat.start()
+    signal?.throwIfAborted()
     return chat
   } catch (e) {
     chat.close()
     throw e
+  } finally {
+    signal?.removeEventListener('abort', close)
   }
 }

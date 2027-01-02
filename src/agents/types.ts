@@ -8,25 +8,31 @@ export type Profile = { id: string; label: string; adapter: TextAgent }
 
 export type WorkCall = (name: string, args: Record<string, unknown>) => Promise<string>
 
+export type SessionActivity = {
+  // 活动不携带正文。展示重试仅使用上游明确报告的次数。
+  activity?: () => void
+  retry?: (attempt?: number, maxAttempts?: number) => void
+  retryEnd?: () => void
+}
+
 // 使用模型自带工具调用的多轮会话。上下文由智能体自己保存，工具一律转到工作机执行。
 export type WorkChat = {
   // false 仅表示尚未交付，可以排队。交给上游后只凭实际接收信号确认，禁止自动重发。
   steer?: (text: string, images: readonly Image[], accepted: () => void) => boolean
-  send: (input: {
-    model: string
-    effort?: string
-    text: string
-    images?: readonly Image[]
-    signal: AbortSignal
-    delta: (text: string) => void
-    // 模型正在生成非正文增量，仅通知进展，不传递内容。
-    progress?: () => void
-    // 只由上游明示的重试事件触发。重试与重连不算模型进展。
-    retry?: (attempt?: number, maxAttempts?: number) => void
-    retryEnd?: () => void
-    steerReady?: () => void
-    usage?: (counts: Counts) => void
-  }) => Promise<void>
+  send: (
+    input: SessionActivity & {
+      model: string
+      effort?: string
+      text: string
+      images?: readonly Image[]
+      signal: AbortSignal
+      delta: (text: string) => void
+      // 模型正在生成非正文增量，仅通知进展，不传递内容。
+      progress?: () => void
+      steerReady?: () => void
+      usage?: (counts: Counts) => void
+    }
+  ) => Promise<void>
   close: () => void
 }
 
@@ -52,14 +58,16 @@ export type TextAgent = {
   name: string
   requiresTools?: 2
   models: (signal?: AbortSignal) => Promise<ModelCatalog>
-  run: (input: {
-    model: string
-    effort?: string
-    prompt: string
-    cwd: string
-    signal: AbortSignal
-    usage?: (counts: Counts) => void
-  }) => Promise<string>
+  run: (
+    input: SessionActivity & {
+      model: string
+      effort?: string
+      prompt: string
+      cwd: string
+      signal: AbortSignal
+      usage?: (counts: Counts) => void
+    }
+  ) => Promise<string>
   // 支持原生工具时提供。未提供的智能体仍用 run 走文本协议。
   open?: (host: {
     workspace?: string
@@ -67,6 +75,8 @@ export type TextAgent = {
     effort?: string
     windows: boolean
     tool: WorkCall
+    openingSignal?: AbortSignal
+    activity?: () => void
     // 会话已无法继续，例如进程退出。上下文随之丢失，不能悄悄重建。
     lost: (reason?: Fault) => void
     trace?: () => Trace | undefined

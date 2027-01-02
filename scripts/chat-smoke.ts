@@ -691,7 +691,7 @@ test('子任务、图片、附件、恢复与清除', { timeout: 240000 }, async
           const current = await until('压缩状态', (s) => s.sessions.some((row) => !!row.compaction))
           const session = current.sessions.find((row) => !!row.compaction)!
           assert.equal(session.center, '中转站')
-          assert.equal(session.compaction?.timeoutSeconds, 1800)
+          assert.equal(session.compaction?.timeoutSeconds, undefined)
           assert.equal((await forwarded.rpc('get_state')).data.isCompacting, true)
           summarized = true
           return [{ text: '模拟摘要' }]

@@ -512,7 +512,8 @@ test('中心压缩状态经工作机会话同步到 Pi，完成继续本轮，�
   const task = prompt('compact-stuck')
   const until = Date.now() + 5000
   while (!phases().length && Date.now() < until) await sleep(8)
-  assert.equal(view()?.compaction?.timeoutSeconds, 1800)
+  assert.ok(view()?.compaction)
+  assert.equal(view()?.compaction?.timeoutSeconds, undefined)
   pi.receive({ type: 'get_state', id: 'during' })
   assert.equal(frames.find((f) => f.id === 'during')?.data.isCompacting, true)
   pi.receive({ type: 'abort' })

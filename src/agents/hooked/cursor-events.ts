@@ -61,6 +61,80 @@ function noticeFields(p: Packet, ...extra: string[]) {
   )
 }
 
+// 原生和文本协议共用同一套重连校验。保留已确认的工具回执，防止重复执行。
+export function cursorRecovery(input: Pick<Input, 'retry' | 'retryEnd'>) {
+  let resumeAttempt: number | undefined
+  let retrying = false
+  let generation = 0
+  // 只报告事件里确认的次数，不推断上限；恢复前没有重试时不重复清除。
+  const reportRetry = (attempt: number) => {
+    retrying = true
+    input.retry?.(attempt)
+  }
+  const clearRetry = () => {
+    if (!retrying) return
+    retrying = false
+    input.retryEnd?.()
+  }
+  return {
+    get generation() {
+      return generation
+    },
+    notice(p: Packet, session: string, unsafeRestart: boolean) {
+      if (resumeAttempt !== undefined && (p.type !== 'retry' || p.subtype !== 'resuming'))
+        throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
+      if (p.type === 'connection' || p.type === 'retry') {
+        if (!session || p.session_id !== session) throw fault('SESSION_MISMATCH')
+        if (p.type === 'connection') {
+          if (p.subtype === 'reconnected' && noticeFields(p)) {
+            generation++
+            clearRetry()
+            return true
+          }
+          if (
+            p.subtype === 'reconnecting' &&
+            count(p.attempt) &&
+            p.attempt > 0 &&
+            (p.endpoint_url === undefined || typeof p.endpoint_url === 'string') &&
+            noticeFields(p, 'attempt', 'endpoint_url')
+          ) {
+            reportRetry(p.attempt)
+            return true
+          }
+        } else if (count(p.attempt) && p.attempt > 0) {
+          if (
+            p.subtype === 'starting' &&
+            typeof p.is_resume === 'boolean' &&
+            noticeFields(p, 'attempt', 'is_resume')
+          ) {
+            // 从头生成可能用新编号重复调用工具。回环请求和 stdout 事件可能先后到达。
+            if (!p.is_resume && unsafeRestart) throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
+            if (p.is_resume) resumeAttempt = p.attempt
+            reportRetry(p.attempt)
+            return true
+          }
+          if (
+            p.subtype === 'resuming' &&
+            p.attempt === resumeAttempt &&
+            count(p.checkpoint_turn_count) &&
+            noticeFields(p, 'attempt', 'checkpoint_turn_count')
+          ) {
+            resumeAttempt = undefined
+            generation++
+            clearRetry()
+            return true
+          }
+        }
+        throw fault('STREAM_INVALID_EVENT', { last: p.type })
+      }
+      return false
+    },
+    finish() {
+      if (resumeAttempt !== undefined) throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
+    }
+  }
+}
+
 export function cursorEvents(
   input: Input,
   channel: HookChannel,
@@ -76,25 +150,13 @@ export function cursorEvents(
   const started = new Map<string, string>()
   // 只在本轮内比较已验回执的完成通知。摘要不进入诊断，重连不重发工作机请求。
   const finished = new Map<string, { digest: string; generation: number }>()
-  let generation = 0
   const web = new Map<string, WebCall>()
   const queries = new Map<number, string>()
   const seenCalls = new Set<string>()
   const seenQueries = new Set<number>()
-  let resumeAttempt: number | undefined
-  let retrying = false
   let total: Counts | undefined
   const pending = () => started.size + web.size
-  // 只报告事件里确认的次数，不推断上限；恢复前没有重试时不重复清除。
-  const reportRetry = (attempt: number) => {
-    retrying = true
-    input.retry?.(attempt)
-  }
-  const clearRetry = () => {
-    if (!retrying) return
-    retrying = false
-    input.retryEnd?.()
-  }
+  const recovery = cursorRecovery(input)
   const peekTool = (p: Packet): WebTool | 'other' => {
     if (p.query_type === 'webSearchRequestQuery') return 'webSearch'
     if (p.query_type === 'webFetchRequestQuery') return 'webFetch'
@@ -163,54 +225,7 @@ export function cursorEvents(
         user = true
         return
       }
-      // Cursor 自己恢复上游连接。通知不算模型输出，不重置工具、回执、用量或空闲计时。
-      if (resumeAttempt !== undefined && (p.type !== 'retry' || p.subtype !== 'resuming'))
-        throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
-      if (p.type === 'connection' || p.type === 'retry') {
-        if (p.session_id !== session) fail('SESSION_MISMATCH')
-        if (p.type === 'connection') {
-          if (p.subtype === 'reconnected' && noticeFields(p)) {
-            generation++
-            clearRetry()
-            return
-          }
-          if (
-            p.subtype === 'reconnecting' &&
-            count(p.attempt) &&
-            p.attempt > 0 &&
-            (p.endpoint_url === undefined || typeof p.endpoint_url === 'string') &&
-            noticeFields(p, 'attempt', 'endpoint_url')
-          ) {
-            reportRetry(p.attempt)
-            return
-          }
-        } else if (count(p.attempt) && p.attempt > 0) {
-          if (
-            p.subtype === 'starting' &&
-            typeof p.is_resume === 'boolean' &&
-            noticeFields(p, 'attempt', 'is_resume')
-          ) {
-            // 从头生成可能用新编号重复调用工具。回环请求和 stdout 事件可能先后到达。
-            if (!p.is_resume && (shown || seenCalls.size || channel.hasCursorCalls))
-              throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
-            if (p.is_resume) resumeAttempt = p.attempt
-            reportRetry(p.attempt)
-            return
-          }
-          if (
-            p.subtype === 'resuming' &&
-            p.attempt === resumeAttempt &&
-            count(p.checkpoint_turn_count) &&
-            noticeFields(p, 'attempt', 'checkpoint_turn_count')
-          ) {
-            resumeAttempt = undefined
-            generation++
-            clearRetry()
-            return
-          }
-        }
-        throw fault('STREAM_INVALID_EVENT', { last: p.type })
-      }
+      if (recovery.notice(p, session, !!shown || !!seenCalls.size || channel.hasCursorCalls)) return
       if (p.type === 'thinking') {
         if (p.subtype === 'delta' && typeof p.text === 'string' && p.text.trim()) input.progress?.()
         return
@@ -341,10 +356,10 @@ export function cursorEvents(
         if (previous) {
           if (
             p.session_id === session &&
-            previous.generation < generation &&
+            previous.generation < recovery.generation &&
             previous.digest === digest
           ) {
-            previous.generation = generation
+            previous.generation = recovery.generation
             channel.replayed?.(tool)
             return
           }
@@ -354,7 +369,7 @@ export function cursorEvents(
         if (started.get(id) !== tool) fail('TOOL_SEQUENCE', tool, 'mismatched_type')
         const body = p.tool_call[key]
         channel.consume(names, id, record(body) && onlyRejected(body.result))
-        finished.set(id, { digest, generation })
+        finished.set(id, { digest, generation: recovery.generation })
         started.delete(id)
         return
       }
@@ -384,7 +399,7 @@ export function cursorEvents(
       fail('STREAM_INVALID_EVENT')
     },
     finish() {
-      if (resumeAttempt !== undefined) throw fault('CURSOR_RETRY_BLOCKED', { last: 'retry' })
+      recovery.finish()
       if (pending()) unfinished()
       if (!complete) fail('RESULT_MISSING')
       if (total) input.usage?.({ ...total, aggregate: true })

@@ -1,4 +1,4 @@
-import { Fault, fault, messages, type Code, type Details } from './diagnostics.ts'
+import { Fault, fault, type Code, type Details } from './diagnostics.ts'
 import { systemCode } from './runtime-io.ts'
 import { pluginVersion } from './version.ts'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -10,7 +10,8 @@ import { commandEvent } from './commands.ts'
 import { recordCommand } from './tool-diagnostic.ts'
 import { dataUrl, withContext, type Extra, type Image } from './input.ts'
 import { lineReader } from './lines.ts'
-import { ResponseClock, retryReader } from './response-wait.ts'
+import { retryReader } from './response-wait.ts'
+import { codexIdleMs, TurnWatch } from './turn-watch.ts'
 import { paragraphGap } from './paragraph.ts'
 import { CodexQuota, CodexUsage, type Meter, type QuotaSnapshot } from './meter.ts'
 type CatalogOptions = Pick<StartOptions, 'binary' | 'cwd' | 'env' | 'testEndpoint' | 'expectedEmail'> & {
@@ -26,10 +27,11 @@ type Pending = {
   onReply?: (result: JsonObject) => void
   resolve: (value: JsonObject) => void
   reject: (error: Error) => void
-  timer: NodeJS.Timeout
+  timer?: NodeJS.Timeout
+  watch?: TurnWatch
 }
 type Turn = {
-  response?: ResponseClock
+  watch: TurnWatch
   retrying?: boolean
   steering?: (result: JsonObject) => void
   report?: Meter['usage']
@@ -40,10 +42,10 @@ type Turn = {
   text: string
   lastItem?: string
   lastMessage?: string
-  // 正在执行的命令、等待等步骤，期间可能很久没有消息。
+  // 在途命令和压缩只影响等待提示，静默期限始终相同。
   steps: Set<string>
   compactions: Set<string>
-  compaction?: { id: string; timer: NodeJS.Timeout }
+  compaction?: string
   // 主任务已经结束，还在等子任务。
   outcome?: CodexEvent
 }
@@ -56,12 +58,7 @@ type Child = { name: string; startedAt: number; running: boolean; turn?: string 
 export class CodexError extends Error {}
 export class CodexLoginRequired extends CodexError {}
 
-const RPC_TIMEOUT_MS = 30_000
-const APPROVAL_TIMEOUT_MS = 3 * 60_000
-const IDLE_TIMEOUT_MS = 10 * 60_000
-const COMPACTION_TIMEOUT_MS = 30 * 60_000
-// 编译、测试或模型主动等待时，单个步骤可以持续数小时。
-const STEP_TIMEOUT_MS = 12 * 60 * 60_000
+const CATALOG_RPC_TIMEOUT_MS = 30_000
 // Codex 会把收到的图片原样回传。
 const MAX_FRAME = 32 * 1024 * 1024
 const MAX_APPROVALS = 32
@@ -239,11 +236,9 @@ export class CodexSession implements AgentSession {
   private turn?: Turn
   // 依次交给工作机确认，只有第一项正在显示。
   private approvals: Approval[] = []
-  private approvalTimer?: NodeJS.Timeout
   private readonly children = new Map<string, Child>()
   // 恢复的会话在第一条消息时才绑定工作机。
   private environments?: JsonObject[]
-  private idle?: NodeJS.Timeout
   private usage = new CodexUsage()
   private readonly quota = new CodexQuota()
   private identityValid = false
@@ -300,11 +295,10 @@ export class CodexSession implements AgentSession {
     proc.stderr.setEncoding('utf8')
     proc.stderr.on(
       'data',
-      retryReader((id, attempt, max) => {
-        const turn = this.turn
-        if (turn?.id === id && !this.closed && !turn.cancelling && !turn.outcome)
-          this.retry(turn, attempt, max)
-      })
+      retryReader(
+        (id, attempt, max) => this.streamRetry(id, attempt, max),
+        (id) => this.turnActivity(id)
+      )
     )
     proc.stdin.on('error', () => this.fatal('中心端 Codex 输入通道关闭。', 'PROCESS_INPUT'))
     proc.stdout.on('error', () => this.fatal('中心端 Codex 输出通道关闭。', 'PROCESS_OUTPUT'))
@@ -578,15 +572,28 @@ export class CodexSession implements AgentSession {
   private rpc(method: string, params: JsonObject, softTimeout?: number): Promise<JsonObject> {
     return new Promise((resolve, reject) => {
       const id = ++this.requestNo
-      const timer = setTimeout(() => {
-        if (!softTimeout)
-          return this.fatal('Codex 等待超时（' + method + '），请重新建立会话。', 'TIMEOUT', {
-            stoppedBy: 'timeout'
-          })
-        if (this.pending.delete(id)) reject(new Error('中心额度读取超时。'))
-      }, softTimeout ?? RPC_TIMEOUT_MS)
+      // 目录查询和额度探测有各自的操作期限。会话 RPC 只受当前看门狗约束。
+      const timeout = softTimeout ?? ('catalogOnly' in this.opts ? CATALOG_RPC_TIMEOUT_MS : undefined)
+      const timer =
+        timeout === undefined
+          ? undefined
+          : setTimeout(() => {
+              if (this.pending.delete(id))
+                reject(
+                  softTimeout
+                    ? new Error('中心额度读取超时。')
+                    : fault('TIMEOUT', { stoppedBy: 'timeout' })
+                )
+            }, timeout)
       const onReply = method === 'turn/steer' ? this.turn?.steering : undefined
-      this.pending.set(id, { method, resolve, reject, timer, onReply })
+      this.pending.set(id, {
+        method,
+        resolve,
+        reject,
+        timer,
+        onReply,
+        watch: method.startsWith('turn/') ? this.turn?.watch : undefined
+      })
       try {
         this.write({ id, method, params })
       } catch {
@@ -601,6 +608,7 @@ export class CodexSession implements AgentSession {
     if (this.closed || !line.trim()) return
     const msg: unknown = JSON.parse(line)
     if (!object(msg)) throw new Error()
+    if (!this.threadId && !('catalogOnly' in this.opts)) this.opts.startupActivity?.()
     if (typeof msg.method === 'string') {
       const params = object(msg.params) ? msg.params : {}
       if (typeof msg.id === 'string' || typeof msg.id === 'number')
@@ -609,6 +617,7 @@ export class CodexSession implements AgentSession {
     } else if (typeof msg.id === 'number') {
       const req = this.pending.get(msg.id)
       if (!req) return
+      req.watch?.activity()
       clearTimeout(req.timer)
       this.pending.delete(msg.id)
       if (msg.error || !object(msg.result)) {
@@ -663,6 +672,7 @@ export class CodexSession implements AgentSession {
   private bindTurn(turn: Turn, id: string) {
     this.trace()?.note({ mode: 'codex', stage: 'stream', last: 'turn', delivered: true })
     turn.id = id
+    turn.watch.activity()
     if (!('catalogOnly' in this.opts) && this.opts.meter) this.usage.bind(id, turn.report)
     if (id && !turn.cancelling && !('catalogOnly' in this.opts)) this.opts.onSteerReady?.()
   }
@@ -682,6 +692,7 @@ export class CodexSession implements AgentSession {
       accepted()
       this.conclude(turn)
     }
+    turn.watch.activity()
     turn.steering = confirm
     void this.rpc('turn/steer', {
       threadId: this.threadId,
@@ -712,7 +723,16 @@ export class CodexSession implements AgentSession {
     if (this.turn) throw new Error('本轮仍在进行。')
     if (!prompt.trim()) throw new Error('消息为空。')
     const current: Turn = {
-      ...(responseWait && { response: new ResponseClock((event) => this.emit(event)) }),
+      watch: new TurnWatch(
+        () => {
+          if (!('catalogOnly' in this.opts)) this.opts.onResumeBlocked?.(true)
+          this.fatal('Codex 连续 10 分钟未收到会话活动，已超时停止本轮。', 'TIMEOUT', {
+            stoppedBy: 'timeout'
+          })
+        },
+        responseWait ? (event) => this.emit(event) : undefined,
+        codexIdleMs
+      ),
       text: '',
       cancelling: false,
       steps: new Set(),
@@ -720,7 +740,6 @@ export class CodexSession implements AgentSession {
       report: 'catalogOnly' in this.opts ? undefined : this.opts.meter?.bindUsage?.()
     }
     this.turn = current
-    this.watch()
     try {
       const result = await this.rpc('turn/start', {
         threadId: this.threadId,
@@ -747,37 +766,41 @@ export class CodexSession implements AgentSession {
     }
   }
 
-  private watch(): void {
-    clearTimeout(this.idle)
+  // 工作机执行器的输出和回执有独立通道，不一定产生 app-server 通知。
+  executorActivity() {
+    this.turn?.watch.activity()
+  }
+
+  private updateWait(turn: Turn) {
+    if (turn.steps.size || turn.compaction || turn.cancelling || turn.outcome || this.approvals.length)
+      turn.watch.tool()
+    else turn.watch.result()
+  }
+
+  private turnActivity(id: string) {
     const turn = this.turn
-    if (!turn) return
-    const command = turn.steps.size > 0
-    if (command || turn.compaction || turn.cancelling || turn.outcome || this.approvals.length)
-      turn.response?.pause()
-    else turn.response?.progress()
-    if (!command && turn.compaction) return
-    const timeoutMs = command ? STEP_TIMEOUT_MS : IDLE_TIMEOUT_MS
-    this.idle = setTimeout(() => {
-      if (this.turn !== turn) return
-      if (!command && !('catalogOnly' in this.opts)) this.opts.onResumeBlocked?.(true)
-      this.fatal(
-        command ? '工作机命令执行超时。' : 'Codex 连续 10 分钟无响应，已停止本轮。',
-        'TIMEOUT',
-        {
-          stoppedBy: 'timeout'
-        }
-      )
-    }, timeoutMs)
+    if (!turn || !id) return
+    if (
+      (turn.id === id && !turn.outcome) ||
+      [...this.children.values()].some((child) => child.running && child.turn === id)
+    )
+      turn.watch.activity()
+  }
+
+  private streamRetry(id: string, attempt?: number, max?: number) {
+    const turn = this.turn
+    if (turn?.id === id && !turn.outcome) this.retry(turn, attempt, max)
+    else this.turnActivity(id)
   }
 
   private retry(turn: Turn, attempt?: number, max?: number) {
     turn.retrying = true
     this.trace()?.note({ last: 'retry', connection: 'retrying' })
     this.trace()?.step?.('retrying')
-    turn.response?.retry(attempt, max)
+    turn.watch.retry(attempt, max)
   }
 
-  // 只认实际进展。重连通知、用量快照、空片段和任意 item/started 都不能延长等待。
+  // 通用活动在分流前登记。这里只更新界面、重试诊断和线程复用状态。
   private track(turn: Turn, method: string, p: JsonObject) {
     if (turn.cancelling) return
     const main = p.threadId === this.threadId
@@ -798,7 +821,8 @@ export class CodexSession implements AgentSession {
       this.trace()?.note({ connection: 'reconnected' })
       this.trace()?.step?.('reconnected')
     }
-    if (method === 'item/agentMessage/delta' && text(p.delta).trim() && !turn.steps.size) this.watch()
+    if (method === 'item/agentMessage/delta' && text(p.delta).trim() && !turn.steps.size)
+      this.updateWait(turn)
     if (!object(p.item) || !text(p.item.id)) return
     const key = text(p.threadId) + '/' + text(p.item.id)
     const start = method === 'item/started'
@@ -806,9 +830,9 @@ export class CodexSession implements AgentSession {
     if (p.item.type === 'commandExecution') {
       if (start && !turn.steps.has(key)) {
         turn.steps.add(key)
-        if (turn.steps.size === 1) this.watch()
+        if (turn.steps.size === 1) this.updateWait(turn)
       }
-      if (end && turn.steps.delete(key) && !turn.steps.size) this.watch()
+      if (end && turn.steps.delete(key) && !turn.steps.size) this.updateWait(turn)
     }
     if (
       p.threadId !== this.threadId ||
@@ -820,34 +844,25 @@ export class CodexSession implements AgentSession {
     if (start && !turn.compaction && !turn.compactions.has(key)) {
       turn.compactions.add(key)
       this.opts.onResumeBlocked?.(true)
-      const timer = setTimeout(() => {
-        if (this.turn !== turn || turn.compaction?.timer !== timer) return
-        this.fatal(messages.CODEX_COMPACTION_TIMEOUT, 'CODEX_COMPACTION_TIMEOUT', {
-          stoppedBy: 'timeout'
-        })
-      }, COMPACTION_TIMEOUT_MS)
-      turn.compaction = { id: key, timer }
-      if (!turn.steps.size) this.watch()
+      turn.compaction = key
+      if (!turn.steps.size) this.updateWait(turn)
       this.emit({
         type: 'compaction',
         phase: 'started',
-        sequence: turn.compactions.size,
-        timeoutSeconds: COMPACTION_TIMEOUT_MS / 1000
+        sequence: turn.compactions.size
       })
     } else if (
       end &&
-      turn.compaction?.id === key &&
+      turn.compaction === key &&
       (p.item.status === undefined || p.item.status === 'completed')
     ) {
-      clearTimeout(turn.compaction.timer)
       turn.compaction = undefined
       this.opts.onResumeBlocked?.(false)
-      if (!turn.steps.size) this.watch()
+      if (!turn.steps.size) this.updateWait(turn)
       this.emit({
         type: 'compaction',
         phase: 'completed',
-        sequence: turn.compactions.size,
-        timeoutSeconds: COMPACTION_TIMEOUT_MS / 1000
+        sequence: turn.compactions.size
       })
     }
   }
@@ -865,7 +880,9 @@ export class CodexSession implements AgentSession {
   private childEvent(turn: Turn, id: string, method: string, p: JsonObject): void {
     const known = this.children.get(id)
     if (method === 'turn/started' && object(p.turn)) {
-      if (!turn.id || (p.turn.rootTurnId !== turn.id && !known)) return
+      if (!turn.id || !text(p.turn.id)) return
+      if (p.turn.rootTurnId !== turn.id && (!known || p.turn.rootTurnId != null)) return
+      turn.watch.activity()
       const child = this.child(id)
       child.turn = text(p.turn.id)
       this.begin(child)
@@ -873,12 +890,13 @@ export class CodexSession implements AgentSession {
       return
     }
     if (!known) return
+    const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
+    if (known.running && (!incoming || known.turn === incoming)) turn.watch.activity()
     if (method === 'thread/tokenUsage/updated') {
       const report = turn.report ?? ('catalogOnly' in this.opts ? undefined : this.opts.meter?.usage)
       if (report) this.usage.child(id, p.tokenUsage, report)
       return
     }
-    const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
     if (!known.turn || known.turn !== incoming) return
     this.track(turn, method, p)
     if (method === 'error' && p.willRetry === false) return this.recordLimit(turn, p.error)
@@ -901,7 +919,7 @@ export class CodexSession implements AgentSession {
         status === 'completed' ? 'completed' : status === 'interrupted' ? 'aborted' : 'failed'
       )
     }
-    if (!turn.cancelling) this.activity(turn, method, p)
+    if (!turn.cancelling) this.itemEvent(turn, method, p)
   }
 
   private begin(child: Child) {
@@ -916,7 +934,7 @@ export class CodexSession implements AgentSession {
     child.turn = undefined
     const wasExecuting = turn.steps.size > 0
     for (const key of turn.steps) if (key.startsWith(id + '/')) turn.steps.delete(key)
-    if (wasExecuting && !turn.steps.size) this.watch()
+    if (wasExecuting && !turn.steps.size) this.updateWait(turn)
     const word = { completed: '已完成', failed: '失败', aborted: '已停止' }[result]
     this.roster('子任务 ' + child.name + ' ' + word + '。', { [id]: result })
     this.conclude(turn)
@@ -976,34 +994,41 @@ export class CodexSession implements AgentSession {
       meter?.invalidateQuota?.()
       return
     }
-    if (method === 'account/rateLimits/updated' && meter && this.identityValid) {
+    if (method === 'account/rateLimits/updated') {
+      if (!meter || !this.identityValid) return
       const snapshot = this.quota.snapshot(p, true)
       if (snapshot) meter.quota(snapshot)
       return
     }
     if (method === 'environment/disconnected' && p.environmentId === this.opts.environmentId)
       return this.fatal('工作机已断开。', 'EXECUTOR_FAILED', { stoppedBy: 'peer' })
-    if (!this.threadId || typeof p.threadId !== 'string') return
+    if (!this.threadId) return
+    if (typeof p.threadId !== 'string') {
+      this.turnActivity(text(p.turnId))
+      return
+    }
     if (p.threadId !== this.threadId) {
       if (this.turn) this.childEvent(this.turn, p.threadId, method, p)
       return
     }
     if (method === 'thread/closed') return this.fatal('中心会话已断开。', 'SESSION_CLOSED')
     const turn = this.turn
+    const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
+    // 覆盖未知通知、同值用量、空增量及仅带线程编号的状态事件。旧轮次不续时。
+    if (turn && !turn.outcome && (!incoming || incoming === turn.id)) turn.watch.activity()
     if (method === 'thread/tokenUsage/updated' && meter) {
       const id = text(p.turnId)
       this.usage.update(id, p.tokenUsage, turn?.id === id ? meter.usage : undefined)
       return
     }
     if (!turn) return
-    const incoming = object(p.turn) ? text(p.turn.id) : text(p.turnId)
     if (method === 'turn/started' && !turn.id) this.bindTurn(turn, incoming)
     if (!turn.id || turn.id !== incoming || turn.outcome) return
     this.track(turn, method, p)
     if (method === 'error' && p.willRetry === false && p.turnId === turn.id)
       return this.recordLimit(turn, p.error)
     if (method === 'turn/completed' && object(p.turn)) {
-      turn.response?.pause()
+      turn.watch.tool()
       if (p.turn.status === 'failed') this.recordLimit(turn, p.turn.error)
       if (turn.cancelling || p.turn.status === 'interrupted') {
         turn.outcome = { type: 'failure', text: '本轮已取消。' }
@@ -1049,11 +1074,11 @@ export class CodexSession implements AgentSession {
       const { type, text: message } = p.item
       if (type === 'agentMessage' && typeof message === 'string') turn.lastMessage = message
     }
-    this.activity(turn, method, p)
+    this.itemEvent(turn, method, p)
   }
 
   // 主任务和子任务共有的事件：执行的命令，以及分派出去的子任务。
-  private activity(turn: Turn, method: string, p: JsonObject): void {
+  private itemEvent(turn: Turn, method: string, p: JsonObject): void {
     if (object(p.item) && p.item.type === 'subAgentActivity') {
       const { kind, agentThreadId: id, agentPath } = p.item
       if (typeof id !== 'string' || !id || id === this.threadId) return
@@ -1110,6 +1135,8 @@ export class CodexSession implements AgentSession {
       this.write({ id, error: { code: -32601, message: '查询模型时不能执行工具。' } })
       return
     }
+    if (this.current(p) || (p.threadId === this.threadId && p.turnId == null))
+      this.turn?.watch.activity()
     if (method === 'item/tool/call') {
       const args = p.arguments
       if (
@@ -1231,7 +1258,7 @@ export class CodexSession implements AgentSession {
 
   // 子任务会同时提出请求，逐个显示。等待时间从显示时算起。
   private prompt(rpcId: RpcId, event: Prompt): void {
-    this.turn?.response?.pause()
+    this.turn?.watch.tool()
     this.approvals.push({ rpcId, event })
     if (this.approvals.length === 1) this.show()
   }
@@ -1239,32 +1266,25 @@ export class CodexSession implements AgentSession {
   private show(): void {
     const next = this.approvals[0]
     if (!next) return
-    const { event } = next
-    this.approvalTimer = setTimeout(() => {
-      if (this.approvals[0]?.event.id === event.id) this.cancel()
-    }, APPROVAL_TIMEOUT_MS)
-    this.emit(event)
+    this.emit(next.event)
   }
 
   approve(id: string, accept: boolean): void {
     const [approval] = this.approvals
     if (this.closed || !approval || !this.turn || approval.event.id !== id)
       throw new Error('审批已失效。')
-    clearTimeout(this.approvalTimer)
     this.approvals.shift()
     if (approval.event.type === 'edit') this.editResult(approval.rpcId, accept === true)
     else this.write({ id: approval.rpcId, result: { decision: accept === true ? 'accept' : 'decline' } })
     this.show()
-    if (!this.approvals.length && !this.turn.steps.size && !this.turn.compaction)
-      this.turn.response?.progress()
+    this.updateWait(this.turn)
   }
 
   cancel(): void {
     const turn = this.turn
     if (!turn || turn.cancelling || this.closed) return
     turn.cancelling = true
-    turn.response?.pause()
-    clearTimeout(this.approvalTimer)
+    turn.watch.tool()
     for (const { rpcId, event } of this.approvals.splice(0)) {
       if (event.type === 'edit') this.editResult(rpcId, false)
       else this.write({ id: rpcId, result: { decision: 'cancel' } })
@@ -1300,10 +1320,7 @@ export class CodexSession implements AgentSession {
   }
 
   private finish(): void {
-    clearTimeout(this.idle)
-    clearTimeout(this.turn?.compaction?.timer)
-    this.turn?.response?.pause()
-    clearTimeout(this.approvalTimer)
+    this.turn?.watch.close()
     this.approvals = []
     this.turn = undefined
   }

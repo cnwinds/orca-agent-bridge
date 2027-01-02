@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import {
   existsSync,
   lstatSync,
@@ -24,14 +24,28 @@ import {
 import { cleanEnv } from '../core/platform.ts'
 import { textUsage, type Counts } from '../core/meter.ts'
 import { nativePrompt } from '../antigravity/mcp.ts'
+import { selectedCli } from '../cli/active.ts'
+import { versions } from '../cli/versions.ts'
 import { openOpenCode } from './opencode-chat.ts'
 import { AgentError, type TextAgent } from './types.ts'
 
 type Input = Parameters<TextAgent['run']>[0]
 type Packet = Record<string, unknown>
+type Query = { signal?: AbortSignal; activity?: () => void; standalone?: boolean }
 type Context = { root: string; env: NodeJS.ProcessEnv }
-import { selectedCli } from '../cli/active.ts'
-import { versions } from '../cli/versions.ts'
+export type OpenCodeSpawn = (
+  binary: string,
+  args: readonly string[],
+  options: {
+    cwd: string
+    env: NodeJS.ProcessEnv
+    windowsHide: boolean
+    shell: boolean
+    stdio: 'pipe' | ['ignore', 'pipe', 'pipe']
+  }
+) => ChildProcessWithoutNullStreams
+const spawnProcess: OpenCodeSpawn = (binary, args, options) =>
+  spawn(binary, [...args], options) as ChildProcessWithoutNullStreams
 const version = versions.opencode
 const packageName = 'opencode-ai'
 const agentName = 'bridge'
@@ -297,7 +311,12 @@ function usageCounts(tokens: Packet): Counts | undefined {
   )
 }
 
-function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): Promise<string> {
+function listModels(
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+  { signal, activity, standalone }: Query,
+  launch: OpenCodeSpawn
+): Promise<string> {
   if (signal?.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   let binary: string
   try {
@@ -306,7 +325,7 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
     return Promise.reject(error)
   }
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, ['models', '--verbose', '--pure'], {
+    const child = launch(binary, ['models', '--verbose', '--pure'], {
       cwd,
       env,
       windowsHide: true,
@@ -318,7 +337,8 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
     let error: Error | undefined
     let stopping = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(timeout, 'TIMEOUT'), 15000)
+    // 只有独立目录查询有限时。会话内核对模型由同一个轮次信号控制。
+    const timer = standalone ? setTimeout(() => stop(timeout, 'TIMEOUT'), 15000) : undefined
     const abort = () => stop(cancelled, 'CANCELLED')
     function stop(why: string, diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
@@ -336,6 +356,7 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
       if (stopping) return
       bytes += Buffer.byteLength(s)
       if (bytes > 32 * 1024 * 1024) return stop(failed)
+      activity?.()
       output += s
     })
     child.once('close', (code) => {
@@ -351,7 +372,11 @@ function listModels(env: NodeJS.ProcessEnv, cwd: string, signal?: AbortSignal): 
   })
 }
 
-async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<ModelCatalog> {
+async function loadCatalog(
+  env: NodeJS.ProcessEnv,
+  query: Query,
+  launch: OpenCodeSpawn
+): Promise<ModelCatalog> {
   let cwd: string
   try {
     cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-opencode-')))
@@ -359,7 +384,7 @@ async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promis
     throw new AgentError(failed)
   }
   try {
-    const output = await listModels(env, cwd, signal)
+    const output = await listModels(env, cwd, query, launch)
     try {
       return catalog(parseModels(output))
     } catch {
@@ -370,7 +395,12 @@ async function loadCatalog(env: NodeJS.ProcessEnv, signal?: AbortSignal): Promis
   }
 }
 
-function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<string> {
+function invoke(
+  input: Input,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+  launch: OpenCodeSpawn
+): Promise<string> {
   if (signal.aborted) return Promise.reject(new AgentError(cancelled, 'CANCELLED'))
   let binary: string
   try {
@@ -381,7 +411,7 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
   const args = ['run', '--format', 'json', '--agent', agentName, '--model', input.model, '--pure']
   if (input.effort) args.push('--variant', input.effort)
   return new Promise((resolve, reject) => {
-    const child = spawn(binary, args, {
+    const child = launch(binary, args, {
       cwd: input.cwd,
       env,
       windowsHide: true,
@@ -398,19 +428,18 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
     let bytes = 0
     let stopping = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(timeout, 'TIMEOUT'), 180000)
     const abort = () => stop(cancelled, 'CANCELLED')
     function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
       if (why) error = new AgentError(why, diagnostic)
-      clearTimeout(timer)
       if (why) child.kill('SIGKILL')
       force = setTimeout(() => child.kill('SIGKILL'), 1200)
       force.unref()
     }
     function handle(msg: Packet) {
       if (finished) return stop(failed)
+      if (msg.type === 'reasoning') return
       if (msg.type === 'step_start') {
         steps += 1
         if (steps > 1) return stop(failed)
@@ -465,6 +494,7 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
           if (!line) continue
           const value: unknown = JSON.parse(line)
           if (!record(value)) return stop(failed)
+          input.activity?.()
           handle(value)
         }
       } catch {
@@ -473,7 +503,6 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
     })
     child.once('close', (code) => {
       clearTimeout(force)
-      clearTimeout(timer)
       signal.removeEventListener('abort', abort)
       if (signal.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
       if (error) return reject(error)
@@ -485,7 +514,13 @@ function invoke(input: Input, env: NodeJS.ProcessEnv, signal: AbortSignal): Prom
   })
 }
 
-async function check(env: NodeJS.ProcessEnv, model: string, effort?: string, signal?: AbortSignal) {
+async function check(
+  env: NodeJS.ProcessEnv,
+  model: string,
+  effort: string | undefined,
+  query: Query,
+  launch: OpenCodeSpawn
+) {
   const slash = model.indexOf('/')
   if (
     slash <= 0 ||
@@ -496,17 +531,18 @@ async function check(env: NodeJS.ProcessEnv, model: string, effort?: string, sig
     (effort !== undefined && !safeEffort(effort))
   )
     throw new AgentError(mismatch, 'MODEL_MISMATCH')
-  const row = (await loadCatalog(env, signal)).data.find((m) => m.model === model)
+  const row = (await loadCatalog(env, query, launch)).data.find((m) => m.model === model)
   if (!row || (effort !== undefined && !supportsEffort(row, effort)))
     throw new AgentError(mismatch, 'MODEL_MISMATCH')
 }
 
-export type OpenCodeOptions = { providers?: Record<string, unknown> }
+export type OpenCodeOptions = { providers?: Record<string, unknown>; spawn?: OpenCodeSpawn }
 
 export function createOpenCode(
   environment: NodeJS.ProcessEnv = process.env,
   options: OpenCodeOptions = {}
 ): TextAgent {
+  const launch = options.spawn ?? spawnProcess
   return {
     id: 'opencode',
     name: 'OpenCode',
@@ -514,18 +550,18 @@ export function createOpenCode(
       if (signal?.aborted) throw new AgentError(cancelled, 'CANCELLED')
       const ctx = context(environment, options.providers)
       try {
-        return await loadCatalog(ctx.env, signal)
+        return await loadCatalog(ctx.env, { signal, standalone: true }, launch)
       } finally {
         await rm(ctx.root, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
       }
     },
-    async run(input) {
+    async run(input: Input) {
       if (input.signal.aborted) throw new AgentError(cancelled, 'CANCELLED')
       if (!emptyDirectory(input.cwd)) throw new AgentError('OpenCode 需要独立的空临时目录。')
       const ctx = context(environment, options.providers)
       try {
-        await check(ctx.env, input.model, input.effort, input.signal)
-        return await invoke(input, ctx.env, input.signal)
+        await check(ctx.env, input.model, input.effort, input, launch)
+        return await invoke(input, ctx.env, input.signal, launch)
       } finally {
         await rm(ctx.root, { recursive: true, force: true, maxRetries: 5 }).catch(() => {})
       }
@@ -534,7 +570,7 @@ export function createOpenCode(
       openOpenCode(host, {
         binary: launcher().binary,
         context: (url) => context(environment, options.providers, { url, windows: host.windows }),
-        check,
+        check: (env, model, effort, query) => check(env, model, effort, query, launch),
         usage: usageCounts,
         messages: { failed, cancelled }
       })

@@ -270,7 +270,7 @@ export type Session = {
   access?: AccessScope
   fullAccess: boolean
   waitSeconds?: number
-  compaction?: { elapsedSeconds: number; timeoutSeconds: number }
+  compaction?: { elapsedSeconds: number; timeoutSeconds?: number }
   responseWait?: ResponseWait
   approval: Approval | null
 }

@@ -10,7 +10,7 @@ import { lineReader } from '../core/lines.ts'
 import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
 import { safeModel } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
-import { record, type Host, type Input, type Packet } from './process-chat.ts'
+import { noteActivity, record, type Host, type Input, type Packet } from './process-chat.ts'
 import { AgentError, type WorkChat } from './types.ts'
 
 export type KiroSpawn = (
@@ -145,7 +145,7 @@ class KiroChat implements WorkChat {
   constructor(host: Host, options: KiroChatOptions) {
     this.host = host
     this.options = options
-    this.server = new WorkMcp(host.tool, host.trace)
+    this.server = new WorkMcp(host.tool, host.trace, host.activity)
   }
 
   async start() {
@@ -304,6 +304,7 @@ class KiroChat implements WorkChat {
         if (observedSession && value !== observedSession) return stop(mismatch)
         observedSession = value
       }
+      const active = () => noteActivity(this.host, input)
       const handleUpdate = (source: Packet, update: Packet) => {
         capture(source)
         capture(update)
@@ -317,11 +318,23 @@ class KiroChat implements WorkChat {
               selectedModel = row.currentValue
             }
           }
+          if (!error) active()
           return
         }
         if (kind === 'agent_message_chunk' || kind === 'tool_call' || kind === 'tool_call_update')
           checkModel([selectedModel])
         if (error) return
+        if (kind === 'tool_call' || kind === 'tool_call_update') {
+          const name = toolName(update, kind === 'tool_call')
+          if (kind === 'tool_call') {
+            if (!name || !allowedTool(name)) return stop(toolBlocked)
+          } else if (name && !allowedTool(name)) {
+            return stop(toolBlocked)
+          }
+          active()
+          return
+        }
+        active()
         if (kind === 'agent_message_chunk') {
           if (typeof update.text === 'string') emit(update.text)
           for (const text of textBlocks(update.content)) emit(text)
@@ -336,14 +349,6 @@ class KiroChat implements WorkChat {
           return
         }
         if (kind === 'user_message_chunk' || kind === 'plan') return
-        if (kind === 'tool_call' || kind === 'tool_call_update') {
-          const name = toolName(update, kind === 'tool_call')
-          if (kind === 'tool_call') {
-            if (!name || !allowedTool(name)) return stop(toolBlocked)
-          } else if (name && !allowedTool(name)) {
-            return stop(toolBlocked)
-          }
-        }
       }
       const handleEvent = (value: Packet) => {
         if (error) return
@@ -356,7 +361,10 @@ class KiroChat implements WorkChat {
             handleUpdate(params, update)
             return
           }
-          if (value.method.startsWith('_kiro.') || value.method.startsWith('_session/')) return
+          if (value.method.startsWith('_kiro.') || value.method.startsWith('_session/')) {
+            active()
+            return
+          }
           return stop(failed)
         }
         const type = typeof value.type === 'string' ? value.type : ''
@@ -364,17 +372,21 @@ class KiroChat implements WorkChat {
         if (type === 'runStarted') {
           capture(data)
           checkModel(modelValues(data))
+          if (error) return
           const engine = lower(data.engine)
           if (engine && !/^v?3$/.test(engine)) return stop(mismatch)
           const trust = data.workspaceTrust
           if (record(trust)) {
             if (trust.trust !== 'trusted' || trust.source !== 'flag') return stop(mismatch)
           } else if (trust !== 'trusted') return stop(mismatch)
+          active()
           return
         }
         if (type === 'sandboxStatus' || type === 'metadata') {
           capture(data)
           checkModel(modelValues(data))
+          if (error) return
+          active()
           return
         }
         if (type === 'sessionUpdate') {
@@ -415,6 +427,7 @@ class KiroChat implements WorkChat {
           )
             return stop(failed)
           if (typeof data.finalText === 'string') finalText = data.finalText
+          if (!error) active()
           finished = true
           return
         }
@@ -424,7 +437,10 @@ class KiroChat implements WorkChat {
           if (/cancel|interrupt/.test(lower(data.stage))) return stop(cancelled)
           return stop(failed)
         }
-        if (type === 'workflowEvent' || type === 'cloudSession' || type === 'vpcConnection') return
+        if (type === 'workflowEvent' || type === 'cloudSession' || type === 'vpcConnection') {
+          active()
+          return
+        }
         if (/^(?:runInterrupted|runCancelled|runCanceled|interrupted|cancelled|canceled)$/i.test(type))
           return stop(cancelled)
         return stop(failed)

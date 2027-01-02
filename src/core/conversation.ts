@@ -15,7 +15,6 @@ import { prepareEdit } from './edit.ts'
 import { LocalExecutor, type Ask } from './executor.ts'
 import { fitsSteer, legacyTextLimit, textLimit, type Extra, type Image } from './input.ts'
 import { within } from './platform.ts'
-import { idleMs } from './turn-watch.ts'
 
 export type ConversationOptions = {
   diagnostics?: Diagnostics
@@ -90,7 +89,6 @@ export class Conversation {
   private compactionTimer?: NodeJS.Timeout
   private waitSequence = 0
   private responseTimer?: NodeJS.Timeout
-  private timer?: NodeJS.Timeout
   // 依次交给用户确认，只有第一项显示在侧栏。
   private asks: { ask: Ask; answer: (ok: boolean, expired?: boolean) => void }[] = []
   private approvalTimer?: NodeJS.Timeout
@@ -173,10 +171,6 @@ export class Conversation {
         'EXECUTOR_FAILED'
       )
     }
-    this.timer = setTimeout(
-      () => this.fail('等待中心启动超时。', 'TIMEOUT'),
-      this.options.agent === 'codex' ? 65000 : 50000
-    )
     try {
       this.transmit({
         kind: 'start',
@@ -336,7 +330,6 @@ export class Conversation {
       (phase !== 'waiting' && phase !== 'retrying') ||
       !Number.isSafeInteger(elapsedSeconds) ||
       elapsedSeconds < 0 ||
-      elapsedSeconds > idleMs / 1000 ||
       (attempt !== undefined &&
         (phase !== 'retrying' || !Number.isSafeInteger(attempt) || attempt < 1)) ||
       (maxAttempts !== undefined &&
@@ -395,21 +388,25 @@ export class Conversation {
       phase !== 'started' ||
       view.compaction ||
       sequence <= this.compactionSequence ||
-      !Number.isInteger(timeoutSeconds) ||
-      timeoutSeconds < 1 ||
-      timeoutSeconds > 1800
+      (timeoutSeconds !== undefined &&
+        (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 1 || timeoutSeconds > 1800))
     )
       return
     this.compactionSequence = sequence
     this.clearResponseWait()
-    view.compaction = { elapsedSeconds: 0, timeoutSeconds }
+    // 兼容旧中心明确给出的上限。新版只显示从压缩开始经过的时间。
+    const limit = timeoutSeconds === undefined ? {} : { timeoutSeconds }
+    view.compaction = { elapsedSeconds: 0, ...limit }
     const started = performance.now()
     const timer = setInterval(() => {
       if (this.compactionTimer !== timer || !view.compaction) return
-      const elapsedSeconds = Math.min(timeoutSeconds, Math.floor((performance.now() - started) / 1000))
+      const elapsedSeconds = Math.min(
+        timeoutSeconds ?? Infinity,
+        Math.floor((performance.now() - started) / 1000)
+      )
       if (elapsedSeconds === timeoutSeconds) clearInterval(timer)
       if (view.compaction.elapsedSeconds === elapsedSeconds) return
-      view.compaction = { elapsedSeconds, timeoutSeconds }
+      view.compaction = { elapsedSeconds, ...limit }
       this.channel.changed()
     }, 1000)
     this.compactionTimer = timer
@@ -441,7 +438,6 @@ export class Conversation {
     if (e.type === 'ready' && view.status === 'starting') {
       if ((e.fullAccess === true) !== view.fullAccess)
         return this.fail('中心未确认所选访问权限，请将两端升级到同一版本。', 'PROTOCOL_INVALID')
-      clearTimeout(this.timer)
       view.status = 'ready'
       this.trace = undefined
       view.model = String(e.model).slice(0, 120)
@@ -767,7 +763,6 @@ export class Conversation {
     this.ended = true
     this.endCompaction()
     this.clearResponseWait()
-    clearTimeout(this.timer)
     clearTimeout(this.approvalTimer)
     this.asks = []
     this.view.approval = null

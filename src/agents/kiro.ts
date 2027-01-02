@@ -10,12 +10,14 @@ import { cleanEnv } from '../core/platform.ts'
 import { kiroModel, openKiro, type KiroChatOptions } from './kiro-chat.ts'
 import { AgentError, type TextAgent } from './types.ts'
 
+type Input = Parameters<TextAgent['run']>[0]
 type Invoke = (
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
   signal: AbortSignal,
-  stdin?: string
+  stdin?: string,
+  activity?: () => void
 ) => Promise<string>
 
 export function binaryPath() {
@@ -38,7 +40,7 @@ export function binaryPath() {
   return realpathSync.native(binary)
 }
 
-const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
+const invoke: Invoke = async (args, cwd, env, signal, stdin, activity) => {
   const binary = binaryPath()
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
@@ -59,6 +61,7 @@ const invoke: Invoke = async (args, cwd, env, signal, stdin) => {
         return
       }
       chunks.push(data)
+      activity?.()
     })
     proc.once('error', reject)
     proc.stdin.on('error', () => proc.kill())
@@ -80,9 +83,9 @@ export type KiroOptions = {
 // V3 headless 支持关闭工作区信任。另建一次性全局档案，避免用户已有工具、钩子、
 // MCP 或权限设置混入。只把官方命令列出的具体模型提供给工作机。
 export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): TextAgent {
-  async function execute(parent?: AbortSignal, input?: Parameters<TextAgent['run']>[0]) {
-    const timeout = AbortSignal.timeout(input ? 180000 : 12000)
-    const signal = parent ? AbortSignal.any([timeout, parent]) : timeout
+  async function execute(parent?: AbortSignal, input?: Input) {
+    const timeout = input ? undefined : AbortSignal.timeout(12000)
+    const signal = timeout ? (parent ? AbortSignal.any([timeout, parent]) : timeout) : parent!
     const root = mkdtempSync(join(tmpdir(), 'bridge-kiro-'))
     try {
       const cwd = join(root, 'empty')
@@ -91,7 +94,8 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
       mkdirSync(join(home, 'agents'), { recursive: true })
       const env: NodeJS.ProcessEnv = { ...cleanEnv(), KIRO_HOME: home, NO_COLOR: '1', DO_NOT_TRACK: '1' }
       if (process.env.KIRO_API_KEY) env.KIRO_API_KEY = process.env.KIRO_API_KEY
-      const command = (args: string[], text?: string) => run(args, cwd, env, signal, text)
+      const command = (args: string[], text?: string, activity?: () => void) =>
+        run(args, cwd, env, signal, text, activity)
       const [namePart, actual] = (await command(['--version'])).trim().split(/\s+/)
       if (namePart !== 'kiro-cli' || actual !== versions.kiro)
         throw new AgentError(
@@ -131,15 +135,17 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
           '--output-format',
           'text'
         ],
-        input.prompt
+        input.prompt,
+        input.activity
       )
       signal.throwIfAborted()
       return result.trim()
     } catch (error) {
-      if (signal.aborted)
-        throw timeout.aborted && signal.reason === timeout.reason
-          ? new AgentError('中心 Kiro 请求超时。', 'TIMEOUT')
-          : new AgentError('Kiro 请求已取消。', 'CANCELLED')
+      if (signal.aborted) {
+        if (timeout?.aborted && signal.reason === timeout.reason)
+          throw new AgentError('中心 Kiro 请求超时。', 'TIMEOUT')
+        throw new AgentError('Kiro 请求已取消。', 'CANCELLED')
+      }
       throw error
     } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {})
@@ -181,7 +187,7 @@ export function createKiro(run: Invoke = invoke, options: KiroOptions = {}): Tex
         throw new AgentError('无法读取 Kiro 模型，请检查中心的 Kiro CLI ' + versions.kiro + ' 和登录。')
       }
     },
-    async run(input) {
+    async run(input: Input) {
       if (!model(input.model) || input.effort)
         throw new AgentError('Kiro 模型或强度无效。', 'MODEL_MISMATCH')
       try {

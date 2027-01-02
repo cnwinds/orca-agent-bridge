@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { safeModel, supportsEffort, type ModelCatalog } from '../core/models.ts'
 import { cleanEnv } from '../core/platform.ts'
+import { retryCounts } from '../core/response-wait.ts'
 import { textUsage } from '../core/meter.ts'
 import {
   cancelled,
@@ -95,13 +96,13 @@ async function invoke(
     let bytes = 0
     let stopping = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop('中心 Pi 请求超时。', 'TIMEOUT'), input ? 180000 : 15000)
+    const timer = input ? undefined : setTimeout(() => stop('中心 Pi 请求超时。', 'TIMEOUT'), 15000)
     const abort = () => stop(cancelled, 'CANCELLED')
     function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
       if (why) error = new AgentError(why, diagnostic)
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       if (why) child.kill('SIGKILL')
       else child.stdin.end()
       force = setTimeout(() => child.kill('SIGKILL'), 1200)
@@ -148,15 +149,11 @@ async function invoke(
         }
         return stop(failed)
       }
-      if (
-        [
-          'tool_execution_start',
-          'extension_ui_request',
-          'auto_retry_start',
-          'auto_compaction_start'
-        ].includes(String(msg.type))
-      )
-        return stop(failed)
+      if (msg.type === 'tool_execution_start' || msg.type === 'extension_ui_request') return stop(failed)
+      if (msg.type === 'auto_retry_start' || msg.type === 'summarization_retry_scheduled')
+        return input?.retry?.(...retryCounts(msg.attempt, msg.maxAttempts))
+      if (msg.type === 'auto_retry_end' || msg.type === 'summarization_retry_finished')
+        return input?.retryEnd?.()
       if (!input) return
       if (
         msg.type === 'message_update' &&
@@ -171,6 +168,8 @@ async function invoke(
           (input.effort && answer.thinkingLevel !== input.effort)
         )
           return stop(mismatch, 'MODEL_MISMATCH')
+        // CLI 可能先报告失败的尝试，再自行重试。只在最终结算时判断是否缺少回复。
+        if (answer.stopReason === 'error' && !text) return
         // 本次 run 只允许单条助手回复，不能再把更新帧或结算帧重复计入。
         if (requested && !counted && input.usage) {
           const usage = textUsage(answer.usage, 'pi')
@@ -209,6 +208,7 @@ async function invoke(
           const value = JSON.parse(partial.slice(0, i))
           partial = partial.slice(i + 1)
           if (!record(value)) return stop(failed)
+          input?.activity?.()
           handle(value)
         }
       } catch {
@@ -217,7 +217,7 @@ async function invoke(
     })
     child.once('close', () => {
       clearTimeout(force)
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
       if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
       if (error || result === undefined) return reject(error ?? new AgentError(failed))

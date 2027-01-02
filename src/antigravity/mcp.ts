@@ -117,6 +117,7 @@ export function validate(name: string, args: Args) {
 }
 
 export class WorkMcp {
+  private readonly activity?: () => void
   private readonly invoke: Invoke
   private readonly trace?: () => Trace | undefined
   private readonly route = '/' + randomBytes(32).toString('hex')
@@ -129,7 +130,8 @@ export class WorkMcp {
     }
   )
 
-  constructor(invoke: Invoke, trace?: () => Trace | undefined) {
+  constructor(invoke: Invoke, trace?: () => Trace | undefined, activity?: () => void) {
+    this.activity = activity
     this.invoke = invoke
     this.trace = trace
   }
@@ -196,6 +198,8 @@ export class WorkMcp {
     }
     if (!record(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string')
       return error(-32600, 'Expected a JSON-RPC 2.0 request.', 400)
+    // 只接收本会话私有路由上的 MCP 事件。保活包不代表上游正在处理任务。
+    if (request.method !== 'ping') this.activity?.()
     if (request.id === undefined) return res.writeHead(202).end()
     if (
       typeof request.id !== 'string' &&

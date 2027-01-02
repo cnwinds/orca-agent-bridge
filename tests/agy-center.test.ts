@@ -37,7 +37,7 @@ test('只允许正确会话对工作机白名单调用申请单次转发', () =>
   assert.equal('GEMINI_API_KEY' in env, false)
 })
 
-test('Antigravity 只按当前会话的模型增量和工作机结果计时，超过 30 分钟仍可完成', async (t) => {
+test('Antigravity 按当前会话的所有协议事件计时，超过 30 分钟仍可完成', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const events: CodexEvent[] = []
   const fatal: string[] = []
@@ -94,6 +94,10 @@ test('Antigravity 只按当前会话的模型增量和工作机结果计时，�
     ]
   )
   const next = agent.send('下一轮', undefined, undefined, {}, 'next')
+  t.mock.timers.tick(899_999)
+  chunk('', 'plan')
+  t.mock.timers.tick(899_999)
+  chunk('', 'usage_update')
   t.mock.timers.tick(899_999)
   chunk('无关', 'agent_message_chunk', 'other')
   assert.deepEqual(fatal, [])

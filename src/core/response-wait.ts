@@ -16,7 +16,14 @@ export function retryCounts(attempt: unknown, max: unknown): [number?, number?] 
 const retryLine =
   /^\d{4}-\d\d-\d\dT[\d:.]+Z\s+WARN\s+codex_core::responses_retry:\s+retrying response stream\s+turn_id=([a-zA-Z0-9_-]{1,128})\s+request=Sampling(?:\s+retries=(\d+))?(?:\s+max_retries=(\d+))?(?=\s|$)/
 
-export function retryReader(report: (turn: string, attempt?: number, max?: number) => void) {
+// 其他带轮次的结构化日志（例如压缩重试）只续时，不推断用户可见的重试次数。
+const activityLine =
+  /^\d{4}-\d\d-\d\dT[\d:.]+Z\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+codex[_a-z0-9:]+:.*?\bturn[_.]id="?([a-zA-Z0-9_-]{1,128})"?(?=\s|[}:,]|$)/
+
+export function retryReader(
+  report: (turn: string, attempt?: number, max?: number) => void,
+  activity?: (turn: string) => void
+) {
   let prefix = ''
   return (chunk: string) => {
     let pos = 0
@@ -25,15 +32,20 @@ export function retryReader(report: (turn: string, attempt?: number, max?: numbe
       const limit = Math.min(end < 0 ? chunk.length : end, pos + 1024 - prefix.length)
       prefix += chunk.slice(pos, limit)
       if (end < 0) return
-      const match = retryLine.exec(prefix.replace(/\x1b\[[0-9;]*m/g, ''))
+      const line = prefix.replace(/\x1b\[[0-9;]*m/g, '')
+      const match = retryLine.exec(line)
       prefix = ''
       pos = end + 1
       if (match) report(match[1], ...retryCounts(Number(match[2]), Number(match[3])))
+      else if (activity) {
+        const scoped = activityLine.exec(line)
+        if (scoped) activity(scoped[1])
+      }
     }
   }
 }
 
-// 每轮独立。只在状态变化时通知工作机，重试和等待提示均不能刷新无进展超时。
+// 每轮独立。只在状态变化时通知工作机，显示计时独立于会话的空闲看门狗。
 export class ResponseClock {
   private timer?: NodeJS.Timeout
   private since?: number

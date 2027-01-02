@@ -311,6 +311,7 @@ function permission(s: State) {
 }
 
 function compactionText({ elapsedSeconds, timeoutSeconds }: NonNullable<Session['compaction']>) {
+  if (timeoutSeconds === undefined) return '已等待 ' + elapsedSeconds + ' 秒'
   const limit = timeoutSeconds % 60 === 0 ? timeoutSeconds / 60 + ' 分钟' : timeoutSeconds + ' 秒'
   if (elapsedSeconds >= timeoutSeconds) return '已等待 ' + limit + '，等待中心确认结果'
   return '已等待 ' + elapsedSeconds + ' 秒 · 最长 ' + limit

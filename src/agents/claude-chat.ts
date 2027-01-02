@@ -6,7 +6,15 @@ import { nativePrompt, workTools } from '../antigravity/mcp.ts'
 import type { Counts } from '../core/meter.ts'
 import { retryCounts } from '../core/response-wait.ts'
 import { mcpToolTimeoutMs } from '../core/turn-watch.ts'
-import { opened, ProcessChat, record, type Host, type Input, type Packet } from './process-chat.ts'
+import {
+  noteActivity,
+  opened,
+  ProcessChat,
+  record,
+  type Host,
+  type Input,
+  type Packet
+} from './process-chat.ts'
 import { AgentError } from './types.ts'
 
 type Options = {
@@ -101,9 +109,9 @@ class ClaudeChat extends ProcessChat {
     this.opened = true
   }
 
-  private async control(request: Packet, timeout?: number) {
+  private async control(request: Packet, activity?: () => void) {
     const id = randomUUID()
-    const reply = await this.request(id, { type: 'control_request', request_id: id, request }, timeout)
+    const reply = await this.request(id, { type: 'control_request', request_id: id, request }, activity)
     if (reply.subtype !== 'success') throw new AgentError(this.options.messages.failed)
   }
 
@@ -116,6 +124,7 @@ class ClaudeChat extends ProcessChat {
     if (msg.type === 'control_request') return this.kill()
     const run = this.run
     if (!run) return
+    noteActivity(this.host, run.input)
     if (msg.type === 'system' && msg.subtype === 'init') {
       const tools = Array.isArray(msg.tools) ? msg.tools.map(String).sort() : []
       if (tools.join() !== names.join()) return this.kill()
@@ -148,15 +157,19 @@ class ClaudeChat extends ProcessChat {
     }
   }
 
-  protected async prepare({ model, effort }: Input) {
+  protected async prepare(input: Input) {
+    const { model, effort, signal } = input
     const expected = this.options.resolve(model, effort)
-    if (model !== this.model) await this.control({ subtype: 'set_model', model })
+    const activity = this.activityFor(input)
+    if (model !== this.model) await this.control({ subtype: 'set_model', model }, activity)
     this.model = model
     this.expected = expected
+    signal.throwIfAborted()
     if (effort && effort !== this.effort) {
-      await this.control({ subtype: 'apply_flag_settings', settings: { effortLevel: effort } })
+      await this.control({ subtype: 'apply_flag_settings', settings: { effortLevel: effort } }, activity)
       this.effort = effort
     }
+    signal.throwIfAborted()
   }
 
   protected submit({ text, images = [] }: Input) {
@@ -178,11 +191,14 @@ class ClaudeChat extends ProcessChat {
 
   // 应答先于本轮的 result 到达，稍等 result 才能计入用量，并避免它落到下一轮。
   protected async interrupt() {
-    await this.control({ subtype: 'interrupt' }, 9000)
+    const run = this.run
+    if (!run) return
+    await this.control({ subtype: 'interrupt' })
+    if (this.run !== run) return
     await wait(3000, undefined, { ref: false })
   }
 }
 
 export function openClaude(host: Host, options: Options) {
-  return opened(new ClaudeChat(host, options))
+  return opened(new ClaudeChat(host, options), host.openingSignal)
 }

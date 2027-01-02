@@ -345,13 +345,13 @@ function invoke(
     let completed = false
     let modelId = ''
     const assistants = new Map<string, Assistant>()
-    const timer = setTimeout(() => stop(timedOut, 'TIMEOUT'), timeoutMs)
+    const timer = timeoutMs > 0 ? setTimeout(() => stop(timedOut, 'TIMEOUT'), timeoutMs) : undefined
     const abort = () => stop(cancelled, 'CANCELLED')
     function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (stopping) return
       stopping = true
       if (why) error = failure(why, diagnostic)
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       if (why) child.kill('SIGKILL')
       else child.stdin.end()
       force = setTimeout(() => child.kill('SIGKILL'), 1200)
@@ -383,6 +383,7 @@ function invoke(
       const info = record(value.conversationInfo) ? value.conversationInfo : undefined
       const status = info?.status
       if (status === 'Failed' || status === 'Cancelled') return stop(failed)
+      input?.activity?.()
       if (type === 'conversation-status' && status === 'Completed') completed = true
       if (type === 'conversation-messages' || type === 'partial-message-data') {
         ingestMessages(value, assistants, (model) => {
@@ -461,7 +462,7 @@ function invoke(
     })
     child.once('close', (code) => {
       clearTimeout(force)
-      clearTimeout(timer)
+      if (timer) clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
       if (signal?.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
       if (error) return reject(error)
@@ -742,7 +743,7 @@ export function createDsh(environment: NodeJS.ProcessEnv = process.env): TextAge
             'event-stream'
           ],
           input.signal,
-          180000,
+          0,
           'run',
           input,
           input.usage

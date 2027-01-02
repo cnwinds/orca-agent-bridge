@@ -1,60 +1,66 @@
 import type { ResponseWaitEvent } from './api.ts'
 import { ResponseClock } from './response-wait.ts'
 
+export const codexIdleMs = 10 * 60_000
 export const idleMs = 15 * 60_000
-// 最长 90 秒审批、120 秒命令，另留出传输、进程清理和 MCP 返回结果的时间。
-const commandReplyMs = 230_000
-export const mcpToolTimeoutMs = commandReplyMs + 10_000
-export const idleMessage = '连续 15 分钟无有效进展，已超时结束本次会话。'
-export const toolTimeoutMessage = '工作机工具响应超时，已结束本次会话。'
+export const idleMessage = '连续 15 分钟未收到会话活动，已超时结束本次会话。'
+// 传给 CLI 的单次 MCP 调用时限，不能用它关闭会话。
+export const mcpToolTimeoutMs = 240_000
 
-// 每轮独立计时。工作机串行执行工具，等审批和结果时只用单次工具的响应期限。
+// 每轮只有一个空闲期限。任何归属本轮的事件都续时，是否向用户展示另行判断。
 export class TurnWatch {
   private timer?: NodeJS.Timeout
   private state: 'model' | 'tool' | 'closed' = 'model'
   private readonly expire: (stage: 'model' | 'tool') => void
   private readonly response?: ResponseClock
+  private readonly duration: number
 
-  constructor(expire: (stage: 'model' | 'tool') => void, emit?: (event: ResponseWaitEvent) => void) {
+  constructor(
+    expire: (stage: 'model' | 'tool') => void,
+    emit?: (event: ResponseWaitEvent) => void,
+    duration = idleMs
+  ) {
     this.expire = expire
+    this.duration = duration
     if (emit) this.response = new ResponseClock(emit)
     this.progress()
   }
 
-  private arm(ms: number) {
+  activity() {
+    if (this.state === 'closed') return
     clearTimeout(this.timer)
     this.timer = setTimeout(() => {
       const stage = this.state
       if (stage === 'closed') return
       this.close()
       this.expire(stage)
-    }, ms)
+    }, this.duration)
   }
 
   progress() {
-    if (this.state !== 'model') return
-    this.arm(idleMs)
-    this.response?.progress()
+    this.activity()
+    if (this.state === 'model') this.response?.progress()
   }
 
-  // 重试和恢复只更新提示，不延长模型或工具的期限。
   retry(attempt?: number, maxAttempts?: number) {
+    this.activity()
     if (this.state === 'model') this.response?.retry(attempt, maxAttempts)
   }
 
   retryEnd() {
+    this.activity()
     if (this.state === 'model') this.response?.recovered()
   }
 
-  tool(name: string) {
-    if (this.state !== 'model') return
+  tool() {
+    if (this.state === 'closed') return
     this.state = 'tool'
+    this.activity()
     this.response?.pause()
-    this.arm(name === 'shell' || name === 'run_command' ? commandReplyMs : 185_000)
   }
 
   result() {
-    if (this.state !== 'tool') return
+    if (this.state === 'closed') return
     this.state = 'model'
     this.progress()
   }

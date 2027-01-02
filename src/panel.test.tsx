@@ -307,6 +307,10 @@ test('忙碌且压缩时显示已等和超时秒数，不虚构百分比，完�
   const { view, post } = await render(s)
   assert.ok(view.find({ label: '正在处理' }))
   assert.ok(!view.find({ label: /正在压缩上下文/ }))
+  session.compaction = { elapsedSeconds: 1901 }
+  await post()
+  assert.ok(view.find({ text: '已等待 1901 秒' }))
+  assert.ok(!view.find({ text: /最长 30 分钟/ }))
   session.compaction = { elapsedSeconds: 4, timeoutSeconds: 1800 }
   await post()
   assert.ok(view.find({ label: '正在压缩上下文' }))

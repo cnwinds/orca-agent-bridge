@@ -265,13 +265,15 @@ test('仅在明确指定且与配置一致时使用本地模拟模型', async (t
   await assert.rejects(fixture(t, 'test', { testEndpoint }).agent.start(), /模拟服务/)
 })
 
-test('单次审批超时自动取消回合并丢弃迟到的写入答复', async (t) => {
+test('中心不再因审批等待三分钟取消会话，用户取消后拒绝迟到的写入答复', async (t) => {
   const { agent, next } = fixture(t)
   await agent.start()
   t.mock.timers.enable({ apis: ['setTimeout'] })
   await agent.send('edit-cancel')
   const edit = await next('edit')
   t.mock.timers.tick(180_001)
+  agent.approve(edit.id, false)
+  agent.cancel()
   assert.throws(() => agent.approve(edit.id, true), /失效/)
   assert.match((await next('failure')).text, /取消/)
 })

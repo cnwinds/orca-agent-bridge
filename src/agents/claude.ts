@@ -36,7 +36,6 @@ const failed = '中心 Claude 未完成本次请求，请检查登录及模型�
 const mismatch = '中心 Claude 的模型或推理强度与所选值不一致，已停止请求。'
 const cancelled = 'Claude 请求已取消。'
 const listTimeout = '中心 Claude 模型目录查询超时。'
-const timeout = '中心 Claude 请求超时。'
 const dirRequired = 'Claude 需要独立的空临时目录。'
 const listRequest = 'bridge-claude-models'
 const record = (x: unknown): x is Packet => !!x && typeof x === 'object' && !Array.isArray(x)
@@ -529,13 +528,11 @@ function runClaude(
     let error: Error | undefined
     let finished = false
     let force: NodeJS.Timeout | undefined
-    const timer = setTimeout(() => stop(timeout, 'TIMEOUT'), 180000)
     const abort = () => stop(cancelled, 'CANCELLED')
     function stop(why = '', diagnostic?: AgentError['diagnostic']) {
       if (finished) return
       finished = true
       if (why) error = new AgentError(why, diagnostic)
-      clearTimeout(timer)
       if (why) {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
       } else {
@@ -555,11 +552,11 @@ function runClaude(
       if (finished) return
       bytes += Buffer.byteLength(chunk)
       if (bytes > 32 * 1024 * 1024) return stop(failed)
+      input.activity?.()
       out += chunk
     })
     child.once('close', (code) => {
       clearTimeout(force)
-      clearTimeout(timer)
       input.signal.removeEventListener('abort', abort)
       if (input.signal.aborted) return reject(new AgentError(cancelled, 'CANCELLED'))
       if (error) return reject(error)

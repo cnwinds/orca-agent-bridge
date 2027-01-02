@@ -87,6 +87,8 @@ export class HookChannel {
   private readonly host: Host
   private readonly fail: (reason?: Fault) => void
   private readonly dispatch?: Dispatch
+  private readonly activity?: () => void
+  // 仅限制本机通道未读完的原始 HTTP 请求头和请求体接收，不限制工具执行或会话响应时长。
   private readonly server = createServer(
     { requestTimeout: 15000, headersTimeout: 10000 },
     (req, res) => {
@@ -110,13 +112,15 @@ export class HookChannel {
     files: WorkFiles,
     identity: Identity,
     fail: (reason?: Fault) => void,
-    dispatch?: Dispatch
+    dispatch?: Dispatch,
+    activity?: () => void
   ) {
     this.host = host
     this.files = files
     this.identity = identity
     this.fail = fail
     this.dispatch = dispatch
+    this.activity = activity
   }
   async listen() {
     this.server.listen(0, '127.0.0.1')
@@ -277,6 +281,7 @@ export class HookChannel {
     }
     this.calls.add(id)
     this.waiting.add(id)
+    this.activity?.()
     res.once('close', () => {
       if (!res.writableFinished) this.reject()
     })

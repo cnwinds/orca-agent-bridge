@@ -439,7 +439,7 @@ test('原生流式输出和推理增量刷新计时，审批和命令独立计�
   session.close()
 })
 
-test('原生连续 15 分钟无进展才超时，空白、用量和旧轮次迟到事件不能续期', async (t) => {
+test('原生空白、用量和重试均续时，迟到事件不影响下一轮', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   type Native = Parameters<WorkChat['send']>[0]
   const entered = deferred<Native>()
@@ -468,13 +468,20 @@ test('原生连续 15 分钟无进展才超时，空白、用量和旧轮次迟�
   t.mock.timers.tick(14 * minute)
   previous.retry?.(9)
   input.retry?.(1, 6)
+  t.mock.timers.tick(14 * minute)
   input.retryEnd?.()
+  t.mock.timers.tick(14 * minute)
   input.retry?.(2, 6)
+  t.mock.timers.tick(14 * minute)
   previous.delta('迟到')
   previous.progress?.()
   input.delta('  \n')
+  t.mock.timers.tick(14 * minute)
   input.usage?.({ total: 8 })
-  t.mock.timers.tick(minute - 1)
+  t.mock.timers.tick(15 * minute - 1)
+  previous.usage?.({ total: 1 })
+  previous.activity?.()
+  previous.retry?.(2, 6)
   assert.equal(input.signal.aborted, false)
   t.mock.timers.tick(1)
   assert.equal(input.signal.aborted, true)
@@ -483,7 +490,7 @@ test('原生连续 15 分钟无进展才超时，空白、用量和旧轮次迟�
   assert.match(fatal[0], /15 分钟/)
   assert.deepEqual(
     events.filter((e) => e.type === 'responseWait').map((e) => e.phase),
-    ['waiting', 'retrying', 'cleared', 'retrying', 'cleared']
+    ['waiting', 'retrying', 'cleared', 'waiting', 'retrying', 'cleared']
   )
   assert.doesNotMatch(JSON.stringify(events), /迟到/)
 })
@@ -577,14 +584,16 @@ test('工作机回复超限后不再传回模型，下一轮仍能答复', async
   assert.deepEqual(events.at(-1), { type: 'complete', text: 'ok' })
 })
 
-test('工作机超时结束会话，迟到回复无法重启', async (t) => {
+test('工具回执超过旧上限仍等待，统一静默超时后迟到回复无法重启', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const pending = deferred<Tool>()
   const { session, inputs, fatal } = fixture((input) => action(input), pending.resolve)
   await session.start()
   const running = session.send('x', undefined, undefined, undefined, 'id')
   const tool = await pending.promise
-  t.mock.timers.tick(185001)
+  t.mock.timers.tick(15 * minute - 1)
+  assert.equal(fatal.length, 0)
+  t.mock.timers.tick(1)
   await running
   session.result({ ...tool, output: 'late' })
   assert.equal(fatal.length, 1)

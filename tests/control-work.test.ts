@@ -336,7 +336,7 @@ test('sessions 不输出路径和审批内容', async () => {
   })
 })
 
-test('sessions 仅在有压缩状态时输出已等和超时秒数', async () => {
+test('sessions 只展示压缩耗时，兼容旧中心明确给出的超时秒数', async () => {
   const extra = { elapsedSeconds: 12, timeoutSeconds: 1800, percent: 50, token: 'secret' }
   const s = state({
     sessions: [
@@ -345,13 +345,15 @@ test('sessions 仅在有压缩状态时输出已等和超时秒数', async () =>
         status: 'busy',
         compaction: extra as Session['compaction']
       }),
-      session({ id: 'session-2', status: 'busy' })
+      session({ id: 'session-2', status: 'busy' }),
+      session({ id: 'session-3', status: 'busy', compaction: { elapsedSeconds: 2100 } })
     ]
   })
   const { result } = await call(s, ['sessions'])
-  const [compacting, plain] = (result as { sessions: Record<string, unknown>[] }).sessions
+  const [compacting, plain, current] = (result as { sessions: Record<string, unknown>[] }).sessions
   assert.deepEqual(compacting.compaction, { elapsedSeconds: 12, timeoutSeconds: 1800 })
   assert.ok(!('compaction' in plain))
+  assert.deepEqual(current.compaction, { elapsedSeconds: 2100 })
   assert.ok(!JSON.stringify(result).includes('secret'))
 })
 
